@@ -1,0 +1,644 @@
+//! Runs the real chatd against a local fake of a Mattermost server and asks it, over its own
+//! socket, what the shell would ask.
+//!
+//! The fake answers Mattermost's REST API (v4) from the hand-written payloads in
+//! `fixtures/mattermost/`, serves its websocket on the same port, records what it was sent, and
+//! pushes events when a test tells it to. Nothing here reaches a real server, the keychain or the
+//! real support directory.
+
+use protocol::{
+    read_frame, write_frame, AccountKey, ChatStream, Conversation, ConversationKind, ErrorCode, Group, GroupKind, Key, Link, Message,
+    MessageKind, Network, Page, Request, Response, SignInInput, SignInProblem, SignInStep, Style,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// The session token the fake hands out and then insists on.
+const SESSION: &str = "sessiontoken0123456789ab";
+const ME: &str = "u_me";
+
+fn fixture(name: &str) -> Value {
+    let path = format!("{}/tests/fixtures/mattermost/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("fixture {path}"))).unwrap()
+}
+
+/// One request the fake received.
+#[derive(Clone, Debug)]
+struct Call {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    bearer: String,
+    body: Value,
+}
+
+struct Fake {
+    base: String,
+    calls: Mutex<Vec<Call>>,
+    sockets: Mutex<Vec<Sender<String>>>,
+    /// Bearers the websocket was opened with.
+    shakes: Mutex<Vec<String>>,
+    /// Channels read on another device: the server then says the member is caught up.
+    read: Mutex<Vec<String>>,
+}
+
+impl Fake {
+    fn start() -> Arc<Fake> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fake = Arc::new(Fake {
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            calls: Mutex::new(Vec::new()),
+            sockets: Mutex::new(Vec::new()),
+            shakes: Mutex::new(Vec::new()),
+            read: Mutex::new(Vec::new()),
+        });
+        let serving = fake.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let fake = serving.clone();
+                std::thread::spawn(move || fake.serve(stream));
+            }
+        });
+        fake
+    }
+
+    /// One connection: a websocket upgrade or a single request.
+    fn serve(self: Arc<Self>, stream: TcpStream) {
+        let mut buf = [0u8; 8192];
+        let mut waited = 0;
+        let head = loop {
+            let n = stream.peek(&mut buf).unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            if let Some(end) = buf[..n].windows(4).position(|window| window == b"\r\n\r\n") {
+                break String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            }
+            waited += 1;
+            if waited > 500 {
+                return;
+            }
+            sleep(Duration::from_millis(2));
+        };
+        if head.contains("upgrade: websocket") {
+            self.socket(stream);
+        } else {
+            self.http(stream);
+        }
+    }
+
+    fn http(&self, stream: TcpStream) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut parts = line.split_whitespace();
+        let (method, target) = (parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or("").to_owned());
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+        let query = query.split('&').filter_map(|pair| pair.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+        let (mut length, mut bearer) = (0usize, String::new());
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            let header = header.trim_end().to_owned();
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap_or(0),
+                    "authorization" => bearer = value.trim().strip_prefix("Bearer ").unwrap_or_default().to_owned(),
+                    _ => {}
+                }
+            }
+        }
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).unwrap();
+        let call = Call { method, path: path.to_owned(), query, bearer, body: serde_json::from_slice(&body).unwrap_or(Value::Null) };
+        self.calls.lock().unwrap().push(call.clone());
+        let (status, headers, answer) = self.answer(&call);
+        let reason = if status == 200 { "OK" } else { "Error" };
+        let body = answer.to_string();
+        let mut out = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+        for (name, value) in headers {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        out.push_str("\r\n");
+        let mut stream = stream;
+        let _ = stream.write_all(out.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+    }
+
+    fn answer(&self, call: &Call) -> (u16, Vec<(&'static str, String)>, Value) {
+        let ok = |body: Value| (200, Vec::new(), body);
+        let path = call.path.strip_prefix("/api/v4").unwrap_or(&call.path);
+        match (call.method.as_str(), path) {
+            ("GET", "/system/ping") => return ok(json!({"status": "OK"})),
+            ("POST", "/users/login") => return self.login(&call.body),
+            _ => {}
+        }
+        if call.bearer != SESSION {
+            return (401, Vec::new(), json!({"id": "api.context.session_expired.app_error", "message": "expired", "status_code": 401}));
+        }
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        match (call.method.as_str(), segments.as_slice()) {
+            ("GET", ["users", "me"]) => ok(self.users().iter().find(|user| user["id"] == ME).cloned().unwrap()),
+            ("GET", ["users", "me", "teams"]) => ok(fixture("teams")),
+            ("GET", ["users", "me", "channels"]) => ok(fixture("channels")),
+            ("GET", ["users", "me", "teams", team, "channels", "members"]) => ok(fixture(&format!("members_{team}"))),
+            ("POST", ["users", "ids"]) => {
+                let wanted: Vec<&str> = call.body.as_array().map(|ids| ids.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                ok(Value::Array(self.users().into_iter().filter(|user| wanted.contains(&user["id"].as_str().unwrap())).collect()))
+            }
+            ("GET", ["channels", channel, "posts"]) => match call.query.get("before") {
+                Some(before) => ok(fixture(&format!("posts_{channel}_before_{before}"))),
+                None => ok(fixture(&format!("posts_{channel}"))),
+            },
+            ("GET", ["channels", channel, "members", "me"]) => {
+                let all = fixture("members_t_harbor");
+                let mut member = all.as_array().unwrap().iter().find(|member| member["channel_id"] == *channel).cloned().unwrap_or(json!({"channel_id": channel, "msg_count": 5, "mention_count": 0, "notify_props": {}}));
+                if self.read.lock().unwrap().iter().any(|read| read == channel) {
+                    let total = fixture("channels").as_array().unwrap().iter().find(|chan| chan["id"] == *channel).map_or(5, |chan| chan["total_msg_count"].as_i64().unwrap());
+                    member["msg_count"] = json!(total);
+                    member["mention_count"] = json!(0);
+                }
+                ok(member)
+            }
+            ("POST", ["posts"]) => {
+                let post = json!({
+                    "id": "newpost1", "create_at": 1_760_000_100_000_i64, "edit_at": 0, "delete_at": 0, "user_id": ME,
+                    "channel_id": call.body["channel_id"], "root_id": call.body["root_id"], "message": call.body["message"],
+                    "pending_post_id": call.body["pending_post_id"], "type": "", "metadata": {}
+                });
+                self.echo("posted", &post);
+                ok(post)
+            }
+            ("PUT", ["posts", id, "patch"]) => {
+                let post = json!({
+                    "id": id, "create_at": 1_760_000_003_000_i64, "edit_at": 1_760_000_200_000_i64, "delete_at": 0, "user_id": ME,
+                    "channel_id": "c_town", "root_id": "", "message": call.body["message"], "type": "", "metadata": {}
+                });
+                self.echo("post_edited", &post);
+                ok(post)
+            }
+            ("DELETE", ["posts", id]) => {
+                self.echo("post_deleted", &json!({"id": id, "channel_id": "c_town", "user_id": ME}));
+                ok(json!({"status": "OK"}))
+            }
+            ("POST", ["reactions"]) | ("DELETE", ["users", _, "posts", _, "reactions", _]) | ("POST", ["channels", "members", _, "view"]) => ok(json!({"status": "OK"})),
+            _ => (404, Vec::new(), json!({"id": "api.not_found", "message": "No route", "status_code": 404})),
+        }
+    }
+
+    fn users(&self) -> Vec<Value> {
+        fixture("users").as_array().unwrap().clone()
+    }
+
+    /// `login_id` `mfa` needs a code, `1 2 3 4 5 6`; "wrong" as a password never works.
+    fn login(&self, body: &Value) -> (u16, Vec<(&'static str, String)>, Value) {
+        let denied = |id: &str| (401, Vec::new(), json!({"id": id, "message": "no", "status_code": 401}));
+        if body["password"] != "right-password" {
+            return denied("api.user.login.invalid_credentials_email_username");
+        }
+        if body["login_id"] == "mfa" && body["token"] != "123456" {
+            return denied("mfa.validate_token.authenticate.app_error");
+        }
+        (200, vec![("Token", SESSION.to_owned())], self.users().into_iter().find(|user| user["id"] == ME).unwrap())
+    }
+
+    /// Mattermost pushes a post's own event as JSON inside a string, shortly after it answers.
+    fn echo(&self, event: &str, data: &Value) {
+        let key = if event == "post_deleted" { json!({"post": data.to_string()}) } else { json!({"post": data.to_string()}) };
+        let frame = json!({"event": event, "data": key, "broadcast": {"channel_id": data["channel_id"]}, "seq": 1}).to_string();
+        let sockets: Vec<Sender<String>> = self.sockets.lock().unwrap().clone();
+        std::thread::spawn(move || {
+            sleep(Duration::from_millis(150));
+            for socket in sockets {
+                let _ = socket.send(frame.clone());
+            }
+        });
+    }
+
+    fn socket(&self, stream: TcpStream) {
+        let shakes = &self.shakes;
+        let callback = |request: &tungstenite::handshake::server::Request, response: tungstenite::handshake::server::Response| {
+            let bearer = request.headers().get("authorization").and_then(|value| value.to_str().ok()).unwrap_or_default();
+            shakes.lock().unwrap().push(bearer.strip_prefix("Bearer ").unwrap_or_default().to_owned());
+            Ok(response)
+        };
+        let Ok(mut socket) = tungstenite::accept_hdr(stream, callback) else { return };
+        let (send, receive) = channel::<String>();
+        self.sockets.lock().unwrap().push(send);
+        let _ = socket.send(tungstenite::Message::text(json!({"event": "hello", "data": {"server_version": "9.0.0"}, "seq": 0}).to_string()));
+        let _ = socket.get_ref().set_read_timeout(Some(Duration::from_millis(40)));
+        loop {
+            while let Ok(frame) = receive.try_recv() {
+                if socket.send(tungstenite::Message::text(frame)).is_err() {
+                    return;
+                }
+            }
+            match socket.read() {
+                Ok(tungstenite::Message::Text(text)) => {
+                    let asked: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+                    if asked["action"] == "ping" {
+                        let _ = socket.send(tungstenite::Message::text(json!({"status": "OK", "seq_reply": asked["seq"]}).to_string()));
+                    }
+                }
+                Ok(tungstenite::Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed) => return,
+                Err(tungstenite::Error::Io(err)) if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// Tells every open websocket something happened.
+    fn push(&self, event: &str, data: Value, channel: &str) {
+        let frame = json!({"event": event, "data": data, "broadcast": {"channel_id": channel}, "seq": 2}).to_string();
+        for socket in self.sockets.lock().unwrap().iter() {
+            let _ = socket.send(frame.clone());
+        }
+    }
+
+    fn calls(&self, method: &str, path: &str) -> Vec<Call> {
+        self.calls.lock().unwrap().iter().filter(|call| call.method == method && call.path == format!("/api/v4{path}")).cloned().collect()
+    }
+}
+
+struct World {
+    fake: Arc<Fake>,
+    child: Child,
+    dir: PathBuf,
+}
+
+fn session(fake: &Fake) -> Value {
+    json!({"url": fake.base, "token": SESSION, "user_id": ME, "username": "sam", "name": "Sam Rivers"})
+}
+
+impl World {
+    /// With a saved session: the account connects at once.
+    fn start() -> World {
+        World::spawn(true)
+    }
+
+    /// Signed out: a test signs in through chatd's socket.
+    fn signed_out() -> World {
+        World::spawn(false)
+    }
+
+    fn spawn(signed_in: bool) -> World {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let fake = Fake::start();
+        let dir = std::path::absolute(format!("/tmp/tinyclient-mm-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = if std::env::var_os("TINYCLIENT_TEST_LOG").is_some() { Stdio::inherit() } else { Stdio::null() };
+        let mut command = Command::new(std::env::var("CHATD_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_chatd").to_owned()));
+        command.env("TINYCLIENT_DIR", &dir).env_remove("TINYCLIENT_SESSION_DISCORD").env_remove("TINYCLIENT_SESSION_SLACK").stderr(log);
+        if signed_in {
+            command.env("TINYCLIENT_SESSION_MATTERMOST", session(&fake).to_string());
+        } else {
+            command.env_remove("TINYCLIENT_SESSION_MATTERMOST");
+        }
+        let child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ChatStream::connect(&dir.join("chat.sock")).is_err() {
+            assert!(Instant::now() < deadline, "chatd did not open its socket");
+            sleep(Duration::from_millis(10));
+        }
+        World { fake, child, dir }
+    }
+
+    fn ask(&self, request: Request) -> Response {
+        let mut stream = ChatStream::connect(&self.dir.join("chat.sock")).unwrap();
+        write_frame(&mut stream, &request).unwrap();
+        read_frame(&mut stream).unwrap()
+    }
+
+    fn until<T>(&self, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            if Instant::now() > deadline {
+                let calls = self.fake.calls.lock().unwrap();
+                let asked: Vec<String> = calls.iter().map(|call| format!("{} {}", call.method, call.path)).collect();
+                panic!("waited 20s for {what}; the server was asked: {asked:#?}");
+            }
+            sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn account(&self) -> Option<protocol::AccountStatus> {
+        match self.ask(Request::Status) {
+            Response::Status { accounts, .. } => accounts.into_iter().find(|account| account.key.network == Network::Mattermost),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn key(&self, id: &str) -> Key {
+        let account = self.until("the account", || self.account()).key;
+        Key { network: Network::Mattermost, account: account.account, id: id.to_owned() }
+    }
+
+    fn conversation(&self, id: &str) -> Option<Conversation> {
+        match self.ask(Request::Conversation { conversation: self.key(id) }) {
+            Response::Conversation { conversation } => Some(conversation),
+            _ => None,
+        }
+    }
+
+    fn tree(&self, space: &str) -> Option<(Vec<Group>, Vec<Conversation>)> {
+        match self.ask(Request::Tree { space: self.key(space), offset: 0, limit: 500, peek: false }) {
+            Response::Tree { groups, conversations, .. } => Some((groups, conversations)),
+            _ => None,
+        }
+    }
+
+    fn messages(&self, id: &str) -> Vec<Message> {
+        match self.ask(Request::Messages { conversation: self.key(id), page: Page::Newest, limit: 100 }) {
+            Response::Messages { messages, .. } => messages,
+            _ => Vec::new(),
+        }
+    }
+
+    fn message(&self, id: &str, message: &str) -> Option<Message> {
+        self.messages(id).into_iter().find(|found| found.id == message)
+    }
+
+    /// Connected, with the tree and the counts of the first team read.
+    fn ready(&self) {
+        self.until("the account to connect", || self.account().filter(|account| account.link == Link::Connected));
+        self.until("the tree of the first team", || self.conversation("c_town").filter(|row| row.mentions == 1).map(|_| ()));
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn answer(world: &World, input: SignInInput) -> SignInStep {
+    match world.ask(Request::SignInAnswer { network: Network::Mattermost, input }) {
+        Response::SignIn { step, .. } => step,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn signing_in_takes_an_address_then_a_login_and_the_session_is_all_that_is_kept() {
+    let world = World::signed_out();
+    let begun = world.ask(Request::SignInBegin { network: Network::Mattermost });
+    assert!(matches!(begun, Response::SignIn { step: SignInStep::Server { problem: None }, .. }), "{begun:?}");
+
+    // Something that is not Mattermost, then something that is not an address.
+    assert!(matches!(answer(&world, SignInInput::Server { url: "chat example".into() }), SignInStep::Server { problem: Some(SignInProblem::UrlInvalid) }));
+    let login = answer(&world, SignInInput::Server { url: world.fake.base.clone() });
+    assert!(matches!(&login, SignInStep::Login { server, problem: None } if *server == world.fake.base), "{login:?}");
+
+    let wrong = answer(&world, SignInInput::Login { login: "sam".into(), password: "wrong".into() });
+    assert!(matches!(wrong, SignInStep::Login { problem: Some(SignInProblem::PasswordInvalid), .. }), "{wrong:?}");
+
+    // An account with an authenticator app asks for its code, and a wrong one is said so.
+    let code = answer(&world, SignInInput::Login { login: "mfa".into(), password: "right-password".into() });
+    assert!(matches!(code, SignInStep::Mfa { problem: None, .. }), "{code:?}");
+    let bad = answer(&world, SignInInput::Mfa { code: "000000".into() });
+    assert!(matches!(bad, SignInStep::Mfa { problem: Some(SignInProblem::CodeInvalid), .. }), "{bad:?}");
+    let back = answer(&world, SignInInput::Back);
+    assert!(matches!(back, SignInStep::Server { problem: None }), "{back:?}");
+
+    // Start again, with the code the second time.
+    answer(&world, SignInInput::Server { url: world.fake.base.clone() });
+    answer(&world, SignInInput::Login { login: "mfa".into(), password: "right-password".into() });
+    let done = answer(&world, SignInInput::Mfa { code: "123456".into() });
+    let SignInStep::Done { account: Some(AccountKey { network: Network::Mattermost, account }) } = done else { panic!("{done:?}") };
+    assert!(account.ends_with("-u_me") && account.starts_with("127.0.0.1_"), "{account}");
+
+    // The account starts with the token the server gave, and nothing else is sent in its place.
+    world.until("the account to connect", || world.account().filter(|status| status.link == Link::Connected));
+    world.until("the websocket", || world.fake.shakes.lock().unwrap().first().cloned()).eq(SESSION).then_some(()).expect("the socket opened with the session token");
+    assert!(world.fake.calls.lock().unwrap().iter().filter(|call| call.path != "/api/v4/users/login" && call.path != "/api/v4/system/ping").all(|call| call.bearer == SESSION));
+    // The password went to the login and nowhere else.
+    let sent = world.fake.calls.lock().unwrap().iter().filter(|call| call.body.to_string().contains("right-password")).count();
+    assert_eq!(sent, 4, "only the four logins carried the password");
+    assert!(world.fake.calls.lock().unwrap().iter().filter(|call| call.body.to_string().contains("right-password")).all(|call| call.path == "/api/v4/users/login"));
+}
+
+#[test]
+fn a_plain_http_address_on_the_open_internet_is_refused_and_a_dead_one_is_unreachable() {
+    let world = World::signed_out();
+    world.ask(Request::SignInBegin { network: Network::Mattermost });
+    let open = answer(&world, SignInInput::Server { url: "http://chat.example.com".into() });
+    assert!(matches!(open, SignInStep::Server { problem: Some(SignInProblem::UrlInvalid) }), "{open:?}");
+    let dead = answer(&world, SignInInput::Server { url: "http://127.0.0.1:9".into() });
+    assert!(matches!(dead, SignInStep::Server { problem: Some(SignInProblem::Unreachable) }), "{dead:?}");
+}
+
+#[test]
+fn teams_are_spaces_and_chats_sit_in_the_first_with_their_counts() {
+    let world = World::start();
+    world.ready();
+    let titled = |rows: &[Conversation]| rows.iter().map(|row| (row.title.clone(), row.kind)).collect::<Vec<_>>();
+    // Teams are listed by name, so Fernhill is first and holds the chats, which belong to no
+    // team. Channels come by name, then the chats, and nothing deleted.
+    let (groups, fern) = world.tree("t_fern").expect("the first team has a tree");
+    assert_eq!(
+        titled(&fern),
+        [
+            ("Fernhill General".to_owned(), ConversationKind::Channel),
+            ("ines, robin".to_owned(), ConversationKind::Group),
+            ("Robin Vale".to_owned(), ConversationKind::Direct)
+        ]
+    );
+    assert!(groups.iter().any(|group| group.kind == GroupKind::Directs) && groups.iter().any(|group| group.id == "channels"));
+    let harbor = world.tree("t_harbor").unwrap().1;
+    assert_eq!(titled(&harbor), [("Ops".to_owned(), ConversationKind::Channel), ("Town Square".to_owned(), ConversationKind::Channel)]);
+
+    let town = world.conversation("c_town").unwrap();
+    assert_eq!((town.unread, town.mentions, town.muted), (2, 1, false));
+    let ops = world.conversation("c_ops").unwrap();
+    assert!(ops.muted && ops.private && ops.topic == "Run it well", "{ops:?}");
+    let chat = world.conversation("c_dm").unwrap();
+    assert_eq!((chat.unread, chat.mentions), (1, 1));
+    assert!(world.conversation("c_old").is_none(), "a deleted channel is not listed");
+}
+
+#[test]
+fn history_reads_as_it_does_in_mattermost() {
+    let world = World::start();
+    world.ready();
+    let town = world.until("the newest page of Town Square", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
+    let by_id = |id: &str| town.iter().find(|message| message.id == id).unwrap_or_else(|| panic!("{id}"));
+
+    let plan = by_id("p1");
+    assert_eq!(plan.text, "Plan\none\ntwo\nfmt.Println()\nsee docs\n\u{1F4CE} trail.jpg");
+    let styled = |message: &Message, text: &str, style: Style| message.spans.iter().any(|span| span.style == style && message.text.get(span.start as usize..span.end as usize) == Some(text));
+    assert!(styled(plan, "Plan", Style::Heading { level: 1 }) && styled(plan, "one", Style::ListItem { ordered: false, depth: 0 }));
+    assert!(styled(plan, "fmt.Println()", Style::CodeBlock { language: "go".into() }));
+    assert!(styled(plan, "docs", Style::Link { url: "https://example.com/a".into() }));
+    assert_eq!(plan.sender.name, "Robin Vale");
+
+    let heads_up = by_id("p5");
+    assert_eq!(heads_up.text, "Heads up @sam the creek route is on \u{1F604}");
+    assert!(styled(heads_up, "creek route", Style::Bold) && heads_up.mentions_me);
+    let thumbs: Vec<(u32, bool)> = heads_up.reactions.iter().map(|reaction| (reaction.count, reaction.mine)).collect();
+    assert_eq!(thumbs, [(2, true), (1, false)]);
+    assert_eq!(heads_up.reactions[1].emoji, ":mycustom:");
+
+    let reply = by_id("p4");
+    let quoted = reply.reply_to.as_ref().expect("a reply quotes the post it answers");
+    assert_eq!((quoted.id.as_str(), quoted.sender.as_str()), ("p1", "Robin Vale"));
+    assert!(by_id("p2").kind == MessageKind::System);
+    let mine = by_id("p3");
+    assert!(mine.outgoing && mine.edited && mine.client_id.as_deref() == Some("CLIENT3"));
+
+    // Scrolling past the oldest asks for the page before it.
+    let older = world.ask(Request::Messages { conversation: world.key("c_town"), page: Page::Before { id: "p1".into() }, limit: 50 });
+    let _ = older;
+    world.until("the page before p1", || world.message("c_town", "p0"));
+    assert_eq!(world.fake.calls("GET", "/channels/c_town/posts").iter().filter(|call| call.query.get("before").map(String::as_str) == Some("p1")).count(), 1);
+}
+
+#[test]
+fn a_direct_chat_names_every_message_as_for_the_user() {
+    let world = World::start();
+    world.ready();
+    let chat = world.until("the chat", || Some(world.messages("c_dm")).filter(|messages| messages.len() == 2));
+    assert!(chat.iter().find(|message| message.id == "d1").unwrap().mentions_me);
+    assert!(!chat.iter().find(|message| message.id == "d2").unwrap().mentions_me);
+}
+
+#[test]
+fn live_events_arrive_edit_and_delete_and_react() {
+    let world = World::start();
+    world.ready();
+    world.until("history", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
+    let post = |id: &str, user: &str, text: &str| json!({"id": id, "create_at": 1_760_000_050_000_i64, "user_id": user, "channel_id": "c_town", "message": text, "metadata": {}});
+
+    world.fake.push("posted", json!({"post": post("live1", "u_robin", "hello **there** @sam").to_string(), "mentions": "[\"u_me\"]"}), "c_town");
+    let live = world.until("the live message", || world.message("c_town", "live1"));
+    assert_eq!(live.text, "hello there @sam");
+    assert!(live.mentions_me);
+    assert_eq!(world.conversation("c_town").unwrap().unread, 3, "a new message counts as unread");
+
+    let edited = json!({"id": "live1", "create_at": 1_760_000_050_000_i64, "edit_at": 1_760_000_060_000_i64, "user_id": "u_robin", "channel_id": "c_town", "message": "hello again", "metadata": {}});
+    world.fake.push("post_edited", json!({"post": edited.to_string()}), "c_town");
+    world.until("the edit", || world.message("c_town", "live1").filter(|message| message.text == "hello again" && message.edited));
+
+    world.fake.push("reaction_added", json!({"reaction": json!({"user_id": "u_ines", "post_id": "live1", "emoji_name": "tada"}).to_string()}), "c_town");
+    world.until("the reaction", || world.message("c_town", "live1").filter(|message| message.reactions.len() == 1 && message.reactions[0].emoji == "\u{1F389}"));
+    world.fake.push("reaction_removed", json!({"reaction": json!({"user_id": "u_ines", "post_id": "live1", "emoji_name": "tada"}).to_string()}), "c_town");
+    world.until("the reaction to go", || world.message("c_town", "live1").filter(|message| message.reactions.is_empty()));
+
+    // A channel the user is added to appears without a restart.
+    world.fake.push("channel_created", json!({"channel_id": "c_fern"}), "c_fern");
+    world.until("the tree to be read again", || (world.fake.calls("GET", "/users/me/channels").len() >= 2).then_some(()));
+    // The user reading a channel elsewhere clears its count here.
+    world.fake.read.lock().unwrap().push("c_town".to_owned());
+    world.fake.push("channel_viewed", json!({"channel_id": "c_town"}), "");
+    world.until("the count to clear", || world.conversation("c_town").filter(|row| row.unread == 0).map(|_| ()));
+
+    world.fake.push("post_deleted", json!({"post": post("live1", "u_robin", "").to_string()}), "c_town");
+    world.until("the delete", || world.message("c_town", "live1").is_none().then_some(()));
+}
+
+#[test]
+fn sending_editing_deleting_reacting_and_reading_go_to_the_server() {
+    let world = World::start();
+    world.ready();
+    world.until("history", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
+    let town = world.key("c_town");
+
+    // A reply goes under the thread's first post, whichever post of it was answered.
+    let asked = Request::Send { conversation: town.clone(), client_id: "client-9".into(), text: "on my way **now**".into(), reply_to: Some("p4".into()), with: Default::default() };
+    let Response::Sent { message } = world.ask(asked) else { panic!("not sent") };
+    assert_eq!(message.client_id.as_deref(), Some("client-9"));
+    let sent = world.until("the post to be accepted", || world.message("c_town", "newpost1"));
+    assert!(sent.outgoing && sent.text == "on my way now");
+    assert_eq!(world.messages("c_town").iter().filter(|message| message.id == "newpost1").count(), 1, "the echo on the socket is not a second message");
+    let posted = world.fake.calls("POST", "/posts").pop().unwrap();
+    assert_eq!(posted.body["message"], "on my way **now**", "the markdown goes as typed");
+    assert_eq!((posted.body["channel_id"].as_str(), posted.body["root_id"].as_str(), posted.body["pending_post_id"].as_str()), (Some("c_town"), Some("p1"), Some("u_me:client-9")));
+
+    let edit = Request::Edit { conversation: town.clone(), message_id: "p3".into(), text: "good morning, again".into(), spans: Vec::new(), suppress_embeds: false, keep_attachments: None };
+    assert_eq!(world.ask(edit), Response::Ok);
+    assert_eq!(world.fake.calls("PUT", "/posts/p3/patch").pop().unwrap().body["message"], "good morning, again");
+    world.until("the edit to show", || world.message("c_town", "p3").filter(|message| message.text == "good morning, again"));
+
+    assert_eq!(world.ask(Request::React { conversation: town.clone(), message_id: "p5".into(), emoji: "\u{1F440}".into(), on: true, burst: false }), Response::Ok);
+    assert_eq!(world.fake.calls("POST", "/reactions").pop().unwrap().body["emoji_name"], "eyes");
+    assert_eq!(world.ask(Request::React { conversation: town.clone(), message_id: "p5".into(), emoji: "\u{1F440}".into(), on: false, burst: false }), Response::Ok);
+    assert_eq!(world.fake.calls("DELETE", "/users/u_me/posts/p5/reactions/eyes").len(), 1);
+
+    // Mattermost deletes for everyone only.
+    let alone = world.ask(Request::Delete { conversation: town.clone(), message_id: "p3".into(), scope: protocol::DeleteScope::Me });
+    assert!(matches!(alone, Response::Error { code: ErrorCode::Refused, .. }), "{alone:?}");
+    assert_eq!(world.ask(Request::Delete { conversation: town.clone(), message_id: "p3".into(), scope: protocol::DeleteScope::Everyone }), Response::Ok);
+    world.until("the delete to show", || world.message("c_town", "p3").is_none().then_some(()));
+
+    assert_eq!(world.ask(Request::MarkRead { conversation: town, message_id: "p5".into() }), Response::Ok);
+    let viewed = world.until("the channel to be marked read", || world.fake.calls("POST", "/channels/members/u_me/view").pop());
+    assert_eq!(viewed.body["channel_id"], "c_town");
+}
+
+#[test]
+fn a_session_the_server_has_ended_asks_to_sign_in_again() {
+    let world = World::spawn(true);
+    // The session the fake knows is not the one chatd was handed.
+    world.child_session_is_stale();
+}
+
+impl World {
+    /// Restarts chatd with a token the fake does not accept, which is what an ended session is.
+    fn child_session_is_stale(&self) {
+        let fake = &self.fake;
+        let dir = std::path::absolute(format!("{}-stale", self.dir.display())).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut stale = session(fake);
+        stale["token"] = json!("an-old-token-the-server-forgot");
+        let mut child = Command::new(std::env::var("CHATD_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_chatd").to_owned()))
+            .env("TINYCLIENT_DIR", &dir)
+            .env("TINYCLIENT_SESSION_MATTERMOST", stale.to_string())
+            .env_remove("TINYCLIENT_SESSION_DISCORD")
+            .env_remove("TINYCLIENT_SESSION_SLACK")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ChatStream::connect(&dir.join("chat.sock")).is_err() {
+            assert!(Instant::now() < deadline, "chatd did not open its socket");
+            sleep(Duration::from_millis(10));
+        }
+        let status = || {
+            let mut stream = ChatStream::connect(&dir.join("chat.sock")).unwrap();
+            write_frame(&mut stream, &Request::Status).unwrap();
+            match read_frame::<Response>(&mut stream).unwrap() {
+                Response::Status { accounts, .. } => accounts.into_iter().find(|account| account.key.network == Network::Mattermost),
+                other => panic!("{other:?}"),
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let account = loop {
+            if let Some(account) = status().filter(|account| account.link == Link::Expired) {
+                break account;
+            }
+            assert!(Instant::now() < deadline, "the account never said its session ended");
+            sleep(Duration::from_millis(40));
+        };
+        assert_eq!(account.link, Link::Expired);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

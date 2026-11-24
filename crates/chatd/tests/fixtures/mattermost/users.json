@@ -1,0 +1,42 @@
+[
+  {
+    "id": "u_me",
+    "username": "sam",
+    "first_name": "Sam",
+    "last_name": "Rivers",
+    "nickname": "",
+    "email": "sam@example.test",
+    "is_bot": false,
+    "delete_at": 0
+  },
+  {
+    "id": "u_robin",
+    "username": "robin",
+    "first_name": "Robin",
+    "last_name": "Vale",
+    "nickname": "",
+    "email": "robin@example.test",
+    "is_bot": false,
+    "delete_at": 0
+  },
+  {
+    "id": "u_ines",
+    "username": "ines",
+    "first_name": "",
+    "last_name": "",
+    "nickname": "Ines",
+    "email": "ines@example.test",
+    "is_bot": false,
+    "delete_at": 0
+  },
+  {
+    "id": "u_bot",
+    "username": "trailbot",
+    "first_name": "",
+    "last_name": "",
+    "nickname": "",
+    "email": "trailbot@example.test",
+    "is_bot": true,
+    "delete_at": 0
+  }
+]

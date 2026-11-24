@@ -1,0 +1,74 @@
+[
+  {
+    "id": "c_town",
+    "team_id": "t_harbor",
+    "type": "O",
+    "name": "town-square",
+    "display_name": "Town Square",
+    "header": "",
+    "purpose": "Everything and nothing",
+    "delete_at": 0,
+    "total_msg_count": 5,
+    "last_post_at": 1760000005000
+  },
+  {
+    "id": "c_ops",
+    "team_id": "t_harbor",
+    "type": "P",
+    "name": "ops",
+    "display_name": "Ops",
+    "header": "Run it well",
+    "purpose": "",
+    "delete_at": 0,
+    "total_msg_count": 3,
+    "last_post_at": 1760000005000
+  },
+  {
+    "id": "c_fern",
+    "team_id": "t_fern",
+    "type": "O",
+    "name": "fernhill-general",
+    "display_name": "Fernhill General",
+    "header": "",
+    "purpose": "",
+    "delete_at": 0,
+    "total_msg_count": 2,
+    "last_post_at": 1760000005000
+  },
+  {
+    "id": "c_dm",
+    "team_id": "",
+    "type": "D",
+    "name": "u_me__u_robin",
+    "display_name": "",
+    "header": "",
+    "purpose": "",
+    "delete_at": 0,
+    "total_msg_count": 2,
+    "last_post_at": 1760000005000
+  },
+  {
+    "id": "c_group",
+    "team_id": "",
+    "type": "G",
+    "name": "abc123hash",
+    "display_name": "ines, robin",
+    "header": "",
+    "purpose": "",
+    "delete_at": 0,
+    "total_msg_count": 4,
+    "last_post_at": 1760000005000
+  },
+  {
+    "id": "c_old",
+    "team_id": "t_harbor",
+    "type": "O",
+    "name": "old",
+    "display_name": "Old",
+    "header": "",
+    "purpose": "",
+    "delete_at": 7,
+    "total_msg_count": 9,
+    "last_post_at": 1760000005000
+  }
+]

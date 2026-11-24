@@ -98,7 +98,16 @@ impl Mattermost {
         // Read up to here means nothing in it is unread, whatever total this copy of the row has.
         chan.total_msg_count = chan.total_msg_count.max(member.msg_count);
         let total = chan.total_msg_count;
-        self.counts(&chan, &Member { msg_count: total, ..member })
+        let caught_up = member.msg_count >= total;
+        self.counts(&chan, &Member { msg_count: total, ..member })?;
+        // `counts` never lowers a badge that has no read marker. Reading elsewhere moved the
+        // marker, so say so: up to the newest message here.
+        if caught_up {
+            if let Some(newest) = self.ctx.newest(channel)? {
+                self.ctx.manual_ack(channel, &newest, Some(0))?;
+            }
+        }
+        Ok(())
     }
 }
 

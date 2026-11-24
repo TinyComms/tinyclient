@@ -19,7 +19,7 @@
 
 </div>
 
-tinyclient is a chat client written in Rust. It signs in to Slack, Discord, Telegram, Microsoft Teams, Signal, and Android Messages, and shows them in one window with one design. It runs on your machine. It talks to each of those networks directly. There is no tinyclient server, and nothing you type is sent to one. You can add [Tiny servers](https://github.com/TinyComms/tinyserver) you already run. That sign-in talks only to the server and, in your browser, the OpenID Connect provider that server uses. It is built for macOS, Linux, and Windows.
+tinyclient is a chat client written in Rust. It signs in to Slack, Discord, Telegram, Microsoft Teams, Mattermost, Signal, and Android Messages, and shows them in one window with one design. It runs on your machine. It talks to each of those networks directly. There is no tinyclient server, and nothing you type is sent to one. You can add [Tiny servers](https://github.com/TinyComms/tinyserver) you already run. That sign-in talks only to the server and, in your browser, the OpenID Connect provider that server uses. It is built for macOS, Linux, and Windows.
 
 The project is early. The goal is a client that is a pleasure to use and does everything the official apps do, on every network, while staying small. Talk with us on [Discord](https://discord.gg/kJHK7BNvJP), or [come help](#contributing).
 
@@ -513,12 +513,13 @@ How to report a vulnerability, and what is in scope: [SECURITY.md](SECURITY.md).
 
 ## Networks and terms
 
-tinyclient is an independent project. It is not made or endorsed by Slack, Discord, Telegram, Microsoft, Signal, or Google. How each network treats third-party clients, so you can decide for yourself:
+tinyclient is an independent project. It is not made or endorsed by Slack, Discord, Telegram, Microsoft, Mattermost, Signal, or Google. How each network treats third-party clients, so you can decide for yourself:
 
 - **Slack.** Signs in the way Slack's web app does and uses that session. Slack does not offer an API for full clients, so a change on Slack's side can break this until we catch up. Work workspaces may have their own policy on clients.
 - **Discord.** Discord's terms disallow third-party clients on user accounts. In practice its enforcement goes after automation, self-bots, and spam. tinyclient automates nothing. It only does what you do, and asks for members and presence only for what is on screen, like the official app. It identifies as Discord's web client in a browser, the same one you signed in with.
 - **Teams.** Signs in as Microsoft's own Teams client. Your organization's policy applies, and an organization can turn third-party sign-ins off. Work and school accounts only.
 - **Telegram.** Telegram welcomes third-party clients. Its rules mean read receipts and typing indicators are always sent. Secret chats are not supported. A build carries the Telegram app id of whoever built it.
+- **Mattermost.** Signs in with the user name or email and password you use on your server, and the code from your authenticator app if the account has one. The server's session token is what tinyclient keeps. The password is not saved, and it goes only to your server. Mattermost publishes its API for clients, and your server's administrator sets the rules for yours. A server that signs in through single sign-on only (Google, SAML) cannot be used yet. Files, pictures, and avatars are not shown yet: a post with a file shows its name.
 - **Signal.** Links as one more device, like Signal Desktop, using Signal's own libsignal through presage. It never registers a phone number. It receives what arrives after it is linked, and signing out removes the device.
 - **Messages.** Pairs this device to Google Messages on an Android phone by scanning a QR code (no Google account in a browser needed) or signing in with your Google account and confirming an emoji on the phone, the same pairing messages.google.com uses. Google does not publish this protocol and can change it. The phone is the account: it has to stay online, and a text is sent through it. This is not iMessage, and it is not a second phone number.
 - **A Tiny server.** Optional. Someone runs it for their own community. tinyclient is its app. tinyclient.io does not run it, does not take its credentials, and does not proxy its messages. There is no official app and no third-party terms of the kind above.
