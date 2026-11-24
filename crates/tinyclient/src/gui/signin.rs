@@ -1177,13 +1177,16 @@ impl Sheet {
         }
     }
 
-    /// Tab on the phone step goes between its two fields.
+    /// Tab on the phone step goes between its two fields, and on the Mattermost login between
+    /// the user name and the password.
     fn tab(&mut self, window: &mut Window, cx: &mut Context<Sheet>) {
-        if !matches!(&self.face, Some(Face::Step(SignInStep::Phone { .. }))) {
-            return;
-        }
-        let (country, number) = (self.country.focus_handle(cx), self.number.focus_handle(cx));
-        window.focus(if number.is_focused(window) { &country } else { &number }, cx);
+        let (first, second) = match &self.face {
+            Some(Face::Step(SignInStep::Phone { .. })) => (&self.country, &self.number),
+            Some(Face::Step(SignInStep::Login { .. })) => (&self.login, &self.mm_password),
+            _ => return,
+        };
+        let (first, second) = (first.focus_handle(cx), second.focus_handle(cx));
+        window.focus(if second.is_focused(window) { &first } else { &second }, cx);
     }
 
     // Drawing.
