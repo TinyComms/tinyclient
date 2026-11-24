@@ -853,6 +853,7 @@ fn sign_in_id(network: protocol::Network) -> &'static str {
         protocol::Network::Signal => "sign-in-signal",
         protocol::Network::Messages => "sign-in-messages",
         protocol::Network::Tiny => "sign-in-tiny",
+        protocol::Network::Mattermost => "sign-in-mattermost",
     }
 }
 

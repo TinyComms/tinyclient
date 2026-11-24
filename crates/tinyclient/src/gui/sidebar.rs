@@ -7057,6 +7057,8 @@ fn network_app(network: Network) -> &'static str {
         Network::Messages => "https://messages.google.com/web/",
         // Nothing only a Tiny server's own app can do is asked from here.
         Network::Tiny => "",
+        // Nothing is asked of a Mattermost server's own app from here either.
+        Network::Mattermost => "",
     }
 }
 

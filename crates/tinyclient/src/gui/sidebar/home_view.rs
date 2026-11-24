@@ -255,7 +255,7 @@ impl Shell {
                     }
                 }
                 Network::Signal | Network::Messages => read.chats = whole(network, None, Shelf::Main)?.0,
-                Network::Slack | Network::Tiny => {}
+                Network::Slack | Network::Tiny | Network::Mattermost => {}
             }
             Ok(read)
         };

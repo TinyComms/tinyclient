@@ -852,6 +852,7 @@ impl PeopleList {
                 Network::Signal => "Signal contacts",
                 Network::Messages => "Messages",
                 Network::Tiny => "Tiny server",
+                Network::Mattermost => "Mattermost",
             };
             let shell = self.shell.clone();
             let link = div()

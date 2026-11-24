@@ -60,7 +60,7 @@ pub fn broadcast(text: &str, network: Network) -> Option<Broadcast> {
         Network::Discord => &[("@everyone", Broadcast::All), ("@here", Broadcast::Here)],
         Network::Slack => &[("@channel", Broadcast::All), ("@everyone", Broadcast::All), ("@here", Broadcast::Here)],
         Network::Teams => &[("@everyone", Broadcast::All), ("@team", Broadcast::All), ("@channel", Broadcast::All)],
-        Network::Telegram | Network::Signal | Network::Messages | Network::Tiny => &[],
+        Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => &[],
     };
     let found = |word: &str| {
         text.match_indices(word).any(|(at, _)| {

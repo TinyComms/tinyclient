@@ -161,6 +161,8 @@ pub struct Sheet {
     url: Entity<TextInput>,
     /// An invite code for that server.
     invite: Entity<TextInput>,
+    /// A Mattermost personal access token. Masked, and cleared with the other typed secrets.
+    token: Entity<TextInput>,
     /// None while local saved servers are being read; Err if they could not be checked.
     local_servers: Option<Result<Vec<(AccountKey, String)>, ()>>,
     open_existing: Option<AccountKey>,
@@ -216,7 +218,7 @@ fn open_target(network: Network, reauth: Option<(AccountKey, Option<String>)>, c
     }
     // On a phone there is no helper window to come back from: Discord, Slack and Teams get a page
     // of their own that says what happens next, then hand over (`Face::Web`).
-    let native = matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny);
+    let native = matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost);
     if !native && !phone::active() {
         return false;
     }
@@ -280,15 +282,18 @@ fn now() -> i64 {
 fn problem_words(network: Network, problem: &SignInProblem) -> String {
     let name = network.label();
     let tiny = network == Network::Tiny;
+    let mattermost = network == Network::Mattermost;
     match problem {
-        SignInProblem::Unreachable if tiny => "Couldn't reach that server. Check the address and your connection.".to_owned(),
+        SignInProblem::Unreachable if tiny || mattermost => "Couldn't reach that server. Check the address and your connection.".to_owned(),
         SignInProblem::Unreachable => format!("Couldn't reach {name}. Check your connection."),
         SignInProblem::PhoneInvalid => "That doesn't look like a phone number.".to_owned(),
         SignInProblem::PhoneUnknown => format!("No {name} account uses this number. Create one in the {name} app first."),
         SignInProblem::PhoneBanned => format!("{name} has blocked this number."),
         SignInProblem::CodeInvalid => "That code isn't right. Check it and type it again.".to_owned(),
         SignInProblem::CodeExpired => "That code has expired.".to_owned(),
+        SignInProblem::PasswordInvalid if mattermost => "That token isn't right. Check that you copied all of it, and that it hasn't been revoked.".to_owned(),
         SignInProblem::PasswordInvalid => "That password isn't right.".to_owned(),
+        SignInProblem::UrlInvalid if mattermost => "Type your server's address, like chat.example.com.".to_owned(),
         SignInProblem::UrlInvalid => "Type a host, like tiny.example.com.".to_owned(),
         SignInProblem::NotMember => "You're not a member of this server yet. Ask for an invite.".to_owned(),
         SignInProblem::TooMany { .. } if tiny => "Too many tries. Wait a minute, then try again.".to_owned(),
@@ -377,6 +382,7 @@ fn step_problem(step: &SignInStep) -> Option<&SignInProblem> {
         | SignInStep::Passkey { problem, .. }
         | SignInStep::SignUp { problem, .. }
         | SignInStep::Server { problem }
+        | SignInStep::Token { problem, .. }
         | SignInStep::Invite { problem, .. }
         | SignInStep::Browser { problem, .. } => problem.as_ref(),
         SignInStep::Emoji { .. } | SignInStep::Transfer { .. } | SignInStep::Done { .. } | SignInStep::Failed { .. } => None,
@@ -393,7 +399,7 @@ fn qr_steps(network: Network) -> [&'static str; 3] {
         Network::Signal => ["Open Signal on your phone.", "Go to Settings > Linked devices > Link new device.", "Point the phone at this code."],
         Network::Messages => ["Open Messages on your Android phone.", "Go to Settings > Device pairing > QR code scanner.", "Point your phone at this code."],
         Network::Tiny => ["Paste the code you were given.", "Continue in your browser.", "Come back here when it's done."],
-        Network::Telegram | Network::Discord | Network::Slack | Network::Teams => ["Open Telegram on your phone.", "Go to Settings > Devices > Link Desktop Device.", "Point the phone at this code."],
+        Network::Telegram | Network::Discord | Network::Slack | Network::Teams | Network::Mattermost => ["Open Telegram on your phone.", "Go to Settings > Devices > Link Desktop Device.", "Point the phone at this code."],
     }
 }
 
@@ -436,6 +442,8 @@ fn validate_server_url(raw: &str) -> Option<SignInProblem> {
 fn waiting_for_mode(network: Network, phone_mode: bool) -> SignInStep {
     if network == Network::Tiny {
         SignInStep::Invite { server: String::new(), problem: None }
+    } else if network == Network::Mattermost {
+        SignInStep::Server { problem: None }
     } else if network == Network::Messages {
         if messages_starts_on_qr(phone_mode) {
             waiting()
@@ -449,7 +457,7 @@ fn waiting_for_mode(network: Network, phone_mode: bool) -> SignInStep {
 
 /// `TINYCLIENT_SIGNIN` names a sheet. Tiny's label is "Tiny server"; `tiny` opens it too.
 fn asked_network(word: &str) -> Option<Network> {
-    [Network::Telegram, Network::Signal, Network::Messages, Network::Tiny]
+    [Network::Telegram, Network::Signal, Network::Messages, Network::Tiny, Network::Mattermost]
         .into_iter()
         .find(|network| network.label().eq_ignore_ascii_case(word) || (*network == Network::Tiny && word.eq_ignore_ascii_case("tiny")))
 }
@@ -468,6 +476,7 @@ impl Sheet {
         let password = cx.new(|cx| TextInput::new("", cx));
         let url = cx.new(|cx| TextInput::new("e.g. chat.example.com", cx));
         let invite = cx.new(|cx| TextInput::new("Paste your invite link or code", cx));
+        let token = cx.new(|cx| TextInput::secret("Paste the token", cx));
         for input in [&country, &number] {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::Submit => this.send_phone(cx),
@@ -508,8 +517,16 @@ impl Sheet {
             }
         })
         .detach();
+        cx.subscribe(&token, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Submit => this.send_token(cx),
+            InputEvent::Changed => {
+                this.dismiss();
+                cx.notify();
+            }
+        })
+        .detach();
         // Escape in a field is the field's key; it hands it on.
-        for input in [&country, &number, &digits, &password, &url, &invite] {
+        for input in [&country, &number, &digits, &password, &url, &invite, &token] {
             cx.subscribe(input, |this, _, event: &InputKey, cx| {
                 if matches!(event, InputKey::Escape) {
                     this.close(true, cx);
@@ -534,6 +551,7 @@ impl Sheet {
             password,
             url,
             invite,
+            token,
             local_servers: None,
             open_existing: None,
             focus: cx.focus_handle(),
@@ -593,7 +611,7 @@ impl Sheet {
         self.reauth = (network == Network::Tiny).then_some(reauth).flatten();
         self.local_servers = None;
         self.clear_fields(cx);
-        if !matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny) {
+        if !matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost) {
             self.face = Some(Face::Web { started: false });
             self.refocus = true;
             cx.notify();
@@ -671,10 +689,11 @@ impl Sheet {
         self.invite.update(cx, |input, cx| input.set_text("", cx));
     }
 
-    /// Drops a typed code and password. They live nowhere else.
+    /// Drops a typed code, password and token. They live nowhere else.
     fn clear_typed(&mut self, cx: &mut Context<Sheet>) {
         self.digits.update(cx, |input, cx| input.set_text("", cx));
         self.password.update(cx, |input, cx| input.set_text("", cx));
+        self.token.update(cx, |input, cx| input.set_text("", cx));
     }
 
     /// The red line describes the text that was submitted. Editing that text takes the line away.
@@ -686,6 +705,7 @@ impl Sheet {
         match step {
             SignInStep::Phone { problem }
             | SignInStep::Server { problem }
+            | SignInStep::Token { problem, .. }
             | SignInStep::Invite { problem, .. }
             | SignInStep::EmailSetup { problem, .. }
             | SignInStep::SignUp { problem, .. }
@@ -1048,6 +1068,19 @@ impl Sheet {
         self.answer(SignInInput::Server { url }, cx);
     }
 
+    fn send_token(&mut self, cx: &mut Context<Sheet>) {
+        if self.busy {
+            return;
+        }
+        let token = self.token.read(cx).text().trim().to_owned();
+        if token.is_empty() {
+            return;
+        }
+        // Left in the field. A miss would make a long token be pasted again.
+        self.dismiss();
+        self.answer(SignInInput::Token { token }, cx);
+    }
+
     /// From the address, back to the code. The address is not required.
     fn send_have_code(&mut self, cx: &mut Context<Sheet>) {
         if self.busy {
@@ -1104,6 +1137,7 @@ impl Sheet {
             Some(Face::Step(SignInStep::Password { .. } | SignInStep::PasswordRecovery { .. })) => self.password.focus_handle(cx),
             Some(Face::Step(SignInStep::EmailSetup { .. } | SignInStep::SignUp { .. })) => self.url.focus_handle(cx),
             Some(Face::Step(SignInStep::Server { .. })) => self.url.focus_handle(cx),
+            Some(Face::Step(SignInStep::Token { .. })) => self.token.focus_handle(cx),
             Some(Face::Step(SignInStep::Invite { .. })) => self.invite.focus_handle(cx),
             _ => self.focus.clone(),
         }
@@ -1555,26 +1589,59 @@ impl Sheet {
     fn server_step(&self, problem: Option<&SignInProblem>, window: &mut Window, cx: &Context<Sheet>) -> Div {
         let focused = self.url.focus_handle(cx).is_focused(window);
         let input = tall_field(focused, problem.is_some()).child(self.url.clone());
+        let mattermost = self.network == Network::Mattermost;
         div()
             .flex()
             .flex_col()
-            .child(self.header("Sign in to a server", true, cx))
+            .child(self.header(if mattermost { self.title() } else { "Sign in to a server" }, !mattermost, cx))
             .child(
                 div()
                     .mt(px(6.))
                     .mb(px(16.))
                     .whitespace_normal()
                     .text_color(theme::text_soft())
-                    .child("Enter the host address of a Tiny server you already belong to, like chat.example.com. Add :port if it uses a custom port."),
+                    .child(if mattermost {
+                        "Type the address of your Mattermost server. Add a port when it is not the usual one."
+                    } else {
+                        "Enter the host address of a Tiny server you already belong to, like chat.example.com. Add :port if it uses a custom port."
+                    }),
             )
             .child(input)
             .children(plain_http_note(self.url.read(cx).text()).map(note_line))
             .children(problem.map(|problem| error_line(problem_words(self.network, problem)).mt(px(6.))))
             .child(
                 footer(22.)
-                    .child(self.have_code(cx))
-                    .child(buttons().child(self.cancel("Cancel", cx)).child(self.primary("Continue in your browser", Sheet::send_url, cx))),
+                    .child(if mattermost { div().into_any_element() } else { self.have_code(cx).into_any_element() })
+                    .child(buttons().child(self.cancel("Cancel", cx)).child(self.primary(
+                        if mattermost { "Continue" } else { "Continue in your browser" },
+                        Sheet::send_url,
+                        cx,
+                    ))),
             )
+    }
+
+    fn token_step(&self, server: &str, problem: Option<&SignInProblem>, window: &mut Window, cx: &Context<Sheet>) -> Div {
+        let focused = self.token.focus_handle(cx).is_focused(window);
+        let input = tall_field(focused, problem.is_some()).child(self.token.clone());
+        div()
+            .flex()
+            .flex_col()
+            .child(self.header("Personal access token", true, cx))
+            .child(
+                div()
+                    .mt(px(6.))
+                    .mb(px(16.))
+                    .whitespace_normal()
+                    .text_color(theme::text_soft())
+                    .child(format!(
+                        "Paste a personal access token for {}. Create one in Mattermost under Profile > Security > Personal Access Tokens.",
+                        shown_host(server)
+                    )),
+            )
+            .child(input)
+            .children(plain_http_note(server).map(note_line))
+            .children(problem.map(|problem| error_line(problem_words(self.network, problem)).mt(px(6.))))
+            .child(footer(22.).child(div()).child(buttons().child(self.cancel("Cancel", cx)).child(self.primary("Sign in", Sheet::send_token, cx))))
     }
 
     /// Back to the code. The address field is not read.
@@ -1742,6 +1809,7 @@ impl Sheet {
             Network::Signal => "Sign in to Signal",
             Network::Messages => "Sign in to Messages",
             Network::Tiny => "Sign in to Tiny server",
+            Network::Mattermost => "Sign in to Mattermost",
             Network::Discord | Network::Slack | Network::Teams => "Sign in to Telegram",
         }
     }
@@ -2136,6 +2204,7 @@ impl Render for Sheet {
                     SignInStep::Passkey { .. } => self.passkey_step(problem, cx),
                     SignInStep::SignUp { phone, terms, .. } => self.signup_step(phone, terms, problem, window, cx),
                     SignInStep::Server { .. } => self.server_step(problem, window, cx),
+            SignInStep::Token { server, .. } => self.token_step(server, problem, window, cx),
                     SignInStep::Invite { server, .. } => self.invite_step(server, problem, window, cx),
                     SignInStep::Browser { server, provider, waiting, .. } => self.browser_step(server, provider, *waiting, problem, cx),
                     SignInStep::Emoji { emoji } => div().flex().flex_col()
