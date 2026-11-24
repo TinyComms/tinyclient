@@ -159,7 +159,6 @@ struct Mattermost {
     ctx: Context,
     api: Api,
     me: String,
-    host: String,
     state: Mutex<State>,
 }
 
@@ -171,7 +170,6 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         ctx,
         api: Api::new(&saved.url, &saved.token),
         me: saved.user_id.clone(),
-        host: saved.host(),
         state: Mutex::new(State::default()),
     });
     let live = mm.clone();
