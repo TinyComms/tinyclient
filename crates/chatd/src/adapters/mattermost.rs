@@ -1,10 +1,12 @@
-//! Mattermost, over its REST API (v4) and its websocket. One account is one server and one
-//! personal access token the user pasted; there is no sign-in through a browser or SSO.
+//! Mattermost, over its REST API (v4) and its websocket. One account is one server and the
+//! session token it gave when the user signed in with their user name and password (and an
+//! authenticator code, if the account has one). There is no browser sign-in and no SSO.
 //!
-//! Why this and not another way in: Mattermost documents both, a bearer token reads and writes
-//! everything the user's own session can, and the token is the one thing the user controls (it
-//! is revoked from their profile, not from here). `ureq` and `tungstenite` are what Slack and
-//! Tiny already use, so nothing new is linked.
+//! Why this and not another way in: signing in needs nothing from an administrator, which a
+//! personal access token does. The session token the server returns is a bearer token, and
+//! the password is never kept. The session ends when the server says so, and the account then
+//! asks to sign in again. `ureq` and `tungstenite` are what Slack and Tiny already use, so
+//! nothing new is linked.
 //!
 //! The tree is read whole when the connection comes up and again when the websocket says a
 //! channel was made, joined or left. Messages are read a page at a time, when a conversation

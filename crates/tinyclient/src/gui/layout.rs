@@ -689,7 +689,7 @@ impl Shell {
                 (_, _, Network::Signal) => "Link this device from your primary Signal app".into(),
                 (_, _, Network::Messages) => "Pair from your Android phone. It has to stay online.".into(),
                 (_, _, Network::Tiny) => "A server you already run".into(),
-                (_, _, Network::Mattermost) => "Your server and a personal access token".into(),
+                (_, _, Network::Mattermost) => "Your server, user name and password".into(),
             };
             let failed = self.sign_in_failed.as_ref().filter(|(failed, _)| *failed == network);
             let action = match (available, waiting) {

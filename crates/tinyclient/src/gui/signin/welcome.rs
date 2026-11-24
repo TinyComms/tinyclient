@@ -34,7 +34,7 @@ fn line(network: Network) -> &'static str {
         Network::Signal => "Link from your primary Signal app; delivers while open",
         Network::Messages => "Pair by QR from an Android phone; arrives while open",
         Network::Tiny => "An invite, or your own",
-        Network::Mattermost => "Your server and a personal access token",
+        Network::Mattermost => "Your server, user name and password",
     }
 }
 
