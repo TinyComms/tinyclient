@@ -1,0 +1,476 @@
+//! Mattermost, over its REST API (v4) and its websocket. One account is one server and one
+//! personal access token the user pasted; there is no sign-in through a browser or SSO.
+//!
+//! Why this and not another way in: Mattermost documents both, a bearer token reads and writes
+//! everything the user's own session can, and the token is the one thing the user controls (it
+//! is revoked from their profile, not from here). `ureq` and `tungstenite` are what Slack and
+//! Tiny already use, so nothing new is linked.
+//!
+//! The tree is read whole when the connection comes up and again when the websocket says a
+//! channel was made, joined or left. Messages are read a page at a time, when a conversation
+//! is opened or scrolled, and arrive live over the websocket. Nothing is kept in memory but the
+//! names of people seen and the kind of each channel.
+//!
+//! Not yet: files and pictures, avatars, typing sent by us, threads in their own pane (a reply
+//! shows in the channel and quotes its root), search, calls. A post that holds files shows their
+//! names. See `docs/parity.md` for what each network offers.
+
+mod api;
+mod live;
+mod markdown;
+mod model;
+pub mod signin;
+
+use super::{keep_connected, serve_commands, Command, Context, Failure, Refusal, Signed};
+use api::{Api, Fault};
+use model::{Cast, Chan, Member, Page, Post, Team, User};
+use protocol::{Capabilities, Group, GroupKind, Link, Message};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Posts to ask for in one page.
+const PAGE: &str = "60";
+/// Most people and channels held in memory. A server with more is read as it is used.
+const KEEP: usize = 5000;
+/// The pause after a history fetch, to stay inside the server's rate limit.
+const PACE: Duration = Duration::from_millis(150);
+/// Mattermost's default `MaxPostSize`, in characters. A server can set another.
+const TEXT_LIMIT: u32 = 16_383;
+
+/// One server and the token for it. The token is never in `Debug` or a log line.
+#[derive(Clone, Serialize, Deserialize)]
+struct Saved {
+    url: String,
+    token: String,
+    user_id: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    name: String,
+}
+
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Saved {{ url: {:?}, user_id: {:?}, token: .. }}", self.url, self.user_id)
+    }
+}
+
+impl Saved {
+    /// Stable across restarts and safe as a file name. Two servers can share a user id, so the
+    /// host is part of it.
+    fn account(&self) -> String {
+        let host = self.url.split("://").nth(1).unwrap_or(&self.url).split('/').next().unwrap_or_default().to_lowercase();
+        let host: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+        format!("{host}-{}", self.user_id)
+    }
+
+    fn host(&self) -> String {
+        self.url.split("://").nth(1).unwrap_or(&self.url).trim_end_matches('/').to_owned()
+    }
+}
+
+fn parse(session: &str) -> Result<Saved, String> {
+    let saved: Saved = serde_json::from_str(session).map_err(|_| "the Mattermost session is unreadable".to_owned())?;
+    if saved.url.is_empty() || saved.token.is_empty() || saved.user_id.is_empty() {
+        return Err("the Mattermost session is incomplete".to_owned());
+    }
+    Ok(saved)
+}
+
+/// One saved server, or every server in an array.
+fn rows(session: &str) -> Result<Vec<Saved>, String> {
+    match serde_json::from_str::<Value>(session) {
+        Ok(Value::Array(all)) if !all.is_empty() => all.iter().map(|row| parse(&row.to_string())).collect(),
+        Ok(Value::Array(_)) => Err("the Mattermost session is incomplete".to_owned()),
+        _ => Ok(vec![parse(session)?]),
+    }
+}
+
+/// The shape a session is stored in: one object for one server, an array for several.
+fn stored(kept: &[Saved]) -> Option<String> {
+    match kept {
+        [] => None,
+        [one] => serde_json::to_string(one).ok(),
+        many => serde_json::to_string(many).ok(),
+    }
+}
+
+pub fn supported() -> bool {
+    true
+}
+
+pub fn accounts(session: &str) -> Result<Vec<Signed>, String> {
+    let mut found: Vec<Signed> = Vec::new();
+    for saved in rows(session)? {
+        let account = saved.account();
+        if found.iter().any(|signed| signed.account == account) {
+            continue;
+        }
+        let one = serde_json::to_string(&saved).map_err(|_| "the Mattermost session is unreadable".to_owned())?;
+        found.push(Signed { account, name: saved.host(), session: one });
+    }
+    Ok(found)
+}
+
+/// The session with one server taken out. `None` only when that was the last. An account that is
+/// not in it leaves the session as it was.
+pub fn without(session: &str, account: &str) -> Option<String> {
+    let Ok(all) = rows(session) else {
+        return Some(session.to_owned());
+    };
+    let kept: Vec<Saved> = all.iter().filter(|saved| saved.account() != account).cloned().collect();
+    if kept.len() == all.len() {
+        return Some(session.to_owned());
+    }
+    stored(&kept)
+}
+
+/// Folds a server just signed in to into the ones already kept, replacing the same account.
+pub(crate) fn combine(existing: &str, fresh: &str) -> Result<String, String> {
+    let fresh = parse(fresh)?;
+    let mut kept = rows(existing)?;
+    kept.retain(|saved| saved.account() != fresh.account());
+    kept.push(fresh);
+    stored(&kept).ok_or_else(|| "the Mattermost session is unreadable".to_owned())
+}
+
+/// What a Mattermost account can do at most, for the capability table.
+pub fn capability_ceiling() -> Capabilities {
+    Capabilities { text_limit: TEXT_LIMIT, ..Capabilities::default() }
+}
+
+#[derive(Default)]
+struct State {
+    /// People seen, by id.
+    users: HashMap<String, User>,
+    /// Each channel's kind and team, for what arrives about one by id.
+    channels: HashMap<String, Chan>,
+    /// My own `@handle`, without the `@`.
+    handle: String,
+}
+
+struct Mattermost {
+    ctx: Context,
+    api: Api,
+    me: String,
+    host: String,
+    state: Mutex<State>,
+}
+
+/// Parses the session and returns once: everything that can be slow happens on the adapter's own
+/// threads.
+pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<(), String> {
+    let saved = parse(session)?;
+    let mm = Arc::new(Mattermost {
+        ctx,
+        api: Api::new(&saved.url, &saved.token),
+        me: saved.user_id.clone(),
+        host: saved.host(),
+        state: Mutex::new(State::default()),
+    });
+    let live = mm.clone();
+    std::thread::Builder::new()
+        .name("mattermost".into())
+        .spawn(move || keep_connected(&live.ctx, || live.connect()))
+        .map_err(|err| err.to_string())?;
+    std::thread::Builder::new()
+        .name("mattermost-commands".into())
+        .spawn(move || {
+            let (fetch, serve) = (mm.clone(), mm.clone());
+            serve_commands(&mm.ctx, inbox, PACE, |id| fetch.backfill(id), |command| serve.serve(command));
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+impl From<Fault> for Failure {
+    fn from(fault: Fault) -> Failure {
+        match fault {
+            Fault::SignedOut(words) => Failure::SignedOut(words),
+            Fault::Unreachable(words) | Fault::Failed(words) => Failure::Dropped(words),
+        }
+    }
+}
+
+impl Mattermost {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        crate::hub::lock(&self.state)
+    }
+
+    fn get<T: for<'de> Deserialize<'de>>(&self, path: &str, query: &[(&str, &str)]) -> Result<T, Fault> {
+        let body = self.api.get(path, query)?;
+        serde_json::from_value(body).map_err(|_| Fault::Failed("Mattermost answered something tinyclient does not read.".to_owned()))
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        self.state().users.get(id).map(User::display).filter(|name| !name.is_empty()).unwrap_or_else(|| id.to_owned())
+    }
+
+    /// One connection, from the first request to the day it drops.
+    fn connect(&self) -> Failure {
+        match self.run() {
+            Ok(never) => match never {},
+            Err(failure) => failure,
+        }
+    }
+
+    fn run(&self) -> Result<std::convert::Infallible, Failure> {
+        let me: User = self.get("/users/me", &[])?;
+        {
+            let mut state = self.state();
+            state.handle = me.username.clone();
+            state.users.insert(me.id.clone(), me.clone());
+        }
+        self.ctx.describe(&me.display(), &me.id)?;
+        self.ctx.people(&[me.person()])?;
+        self.sync_tree()?;
+        self.ctx.capabilities(capability_ceiling());
+        self.ctx.link(Link::Connected);
+        self.listen()
+    }
+
+    /// Teams as Spaces, and every channel, direct chat and group chat the user is in as a row,
+    /// with how much of each is unread.
+    fn sync_tree(&self) -> Result<(), Failure> {
+        let mut teams: Vec<Team> = self.get("/users/me/teams", &[])?;
+        teams.retain(|team| team.delete_at == 0);
+        teams.sort_by_key(|team| team.title().to_lowercase());
+        // Direct and group chats belong to no team. They sit in the first one, or in a Space of
+        // their own when the user has no team.
+        let home = teams.first().map(|team| team.id.clone()).unwrap_or_else(|| "direct".to_owned());
+        let spaces: Vec<_> = if teams.is_empty() {
+            vec![crate::store::SpaceRow { id: home.clone(), name: self.host.clone(), icon: None, position: 0 }]
+        } else {
+            teams
+                .iter()
+                .enumerate()
+                .map(|(at, team)| crate::store::SpaceRow { id: team.id.clone(), name: team.title().to_owned(), icon: None, position: at as i32 })
+                .collect()
+        };
+        self.ctx.spaces(&spaces)?;
+
+        let mut channels: Vec<Chan> = self.get("/users/me/channels", &[("include_deleted", "false")])?;
+        channels.retain(|chan| chan.delete_at == 0);
+        channels.truncate(KEEP);
+        let mut members: HashMap<String, Member> = HashMap::new();
+        for team in &teams {
+            let all: Vec<Member> = self.get(&format!("/users/me/teams/{}/channels/members", team.id), &[])?;
+            members.extend(all.into_iter().map(|member| (member.channel_id.clone(), member)));
+        }
+        // Direct chats are named for the other person.
+        let peers: Vec<String> = channels.iter().filter_map(|chan| chan.peer(&self.me)).collect();
+        self.learn(peers.iter().map(String::as_str))?;
+        channels.sort_by_key(|chan| (chan.kind == "D" || chan.kind == "G", self.channel_title(chan).to_lowercase()));
+
+        let mut by_space: HashMap<String, Vec<crate::store::ConversationRow>> = HashMap::new();
+        {
+            let name_of = |id: &str| self.name_of(id);
+            for (position, chan) in channels.iter().enumerate() {
+                let space = if chan.team_id.is_empty() || !spaces.iter().any(|space| space.id == chan.team_id) { home.clone() } else { chan.team_id.clone() };
+                let group = if chan.kind == "D" || chan.kind == "G" { "directs" } else { "channels" };
+                by_space.entry(space.clone()).or_default().push(model::row(chan, &self.me, &name_of, &space, group, position as i32));
+            }
+        }
+        for space in &spaces {
+            let groups = [Group::new("channels", "Channels", 0), Group { kind: GroupKind::Directs, ..Group::new("directs", "Direct messages", 1) }];
+            self.ctx.tree(&space.id, &groups, &by_space.remove(&space.id).unwrap_or_default())?;
+        }
+        for chan in &channels {
+            if let Some(member) = members.get(&chan.id) {
+                self.counts(chan, member)?;
+            }
+        }
+        let mut state = self.state();
+        state.channels = channels.into_iter().map(|chan| (chan.id.clone(), chan)).collect();
+        Ok(())
+    }
+
+    fn channel_title(&self, chan: &Chan) -> String {
+        match chan.peer(&self.me) {
+            Some(peer) => self.name_of(&peer),
+            None if chan.display_name.is_empty() => chan.name.clone(),
+            None => chan.display_name.clone(),
+        }
+    }
+
+    fn counts(&self, chan: &Chan, member: &Member) -> Result<(), Failure> {
+        let unread = (chan.total_msg_count - member.msg_count).max(0) as u32;
+        self.ctx.counts(&chan.id, unread, member.mention_count.max(0) as u32, None, chan.last_post_at / 1000)?;
+        self.ctx.muted(&chan.id, member.muted())?;
+        Ok(())
+    }
+
+    /// Reads and stores the people in `ids` that are not yet known.
+    fn learn<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Result<(), Fault> {
+        let missing: Vec<&str> = {
+            let state = self.state();
+            let mut seen = std::collections::HashSet::new();
+            ids.filter(|id| !id.is_empty() && !state.users.contains_key(*id) && seen.insert(*id)).collect()
+        };
+        for batch in missing.chunks(100) {
+            let users: Vec<User> = serde_json::from_value(self.api.post("/users/ids", &json!(batch))?).unwrap_or_default();
+            let rows: Vec<_> = users.iter().map(User::person).collect();
+            {
+                let mut state = self.state();
+                if state.users.len() > KEEP {
+                    state.users.clear();
+                }
+                state.users.extend(users.into_iter().map(|user| (user.id.clone(), user)));
+            }
+            if let Err(err) = self.ctx.people(&rows) {
+                tracing::warn!("chatd: Mattermost: the people could not be stored: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the conversation is a direct or group chat, where every message names the user.
+    fn direct(&self, conversation: &str) -> bool {
+        self.state().channels.get(conversation).is_some_and(|chan| chan.kind == "D" || chan.kind == "G")
+    }
+
+    /// Turns a page of posts into messages, reading the people they name first.
+    fn messages(&self, conversation: &str, posts: &[&Post], roots: &HashMap<String, Post>) -> Vec<Message> {
+        let ids = posts.iter().map(|post| post.user_id.as_str()).chain(roots.values().map(|root| root.user_id.as_str()));
+        if let Err(fault) = self.learn(ids) {
+            tracing::warn!("chatd: Mattermost: people could not be read: {}", fault.words());
+        }
+        let direct = self.direct(conversation);
+        let handle = self.state().handle.clone();
+        let name_of = |id: &str| self.name_of(id);
+        let cast = Cast { me: &self.me, my_handle: &handle, name_of: &name_of };
+        posts.iter().map(|post| model::message(post, &cast, roots, direct)).collect()
+    }
+
+    /// A page of history for `conversation`, stored as it arrives.
+    fn page(&self, conversation: &str, query: &[(&str, &str)]) -> Result<usize, Fault> {
+        let mut asked = vec![("per_page", PAGE)];
+        asked.extend_from_slice(query);
+        let page: Page = self.get(&format!("/channels/{conversation}/posts"), &asked)?;
+        let posts = page.oldest_first();
+        let messages = self.messages(conversation, &posts, &page.posts);
+        self.ctx.history(conversation, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
+        Ok(messages.len())
+    }
+
+    fn backfill(&self, conversation: &str) {
+        if let Err(fault) = self.page(conversation, &[]) {
+            tracing::warn!("chatd: Mattermost: history of a conversation could not be read: {}", fault.words());
+        }
+    }
+
+    fn serve(&self, command: Command) {
+        match command {
+            Command::History { conversation_id, before } => {
+                self.report("older messages", self.page(&conversation_id, &[("before", &before)]));
+            }
+            Command::HistoryAfter { conversation_id, after } => {
+                self.report("newer messages", self.page(&conversation_id, &[("after", &after)]));
+            }
+            Command::HistoryAround { conversation_id, around } => {
+                self.report("the messages around one", self.around(&conversation_id, &around));
+            }
+            Command::Send { conversation_id, client_id, text, reply_to } => self.send(&conversation_id, &client_id, &text, reply_to.as_deref()),
+            Command::Edit { conversation_id, message_id, text, reply, .. } => {
+                let done = self.edit(&conversation_id, &message_id, &text);
+                answer(reply, done);
+            }
+            Command::Delete { conversation_id, message_id, scope, reply } => {
+                let done = match scope {
+                    protocol::DeleteScope::Me => Err(Refusal::Refused("Mattermost deletes a message for everyone, not just for you.".to_owned())),
+                    protocol::DeleteScope::Everyone => self.delete(&conversation_id, &message_id).map_err(refused),
+                };
+                answer(reply, done);
+            }
+            Command::React { conversation_id, message_id, emoji, on, reply, .. } => {
+                let done = self.react(&conversation_id, &message_id, &emoji, on);
+                answer(reply, done);
+            }
+            Command::MarkRead { conversation_id, .. } => {
+                let body = json!({"channel_id": conversation_id});
+                self.report("the channel as read", self.api.post(&format!("/channels/members/{}/view", self.me), &body).map(drop));
+            }
+            other => other.unsupported(&self.ctx),
+        }
+    }
+
+    /// A failure with nowhere to be shown is still noted.
+    fn report<T>(&self, what: &str, done: Result<T, Fault>) {
+        if let Err(fault) = done {
+            tracing::warn!("chatd: Mattermost: could not read {what}: {}", fault.words());
+        }
+    }
+
+    /// The page before a post, the post itself and the page after it.
+    fn around(&self, conversation: &str, around: &str) -> Result<usize, Fault> {
+        let post: Post = self.get(&format!("/posts/{around}"), &[])?;
+        let mut count = self.page(conversation, &[("before", around)])?;
+        let at: Vec<&Post> = vec![&post];
+        let messages = self.messages(conversation, &at, &HashMap::new());
+        self.ctx.history(conversation, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
+        count += self.page(conversation, &[("after", around)])? + 1;
+        Ok(count)
+    }
+
+    fn send(&self, conversation: &str, client_id: &str, text: &str, reply_to: Option<&str>) {
+        let outcome = self.post(conversation, client_id, text, reply_to).map_err(|fault| fault.words().to_owned());
+        self.ctx.sent(conversation, client_id, outcome);
+    }
+
+    fn post(&self, conversation: &str, client_id: &str, text: &str, reply_to: Option<&str>) -> Result<Message, Fault> {
+        // A reply goes under the thread's first post, whichever post of the thread was answered.
+        let root = match reply_to {
+            Some(id) => match self.ctx.stored_message(conversation, id).ok().flatten().and_then(|stored| stored.reply_to) {
+                Some(quoted) => quoted.id,
+                None => id.to_owned(),
+            },
+            None => String::new(),
+        };
+        let body = json!({
+            "channel_id": conversation,
+            "message": text,
+            "root_id": root,
+            // The server answers a repeated nonce with the first post, so a retry cannot double it.
+            "pending_post_id": format!("{}:{client_id}", self.me),
+        });
+        let post: Post = serde_json::from_value(self.api.post("/posts", &body)?).map_err(|_| Fault::Failed("Mattermost answered something tinyclient does not read.".to_owned()))?;
+        Ok(self.messages(conversation, &[&post], &HashMap::new()).remove(0))
+    }
+
+    fn edit(&self, conversation: &str, message: &str, text: &str) -> Result<(), Refusal> {
+        let done = self.api.put(&format!("/posts/{message}/patch"), &json!({"message": text})).map_err(refused)?;
+        let post: Post = serde_json::from_value(done).map_err(|_| Refusal::Refused("Mattermost answered something tinyclient does not read.".to_owned()))?;
+        let edited = self.messages(conversation, &[&post], &HashMap::new()).remove(0);
+        self.ctx.message(conversation, &edited).map_err(|err| Refusal::Refused(err.to_string()))
+    }
+
+    fn delete(&self, conversation: &str, message: &str) -> Result<(), Fault> {
+        self.api.delete(&format!("/posts/{message}"))?;
+        self.ctx.deleted(conversation, message).map_err(|err| Fault::Failed(err.to_string()))
+    }
+
+    /// `emoji` is the character the picker gave, or `:name:` for one that has no character.
+    fn react(&self, conversation: &str, message: &str, emoji: &str, on: bool) -> Result<(), Refusal> {
+        let name = super::slack::emoji::name(emoji).unwrap_or_else(|| emoji.trim_matches(':').to_owned());
+        if on {
+            let body = json!({"user_id": self.me, "post_id": message, "emoji_name": name});
+            self.api.post("/reactions", &body).map_err(refused)?;
+        } else {
+            self.api.delete(&format!("/users/{}/posts/{message}/reactions/{name}", self.me)).map_err(refused)?;
+        }
+        let reaction = model::reactions(&[model::Reacted { user_id: self.me.clone(), post_id: message.to_owned(), emoji_name: name }], &self.me).remove(0);
+        self.ctx.reacted(conversation, message, &reaction, on).map_err(|err| Refusal::Refused(err.to_string()))
+    }
+}
+
+fn refused(fault: Fault) -> Refusal {
+    Refusal::Refused(fault.words().to_owned())
+}
+
+fn answer(reply: super::Reply<()>, done: Result<(), Refusal>) {
+    let _ = reply.send(done);
+}

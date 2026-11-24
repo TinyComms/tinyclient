@@ -97,7 +97,7 @@ impl Demo {
             Network::Teams => format!("19:{}_robin@unq.gbl.spaces", number.parse::<u32>().unwrap_or(0)),
             Network::Discord => format!("500000000000000{number}"),
             // A Signal chat with a person is named by the person.
-            Network::Signal | Network::Messages | Network::Tiny => person_id.to_owned(),
+            Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => person_id.to_owned(),
         }
     }
 
@@ -354,7 +354,7 @@ impl Demo {
                 }
             }
             // Signal tells a linked device nothing more about a person.
-            Network::Signal | Network::Messages | Network::Tiny => {}
+            Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => {}
         }
         about
     }
@@ -658,6 +658,7 @@ impl Demo {
             Network::Signal => crate::adapters::signal::reaction_rules(),
             Network::Messages => crate::adapters::messages::reaction_rules(),
             Network::Tiny => crate::adapters::messages::reaction_rules(),
+            Network::Mattermost => crate::adapters::messages::reaction_rules(),
         }
     }
 

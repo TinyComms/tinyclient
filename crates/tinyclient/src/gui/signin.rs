@@ -161,8 +161,11 @@ pub struct Sheet {
     url: Entity<TextInput>,
     /// An invite code for that server.
     invite: Entity<TextInput>,
-    /// A Mattermost personal access token. Masked, and cleared with the other typed secrets.
-    token: Entity<TextInput>,
+    /// A Mattermost user name or email, its masked password, and the authenticator code. The
+    /// password and the code are cleared with the other typed secrets.
+    login: Entity<TextInput>,
+    mm_password: Entity<TextInput>,
+    mm_code: Entity<TextInput>,
     /// None while local saved servers are being read; Err if they could not be checked.
     local_servers: Option<Result<Vec<(AccountKey, String)>, ()>>,
     open_existing: Option<AccountKey>,
@@ -289,9 +292,10 @@ fn problem_words(network: Network, problem: &SignInProblem) -> String {
         SignInProblem::PhoneInvalid => "That doesn't look like a phone number.".to_owned(),
         SignInProblem::PhoneUnknown => format!("No {name} account uses this number. Create one in the {name} app first."),
         SignInProblem::PhoneBanned => format!("{name} has blocked this number."),
+        SignInProblem::CodeInvalid if mattermost => "That code isn't right. Use the current one from your authenticator app.".to_owned(),
         SignInProblem::CodeInvalid => "That code isn't right. Check it and type it again.".to_owned(),
         SignInProblem::CodeExpired => "That code has expired.".to_owned(),
-        SignInProblem::PasswordInvalid if mattermost => "That token isn't right. Check that you copied all of it, and that it hasn't been revoked.".to_owned(),
+        SignInProblem::PasswordInvalid if mattermost => "That user name or password isn't right.".to_owned(),
         SignInProblem::PasswordInvalid => "That password isn't right.".to_owned(),
         SignInProblem::UrlInvalid if mattermost => "Type your server's address, like chat.example.com.".to_owned(),
         SignInProblem::UrlInvalid => "Type a host, like tiny.example.com.".to_owned(),
@@ -382,7 +386,7 @@ fn step_problem(step: &SignInStep) -> Option<&SignInProblem> {
         | SignInStep::Passkey { problem, .. }
         | SignInStep::SignUp { problem, .. }
         | SignInStep::Server { problem }
-        | SignInStep::Token { problem, .. }
+        | SignInStep::Login { problem, .. } | SignInStep::Mfa { problem, .. }
         | SignInStep::Invite { problem, .. }
         | SignInStep::Browser { problem, .. } => problem.as_ref(),
         SignInStep::Emoji { .. } | SignInStep::Transfer { .. } | SignInStep::Done { .. } | SignInStep::Failed { .. } => None,
@@ -476,7 +480,9 @@ impl Sheet {
         let password = cx.new(|cx| TextInput::new("", cx));
         let url = cx.new(|cx| TextInput::new("e.g. chat.example.com", cx));
         let invite = cx.new(|cx| TextInput::new("Paste your invite link or code", cx));
-        let token = cx.new(|cx| TextInput::secret("Paste the token", cx));
+        let login = cx.new(|cx| TextInput::new("Username or email", cx));
+        let mm_password = cx.new(|cx| TextInput::secret("Password", cx));
+        let mm_code = cx.new(|cx| TextInput::new("6-digit code", cx));
         for input in [&country, &number] {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::Submit => this.send_phone(cx),
@@ -517,8 +523,19 @@ impl Sheet {
             }
         })
         .detach();
-        cx.subscribe(&token, |this, _, event: &InputEvent, cx| match event {
-            InputEvent::Submit => this.send_token(cx),
+        // Return in either field signs in; in the code field it sends the code.
+        for field in [&login, &mm_password] {
+            cx.subscribe(field, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Submit => this.send_login(cx),
+                InputEvent::Changed => {
+                    this.dismiss();
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        cx.subscribe(&mm_code, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Submit => this.send_mfa(cx),
             InputEvent::Changed => {
                 this.dismiss();
                 cx.notify();
@@ -526,7 +543,7 @@ impl Sheet {
         })
         .detach();
         // Escape in a field is the field's key; it hands it on.
-        for input in [&country, &number, &digits, &password, &url, &invite, &token] {
+        for input in [&country, &number, &digits, &password, &url, &invite, &login, &mm_password, &mm_code] {
             cx.subscribe(input, |this, _, event: &InputKey, cx| {
                 if matches!(event, InputKey::Escape) {
                     this.close(true, cx);
@@ -551,7 +568,9 @@ impl Sheet {
             password,
             url,
             invite,
-            token,
+            login,
+            mm_password,
+            mm_code,
             local_servers: None,
             open_existing: None,
             focus: cx.focus_handle(),
@@ -689,11 +708,12 @@ impl Sheet {
         self.invite.update(cx, |input, cx| input.set_text("", cx));
     }
 
-    /// Drops a typed code, password and token. They live nowhere else.
+    /// Drops a typed code and password. They live nowhere else.
     fn clear_typed(&mut self, cx: &mut Context<Sheet>) {
         self.digits.update(cx, |input, cx| input.set_text("", cx));
         self.password.update(cx, |input, cx| input.set_text("", cx));
-        self.token.update(cx, |input, cx| input.set_text("", cx));
+        self.mm_password.update(cx, |input, cx| input.set_text("", cx));
+        self.mm_code.update(cx, |input, cx| input.set_text("", cx));
     }
 
     /// The red line describes the text that was submitted. Editing that text takes the line away.
@@ -705,7 +725,7 @@ impl Sheet {
         match step {
             SignInStep::Phone { problem }
             | SignInStep::Server { problem }
-            | SignInStep::Token { problem, .. }
+            | SignInStep::Login { problem, .. } | SignInStep::Mfa { problem, .. }
             | SignInStep::Invite { problem, .. }
             | SignInStep::EmailSetup { problem, .. }
             | SignInStep::SignUp { problem, .. }
@@ -1068,17 +1088,30 @@ impl Sheet {
         self.answer(SignInInput::Server { url }, cx);
     }
 
-    fn send_token(&mut self, cx: &mut Context<Sheet>) {
+    fn send_login(&mut self, cx: &mut Context<Sheet>) {
         if self.busy {
             return;
         }
-        let token = self.token.read(cx).text().trim().to_owned();
-        if token.is_empty() {
+        let login = self.login.read(cx).text().trim().to_owned();
+        // The password is sent as typed: a space can be part of one.
+        let password = self.mm_password.read(cx).text().to_owned();
+        if login.is_empty() || password.is_empty() {
             return;
         }
-        // Left in the field. A miss would make a long token be pasted again.
         self.dismiss();
-        self.answer(SignInInput::Token { token }, cx);
+        self.answer(SignInInput::Login { login, password }, cx);
+    }
+
+    fn send_mfa(&mut self, cx: &mut Context<Sheet>) {
+        if self.busy {
+            return;
+        }
+        let code = self.mm_code.read(cx).text().trim().to_owned();
+        if code.is_empty() {
+            return;
+        }
+        self.dismiss();
+        self.answer(SignInInput::Mfa { code }, cx);
     }
 
     /// From the address, back to the code. The address is not required.
@@ -1137,7 +1170,8 @@ impl Sheet {
             Some(Face::Step(SignInStep::Password { .. } | SignInStep::PasswordRecovery { .. })) => self.password.focus_handle(cx),
             Some(Face::Step(SignInStep::EmailSetup { .. } | SignInStep::SignUp { .. })) => self.url.focus_handle(cx),
             Some(Face::Step(SignInStep::Server { .. })) => self.url.focus_handle(cx),
-            Some(Face::Step(SignInStep::Token { .. })) => self.token.focus_handle(cx),
+            Some(Face::Step(SignInStep::Login { .. })) => self.login.focus_handle(cx),
+            Some(Face::Step(SignInStep::Mfa { .. })) => self.mm_code.focus_handle(cx),
             Some(Face::Step(SignInStep::Invite { .. })) => self.invite.focus_handle(cx),
             _ => self.focus.clone(),
         }
@@ -1620,28 +1654,44 @@ impl Sheet {
             )
     }
 
-    fn token_step(&self, server: &str, problem: Option<&SignInProblem>, window: &mut Window, cx: &Context<Sheet>) -> Div {
-        let focused = self.token.focus_handle(cx).is_focused(window);
-        let input = tall_field(focused, problem.is_some()).child(self.token.clone());
+    fn login_step(&self, server: &str, problem: Option<&SignInProblem>, window: &mut Window, cx: &Context<Sheet>) -> Div {
+        let field = |input: &Entity<TextInput>| tall_field(input.focus_handle(cx).is_focused(window), problem.is_some()).child(input.clone());
         div()
             .flex()
             .flex_col()
-            .child(self.header("Personal access token", true, cx))
+            .child(self.header("Sign in", true, cx))
             .child(
                 div()
                     .mt(px(6.))
                     .mb(px(16.))
                     .whitespace_normal()
                     .text_color(theme::text_soft())
-                    .child(format!(
-                        "Paste a personal access token for {}. Create one in Mattermost under Profile > Security > Personal Access Tokens.",
-                        shown_host(server)
-                    )),
+                    .child(format!("Your user name or email and password for {}.", shown_host(server))),
             )
-            .child(input)
+            .child(field(&self.login))
+            .child(div().mt(px(8.)).child(field(&self.mm_password)))
             .children(plain_http_note(server).map(note_line))
             .children(problem.map(|problem| error_line(problem_words(self.network, problem)).mt(px(6.))))
-            .child(footer(22.).child(div()).child(buttons().child(self.cancel("Cancel", cx)).child(self.primary("Sign in", Sheet::send_token, cx))))
+            .child(footer(22.).child(div()).child(buttons().child(self.cancel("Cancel", cx)).child(self.primary("Sign in", Sheet::send_login, cx))))
+    }
+
+    fn mfa_step(&self, server: &str, problem: Option<&SignInProblem>, window: &mut Window, cx: &Context<Sheet>) -> Div {
+        let focused = self.mm_code.focus_handle(cx).is_focused(window);
+        div()
+            .flex()
+            .flex_col()
+            .child(self.header("Two-factor code", true, cx))
+            .child(
+                div()
+                    .mt(px(6.))
+                    .mb(px(16.))
+                    .whitespace_normal()
+                    .text_color(theme::text_soft())
+                    .child(format!("Type the code from your authenticator app for {}.", shown_host(server))),
+            )
+            .child(tall_field(focused, problem.is_some()).child(self.mm_code.clone()))
+            .children(problem.map(|problem| error_line(problem_words(self.network, problem)).mt(px(6.))))
+            .child(footer(22.).child(div()).child(buttons().child(self.cancel("Cancel", cx)).child(self.primary("Continue", Sheet::send_mfa, cx))))
     }
 
     /// Back to the code. The address field is not read.
@@ -2204,7 +2254,8 @@ impl Render for Sheet {
                     SignInStep::Passkey { .. } => self.passkey_step(problem, cx),
                     SignInStep::SignUp { phone, terms, .. } => self.signup_step(phone, terms, problem, window, cx),
                     SignInStep::Server { .. } => self.server_step(problem, window, cx),
-            SignInStep::Token { server, .. } => self.token_step(server, problem, window, cx),
+            SignInStep::Login { server, .. } => self.login_step(server, problem, window, cx),
+            SignInStep::Mfa { server, .. } => self.mfa_step(server, problem, window, cx),
                     SignInStep::Invite { server, .. } => self.invite_step(server, problem, window, cx),
                     SignInStep::Browser { server, provider, waiting, .. } => self.browser_step(server, provider, *waiting, problem, cx),
                     SignInStep::Emoji { emoji } => div().flex().flex_col()

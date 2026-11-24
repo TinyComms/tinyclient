@@ -74,6 +74,7 @@ pub mod signal;
 pub(crate) mod slack;
 pub(crate) mod teams;
 pub mod telegram;
+pub mod mattermost;
 pub mod tiny;
 pub mod tiny_bots;
 
@@ -4471,6 +4472,7 @@ pub fn supported(network: Network) -> bool {
         Network::Signal => signal::supported(),
         Network::Messages => messages::supported(),
         Network::Tiny => tiny::supported(),
+        Network::Mattermost => mattermost::supported(),
     }
 }
 
@@ -4490,6 +4492,7 @@ pub fn accounts(network: Network, session: &str) -> Result<Vec<Signed>, String> 
         Network::Signal => signal::accounts(session)?,
         Network::Messages => messages::accounts(session)?,
         Network::Tiny => tiny::accounts(session)?,
+        Network::Mattermost => mattermost::accounts(session)?,
     };
     match found.iter().find(|signed| !safe(&signed.account)) {
         Some(bad) => Err(format!("{}: unusable account id {:?}", network.label(), bad.account)),
@@ -4508,6 +4511,7 @@ pub fn without(network: Network, session: &str, account: &str) -> Option<String>
         Network::Signal => signal::without(session, account),
         Network::Messages => messages::without(session, account),
         Network::Tiny => tiny::without(session, account),
+        Network::Mattermost => mattermost::without(session, account),
     }
 }
 
@@ -4533,6 +4537,7 @@ pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>) -> Result<Adapte
         Network::Signal => signal::start(ctx.clone(), session, inbox),
         Network::Messages => messages::start(ctx.clone(), session, inbox),
         Network::Tiny => tiny::start(ctx.clone(), session, inbox),
+        Network::Mattermost => mattermost::start(ctx.clone(), session, inbox),
     };
     if let Err(why) = started {
         // Stay Offline with the reason. SignedOut made shows() false, so messages() answered

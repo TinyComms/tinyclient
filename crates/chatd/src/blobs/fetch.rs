@@ -88,6 +88,8 @@ impl Hosts {
             Network::Messages => (&[], &[]),
             // Already returned above, before the local-host shortcut. Kept so the match is complete.
             Network::Tiny => (&[], &[]),
+            // Its files sit on the user's own server, and need the session. Not fetched yet.
+            Network::Mattermost => (&[], &[]),
         };
         if session.iter().any(|name| under(&host, name)) {
             Some(Trust::Session)

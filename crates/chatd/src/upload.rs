@@ -770,6 +770,8 @@ fn uploads_to_for(account: Option<&AccountKey>, network: Network, url: &str) -> 
         Network::Messages => &[],
         // Handled above, before the https check, so a loopback server can take a file.
         Network::Tiny => return false,
+        // Files are not sent to Mattermost yet.
+        Network::Mattermost => return false,
     };
     hosts.iter().any(|name| super::fetch::under(&host, name))
 }
