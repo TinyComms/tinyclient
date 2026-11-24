@@ -8,7 +8,7 @@
 //! asks to sign in again. `ureq` and `tungstenite` are what Slack and Tiny already use, so
 //! nothing new is linked.
 //!
-//! The tree is read whole when the connection comes up and again when the websocket says a
+//! The chat list is read whole when the connection comes up and again when the websocket says a
 //! channel was made, joined or left. Messages are read a page at a time, when a conversation
 //! is opened or scrolled, and arrive live over the websocket. Nothing is kept in memory but the
 //! names of people seen and the kind of each channel.
@@ -26,7 +26,7 @@ pub mod signin;
 use super::{keep_connected, serve_commands, Command, Context, Failure, Refusal, Signed};
 use api::{Api, Fault};
 use model::{Cast, Chan, Member, Page, Post, Team, User};
-use protocol::{Capabilities, Group, GroupKind, Link, Message};
+use protocol::{Capabilities, Link, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -229,31 +229,22 @@ impl Mattermost {
         }
         self.ctx.describe(&me.display(), &me.id)?;
         self.ctx.people(&[me.person()])?;
-        self.sync_tree()?;
+        self.sync_chats()?;
         self.ctx.capabilities(capability_ceiling());
         self.ctx.link(Link::Connected);
         self.listen()
     }
 
-    /// Teams as Spaces, and every channel, direct chat and group chat the user is in as a row,
-    /// with how much of each is unread.
-    fn sync_tree(&self) -> Result<(), Failure> {
+    /// Every channel, direct chat and group chat the user is in, as rows of the network's one
+    /// list, with how much of each is unread. Teams are not Spaces here: the shell opens a network
+    /// to a list, and a Space is a place of its own to go to. A channel's team is in its title
+    /// when the user has more than one, so two `general`s can be told apart.
+    fn sync_chats(&self) -> Result<(), Failure> {
         let mut teams: Vec<Team> = self.get("/users/me/teams", &[])?;
         teams.retain(|team| team.delete_at == 0);
         teams.sort_by_key(|team| team.title().to_lowercase());
-        // Direct and group chats belong to no team. They sit in the first one, or in a Space of
-        // their own when the user has no team.
-        let home = teams.first().map(|team| team.id.clone()).unwrap_or_else(|| "direct".to_owned());
-        let spaces: Vec<_> = if teams.is_empty() {
-            vec![crate::store::SpaceRow { id: home.clone(), name: self.host.clone(), icon: None, position: 0 }]
-        } else {
-            teams
-                .iter()
-                .enumerate()
-                .map(|(at, team)| crate::store::SpaceRow { id: team.id.clone(), name: team.title().to_owned(), icon: None, position: at as i32 })
-                .collect()
-        };
-        self.ctx.spaces(&spaces)?;
+        // An earlier build listed the teams as Spaces. None is left to show.
+        self.ctx.spaces(&[])?;
 
         let mut channels: Vec<Chan> = self.get("/users/me/channels", &[("include_deleted", "false")])?;
         channels.retain(|chan| chan.delete_at == 0);
@@ -268,23 +259,28 @@ impl Mattermost {
         self.learn(peers.iter().map(String::as_str))?;
         channels.sort_by_key(|chan| (chan.kind == "D" || chan.kind == "G", self.channel_title(chan).to_lowercase()));
 
-        let mut by_space: HashMap<String, Vec<crate::store::ConversationRow>> = HashMap::new();
-        {
-            let name_of = |id: &str| self.name_of(id);
-            for (position, chan) in channels.iter().enumerate() {
-                let space = if chan.team_id.is_empty() || !spaces.iter().any(|space| space.id == chan.team_id) { home.clone() } else { chan.team_id.clone() };
-                let group = if chan.kind == "D" || chan.kind == "G" { "directs" } else { "channels" };
-                by_space.entry(space.clone()).or_default().push(model::row(chan, &self.me, &name_of, &space, group, position as i32));
+        let several = teams.len() > 1;
+        let team_of = |id: &str| teams.iter().find(|team| team.id == id).map(|team| team.title().to_owned());
+        for (position, chan) in channels.iter().enumerate() {
+            let mut row = {
+                let name_of = |id: &str| self.name_of(id);
+                model::row(chan, &self.me, &name_of, position as i32)
+            };
+            if let (true, Some(team)) = (several, team_of(&chan.team_id)) {
+                row.title = format!("{} \u{b7} {team}", row.title);
             }
-        }
-        for space in &spaces {
-            let groups = [Group::new("channels", "Channels", 0), Group { kind: GroupKind::Directs, ..Group::new("directs", "Direct messages", 1) }];
-            self.ctx.tree(&space.id, &groups, &by_space.remove(&space.id).unwrap_or_default())?;
+            self.ctx.conversation(&row)?;
         }
         for chan in &channels {
             if let Some(member) = members.get(&chan.id) {
                 self.counts(chan, member)?;
             }
+        }
+        // A channel left, or one deleted, since the last time.
+        let now: std::collections::HashSet<&str> = channels.iter().map(|chan| chan.id.as_str()).collect();
+        let before: Vec<String> = self.state().channels.keys().filter(|id| !now.contains(id.as_str())).cloned().collect();
+        for gone in before {
+            self.ctx.conversation_gone(&gone)?;
         }
         let mut state = self.state();
         state.channels = channels.into_iter().map(|chan| (chan.id.clone(), chan)).collect();

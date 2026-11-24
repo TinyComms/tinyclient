@@ -255,8 +255,9 @@ pub(super) fn reactions(all: &[Reacted], me: &str) -> Vec<Reaction> {
     out
 }
 
-/// A conversation's row. `space` and `group` say where it sits in the tree.
-pub(super) fn row(chan: &Chan, me: &str, name_of: &dyn Fn(&str) -> String, space: &str, group: &str, position: i32) -> ConversationRow {
+/// A conversation's row. It belongs to no Space: the shell lists every chat of the network on one
+/// list, as it does for Telegram, and a channel's team is part of its title when there are several.
+pub(super) fn row(chan: &Chan, me: &str, name_of: &dyn Fn(&str) -> String, position: i32) -> ConversationRow {
     let kind = match chan.kind.as_str() {
         "D" => ConversationKind::Direct,
         "G" => ConversationKind::Group,
@@ -269,8 +270,6 @@ pub(super) fn row(chan: &Chan, me: &str, name_of: &dyn Fn(&str) -> String, space
         None => chan.display_name.clone(),
     };
     let mut row = ConversationRow::new(chan.id.clone(), kind, title);
-    row.space = Some(space.to_owned());
-    row.group = Some(group.to_owned());
     row.position = position;
     row.peer = peer;
     row.private = chan.kind == "P";
@@ -356,10 +355,10 @@ mod tests {
     #[test]
     fn a_direct_channel_is_titled_by_the_other_person_and_a_channel_by_its_name() {
         let direct = Chan { id: "d".into(), kind: "D".into(), name: "u1__u2".into(), ..Chan::default() };
-        let chat = row(&direct, "u1", &name_of, "t", "g", 0);
+        let chat = row(&direct, "u1", &name_of, 0);
         assert_eq!((chat.title.as_str(), chat.kind, chat.peer.as_deref()), ("Robin Vale", ConversationKind::Direct, Some("u2")));
         let private = Chan { id: "c".into(), kind: "P".into(), name: "ops".into(), display_name: "Ops".into(), purpose: "Run it".into(), ..Chan::default() };
-        let channel = row(&private, "u1", &name_of, "t", "g", 3);
+        let channel = row(&private, "u1", &name_of, 3);
         assert_eq!((channel.title.as_str(), channel.private, channel.topic.as_str(), channel.position), ("Ops", true, "Run it", 3));
     }
 

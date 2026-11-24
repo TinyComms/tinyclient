@@ -7,7 +7,7 @@
 //! real support directory.
 
 use protocol::{
-    read_frame, write_frame, AccountKey, ChatStream, Conversation, ConversationKind, ErrorCode, Group, GroupKind, Key, Link, Message,
+    read_frame, write_frame, AccountKey, ChatStream, Conversation, ConversationKind, ErrorCode, Key, Link, Message,
     MessageKind, Network, Page, Request, Response, SignInInput, SignInProblem, SignInStep, Style,
 };
 use serde_json::{json, Value};
@@ -356,13 +356,6 @@ impl World {
         }
     }
 
-    fn tree(&self, space: &str) -> Option<(Vec<Group>, Vec<Conversation>)> {
-        match self.ask(Request::Tree { space: self.key(space), offset: 0, limit: 500, peek: false }) {
-            Response::Tree { groups, conversations, .. } => Some((groups, conversations)),
-            _ => None,
-        }
-    }
-
     fn messages(&self, id: &str) -> Vec<Message> {
         match self.ask(Request::Messages { conversation: self.key(id), page: Page::Newest, limit: 100 }) {
             Response::Messages { messages, .. } => messages,
@@ -374,10 +367,10 @@ impl World {
         self.messages(id).into_iter().find(|found| found.id == message)
     }
 
-    /// Connected, with the tree and the counts of the first team read.
+    /// Connected, with the chats and their counts read.
     fn ready(&self) {
         self.until("the account to connect", || self.account().filter(|account| account.link == Link::Connected));
-        self.until("the tree of the first team", || self.conversation("c_town").filter(|row| row.mentions == 1).map(|_| ()));
+        self.until("the chats and their counts", || self.conversation("c_town").filter(|row| row.mentions == 1).map(|_| ()));
     }
 }
 
@@ -446,24 +439,34 @@ fn a_plain_http_address_on_the_open_internet_is_refused_and_a_dead_one_is_unreac
 }
 
 #[test]
-fn teams_are_spaces_and_chats_sit_in_the_first_with_their_counts() {
+fn every_chat_is_on_the_one_list_the_shell_opens_with_its_counts() {
     let world = World::start();
     world.ready();
-    let titled = |rows: &[Conversation]| rows.iter().map(|row| (row.title.clone(), row.kind)).collect::<Vec<_>>();
-    // Teams are listed by name, so Fernhill is first and holds the chats, which belong to no
-    // team. Channels come by name, then the chats, and nothing deleted.
-    let (groups, fern) = world.tree("t_fern").expect("the first team has a tree");
+    // What the shell draws when the user opens Mattermost: the network's own list. Nothing sits in
+    // a Space, or this would be empty.
+    let home = || match world.ask(Request::Home { network: Network::Mattermost, account: None, folder: None, shelf: protocol::Shelf::Main, offset: 0, limit: 200 }) {
+        Response::Conversations { conversations, .. } => conversations,
+        other => panic!("{other:?}"),
+    };
+    let rows = world.until("the list", || Some(home()).filter(|rows| rows.len() == 5));
+    let mut titled: Vec<(String, ConversationKind)> = rows.iter().map(|row| (row.title.clone(), row.kind)).collect();
+    titled.sort_by(|a, b| a.0.cmp(&b.0));
+    // The user is in two teams, so a channel says which. A chat belongs to none. Nothing deleted.
     assert_eq!(
-        titled(&fern),
+        titled,
         [
-            ("Fernhill General".to_owned(), ConversationKind::Channel),
+            ("Fernhill General \u{b7} Fernhill Collective".to_owned(), ConversationKind::Channel),
+            ("Ops \u{b7} Harbor Labs".to_owned(), ConversationKind::Channel),
+            ("Robin Vale".to_owned(), ConversationKind::Direct),
+            ("Town Square \u{b7} Harbor Labs".to_owned(), ConversationKind::Channel),
             ("ines, robin".to_owned(), ConversationKind::Group),
-            ("Robin Vale".to_owned(), ConversationKind::Direct)
         ]
     );
-    assert!(groups.iter().any(|group| group.kind == GroupKind::Directs) && groups.iter().any(|group| group.id == "channels"));
-    let harbor = world.tree("t_harbor").unwrap().1;
-    assert_eq!(titled(&harbor), [("Ops".to_owned(), ConversationKind::Channel), ("Town Square".to_owned(), ConversationKind::Channel)]);
+    assert!(rows.iter().all(|row| row.space.is_none()), "no chat is in a Space");
+    assert!(world.until("the spaces", || match world.ask(Request::Spaces { network: Some(Network::Mattermost) }) {
+        Response::Spaces { spaces } => Some(spaces.is_empty()),
+        _ => None,
+    }));
 
     let town = world.conversation("c_town").unwrap();
     assert_eq!((town.unread, town.mentions, town.muted), (2, 1, false));

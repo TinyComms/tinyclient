@@ -77,14 +77,14 @@ impl Mattermost {
             "channel_viewed" => self.viewed(data["channel_id"].as_str().unwrap_or_default()),
             // The tree changed under us: a channel made, joined, left or renamed, a chat opened.
             "channel_created" | "channel_updated" | "channel_deleted" | "channel_converted" | "direct_added" | "group_added" | "user_added"
-            | "user_removed" | "channel_member_updated" => self.sync_tree(),
+            | "user_removed" | "channel_member_updated" => self.sync_chats(),
             _ => Ok(()),
         }
     }
 
     fn heard(&self, post: &Post, mentioned: bool) -> Result<(), Failure> {
         if !self.state().channels.contains_key(&post.channel_id) {
-            self.sync_tree()?;
+            self.sync_chats()?;
         }
         let mut message = self.messages(&post.channel_id, &[post], &Default::default()).remove(0);
         message.mentions_me |= mentioned && !message.outgoing;
