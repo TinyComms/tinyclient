@@ -7,7 +7,7 @@
 //! real support directory.
 
 use protocol::{
-    read_frame, write_frame, AccountKey, ChatStream, Conversation, ConversationKind, ErrorCode, Key, Link, Message,
+    read_frame, write_frame, AccountKey, ChatStream, Conversation, ConversationKind, ErrorCode, Group, GroupKind, Key, Link, Message,
     MessageKind, Network, Page, Request, Response, SignInInput, SignInProblem, SignInStep, Style,
 };
 use serde_json::{json, Value};
@@ -356,6 +356,13 @@ impl World {
         }
     }
 
+    fn tree(&self, space: &str) -> Option<(Vec<Group>, Vec<Conversation>)> {
+        match self.ask(Request::Tree { space: self.key(space), offset: 0, limit: 500, peek: false }) {
+            Response::Tree { groups, conversations, .. } => Some((groups, conversations)),
+            _ => None,
+        }
+    }
+
     fn messages(&self, id: &str) -> Vec<Message> {
         match self.ask(Request::Messages { conversation: self.key(id), page: Page::Newest, limit: 100 }) {
             Response::Messages { messages, .. } => messages,
@@ -439,34 +446,32 @@ fn a_plain_http_address_on_the_open_internet_is_refused_and_a_dead_one_is_unreac
 }
 
 #[test]
-fn every_chat_is_on_the_one_list_the_shell_opens_with_its_counts() {
+fn the_server_is_one_workspace_with_a_section_for_each_team_and_one_for_the_chats() {
     let world = World::start();
     world.ready();
-    // What the shell draws when the user opens Mattermost: the network's own list. Nothing sits in
-    // a Space, or this would be empty.
-    let home = || match world.ask(Request::Home { network: Network::Mattermost, account: None, folder: None, shelf: protocol::Shelf::Main, offset: 0, limit: 200 }) {
-        Response::Conversations { conversations, .. } => conversations,
+    let (groups, rows) = world.until("the tree", || world.tree("server").filter(|(_, rows)| rows.len() == 5));
+    // Teams by name, then the chats, which belong to no team. A section nobody is in is not drawn,
+    // and a team that was deleted is not one.
+    let sections: Vec<(&str, &str)> = groups.iter().map(|group| (group.id.as_str(), group.name.as_str())).collect();
+    assert_eq!(sections, [("t_fern", "Fernhill Collective"), ("t_harbor", "Harbor Labs"), ("directs", "Direct messages")]);
+    assert_eq!(groups.last().unwrap().kind, GroupKind::Directs);
+    let titles = |group: &str| -> Vec<String> {
+        let mut found: Vec<String> = rows.iter().filter(|row| row.group.as_deref() == Some(group)).map(|row| row.title.clone()).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(titles("t_fern"), ["Fernhill General"]);
+    assert_eq!(titles("t_harbor"), ["Ops", "Town Square"]);
+    assert_eq!(titles("directs"), ["Robin Vale", "ines, robin"]);
+    let kind_of = |id: &str| rows.iter().find(|row| row.key.id == id).unwrap().kind;
+    assert_eq!((kind_of("c_town"), kind_of("c_dm"), kind_of("c_group")), (ConversationKind::Channel, ConversationKind::Direct, ConversationKind::Group));
+    // One Space, the server, named for its address.
+    let spaces = match world.ask(Request::Spaces { network: Some(Network::Mattermost) }) {
+        Response::Spaces { spaces } => spaces,
         other => panic!("{other:?}"),
     };
-    let rows = world.until("the list", || Some(home()).filter(|rows| rows.len() == 5));
-    let mut titled: Vec<(String, ConversationKind)> = rows.iter().map(|row| (row.title.clone(), row.kind)).collect();
-    titled.sort_by(|a, b| a.0.cmp(&b.0));
-    // The user is in two teams, so a channel says which. A chat belongs to none. Nothing deleted.
-    assert_eq!(
-        titled,
-        [
-            ("Fernhill General \u{b7} Fernhill Collective".to_owned(), ConversationKind::Channel),
-            ("Ops \u{b7} Harbor Labs".to_owned(), ConversationKind::Channel),
-            ("Robin Vale".to_owned(), ConversationKind::Direct),
-            ("Town Square \u{b7} Harbor Labs".to_owned(), ConversationKind::Channel),
-            ("ines, robin".to_owned(), ConversationKind::Group),
-        ]
-    );
-    assert!(rows.iter().all(|row| row.space.is_none()), "no chat is in a Space");
-    assert!(world.until("the spaces", || match world.ask(Request::Spaces { network: Some(Network::Mattermost) }) {
-        Response::Spaces { spaces } => Some(spaces.is_empty()),
-        _ => None,
-    }));
+    assert_eq!(spaces.len(), 1);
+    assert!(spaces[0].key.id == "server" && spaces[0].name.starts_with("127.0.0.1:"), "{:?}", spaces[0]);
 
     let town = world.conversation("c_town").unwrap();
     assert_eq!((town.unread, town.mentions, town.muted), (2, 1, false));

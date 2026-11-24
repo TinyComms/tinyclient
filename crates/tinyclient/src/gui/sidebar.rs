@@ -585,7 +585,7 @@ impl State {
     fn listed(&self) -> bool {
         match &self.mode {
             Mode::Inbox => true,
-            Mode::Network(Network::Slack) => self.drill.is_some(),
+            Mode::Network(Network::Slack | Network::Mattermost) => self.drill.is_some(),
             Mode::Network(_) => true,
             Mode::People | Mode::Space(_) => false,
         }
@@ -684,7 +684,7 @@ impl Shell {
             drafts.clear();
         }
         if drafts.insert(conversation.clone(), text.trim().to_owned()).as_deref() != Some(text.trim()) {
-            if self.sidebar_state.mode == Mode::Network(Network::Slack)
+            if matches!(self.sidebar_state.mode, Mode::Network(Network::Slack | Network::Mattermost))
                 || matches!(self.sidebar_state.drill, Some(home::Drill::Drafts(_)))
             {
                 self.rebuild_rows(cx);
@@ -735,14 +735,15 @@ impl Shell {
     /// Show this conversation in its network home and scroll to the row. Slack stays on the
     /// workspace home: Space mode drops the Threads row and the All / Unread segments.
     pub(super) fn reveal_in_sidebar(&mut self, conversation: &Conversation, cx: &mut Context<Self>) {
-        if conversation.key.network == Network::Slack {
+        let network = conversation.key.network;
+        if matches!(network, Network::Slack | Network::Mattermost) {
             if let Some(id) = conversation.space.clone() {
                 self.sidebar_state.slack = Some(Key { id, ..conversation.key.clone() });
             }
-            if matches!(self.sidebar_state.mode, Mode::Network(Network::Slack)) {
+            if self.sidebar_state.mode == Mode::Network(network) {
                 self.show_mode(cx);
             } else {
-                self.go(Mode::Network(Network::Slack), cx);
+                self.go(Mode::Network(network), cx);
             }
         } else if let Some(id) = conversation.space.clone() {
             self.go(Mode::Space(Key { id, ..conversation.key.clone() }), cx);
@@ -875,9 +876,14 @@ impl Shell {
 
     /// The Slack workspace the home shows: the one last used, else the first.
     pub(super) fn slack_space(&self) -> Option<Key> {
-        let slack: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == Network::Slack).collect();
-        let kept = self.sidebar_state.slack.as_ref().filter(|key| slack.iter().any(|s| &s.key == *key));
-        kept.cloned().or_else(|| slack.first().map(|s| s.key.clone()))
+        self.workspace_space(Network::Slack)
+    }
+
+    /// The workspace a tree network shows (Slack, Mattermost): the one last used, else the first.
+    pub(super) fn workspace_space(&self, network: Network) -> Option<Key> {
+        let here: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == network).collect();
+        let kept = self.sidebar_state.slack.as_ref().filter(|key| here.iter().any(|s| &s.key == *key));
+        kept.cloned().or_else(|| here.first().map(|s| s.key.clone()))
     }
 
     /// Makes the trees held match what the mode shows: one Space, Slack's workspace, or the
@@ -886,6 +892,7 @@ impl Shell {
         let wanted: Vec<Key> = match &self.sidebar_state.mode {
             Mode::Space(space) => vec![space.clone()],
             Mode::Network(Network::Slack) => self.slack_space().into_iter().collect(),
+            Mode::Network(Network::Mattermost) => self.workspace_space(Network::Mattermost).into_iter().collect(),
             Mode::Network(Network::Teams) => self
                 .spaces
                 .iter()
@@ -899,7 +906,7 @@ impl Shell {
         // One Space's live subscription at a time: the one on show.
         let watched = match &self.sidebar_state.mode {
             Mode::Space(space) => Some(space.clone()),
-            Mode::Network(Network::Slack) => wanted.first().cloned(),
+            Mode::Network(Network::Slack | Network::Mattermost) => wanted.first().cloned(),
             _ => None,
         };
         self.people_state.hub().watch_space(watched.as_ref(), cx);
@@ -947,6 +954,10 @@ impl Shell {
                     let drafts = self.drafts_row(&space);
                     unreads.into_iter().chain(threads).chain(drafts).chain(flat(&space, 0)).collect()
                 }
+                None => Vec::new(),
+            },
+            Mode::Network(Network::Mattermost) => match self.workspace_space(Network::Mattermost) {
+                Some(space) => flat(&space, 0),
                 None => Vec::new(),
             },
             _ => Vec::new(),
@@ -1552,6 +1563,7 @@ impl Shell {
             Row::Fold { reveal, .. } => {
                 let space = match &self.sidebar_state.mode {
                     Mode::Space(space) => Some(space.clone()),
+                    Mode::Network(Network::Mattermost) => self.workspace_space(Network::Mattermost),
                     _ => self.slack_space(),
                 };
                 let state = &mut self.sidebar_state;
@@ -1816,7 +1828,7 @@ impl Shell {
         self.sidebar_state.walking = None;
         match self.sidebar_state.mode.clone() {
             Mode::Inbox => self.walk_inbox(down, true, cx),
-            Mode::Space(_) | Mode::Network(Network::Slack) => {
+            Mode::Space(_) | Mode::Network(Network::Slack | Network::Mattermost) => {
                 let rows = self.sidebar_state.rows.clone();
                 match self.tree_unread(&rows, self.list_at(), down) {
                     Some(ix) => self.walk_to_row(ix, cx),
@@ -2374,6 +2386,7 @@ impl Shell {
             let here = match mode {
                 Mode::Space(space) => space.account() == account.key,
                 Mode::Network(Network::Slack) => self.slack_space().is_none_or(|space| space.account() == account.key),
+                Mode::Network(Network::Mattermost) => self.workspace_space(Network::Mattermost).is_none_or(|space| space.account() == account.key),
                 Mode::Network(shown) => *shown == network,
                 Mode::Inbox => true,
                 Mode::People => false,
@@ -2595,6 +2608,11 @@ impl Shell {
             }
             Mode::People => strip.child(pane_title("People")),
             Mode::Network(Network::Slack) => self.slack_title(strip, effective_width, cx),
+            // A Mattermost server's strip is its name. The rail switches between servers.
+            Mode::Network(Network::Mattermost) => {
+                let name = self.workspace_space(Network::Mattermost).and_then(|key| self.spaces.iter().find(|space| space.key == key)).map_or_else(|| Network::Mattermost.label().to_owned(), |space| space.name.clone());
+                strip.child(network_icon(Network::Mattermost, 20.)).child(pane_title(name))
+            }
             // A Tiny server's strip is its header: its icon and name, which open its menu.
             Mode::Network(Network::Tiny) if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.link(Network::Tiny) == Link::Connected) => {
                 strip.child(self.tiny_header(cx))

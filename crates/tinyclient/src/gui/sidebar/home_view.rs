@@ -254,8 +254,9 @@ impl Shell {
                         }
                     }
                 }
-                Network::Signal | Network::Messages | Network::Mattermost => read.chats = whole(network, None, Shelf::Main)?.0,
-                Network::Slack | Network::Tiny => {}
+                Network::Signal | Network::Messages => read.chats = whole(network, None, Shelf::Main)?.0,
+                // Their chats are a workspace's tree, read as a tree.
+                Network::Slack | Network::Tiny | Network::Mattermost => {}
             }
             Ok(read)
         };
@@ -555,7 +556,7 @@ impl Shell {
                     .collect()
             }
             (Mode::Network(Network::Telegram), None) => home::telegram(&state.home),
-            (Mode::Network(Network::Signal | Network::Messages | Network::Mattermost), None) => home::signal(&state.home),
+            (Mode::Network(Network::Signal | Network::Messages), None) => home::signal(&state.home),
             (Mode::Network(Network::Teams), None) => {
                 let channels = |team: &Key| -> Vec<Rc<Conversation>> {
                     self.trees.get(team).map(|tree| tree.conversations.iter().filter(|c| c.kind != ConversationKind::Thread).cloned().collect()).unwrap_or_default()
@@ -1473,7 +1474,6 @@ impl Shell {
             // A newly linked device is sent no history: chats appear as messages arrive.
             (Some(Network::Signal), None) => ("icons/message-circle.svg", "No chats yet".into(), "New messages show up here as they arrive.".into()),
             (Some(Network::Messages), None) => ("icons/message-circle.svg", "No chats yet".into(), "Texts show up here while your phone is online.".into()),
-            (Some(Network::Mattermost), None) => ("icons/message-circle.svg", "No chats yet".into(), "The channels and chats you are in on your server show up here.".into()),
             _ => ("icons/message-circle.svg", "Nothing here yet".into(), String::new()),
         };
         empty_state(icon, &title, &detail).px(px(24.))

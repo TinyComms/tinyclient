@@ -8,8 +8,9 @@
 //! asks to sign in again. `ureq` and `tungstenite` are what Slack and Tiny already use, so
 //! nothing new is linked.
 //!
-//! The chat list is read whole when the connection comes up and again when the websocket says a
-//! channel was made, joined or left. Messages are read a page at a time, when a conversation
+//! The tree is read whole when the connection comes up and again when the websocket says a
+//! channel was made, joined or left. The server is one Space, with a section for each team and one
+//! for the direct chats; Mattermost's own teams are not Spaces because direct chats are not in one. Messages are read a page at a time, when a conversation
 //! is opened or scrolled, and arrive live over the websocket. Nothing is kept in memory but the
 //! names of people seen and the kind of each channel.
 //!
@@ -26,7 +27,7 @@ pub mod signin;
 use super::{keep_connected, serve_commands, Command, Context, Failure, Refusal, Signed};
 use api::{Api, Fault};
 use model::{Cast, Chan, Member, Page, Post, Team, User};
-use protocol::{Capabilities, Link, Message};
+use protocol::{Capabilities, Group, GroupKind, Link, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -34,6 +35,11 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The one Space of an account: the server.
+const SPACE: &str = "server";
+/// The section of direct and group chats, and of channels whose team is not in the list.
+const DIRECTS: &str = "directs";
+const OTHER: &str = "other";
 /// Posts to ask for in one page.
 const PAGE: &str = "60";
 /// Most people and channels held in memory. A server with more is read as it is used.
@@ -159,6 +165,7 @@ struct Mattermost {
     ctx: Context,
     api: Api,
     me: String,
+    host: String,
     state: Mutex<State>,
 }
 
@@ -170,6 +177,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         ctx,
         api: Api::new(&saved.url, &saved.token),
         me: saved.user_id.clone(),
+        host: saved.host(),
         state: Mutex::new(State::default()),
     });
     let live = mm.clone();
@@ -233,16 +241,13 @@ impl Mattermost {
         self.listen()
     }
 
-    /// Every channel, direct chat and group chat the user is in, as rows of the network's one
-    /// list, with how much of each is unread. Teams are not Spaces here: the shell opens a network
-    /// to a list, and a Space is a place of its own to go to. A channel's team is in its title
-    /// when the user has more than one, so two `general`s can be told apart.
+    /// The server as one workspace, as Slack's is: a section for each team with its channels, then
+    /// the direct and group chats, which belong to no team. With how much of each is unread.
     fn sync_chats(&self) -> Result<(), Failure> {
         let mut teams: Vec<Team> = self.get("/users/me/teams", &[])?;
         teams.retain(|team| team.delete_at == 0);
         teams.sort_by_key(|team| team.title().to_lowercase());
-        // An earlier build listed the teams as Spaces. None is left to show.
-        self.ctx.spaces(&[])?;
+        self.ctx.spaces(&[crate::store::SpaceRow { id: SPACE.to_owned(), name: self.host.clone(), icon: None, position: 0 }])?;
 
         let mut channels: Vec<Chan> = self.get("/users/me/channels", &[("include_deleted", "false")])?;
         channels.retain(|chan| chan.delete_at == 0);
@@ -255,30 +260,32 @@ impl Mattermost {
         // Direct chats are named for the other person.
         let peers: Vec<String> = channels.iter().filter_map(|chan| chan.peer(&self.me)).collect();
         self.learn(peers.iter().map(String::as_str))?;
-        channels.sort_by_key(|chan| (chan.kind == "D" || chan.kind == "G", self.channel_title(chan).to_lowercase()));
+        channels.sort_by_key(|chan| self.channel_title(chan).to_lowercase());
 
-        let several = teams.len() > 1;
-        let team_of = |id: &str| teams.iter().find(|team| team.id == id).map(|team| team.title().to_owned());
-        for (position, chan) in channels.iter().enumerate() {
-            let mut row = {
-                let name_of = |id: &str| self.name_of(id);
-                model::row(chan, &self.me, &name_of, position as i32)
-            };
-            if let (true, Some(team)) = (several, team_of(&chan.team_id)) {
-                row.title = format!("{} \u{b7} {team}", row.title);
+        // A channel whose team is gone from the list (a team left, or archived) still shows, apart.
+        let section_of = |chan: &Chan| -> String {
+            if chan.kind == "D" || chan.kind == "G" {
+                DIRECTS.to_owned()
+            } else if teams.iter().any(|team| team.id == chan.team_id) {
+                chan.team_id.clone()
+            } else {
+                OTHER.to_owned()
             }
-            self.ctx.conversation(&row)?;
-        }
+        };
+        let mut groups: Vec<Group> = teams.iter().enumerate().map(|(at, team)| Group::new(team.id.clone(), team.title(), at as i32)).collect();
+        groups.push(Group::new(OTHER, "Other channels", teams.len() as i32));
+        groups.push(Group { kind: GroupKind::Directs, ..Group::new(DIRECTS, "Direct messages", teams.len() as i32 + 1) });
+        // A section nobody is in is not drawn.
+        groups.retain(|group| channels.iter().any(|chan| section_of(chan) == group.id));
+        let rows: Vec<crate::store::ConversationRow> = {
+            let name_of = |id: &str| self.name_of(id);
+            channels.iter().enumerate().map(|(position, chan)| model::row(chan, &self.me, &name_of, SPACE, &section_of(chan), position as i32)).collect()
+        };
+        self.ctx.tree(SPACE, &groups, &rows)?;
         for chan in &channels {
             if let Some(member) = members.get(&chan.id) {
                 self.counts(chan, member)?;
             }
-        }
-        // A channel left, or one deleted, since the last time.
-        let now: std::collections::HashSet<&str> = channels.iter().map(|chan| chan.id.as_str()).collect();
-        let before: Vec<String> = self.state().channels.keys().filter(|id| !now.contains(id.as_str())).cloned().collect();
-        for gone in before {
-            self.ctx.conversation_gone(&gone)?;
         }
         let mut state = self.state();
         state.channels = channels.into_iter().map(|chan| (chan.id.clone(), chan)).collect();
