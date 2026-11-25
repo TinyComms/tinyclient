@@ -2,7 +2,7 @@
 //! into the rows and messages chatd stores.
 
 use crate::store::{ConversationRow, PersonRow};
-use protocol::{Attachment, ConversationKind, MediaFile, MediaKind, Message, MessageKind, Reaction, ReplyTo};
+use protocol::{Attachment, ConversationKind, MediaFile, MediaKind, Message, MessageKind, Reaction, ThreadSummary};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -189,8 +189,26 @@ pub(super) struct Post {
     pub kind: String,
     #[serde(default)]
     pub pending_post_id: String,
+    /// How many replies a root post has. A reply has none.
+    #[serde(default)]
+    pub reply_count: u32,
+    /// When the last reply came, in milliseconds. Only servers with collapsed threads say.
+    #[serde(default)]
+    pub last_reply_at: i64,
     #[serde(default)]
     pub metadata: Meta,
+}
+
+impl Post {
+    /// A reply, which lives in its thread and not in the channel's list.
+    pub(super) fn is_reply(&self) -> bool {
+        !self.root_id.is_empty()
+    }
+
+    /// The conversation this post is shown in: its channel, or its thread.
+    pub(super) fn home(&self) -> String {
+        if self.is_reply() { super::thread_id(&self.channel_id, &self.root_id) } else { self.channel_id.clone() }
+    }
 }
 
 /// One page of posts: newest first, with the roots of replies it holds.
@@ -216,7 +234,6 @@ pub(super) struct Cast<'a> {
     pub name_of: &'a dyn Fn(&str) -> String,
     /// `https://host/api/v4`, where the files are.
     pub api: &'a str,
-    pub account: &'a protocol::AccountKey,
     /// The picture of a custom emoji by its name, or `None` for a name that is not one.
     pub emoji: &'a dyn Fn(&str) -> Option<MediaFile>,
     /// A person's picture, for a person already known.
@@ -278,7 +295,7 @@ fn names_me(text: &str, handle: &str) -> bool {
     (!handle.is_empty() && mention(handle)) || ["all", "channel", "here"].into_iter().any(mention)
 }
 
-pub(super) fn message(post: &Post, cast: &Cast, roots: &HashMap<String, Post>, direct: bool, found: &mut Files) -> Message {
+pub(super) fn message(post: &Post, cast: &Cast, direct: bool, found: &mut Files) -> Message {
     let outgoing = post.user_id == cast.me;
     let (text, spans) = super::markdown::read(&post.message, cast.emoji);
     let name = (cast.name_of)(&post.user_id);
@@ -298,18 +315,10 @@ pub(super) fn message(post: &Post, cast: &Cast, roots: &HashMap<String, Post>, d
     if let Some(client) = post.pending_post_id.strip_prefix(&format!("{}:", cast.me)).filter(|_| outgoing) {
         message.client_id = Some(client.to_owned());
     }
-    if !post.root_id.is_empty() {
-        message.reply_to = Some(match roots.get(&post.root_id) {
-            Some(root) => ReplyTo {
-                id: root.id.clone(),
-                sender: (cast.name_of)(&root.user_id),
-                // Kept so a quote can be renamed when the user changes how people are named.
-                person: Some(protocol::Key::new(cast.account, root.user_id.clone())),
-                snippet: super::markdown::read(&root.message, &|_: &str| None).0.chars().take(120).collect(),
-                ..ReplyTo::default()
-            },
-            None => ReplyTo { id: post.root_id.clone(), ..ReplyTo::default() },
-        });
+    // A root with replies says how many, and opens them in the pane beside the channel.
+    if !post.is_reply() && post.reply_count > 0 {
+        let last = if post.last_reply_at > 0 { post.last_reply_at / 1000 } else { post.create_at / 1000 };
+        message.thread = Some(ThreadSummary { id: super::thread_id(&post.channel_id, &post.id), replies: post.reply_count, last, participants: Vec::new(), unread: 0 });
     }
     message.reactions = reactions(&post.metadata.reactions, cast.me, cast.emoji);
     message
@@ -377,13 +386,11 @@ mod tests {
     }
 
     fn cast() -> Cast<'static> {
-        Cast { me: "u1", my_handle: "sam", name_of: &name_of, api: "https://mm.example/api/v4", account: &ACCOUNT, emoji: &no_emoji, avatar: &no_emoji }
+        Cast { me: "u1", my_handle: "sam", name_of: &name_of, api: "https://mm.example/api/v4", emoji: &no_emoji, avatar: &no_emoji }
     }
 
-    static ACCOUNT: std::sync::LazyLock<protocol::AccountKey> = std::sync::LazyLock::new(|| protocol::AccountKey { network: protocol::Network::Mattermost, account: "acct".into() });
-
-    fn make(post: &Post, roots: &HashMap<String, Post>, direct: bool) -> Message {
-        message(post, &cast(), roots, direct, &mut Files::default())
+    fn make(post: &Post, direct: bool) -> Message {
+        message(post, &cast(), direct, &mut Files::default())
     }
 
     #[test]
@@ -393,7 +400,7 @@ mod tests {
             "message": "hi **all**", "metadata": {"reactions": null}
         }))
         .unwrap();
-        let message = make(&post, &HashMap::new(), false);
+        let message = make(&post, false);
         assert_eq!((message.sent, message.sent_subsec_millis), (1_700_000_000, 123));
         assert_eq!((message.text.as_str(), message.sender.name.as_str()), ("hi all", "Robin Vale"));
         assert!(!message.outgoing && !message.edited && message.reactions.is_empty());
@@ -404,19 +411,19 @@ mod tests {
         assert!(names_me("hey @sam, look", "sam") && names_me("@here now", "sam") && names_me("@channel", ""));
         assert!(!names_me("email sam@example.test", "sam") && !names_me("@samantha", "sam"));
         let post = Post { id: "p".into(), user_id: "u2".into(), message: "ping @sam".into(), ..Post::default() };
-        assert!(make(&post, &HashMap::new(), false).mentions_me);
+        assert!(make(&post, false).mentions_me);
         let mine = Post { user_id: "u1".into(), ..post.clone() };
-        assert!(!make(&mine, &HashMap::new(), false).mentions_me, "never my own");
+        assert!(!make(&mine, false).mentions_me, "never my own");
         let plain = Post { message: "no".into(), ..post };
-        assert!(make(&plain, &HashMap::new(), true).mentions_me, "everything in a direct chat names me");
+        assert!(make(&plain, true).mentions_me, "everything in a direct chat names me");
     }
 
     #[test]
     fn our_own_nonce_comes_back_as_the_client_id() {
         let post = Post { id: "p".into(), user_id: "u1".into(), pending_post_id: "u1:client-7".into(), ..Post::default() };
-        assert_eq!(make(&post, &HashMap::new(), false).client_id.as_deref(), Some("client-7"));
+        assert_eq!(make(&post, false).client_id.as_deref(), Some("client-7"));
         let theirs = Post { user_id: "u2".into(), ..post };
-        assert_eq!(make(&theirs, &HashMap::new(), false).client_id, None);
+        assert_eq!(make(&theirs, false).client_id, None);
     }
 
     #[test]
@@ -430,12 +437,17 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_quotes_its_root() {
-        let root = Post { id: "r".into(), user_id: "u2".into(), message: "**start** here".into(), ..Post::default() };
-        let roots = HashMap::from([("r".to_owned(), root)]);
-        let reply = Post { id: "p".into(), user_id: "u1".into(), root_id: "r".into(), message: "ok".into(), ..Post::default() };
-        let quoted = make(&reply, &roots, false).reply_to.unwrap();
-        assert_eq!((quoted.sender.as_str(), quoted.snippet.as_str()), ("Robin Vale", "start here"));
+    fn a_root_says_how_many_replies_it_has_and_a_reply_is_in_its_thread() {
+        let root = Post { id: "r".into(), channel_id: "c".into(), user_id: "u2".into(), message: "start".into(), reply_count: 3, last_reply_at: 1_760_000_900_000, ..Post::default() };
+        let thread = make(&root, false).thread.expect("a root with replies opens a thread");
+        assert_eq!((thread.id.as_str(), thread.replies, thread.last), ("c:r", 3, 1_760_000_900));
+        assert_eq!(root.home(), "c");
+        let alone = Post { reply_count: 0, ..root.clone() };
+        assert!(make(&alone, false).thread.is_none(), "no replies, no thread chip");
+        let reply = Post { id: "p".into(), channel_id: "c".into(), root_id: "r".into(), user_id: "u1".into(), message: "ok".into(), ..Post::default() };
+        let message = make(&reply, false);
+        assert!(reply.is_reply() && message.thread.is_none() && message.reply_to.is_none());
+        assert_eq!(reply.home(), "c:r", "a reply is shown in its thread, not in the channel");
     }
 
     fn with_file(file: File) -> Post {
@@ -446,7 +458,7 @@ mod tests {
     fn a_big_picture_is_drawn_from_the_servers_preview_and_opens_whole() {
         let file = File { id: "f1".into(), name: "trail.jpg".into(), size: 3_000_000, mime_type: "image/jpeg".into(), width: 4000, height: 3000, has_preview_image: true };
         let mut found = Files::default();
-        let message = message(&with_file(file), &cast(), &HashMap::new(), false, &mut found);
+        let message = message(&with_file(file), &cast(), false, &mut found);
         let shown = &message.attachments[0];
         assert_eq!((shown.name.as_str(), shown.mime.as_str(), shown.file.id.as_str(), shown.file.kind), ("trail.jpg", "image/jpeg", "file:f1", MediaKind::Image));
         assert_eq!((shown.file.width, shown.file.height, shown.file.bytes), (4000, 3000, 3_000_000));
@@ -459,14 +471,14 @@ mod tests {
     #[test]
     fn a_small_picture_a_gif_and_a_plain_file_each_come_as_what_they_are() {
         let make_file = |id: &str, mime: &str, width: u32, preview: bool| File { id: id.into(), name: format!("{id}.x"), size: 10, mime_type: mime.into(), width, height: width, has_preview_image: preview };
-        let small = make(&with_file(make_file("a", "image/png", 300, true)), &HashMap::new(), false);
+        let small = make(&with_file(make_file("a", "image/png", 300, true)), false);
         assert_eq!(small.attachments[0].thumb.as_ref().unwrap().id, "file:a", "small enough to draw from itself");
-        let gif = make(&with_file(make_file("b", "image/gif", 2000, true)), &HashMap::new(), false);
+        let gif = make(&with_file(make_file("b", "image/gif", 2000, true)), false);
         assert_eq!((gif.attachments[0].file.kind, gif.attachments[0].thumb.as_ref().unwrap().id.as_str()), (MediaKind::Gif, "file:b"));
-        let pdf = make(&with_file(make_file("c", "application/pdf", 0, false)), &HashMap::new(), false);
+        let pdf = make(&with_file(make_file("c", "application/pdf", 0, false)), false);
         assert_eq!((pdf.attachments[0].file.kind, pdf.attachments[0].thumb.is_none()), (MediaKind::File, true));
         let none = Post { id: "p".into(), metadata: Meta { files: vec![File::default()], ..Meta::default() }, ..Post::default() };
-        assert!(make(&none, &HashMap::new(), false).attachments.is_empty(), "a file with no id is not one");
+        assert!(make(&none, false).attachments.is_empty(), "a file with no id is not one");
     }
 
     #[test]
@@ -483,7 +495,7 @@ mod tests {
         let wears = |id: &str| (id == "u2").then(|| MediaFile::new("avatar:u2:5", MediaKind::Avatar));
         let cast = Cast { avatar: &wears, ..cast() };
         let post = Post { id: "p".into(), user_id: "u2".into(), ..Post::default() };
-        let message = message(&post, &cast, &HashMap::new(), false, &mut Files::default());
+        let message = message(&post, &cast, false, &mut Files::default());
         assert_eq!(message.sender.avatar.map(|file| file.id), Some("avatar:u2:5".to_owned()));
     }
 

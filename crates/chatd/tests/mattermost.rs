@@ -184,6 +184,13 @@ impl Fake {
                 let page: usize = call.query.get("page").and_then(|page| page.parse().ok()).unwrap_or(0);
                 ok(Value::Array(all.into_iter().skip(page * 30).take(30).collect()))
             }
+            // A thread: the root and what answers it, from the channel's fixture.
+            ("GET", ["posts", root, "thread"]) => {
+                let all = fixture("posts_c_town");
+                let posts: serde_json::Map<String, Value> = all["posts"].as_object().unwrap().iter().filter(|(id, post)| id.as_str() == *root || post["root_id"] == *root).map(|(id, post)| (id.clone(), post.clone())).collect();
+                let order: Vec<&String> = posts.keys().collect();
+                ok(json!({"order": order, "posts": posts}))
+            }
             ("GET", ["emoji", "name", name]) => match *name {
                 "partyparrot" => ok(json!({"id": "em_parrot", "name": "partyparrot"})),
                 "mycustom" => ok(json!({"id": "em_my", "name": "mycustom"})),
@@ -539,9 +546,10 @@ fn history_reads_as_it_does_in_mattermost() {
     assert_eq!(thumbs, [(3, true), (1, false)]);
     assert_eq!(heads_up.reactions[1].emoji, ":mycustom:");
 
-    let reply = by_id("p4");
-    let quoted = reply.reply_to.as_ref().expect("a reply quotes the post it answers");
-    assert_eq!((quoted.id.as_str(), quoted.sender.as_str()), ("p1", "Robin Vale"));
+    // A reply is in its thread and not in the channel's list, and its root says how many there are.
+    assert!(town.iter().all(|message| message.id != "p4"), "the reply is not in the channel");
+    let summary = plan.thread.as_ref().expect("the root opens a thread");
+    assert_eq!((summary.id.as_str(), summary.replies), ("c_town:p1", 1));
     assert!(by_id("p2").kind == MessageKind::System);
     let mine = by_id("p3");
     assert!(mine.outgoing && mine.edited && mine.client_id.as_deref() == Some("CLIENT3"));
@@ -648,7 +656,7 @@ fn everyone_who_reacted_is_a_known_person_even_if_they_never_wrote() {
 fn a_page_full_of_custom_emoji_shows_every_one_and_a_new_one_shows_at_once() {
     let world = World::start();
     world.ready();
-    let town = world.until("the newest page", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 6));
+    let town = world.until("the newest page", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
     // Forty different custom emoji on one message, more than a page may ask the server about one by
     // one. Each is a picture, because the server's list was read once.
     let many = town.iter().find(|message| message.id == "p6").unwrap();
@@ -685,7 +693,7 @@ fn name_people(world: &World, how: &str) {
 fn people_can_go_by_their_user_names_and_back_and_what_is_stored_follows() {
     let world = World::start();
     world.ready();
-    world.until("the newest page", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 6));
+    world.until("the newest page", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
     let sender = |id: &str| world.message("c_town", id).unwrap_or_else(|| panic!("no message {id}")).sender.name;
     // By full name to begin with, as they always were.
     assert_eq!((sender("p1").as_str(), world.conversation("c_dm").unwrap().title.as_str()), ("Robin Vale", "Robin Vale"));
@@ -695,8 +703,8 @@ fn people_can_go_by_their_user_names_and_back_and_what_is_stored_follows() {
     // Messages already stored, a chat's title, the people list, a quote of someone: all follow, with
     // no reconnect and no message read again.
     world.until("the senders to be renamed", || (sender("p1") == "robin").then_some(()));
-    assert_eq!(sender("p4"), "ines", "a sender with only a nickname goes by the user name too");
-    assert_eq!(world.message("c_town", "p4").unwrap().reply_to.unwrap().sender, "robin", "a quote follows");
+    let replied = world.until("the thread", || world.messages("c_town:p1").into_iter().find(|message| message.id == "p4"));
+    assert_eq!(replied.sender.name, "ines", "a sender with only a nickname goes by the user name too, in a thread as well");
     world.until("the chat to be renamed", || (world.conversation("c_dm").unwrap().title == "robin").then_some(()));
     assert_eq!(named(&world, &["u_robin"]), ["robin"]);
 
@@ -708,8 +716,62 @@ fn people_can_go_by_their_user_names_and_back_and_what_is_stored_follows() {
     // And back.
     name_people(&world, "full");
     world.until("the senders to be named in full", || (sender("p1") == "Robin Vale" && sender("live5") == "Robin Vale").then_some(()));
-    assert_eq!(world.message("c_town", "p4").unwrap().reply_to.unwrap().sender, "Robin Vale");
     world.until("the chat to be named in full", || (world.conversation("c_dm").unwrap().title == "Robin Vale").then_some(()));
+}
+
+#[test]
+fn a_thread_is_a_conversation_of_its_own_with_its_root_and_replies() {
+    let world = World::start();
+    world.ready();
+    let town = world.until("the newest page", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
+    let thread = "c_town:p1";
+
+    // The summary on the root opens it: the root, then the reply, read whole.
+    assert_eq!(town.iter().find(|message| message.id == "p1").unwrap().thread.as_ref().unwrap().id, thread);
+    let read = world.until("the thread", || Some(world.messages(thread)).filter(|found| found.len() == 2));
+    assert_eq!(read.iter().map(|message| (message.id.as_str(), message.sender.name.as_str())).collect::<Vec<_>>(), [("p1", "Robin Vale"), ("p4", "Ines")]);
+    let row = world.until("the thread's row", || world.conversation(thread));
+    assert_eq!((row.kind, row.title.as_str(), row.parent.as_deref(), row.root.as_deref()), (ConversationKind::Thread, "Thread in Town Square", Some("c_town"), Some("p1")));
+    assert!(world.fake.calls("GET", "/posts/p1/thread").len() == 1);
+
+    // A reply sent from the thread goes under its root, shows in the thread, and counts on the root.
+    let asked = Request::Send { conversation: world.key(thread), client_id: "client-t1".into(), text: "me too".into(), reply_to: Some("p1".into()), with: Default::default() };
+    let Response::Sent { .. } = world.ask(asked) else { panic!("not sent") };
+    let posted = world.until("the post", || world.fake.calls("POST", "/posts").pop());
+    assert_eq!((posted.body["channel_id"].as_str(), posted.body["root_id"].as_str()), (Some("c_town"), Some("p1")));
+    world.until("the reply in the thread", || world.message(thread, "newpost1"));
+    assert!(world.message("c_town", "newpost1").is_none(), "a reply is not in the channel");
+    let counted = world.until("the root's count", || world.message("c_town", "p1")?.thread.filter(|summary| summary.replies == 2));
+    assert_eq!(counted.id, thread);
+    // Answered once and heard of once on the socket: counted once.
+    sleep(Duration::from_millis(500));
+    assert_eq!(world.message("c_town", "p1").unwrap().thread.unwrap().replies, 2);
+
+    // A reply from someone else arrives live in the thread, counts on the root, and is not in the channel.
+    let reply = json!({"id": "live6", "create_at": 1_760_000_080_000_i64, "user_id": "u_ines", "channel_id": "c_town", "root_id": "p1", "message": "and me", "metadata": {}});
+    world.fake.push("posted", json!({"post": reply.to_string()}), "c_town");
+    world.until("the live reply in the thread", || world.message(thread, "live6"));
+    assert!(world.message("c_town", "live6").is_none());
+    world.until("the root's count", || world.message("c_town", "p1")?.thread.filter(|summary| summary.replies == 3));
+
+    // A reaction on a reply goes to the reply, and one on the root to the root in both places.
+    let react = |post: &str| json!({"reaction": json!({"user_id": "u_ines", "post_id": post, "emoji_name": "tada"}).to_string()});
+    world.fake.push("reaction_added", react("live6"), "c_town");
+    world.until("the reaction on the reply", || world.message(thread, "live6").filter(|message| message.reactions.len() == 1));
+    world.fake.push("reaction_added", react("p1"), "c_town");
+    world.until("the reaction on the root in the thread", || world.message(thread, "p1").filter(|message| message.reactions.len() == 1));
+    world.until("the reaction on the root in the channel", || world.message("c_town", "p1").filter(|message| message.reactions.len() == 1));
+
+    // A reply taken away is taken off the count.
+    world.fake.push("post_deleted", json!({"post": reply.to_string()}), "c_town");
+    world.until("the reply to go", || world.message(thread, "live6").is_none().then_some(()));
+    world.until("the root's count", || world.message("c_town", "p1")?.thread.filter(|summary| summary.replies == 2));
+
+    // A thread is read whole: there is nothing older to ask for, and marking it read asks nothing.
+    let before = world.fake.calls.lock().unwrap().len();
+    assert_eq!(world.ask(Request::MarkRead { conversation: world.key(thread), message_id: "p4".into() }), Response::Ok);
+    sleep(Duration::from_millis(300));
+    assert_eq!(world.fake.calls.lock().unwrap().len(), before, "a thread has no read marker to move");
 }
 
 #[test]
@@ -762,8 +824,8 @@ fn sending_editing_deleting_reacting_and_reading_go_to_the_server() {
     world.until("history", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
     let town = world.key("c_town");
 
-    // A reply goes under the thread's first post, whichever post of it was answered.
-    let asked = Request::Send { conversation: town.clone(), client_id: "client-9".into(), text: "on my way **now**".into(), reply_to: Some("p4".into()), with: Default::default() };
+    // Into the channel: a new post, under no root.
+    let asked = Request::Send { conversation: town.clone(), client_id: "client-9".into(), text: "on my way **now**".into(), reply_to: None, with: Default::default() };
     let Response::Sent { message } = world.ask(asked) else { panic!("not sent") };
     assert_eq!(message.client_id.as_deref(), Some("client-9"));
     let sent = world.until("the post to be accepted", || world.message("c_town", "newpost1"));
@@ -771,7 +833,7 @@ fn sending_editing_deleting_reacting_and_reading_go_to_the_server() {
     assert_eq!(world.messages("c_town").iter().filter(|message| message.id == "newpost1").count(), 1, "the echo on the socket is not a second message");
     let posted = world.fake.calls("POST", "/posts").pop().unwrap();
     assert_eq!(posted.body["message"], "on my way **now**", "the markdown goes as typed");
-    assert_eq!((posted.body["channel_id"].as_str(), posted.body["root_id"].as_str(), posted.body["pending_post_id"].as_str()), (Some("c_town"), Some("p1"), Some("u_me:client-9")));
+    assert_eq!((posted.body["channel_id"].as_str(), posted.body["root_id"].as_str(), posted.body["pending_post_id"].as_str()), (Some("c_town"), Some(""), Some("u_me:client-9")));
 
     let edit = Request::Edit { conversation: town.clone(), message_id: "p3".into(), text: "good morning, again".into(), spans: Vec::new(), suppress_embeds: false, keep_attachments: None };
     assert_eq!(world.ask(edit), Response::Ok);
@@ -785,7 +847,7 @@ fn sending_editing_deleting_reacting_and_reading_go_to_the_server() {
 
     // A custom emoji is reacted with as the shell has it: its file's id, or `:name:`.
     for spelled in ["emoji:mycustom:em_my", ":mycustom:"] {
-        assert_eq!(world.ask(Request::React { conversation: town.clone(), message_id: "p4".into(), emoji: spelled.into(), on: true, burst: false }), Response::Ok, "{spelled}");
+        assert_eq!(world.ask(Request::React { conversation: town.clone(), message_id: "p5".into(), emoji: spelled.into(), on: true, burst: false }), Response::Ok, "{spelled}");
         assert_eq!(world.fake.calls("POST", "/reactions").pop().unwrap().body["emoji_name"], "mycustom", "{spelled}");
     }
 

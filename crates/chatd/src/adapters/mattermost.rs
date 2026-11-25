@@ -112,6 +112,21 @@ fn stored(kept: &[Saved]) -> Option<String> {
     }
 }
 
+/// A thread is a conversation of its own: its channel, a colon, and its root post. Mattermost's ids
+/// are letters and digits, so the colon is never in one. Slack and Tiny name theirs the same way.
+fn thread_id(channel: &str, root: &str) -> String {
+    format!("{channel}:{root}")
+}
+
+fn thread_of(conversation: &str) -> Option<(&str, &str)> {
+    conversation.split_once(':')
+}
+
+/// The channel a conversation is in: itself, or the channel of a thread.
+fn channel_of(conversation: &str) -> &str {
+    thread_of(conversation).map_or(conversation, |(channel, _)| channel)
+}
+
 pub fn supported() -> bool {
     true
 }
@@ -157,10 +172,13 @@ pub fn capability_ceiling() -> Capabilities {
         text_limit: TEXT_LIMIT,
         // What the adapter does. The shell draws a menu item or a button only for what is said
         // here, so a thing left out is hidden, however well it works underneath.
-        reply: true,
+        // A reply is a thread, opened beside the channel, as Slack's is: there is no quoted reply.
+        reply: false,
         edit: true,
         delete: true,
         reactions: true,
+        threads: true,
+        direct_threads: true,
         ..Capabilities::default()
     }
 }
@@ -179,6 +197,9 @@ struct State {
     /// Every custom emoji the server has, by name to id, once read. A name not in it is not one.
     /// `None` until read, or when the server would not say, and then names are asked one by one.
     catalog: Option<HashMap<String, String>>,
+    /// Replies already counted on their roots: our own arrives twice, as the answer to the post and
+    /// again on the socket, and a thread read whole is counted by the server.
+    counted: std::collections::HashSet<String>,
 }
 
 struct Mattermost {
@@ -399,15 +420,15 @@ impl Mattermost {
 
     /// Whether the conversation is a direct or group chat, where every message names the user.
     fn direct(&self, conversation: &str) -> bool {
-        self.state().channels.get(conversation).is_some_and(|chan| chan.kind == "D" || chan.kind == "G")
+        self.state().channels.get(channel_of(conversation)).is_some_and(|chan| chan.kind == "D" || chan.kind == "G")
     }
 
     /// Turns a page of posts into messages, reading the people they name first.
-    fn messages(&self, conversation: &str, posts: &[&Post], roots: &HashMap<String, Post>) -> Vec<Message> {
-        // The authors, the authors of what they answer, and everyone who reacted: a reaction names
+    fn messages(&self, conversation: &str, posts: &[&Post]) -> Vec<Message> {
+        // The authors and everyone who reacted: a reaction names
         // people by id, and the shell can only say who once chatd holds them.
         let reactors = posts.iter().flat_map(|post| post.metadata.reactions.iter().map(|reacted| reacted.user_id.as_str()));
-        let ids = posts.iter().map(|post| post.user_id.as_str()).chain(roots.values().map(|root| root.user_id.as_str())).chain(reactors);
+        let ids = posts.iter().map(|post| post.user_id.as_str()).chain(reactors);
         if let Err(fault) = self.learn(ids) {
             tracing::warn!("chatd: Mattermost: people could not be read: {}", fault.words());
         }
@@ -418,9 +439,9 @@ impl Mattermost {
         let budget = Cell::new(EMOJI_ASKS);
         let emoji = |name: &str| self.emoji_file(name, &budget);
         let avatar = |id: &str| self.state().users.get(id).map(User::avatar);
-        let cast = Cast { me: &self.me, my_handle: &handle, name_of: &name_of, api: self.api.base(), account: &self.ctx.account, emoji: &emoji, avatar: &avatar };
+        let cast = Cast { me: &self.me, my_handle: &handle, name_of: &name_of, api: self.api.base(), emoji: &emoji, avatar: &avatar };
         let mut found = model::Files::default();
-        let made = posts.iter().map(|post| model::message(post, &cast, roots, direct, &mut found)).collect();
+        let made = posts.iter().map(|post| model::message(post, &cast, direct, &mut found)).collect();
         // Before anything refers to them.
         if let Err(err) = self.ctx.media(&found.files) {
             tracing::warn!("chatd: Mattermost: the files of a page could not be recorded: {err}");
@@ -517,20 +538,102 @@ impl Mattermost {
         let mut asked = vec![("per_page", PAGE)];
         asked.extend_from_slice(query);
         let page: Page = self.get(&format!("/channels/{conversation}/posts"), &asked)?;
-        let posts = page.oldest_first();
-        let messages = self.messages(conversation, &posts, &page.posts);
+        // Replies are in their threads, not in the channel's list.
+        let posts: Vec<&Post> = page.oldest_first().into_iter().filter(|post| !post.is_reply()).collect();
+        let messages = self.messages(conversation, &posts);
         self.ctx.history(conversation, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
         Ok(messages.len())
     }
 
+    /// A thread, whole: its root and every reply, stored as the conversation `{channel}:{root}`.
+    /// The channel's copy of the root is made again from it, so its count of replies is the server's.
+    fn thread(&self, channel: &str, root: &str) -> Result<usize, Fault> {
+        let page: Page = self.get(&format!("/posts/{root}/thread"), &[])?;
+        let mut posts: Vec<&Post> = page.posts.values().filter(|post| post.delete_at == 0).collect();
+        posts.sort_by(|a, b| a.create_at.cmp(&b.create_at).then_with(|| a.id.cmp(&b.id)));
+        let id = thread_id(channel, root);
+        self.thread_known(channel, root).map_err(|err| Fault::Failed(err.to_string()))?;
+        let messages = self.messages(&id, &posts);
+        self.ctx.history(&id, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
+        // The root's own count is the server's, and includes these.
+        self.state().counted.extend(posts.iter().filter(|post| post.is_reply()).map(|post| post.id.clone()));
+        if let Some(root) = messages.iter().find(|message| message.id == root) {
+            self.ctx.history(channel, std::slice::from_ref(root)).map_err(|err| Fault::Failed(err.to_string()))?;
+        }
+        Ok(messages.len())
+    }
+
+    /// The row of a thread, so it can be opened and holds messages. It belongs to no Space: the
+    /// shell reaches it from its root, and lists those with news under Threads.
+    fn thread_known(&self, channel: &str, root: &str) -> rusqlite::Result<()> {
+        let id = thread_id(channel, root);
+        if self.ctx.known(&id)?.is_some() {
+            return Ok(());
+        }
+        let parent = self.ctx.known(channel)?;
+        let title = match &parent {
+            Some(parent) if parent.kind.is_direct() => format!("Thread with {}", parent.title),
+            Some(parent) => format!("Thread in {}", parent.title),
+            None => "Thread".to_owned(),
+        };
+        let mut row = crate::store::ConversationRow::new(id, protocol::ConversationKind::Thread, title);
+        row.parent = Some(channel.to_owned());
+        row.root = Some(root.to_owned());
+        if let Some(parent) = parent {
+            row.private = parent.private;
+        }
+        self.ctx.conversation(&row)
+    }
+
+    /// A reply is new: counted once, however many times it is heard of.
+    pub(super) fn reply_arrived(&self, post: &Post, sent: i64) {
+        let fresh = {
+            let mut state = self.state();
+            if state.counted.len() > KEEP {
+                state.counted.clear();
+            }
+            state.counted.insert(post.id.clone())
+        };
+        if fresh {
+            self.recount(&post.channel_id, &post.root_id, 1, sent);
+        }
+    }
+
+    /// A reply came or went: the root in the channel says how many there are now.
+    pub(super) fn recount(&self, channel: &str, root: &str, change: i32, last: i64) {
+        let Ok(Some(mut stored)) = self.ctx.stored_message(channel, root) else { return };
+        let was = stored.thread.as_ref().map_or(0, |thread| thread.replies);
+        let replies = (i64::from(was) + i64::from(change)).max(0) as u32;
+        stored.thread = (replies > 0).then(|| protocol::ThreadSummary {
+            id: thread_id(channel, root),
+            replies,
+            last: if last > 0 { last } else { stored.thread.as_ref().map_or(0, |thread| thread.last) },
+            participants: stored.thread.as_ref().map_or_else(Vec::new, |thread| thread.participants.clone()),
+            unread: 0,
+        });
+        if let Err(err) = self.ctx.message(channel, &stored) {
+            tracing::warn!("chatd: Mattermost: a thread's reply count could not be kept: {err}");
+        }
+    }
+
     fn backfill(&self, conversation: &str) {
-        if let Err(fault) = self.page(conversation, &[]) {
+        let done = match thread_of(conversation) {
+            Some((channel, root)) => self.thread(channel, root),
+            None => self.page(conversation, &[]),
+        };
+        if let Err(fault) = done {
             tracing::warn!("chatd: Mattermost: history of a conversation could not be read: {}", fault.words());
         }
     }
 
     fn serve(&self, command: Command) {
         match command {
+            // A thread is read whole, so there is nothing before or after it to ask for.
+            Command::History { conversation_id, .. } | Command::HistoryAfter { conversation_id, .. } | Command::HistoryAround { conversation_id, .. }
+                if thread_of(&conversation_id).is_some() =>
+            {
+                self.backfill(&conversation_id);
+            }
             Command::History { conversation_id, before } => {
                 self.report("older messages", self.page(&conversation_id, &[("before", &before)]));
             }
@@ -566,6 +669,8 @@ impl Mattermost {
                 let _ = reply.send(done);
             }
             Command::NamesChanged => self.rename(),
+            // A thread has no read marker of its own on a server without collapsed threads.
+            Command::MarkRead { conversation_id, .. } if thread_of(&conversation_id).is_some() => {}
             Command::MarkRead { conversation_id, .. } => {
                 let body = json!({"channel_id": conversation_id});
                 self.report("the channel as read", self.api.post(&format!("/channels/members/{}/view", self.me), &body).map(drop));
@@ -586,7 +691,7 @@ impl Mattermost {
         let post: Post = self.get(&format!("/posts/{around}"), &[])?;
         let mut count = self.page(conversation, &[("before", around)])?;
         let at: Vec<&Post> = vec![&post];
-        let messages = self.messages(conversation, &at, &HashMap::new());
+        let messages = self.messages(conversation, &at);
         self.ctx.history(conversation, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
         count += self.page(conversation, &[("after", around)])? + 1;
         Ok(count)
@@ -598,30 +703,42 @@ impl Mattermost {
     }
 
     fn post(&self, conversation: &str, client_id: &str, text: &str, reply_to: Option<&str>) -> Result<Message, Fault> {
-        // A reply goes under the thread's first post, whichever post of the thread was answered.
-        let root = match reply_to {
-            Some(id) => match self.ctx.stored_message(conversation, id).ok().flatten().and_then(|stored| stored.reply_to) {
-                Some(quoted) => quoted.id,
-                None => id.to_owned(),
-            },
-            None => String::new(),
+        // Into a thread, the post goes under its root. In a channel it is a new post: a reply there is
+        // a thread, opened beside it, and this account says it has no quoted reply.
+        let (channel, root) = match thread_of(conversation) {
+            Some((channel, root)) => (channel, root),
+            None => (conversation, ""),
         };
+        let _ = reply_to;
         let body = json!({
-            "channel_id": conversation,
+            "channel_id": channel,
             "message": text,
             "root_id": root,
             // The server answers a repeated nonce with the first post, so a retry cannot double it.
             "pending_post_id": format!("{}:{client_id}", self.me),
         });
         let post: Post = serde_json::from_value(self.api.post("/posts", &body)?).map_err(|_| Fault::Failed("Mattermost answered something tinyclient does not read.".to_owned()))?;
-        Ok(self.messages(conversation, &[&post], &HashMap::new()).remove(0))
+        let message = self.messages(conversation, &[&post]).remove(0);
+        if post.is_reply() {
+            self.reply_arrived(&post, message.sent);
+        }
+        Ok(message)
     }
 
     fn edit(&self, conversation: &str, message: &str, text: &str) -> Result<(), Refusal> {
         let done = self.api.put(&format!("/posts/{message}/patch"), &json!({"message": text})).map_err(refused)?;
         let post: Post = serde_json::from_value(done).map_err(|_| Refusal::Refused("Mattermost answered something tinyclient does not read.".to_owned()))?;
-        let edited = self.messages(conversation, &[&post], &HashMap::new()).remove(0);
-        self.ctx.message(conversation, &edited).map_err(|err| Refusal::Refused(err.to_string()))
+        let edited = self.messages(conversation, &[&post]).remove(0);
+        self.ctx.message(conversation, &edited).map_err(|err| Refusal::Refused(err.to_string()))?;
+        // A root is in its channel and in its thread, and both are told.
+        if !post.is_reply() {
+            let thread = thread_id(channel_of(conversation), &post.id);
+            let other = if conversation == thread { channel_of(conversation).to_owned() } else { thread };
+            if self.ctx.known(&other).ok().flatten().is_some() {
+                self.ctx.message(&other, &edited).map_err(|err| Refusal::Refused(err.to_string()))?;
+            }
+        }
+        Ok(())
     }
 
     fn delete(&self, conversation: &str, message: &str) -> Result<(), Fault> {
@@ -672,9 +789,10 @@ mod tests {
     #[test]
     fn the_account_says_what_the_adapter_does_and_nothing_it_does_not() {
         let can = capability_ceiling();
-        assert!(can.reply && can.edit && can.delete && can.reactions);
+        assert!(can.edit && can.delete && can.reactions && can.threads && can.direct_threads);
+        assert!(!can.reply, "a reply is a thread");
         // Not built yet: each would draw a control that does nothing.
-        assert!(!can.reactors && !can.pins && !can.threads && !can.forward && !can.search);
+        assert!(!can.reactors && !can.pins && !can.forward && !can.search);
     }
 
     #[test]

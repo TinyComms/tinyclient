@@ -55,7 +55,17 @@ impl Mattermost {
                 self.heard(&post, data["mentions"].as_str().is_some_and(|ids| ids.contains(&self.me)))
             }
             "post_deleted" => match inner::<Post>(data, "post") {
-                Some(post) => Ok(self.ctx.deleted(&post.channel_id, &post.id)?),
+                Some(post) => {
+                    self.ctx.deleted(&post.home(), &post.id)?;
+                    if post.is_reply() {
+                        self.state().counted.remove(&post.id);
+                        self.recount(&post.channel_id, &post.root_id, -1, 0);
+                    } else {
+                        // A root that is gone takes its thread with it, if it was open.
+                        self.ctx.deleted(&super::thread_id(&post.channel_id, &post.id), &post.id)?;
+                    }
+                    Ok(())
+                }
                 None => Ok(()),
             },
             event @ ("reaction_added" | "reaction_removed") => {
@@ -67,7 +77,17 @@ impl Mattermost {
                 let budget = std::cell::Cell::new(1);
                 let custom = |name: &str| self.emoji_file(name, &budget);
                 let reaction = super::model::reactions(std::slice::from_ref(&reacted), &self.me, &custom).remove(0);
-                Ok(self.ctx.reacted_by(channel, &reacted.post_id, &reaction, event == "reaction_added", Some(&who))?)
+                // The post may be a reply, in its thread, or a root, in its channel and in its thread:
+                // the others are not there, and a reaction on a post that is not there is nothing.
+                let mut homes = vec![channel.to_owned(), super::thread_id(channel, &reacted.post_id)];
+                if let Some(home) = self.ctx.conversation_of_message(&reacted.post_id)? {
+                    homes.push(home);
+                }
+                homes.dedup();
+                for home in homes {
+                    self.ctx.reacted_by(&home, &reacted.post_id, &reaction, event == "reaction_added", Some(&who))?;
+                }
+                Ok(())
             }
             "emoji_added" => {
                 if let Some(emoji) = inner::<Value>(data, "emoji") {
@@ -99,9 +119,24 @@ impl Mattermost {
         if !self.state().channels.contains_key(&post.channel_id) {
             self.sync_chats()?;
         }
-        let mut message = self.messages(&post.channel_id, &[post], &Default::default()).remove(0);
+        let home = post.home();
+        if post.is_reply() {
+            self.thread_known(&post.channel_id, &post.root_id)?;
+        }
+        let mut message = self.messages(&home, &[post]).remove(0);
         message.mentions_me |= mentioned && !message.outgoing;
-        Ok(self.ctx.message(&post.channel_id, &message)?)
+        self.ctx.message(&home, &message)?;
+        if post.is_reply() {
+            // The root in the channel says how many replies it has.
+            self.reply_arrived(post, message.sent);
+        } else {
+            // A root edited while its thread is open: the thread's copy follows.
+            let thread = super::thread_id(&post.channel_id, &post.id);
+            if self.ctx.known(&thread)?.is_some() {
+                self.ctx.message(&thread, &message)?;
+            }
+        }
+        Ok(())
     }
 
     /// The user read a channel, here or somewhere else: its counts are what the server now says.

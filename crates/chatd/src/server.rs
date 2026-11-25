@@ -1083,7 +1083,7 @@ impl Chat {
                 let title = first_line(&text, 40);
                 if title.is_empty() { "Replies".to_owned() } else { title }
             }
-            Network::Slack => {
+            Network::Slack | Network::Mattermost => {
                 if parent.kind.is_direct() {
                     format!("Thread with {}", parent.title)
                 } else {
@@ -8608,6 +8608,14 @@ fn derivable_thread(conversation: &Key) -> Option<(String, String)> {
         Network::Teams => {
             let (channel, root) = conversation.id.split_once(";messageid=")?;
             if channel.is_empty() || root.is_empty() || root.contains(";messageid=") {
+                return None;
+            }
+            Some((channel.to_owned(), root.to_owned()))
+        }
+        // Mattermost's is the same as Slack's.
+        Network::Mattermost => {
+            let (channel, root) = conversation.id.split_once(':')?;
+            if channel.is_empty() || root.is_empty() || root.contains(':') {
                 return None;
             }
             Some((channel.to_owned(), root.to_owned()))
