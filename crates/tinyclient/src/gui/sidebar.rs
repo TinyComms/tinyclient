@@ -939,7 +939,7 @@ impl Shell {
                     closed: Some(&state.closed),
                     quiet_shown: Some(&state.quiet_shown),
                     threads_shown: Some(&state.threads_shown),
-                    unread: state.home_unread && space.network == Network::Slack,
+                    unread: state.home_unread && matches!(space.network, Network::Slack | Network::Mattermost),
                 };
                 tree::flatten(space, &tree.groups, &tree.conversations, self.open.as_ref(), depth, &rules)
             }
@@ -2608,10 +2608,18 @@ impl Shell {
             }
             Mode::People => strip.child(pane_title("People")),
             Mode::Network(Network::Slack) => self.slack_title(strip, effective_width, cx),
-            // A Mattermost server's strip is its name. The rail switches between servers.
+            // A Mattermost server's strip is its name and the All and Unread segments. The rail
+            // switches between servers.
             Mode::Network(Network::Mattermost) => {
-                let name = self.workspace_space(Network::Mattermost).and_then(|key| self.spaces.iter().find(|space| space.key == key)).map_or_else(|| Network::Mattermost.label().to_owned(), |space| space.name.clone());
-                strip.child(network_icon(Network::Mattermost, 20.)).child(pane_title(name))
+                let key = self.workspace_space(Network::Mattermost);
+                let name = key.as_ref().and_then(|key| self.spaces.iter().find(|space| &space.key == key)).map_or_else(|| Network::Mattermost.label().to_owned(), |space| space.name.clone());
+                let unread = self.sidebar_state.home_unread;
+                let news = key.as_ref().and_then(|key| self.trees.get(key)).map_or(0, |tree| tree.conversations.iter().filter(|c| c.badge() != Badge::None).count() as u32);
+                let choices = [("mm-all", "All", 0, !unread), ("mm-unread", "Unread", news, unread)];
+                strip
+                    .child(network_icon(Network::Mattermost, 20.))
+                    .child(div().flex_1().min_w_0().truncate().type_title().text_color(theme::text()).child(name))
+                    .child(self.segments(&choices, self.sidebar_state.width.get() >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
             }
             // A Tiny server's strip is its header: its icon and name, which open its menu.
             Mode::Network(Network::Tiny) if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.link(Network::Tiny) == Link::Connected) => {
