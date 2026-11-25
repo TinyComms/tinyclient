@@ -123,7 +123,6 @@ fn choice_list(id: &str) -> Option<(Vec<(String, String)>, usize, usize)> {
             };
             (pairs(&["Off", "After 1 minute", "After 5 minutes", "After 1 hour"]), at, 0)
         }
-        "M10" => (pairs(&["Full names", "Usernames"]), MATTERMOST_NAMES_CHOICES.iter().position(|word| *word == values.word(GLOBAL, MATTERMOST_NAMES)).unwrap_or(0), 0),
         "P4" => {
             let days = values.number(KEEP_DAYS);
             let at = KEEP_DAYS_CHOICES.iter().position(|d| *d == days).unwrap_or(2);
@@ -846,6 +845,15 @@ impl SettingsWindow {
                 let second = crate::gui::shortcuts::label(if choices.command_return { "Return adds a line." } else { "⇧Return adds a line." });
                 self.segmented_row(id, &["Return", "⌘Return"], usize::from(choices.command_return), 0, Some(second), |this, ix, cx| this.choose(|c| c.command_return = ix == 1, cx), cx)
             }
+            "M10" => {
+                let at = MATTERMOST_NAMES_CHOICES.iter().position(|word| *word == values.word(GLOBAL, MATTERMOST_NAMES)).unwrap_or(0);
+                let second = Some("How people are named in messages, chats and the people list.".to_owned());
+                self.segmented_row(id, &["Full names", "Usernames"], at, 0, second, |this, ix, cx| {
+                    let word = MATTERMOST_NAMES_CHOICES[ix.min(MATTERMOST_NAMES_CHOICES.len() - 1)];
+                    let stored = (word != Values::default().word(GLOBAL, MATTERMOST_NAMES)).then(|| word.to_owned());
+                    this.set("M10", GLOBAL.into(), MATTERMOST_NAMES, stored, cx);
+                }, cx)
+            }
             "M2" => self.segmented_row(id, &["First unread", "Newest message"], usize::from(choices.newest), 0, None, |this, ix, cx| this.choose(|c| c.newest = ix == 1, cx), cx),
             "M3" => self.switch_row(id, choices.typing, true, None, |this, on, cx| this.choose(|c| c.typing = on, cx), cx),
             "M4" => {
@@ -1400,11 +1408,6 @@ impl SettingsWindow {
             "LK" => {
                 let away = [crate::gui::lock::Away::Off, crate::gui::lock::Away::Minute, crate::gui::lock::Away::Five, crate::gui::lock::Away::Hour][ix.min(3)];
                 self.set_lock(|policy| policy.away = away, cx);
-            }
-            "M10" => {
-                let word = MATTERMOST_NAMES_CHOICES[ix.min(MATTERMOST_NAMES_CHOICES.len() - 1)];
-                let stored = (word != Values::default().word(GLOBAL, MATTERMOST_NAMES)).then(|| word.to_owned());
-                self.set(id, GLOBAL.into(), MATTERMOST_NAMES, stored, cx);
             }
             "P4" => self.pick_retention(KEEP_DAYS_CHOICES[ix], cx),
             "PS1" => {
@@ -3163,6 +3166,17 @@ impl SettingsWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row with no arm in `control_row` is drawn as nothing, with no error: it is listed, searched
+    /// and counted, and simply not there. Every row of the Messages page needs its own arm.
+    #[test]
+    fn every_row_of_the_messages_page_is_drawn() {
+        let source = include_str!("pages.rs");
+        for row in super::rows::ROWS.iter().filter(|row| row.section == Section::Messages) {
+            let arm = |tail: &str| source.contains(&format!("\"{}\" {tail}", row.id));
+            assert!(arm("=>") || arm("if") || arm("|"), "{} ({}) has no arm in control_row, so it draws as nothing", row.id, row.label);
+        }
+    }
 
     #[test]
     fn theme_picker_zero_surprise_click_semantics_preserve_day_night_pairing() {
