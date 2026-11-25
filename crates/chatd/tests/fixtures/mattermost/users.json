@@ -39,5 +39,15 @@
     "email": "trailbot@example.test",
     "is_bot": true,
     "delete_at": 0
+  },
+  {
+    "id": "u_late",
+    "username": "late",
+    "first_name": "Late",
+    "last_name": "Comer",
+    "nickname": "",
+    "email": "late@example.test",
+    "is_bot": false,
+    "delete_at": 0
   }
 ]

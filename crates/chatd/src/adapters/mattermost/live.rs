@@ -60,6 +60,9 @@ impl Mattermost {
             },
             event @ ("reaction_added" | "reaction_removed") => {
                 let Some(reacted) = inner::<Reacted>(data, "reaction") else { return Ok(()) };
+                if let Err(fault) = self.learn(std::iter::once(reacted.user_id.as_str())) {
+                    tracing::debug!("chatd: Mattermost: {}", fault.words());
+                }
                 let who = self.name_of(&reacted.user_id);
                 let budget = std::cell::Cell::new(1);
                 let custom = |name: &str| self.emoji_file(name, &budget);

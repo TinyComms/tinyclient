@@ -3928,6 +3928,7 @@ impl Render for Pane {
         self.images.begin_frame();
         self.settle_hold(window, cx);
         self.settle_land(window, cx);
+        self.watch_reactors(cx);
         if std::mem::take(&mut self.wants_focus) {
             window.focus(&self.focus, cx);
         }

@@ -111,6 +111,11 @@
             "user_id": "u_robin",
             "post_id": "p5",
             "emoji_name": "mycustom"
+          },
+          {
+            "user_id": "u_bot",
+            "post_id": "p5",
+            "emoji_name": "+1"
           }
         ]
       }

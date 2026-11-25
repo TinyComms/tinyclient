@@ -8,7 +8,7 @@
 
 use protocol::{
     read_frame, write_frame, AccountKey, ChatStream, Conversation, ConversationKind, ErrorCode, Group, GroupKind, Key, Link, Message,
-    MessageKind, Network, Page, Request, Response, SignInInput, SignInProblem, SignInStep, Style,
+    MessageKind, Network, Page, Request, Response, SignInInput, SignInProblem, SignInStep, Style, Watching,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -525,7 +525,7 @@ fn history_reads_as_it_does_in_mattermost() {
     assert_eq!(heads_up.text, "Heads up @sam the creek route is on \u{1F604} :partyparrot:");
     assert!(styled(heads_up, "creek route", Style::Bold) && heads_up.mentions_me);
     let thumbs: Vec<(u32, bool)> = heads_up.reactions.iter().map(|reaction| (reaction.count, reaction.mine)).collect();
-    assert_eq!(thumbs, [(2, true), (1, false)]);
+    assert_eq!(thumbs, [(3, true), (1, false)]);
     assert_eq!(heads_up.reactions[1].emoji, ":mycustom:");
 
     let reply = by_id("p4");
@@ -600,6 +600,37 @@ fn files_pictures_and_custom_emoji_come_from_the_server_with_the_session() {
     assert_eq!(asked("/users/u_robin/image")[0].query.get("_").map(String::as_str), Some("7"));
     // An emoji name is asked about once, however many messages use it.
     assert_eq!(asked("/emoji/name/partyparrot").len(), 1);
+}
+
+/// What the shell is told when it says which people are on screen: their names, if chatd has them.
+fn named(world: &World, ids: &[&str]) -> Vec<String> {
+    let people = ids.iter().map(|id| world.key(id)).collect();
+    match world.ask(Request::Watch(Watching { people, ..Watching::default() })) {
+        Response::Watching { people, .. } => {
+            let mut names: Vec<String> = people.into_iter().map(|person| person.name).collect();
+            names.sort();
+            names
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn everyone_who_reacted_is_a_known_person_even_if_they_never_wrote() {
+    let world = World::start();
+    world.ready();
+    world.until("the newest page", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
+    // The trail bot only reacted: its name is what a reaction's tooltip says, not Someone.
+    assert_eq!(named(&world, &["u_bot"]), ["trailbot"]);
+
+    // The same for a reaction that arrives live from someone not seen before.
+    let post = json!({"id": "live2", "create_at": 1_760_000_050_000_i64, "user_id": "u_robin", "channel_id": "c_town", "message": "hi", "metadata": {}});
+    world.fake.push("posted", json!({"post": post.to_string()}), "c_town");
+    world.until("the message", || world.message("c_town", "live2"));
+    assert!(named(&world, &["u_late"]).is_empty(), "not known before they react");
+    world.fake.push("reaction_added", json!({"reaction": json!({"user_id": "u_late", "post_id": "live2", "emoji_name": "tada"}).to_string()}), "c_town");
+    world.until("the reaction", || world.message("c_town", "live2").filter(|message| !message.reactions.is_empty()));
+    assert_eq!(named(&world, &["u_late"]), ["Late Comer"]);
 }
 
 #[test]

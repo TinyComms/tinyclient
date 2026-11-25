@@ -367,7 +367,10 @@ impl Mattermost {
 
     /// Turns a page of posts into messages, reading the people they name first.
     fn messages(&self, conversation: &str, posts: &[&Post], roots: &HashMap<String, Post>) -> Vec<Message> {
-        let ids = posts.iter().map(|post| post.user_id.as_str()).chain(roots.values().map(|root| root.user_id.as_str()));
+        // The authors, the authors of what they answer, and everyone who reacted: a reaction names
+        // people by id, and the shell can only say who once chatd holds them.
+        let reactors = posts.iter().flat_map(|post| post.metadata.reactions.iter().map(|reacted| reacted.user_id.as_str()));
+        let ids = posts.iter().map(|post| post.user_id.as_str()).chain(roots.values().map(|root| root.user_id.as_str())).chain(reactors);
         if let Err(fault) = self.learn(ids) {
             tracing::warn!("chatd: Mattermost: people could not be read: {}", fault.words());
         }
