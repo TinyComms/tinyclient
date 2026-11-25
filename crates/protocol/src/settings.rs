@@ -75,6 +75,9 @@ pub const AUTO_WATCH_SHARE: &str = "auto_watch_share";
 pub const REQUIRE_CALL_E2EE: &str = "require_call_e2ee";
 /// PS1. Streamer mode: `off`, `on`, or `while_sharing` (default).
 pub const STREAMER_MODE: &str = "streamer_mode";
+/// How Mattermost people are named: by the full name on their profile, or by user name.
+pub const MATTERMOST_NAMES: &str = "mattermost_names";
+pub const MATTERMOST_NAMES_CHOICES: [&str; 2] = ["full", "username"];
 pub const STREAMER_MODE_CHOICES: [&str; 3] = ["off", "on", "while_sharing"];
 /// PS2. Exclude tinyclient's own window from capture by other applications while Streamer mode is active.
 pub const STREAMER_HIDE_WINDOW: &str = "streamer_hide_window";
@@ -346,6 +349,7 @@ fn kind(key: &str) -> Option<Kind> {
         CAMERA_BLUR => Kind::Switch(false),
         JOIN_MUTED | PUSH_TO_TALK | REQUIRE_CALL_E2EE | SIGNAL_ALWAYS_RELAY | LINK_PREVIEWS_UNKNOWN | STREAMER_HIDE_WINDOW | STREAMER_DETECT_OBS => Kind::Switch(false),
         STREAMER_MODE => Kind::Word(&STREAMER_MODE_CHOICES, "while_sharing"),
+        MATTERMOST_NAMES => Kind::Word(&MATTERMOST_NAMES_CHOICES, "full"),
         MUTED_TALK | AUTO_WATCH_SHARE => Kind::Switch(true),
         PTT_RELEASE_MS => Kind::Choice(&PTT_RELEASE_CHOICES, 200),
         CUE_VOLUME => Kind::Percent(50),
@@ -1568,6 +1572,18 @@ mod tests {
         assert!(valid(GLOBAL, AUTO_WATCH_SHARE, "on"));
         assert!(valid(GLOBAL, AUTO_WATCH_SHARE, "off"));
         assert!(!valid(&account_scope(&account(Network::Tiny)), AUTO_WATCH_SHARE, "off"));
+    }
+
+    #[test]
+    fn mattermost_names_default_to_the_full_name_and_take_only_its_two_words() {
+        let values = Values::default();
+        assert_eq!(values.word(GLOBAL, MATTERMOST_NAMES), "full");
+        for word in MATTERMOST_NAMES_CHOICES {
+            assert!(valid(GLOBAL, MATTERMOST_NAMES, word), "{word}");
+        }
+        assert!(!valid(GLOBAL, MATTERMOST_NAMES, "nickname"));
+        // One choice for the network, not for an account.
+        assert!(!valid(&account_scope(&account(Network::Mattermost)), MATTERMOST_NAMES, "username"));
     }
 
     #[test]

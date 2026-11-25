@@ -3579,6 +3579,60 @@ impl Store {
             .unwrap_or_default())
     }
 
+    /// Gives the senders of stored messages new names: `names` is a person's id to the name they
+    /// go by now. A message that quotes one of them, and a conversation whose preview says who
+    /// spoke last, follow. Returns the conversations that changed.
+    pub fn rename_senders(&mut self, account: &AccountKey, names: &HashMap<String, String>) -> rusqlite::Result<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.db.transaction()?;
+        let key = params![word(&account.network), account.account];
+        let mut rewritten: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut read = tx.prepare("SELECT conversation, id, body FROM message WHERE network = ?1 AND account = ?2")?;
+            let mut rows = read.query(key)?;
+            while let Some(row) = rows.next()? {
+                let (conversation, id, body): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let Ok(mut message) = serde_json::from_str::<serde_json::Value>(&body) else { continue };
+                // Only a field that is there is written: indexing a missing one would make it, and
+                // an empty quote is no quote.
+                let mut changed = false;
+                for (who, owner, field) in [("/sender/id", "sender", "name"), ("/reply_to/person/id", "reply_to", "sender")] {
+                    let Some(name) = message.pointer(who).and_then(|id| id.as_str()).and_then(|id| names.get(id)) else { continue };
+                    let Some(object) = message.get_mut(owner).and_then(|owner| owner.as_object_mut()) else { continue };
+                    if object.get(field).and_then(|current| current.as_str()) != Some(name.as_str()) {
+                        object.insert(field.to_owned(), serde_json::Value::String(name.clone()));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    rewritten.push((conversation, id, message.to_string()));
+                }
+            }
+        }
+        let mut touched: Vec<String> = Vec::new();
+        for (conversation, id, body) in &rewritten {
+            tx.execute(
+                "UPDATE message SET body = ?5 WHERE network = ?1 AND account = ?2 AND conversation = ?3 AND id = ?4",
+                params![word(&account.network), account.account, conversation, id, body],
+            )?;
+            if touched.last() != Some(conversation) && !touched.contains(conversation) {
+                touched.push(conversation.clone());
+            }
+        }
+        // The list row says who spoke last, from the message it previews.
+        tx.execute(
+            "UPDATE conversation SET preview_from = coalesce((SELECT json_extract(m.body, '$.sender.name') FROM message m
+                  WHERE m.network = conversation.network AND m.account = conversation.account
+                    AND m.conversation = conversation.id AND m.id = conversation.preview_id), preview_from)
+              WHERE network = ?1 AND account = ?2 AND preview_from != '' AND preview_id != ''",
+            params![word(&account.network), account.account],
+        )?;
+        tx.commit()?;
+        Ok(touched)
+    }
+
     /// Drops the cached messages and the badge. A direct or group conversation is also hidden,
     /// so it leaves the Inbox until a newer live message arrives. The other person's copy on
     /// the network is left alone. True when the row was there.

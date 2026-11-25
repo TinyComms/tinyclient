@@ -113,10 +113,19 @@ impl User {
         [full, self.nickname.clone(), self.username.clone()].into_iter().find(|name| !name.is_empty()).unwrap_or_default()
     }
 
-    pub(super) fn person(&self) -> PersonRow {
+    /// What the user chose to call people: the user name, or the full name.
+    pub(super) fn label(&self, usernames: bool) -> String {
+        if usernames && !self.username.is_empty() {
+            self.username.clone()
+        } else {
+            self.display()
+        }
+    }
+
+    pub(super) fn person(&self, usernames: bool) -> PersonRow {
         PersonRow {
             id: self.id.clone(),
-            name: self.display(),
+            name: self.label(usernames),
             handle: format!("@{}", self.username),
             avatar: Some(self.avatar().id),
             bot: self.is_bot,
@@ -207,6 +216,7 @@ pub(super) struct Cast<'a> {
     pub name_of: &'a dyn Fn(&str) -> String,
     /// `https://host/api/v4`, where the files are.
     pub api: &'a str,
+    pub account: &'a protocol::AccountKey,
     /// The picture of a custom emoji by its name, or `None` for a name that is not one.
     pub emoji: &'a dyn Fn(&str) -> Option<MediaFile>,
     /// A person's picture, for a person already known.
@@ -293,6 +303,8 @@ pub(super) fn message(post: &Post, cast: &Cast, roots: &HashMap<String, Post>, d
             Some(root) => ReplyTo {
                 id: root.id.clone(),
                 sender: (cast.name_of)(&root.user_id),
+                // Kept so a quote can be renamed when the user changes how people are named.
+                person: Some(protocol::Key::new(cast.account, root.user_id.clone())),
                 snippet: super::markdown::read(&root.message, &|_: &str| None).0.chars().take(120).collect(),
                 ..ReplyTo::default()
             },
@@ -365,8 +377,10 @@ mod tests {
     }
 
     fn cast() -> Cast<'static> {
-        Cast { me: "u1", my_handle: "sam", name_of: &name_of, api: "https://mm.example/api/v4", emoji: &no_emoji, avatar: &no_emoji }
+        Cast { me: "u1", my_handle: "sam", name_of: &name_of, api: "https://mm.example/api/v4", account: &ACCOUNT, emoji: &no_emoji, avatar: &no_emoji }
     }
+
+    static ACCOUNT: std::sync::LazyLock<protocol::AccountKey> = std::sync::LazyLock::new(|| protocol::AccountKey { network: protocol::Network::Mattermost, account: "acct".into() });
 
     fn make(post: &Post, roots: &HashMap<String, Post>, direct: bool) -> Message {
         message(post, &cast(), roots, direct, &mut Files::default())

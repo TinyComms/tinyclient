@@ -2225,6 +2225,8 @@ pub enum Command {
     },
     /// The adapter is being dropped. `serve_commands` returns on it; an adapter never sees it.
     Stop,
+    /// The setting for how people are named changed (`MATTERMOST_NAMES`): name them again.
+    NamesChanged,
     /// Open a `t.me` or `telegram.me` link as a chat this account already has, or a preview of a
     /// public username. Never joins. Other adapters refuse it.
     OpenLink { url: String, reply: Reply<Option<OpenedLink>> },
@@ -3452,6 +3454,18 @@ impl Context {
         if let Some(msg) = notice {
             self.ephemeral(conversation_id, msg);
         }
+    }
+
+    /// People were named again, by their user names or their full names. The senders of messages
+    /// already stored take the new names too, so what is on screen and what arrives agree.
+    /// `names` is each person's id to the name they now go by.
+    pub fn rename_senders(&self, names: &HashMap<String, String>) -> Stores {
+        let changed = self.hub.store().rename_senders(&self.account, names)?;
+        for conversation in changed {
+            self.hub.changed(Change::Messages { conversation: self.key(&conversation) });
+            self.hub.changed(Change::Conversation { conversation: self.key(&conversation) });
+        }
+        Ok(())
     }
 
     /// Drops the cached messages and hides a direct or group conversation. The network is not

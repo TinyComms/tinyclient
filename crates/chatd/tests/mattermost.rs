@@ -675,6 +675,43 @@ fn a_page_full_of_custom_emoji_shows_every_one_and_a_new_one_shows_at_once() {
     assert!(fresh.spans.iter().any(|span| matches!(&span.style, Style::Emoji { file } if file.id == "emoji:fresh:em_fresh")), "{:?}", fresh.spans);
 }
 
+/// Chooses how Mattermost people are named, as the Settings window does.
+fn name_people(world: &World, how: &str) {
+    let set = Request::Set { scope: String::new(), key: "mattermost_names".into(), value: (how != "full").then(|| how.to_owned()) };
+    assert_eq!(world.ask(set), Response::Ok);
+}
+
+#[test]
+fn people_can_go_by_their_user_names_and_back_and_what_is_stored_follows() {
+    let world = World::start();
+    world.ready();
+    world.until("the newest page", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 6));
+    let sender = |id: &str| world.message("c_town", id).unwrap_or_else(|| panic!("no message {id}")).sender.name;
+    // By full name to begin with, as they always were.
+    assert_eq!((sender("p1").as_str(), world.conversation("c_dm").unwrap().title.as_str()), ("Robin Vale", "Robin Vale"));
+    assert_eq!(named(&world, &["u_robin"]), ["Robin Vale"]);
+
+    name_people(&world, "username");
+    // Messages already stored, a chat's title, the people list, a quote of someone: all follow, with
+    // no reconnect and no message read again.
+    world.until("the senders to be renamed", || (sender("p1") == "robin").then_some(()));
+    assert_eq!(sender("p4"), "ines", "a sender with only a nickname goes by the user name too");
+    assert_eq!(world.message("c_town", "p4").unwrap().reply_to.unwrap().sender, "robin", "a quote follows");
+    world.until("the chat to be renamed", || (world.conversation("c_dm").unwrap().title == "robin").then_some(()));
+    assert_eq!(named(&world, &["u_robin"]), ["robin"]);
+
+    // What arrives next goes by the user name as well.
+    let post = json!({"id": "live5", "create_at": 1_760_000_070_000_i64, "user_id": "u_robin", "channel_id": "c_town", "message": "hello", "metadata": {}});
+    world.fake.push("posted", json!({"post": post.to_string()}), "c_town");
+    assert_eq!(world.until("the message", || world.message("c_town", "live5")).sender.name, "robin");
+
+    // And back.
+    name_people(&world, "full");
+    world.until("the senders to be named in full", || (sender("p1") == "Robin Vale" && sender("live5") == "Robin Vale").then_some(()));
+    assert_eq!(world.message("c_town", "p4").unwrap().reply_to.unwrap().sender, "Robin Vale");
+    world.until("the chat to be named in full", || (world.conversation("c_dm").unwrap().title == "Robin Vale").then_some(()));
+}
+
 #[test]
 fn a_direct_chat_names_every_message_as_for_the_user() {
     let world = World::start();

@@ -697,6 +697,14 @@ impl Chat {
                     }
                 }
             }
+            // The people of a Mattermost server are named again, by what the adapter was told.
+            settings::MATTERMOST_NAMES => {
+                for (account, adapter) in lock(&self.adapters).iter() {
+                    if account.network == Network::Mattermost {
+                        adapter.command(Command::NamesChanged);
+                    }
+                }
+            }
             settings::KEEP_DAYS => self.hub.prune_soon(),
             settings::CACHE_MB => self.blobs.cap_changed(),
             settings::SOUNDS

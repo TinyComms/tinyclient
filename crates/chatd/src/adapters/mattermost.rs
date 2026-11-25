@@ -237,8 +237,36 @@ impl Mattermost {
         serde_json::from_value(body).map_err(|_| Fault::Failed("Mattermost answered something tinyclient does not read.".to_owned()))
     }
 
+    /// Whether people go by their user names, as the user chose in Settings.
+    fn usernames(&self) -> bool {
+        self.ctx.hub.settings().word(protocol::settings::GLOBAL, protocol::settings::MATTERMOST_NAMES) == "username"
+    }
+
     fn name_of(&self, id: &str) -> String {
-        self.state().users.get(id).map(User::display).filter(|name| !name.is_empty()).unwrap_or_else(|| id.to_owned())
+        let usernames = self.usernames();
+        self.state().users.get(id).map(|user| user.label(usernames)).filter(|name| !name.is_empty()).unwrap_or_else(|| id.to_owned())
+    }
+
+    /// The setting changed: everyone goes by the other name now. What is derived from names is made
+    /// again (people, chat titles), and the senders of stored messages take them, so what was
+    /// already on screen agrees with what comes next. Only people seen this session are renamed in
+    /// the messages: anyone else keeps the name they had until their messages are read again.
+    fn rename(&self) {
+        let usernames = self.usernames();
+        let users: Vec<User> = self.state().users.values().cloned().collect();
+        let rows: Vec<_> = users.iter().map(|user| user.person(usernames)).collect();
+        for chunk in rows.chunks(500) {
+            if let Err(err) = self.ctx.people(chunk) {
+                tracing::warn!("chatd: Mattermost: people could not be renamed: {err}");
+            }
+        }
+        let names: HashMap<String, String> = users.iter().map(|user| (user.id.clone(), user.label(usernames))).collect();
+        if let Err(err) = self.ctx.rename_senders(&names) {
+            tracing::warn!("chatd: Mattermost: stored messages could not be renamed: {err}");
+        }
+        if self.sync_chats().is_err() {
+            tracing::warn!("chatd: Mattermost: chats could not be renamed");
+        }
     }
 
     /// One connection, from the first request to the day it drops.
@@ -260,8 +288,8 @@ impl Mattermost {
         if let Err(fault) = self.load_emoji() {
             tracing::warn!("chatd: Mattermost: the server's emoji could not be listed: {}", fault.words());
         }
-        self.ctx.describe(&me.display(), &me.id)?;
-        self.ctx.people(&[me.person()])?;
+        self.ctx.describe(&me.label(self.usernames()), &me.id)?;
+        self.ctx.people(&[me.person(self.usernames())])?;
         self.sync_chats()?;
         self.ctx.capabilities(capability_ceiling());
         self.ctx.link(Link::Connected);
@@ -352,7 +380,8 @@ impl Mattermost {
         };
         for batch in missing.chunks(100) {
             let users: Vec<User> = serde_json::from_value(self.api.post("/users/ids", &json!(batch))?).unwrap_or_default();
-            let rows: Vec<_> = users.iter().map(User::person).collect();
+            let usernames = self.usernames();
+            let rows: Vec<_> = users.iter().map(|user| user.person(usernames)).collect();
             self.pictures(&users);
             {
                 let mut state = self.state();
@@ -389,7 +418,7 @@ impl Mattermost {
         let budget = Cell::new(EMOJI_ASKS);
         let emoji = |name: &str| self.emoji_file(name, &budget);
         let avatar = |id: &str| self.state().users.get(id).map(User::avatar);
-        let cast = Cast { me: &self.me, my_handle: &handle, name_of: &name_of, api: self.api.base(), emoji: &emoji, avatar: &avatar };
+        let cast = Cast { me: &self.me, my_handle: &handle, name_of: &name_of, api: self.api.base(), account: &self.ctx.account, emoji: &emoji, avatar: &avatar };
         let mut found = model::Files::default();
         let made = posts.iter().map(|post| model::message(post, &cast, roots, direct, &mut found)).collect();
         // Before anything refers to them.
@@ -536,6 +565,7 @@ impl Mattermost {
                 };
                 let _ = reply.send(done);
             }
+            Command::NamesChanged => self.rename(),
             Command::MarkRead { conversation_id, .. } => {
                 let body = json!({"channel_id": conversation_id});
                 self.report("the channel as read", self.api.post(&format!("/channels/members/{}/view", self.me), &body).map(drop));
