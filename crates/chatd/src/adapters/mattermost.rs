@@ -41,8 +41,10 @@ const SPACE: &str = "server";
 /// The section of direct and group chats, and of channels whose team is not in the list.
 const DIRECTS: &str = "directs";
 const OTHER: &str = "other";
-/// How many emoji names one page may ask the server about.
+/// How many emoji names one page may ask the server about, when its whole list is not held.
 const EMOJI_ASKS: u32 = 30;
+/// Pages of 200 read of the server's emoji list: more than any server has.
+const EMOJI_PAGES: u32 = 30;
 /// Posts to ask for in one page.
 const PAGE: &str = "60";
 /// Most people and channels held in memory. A server with more is read as it is used.
@@ -174,6 +176,9 @@ struct State {
     /// The server's own emoji asked about, by name: its picture, or `None` for a name that is not
     /// one. Asked once.
     emojis: HashMap<String, Option<MediaFile>>,
+    /// Every custom emoji the server has, by name to id, once read. A name not in it is not one.
+    /// `None` until read, or when the server would not say, and then names are asked one by one.
+    catalog: Option<HashMap<String, String>>,
 }
 
 struct Mattermost {
@@ -252,6 +257,9 @@ impl Mattermost {
             state.users.insert(me.id.clone(), me.clone());
         }
         self.pictures(std::slice::from_ref(&me));
+        if let Err(fault) = self.load_emoji() {
+            tracing::warn!("chatd: Mattermost: the server's emoji could not be listed: {}", fault.words());
+        }
         self.ctx.describe(&me.display(), &me.id)?;
         self.ctx.people(&[me.person()])?;
         self.sync_chats()?;
@@ -400,8 +408,43 @@ impl Mattermost {
         }
     }
 
-    /// The picture of the server's own emoji `name`, or `None` for a name that is not one. The
-    /// server is asked once for each name, and `budget` caps the asking for one page.
+    /// Reads the server's whole list of custom emoji. Asking about each name as it turned up left
+    /// a page with many of them short: the asking is capped, and what was left drew as text. With
+    /// the list a name is a lookup, and a name that is not in it is plain text.
+    fn load_emoji(&self) -> Result<(), Fault> {
+        let mut found: HashMap<String, String> = HashMap::new();
+        for page in 0..EMOJI_PAGES {
+            let rows: Vec<Value> = self.get("/emoji", &[("page", &page.to_string()), ("per_page", "200"), ("sort", "name")])?;
+            // An empty page ends it, not a short one: a server may give fewer than asked.
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                if let (Some(name), Some(id)) = (row["name"].as_str(), row["id"].as_str()) {
+                    if row["delete_at"].as_i64().unwrap_or(0) == 0 && found.len() < KEEP {
+                        found.insert(name.to_owned(), id.to_owned());
+                    }
+                }
+            }
+        }
+        let mut state = self.state();
+        state.emojis.clear();
+        state.catalog = Some(found);
+        Ok(())
+    }
+
+    /// The server announced a new emoji.
+    pub(super) fn emoji_added(&self, name: &str, id: &str) {
+        let mut state = self.state();
+        if let Some(catalog) = state.catalog.as_mut() {
+            catalog.insert(name.to_owned(), id.to_owned());
+        }
+        state.emojis.remove(name);
+    }
+
+    /// The picture of the server's own emoji `name`, or `None` for a name that is not one. Read
+    /// from the list of them when it is held; otherwise the server is asked, once for each name,
+    /// and `budget` caps the asking for one page.
     fn emoji_file(&self, name: &str, budget: &Cell<u32>) -> Option<MediaFile> {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c)) {
             return None;
@@ -409,18 +452,25 @@ impl Mattermost {
         if let Some(known) = self.state().emojis.get(name) {
             return known.clone();
         }
-        if budget.get() == 0 {
-            return None;
-        }
-        budget.set(budget.get() - 1);
-        let found = match self.api.get(&format!("/emoji/name/{name}"), &[]) {
-            Ok(body) => body["id"].as_str().filter(|id| !id.is_empty()).map(|id| (id.to_owned(), format!("{}/emoji/{id}/image", self.api.base()))),
-            // Not one, and will not be: remembered. Any other failure may pass, so it is not.
-            Err(Fault::Missing(_)) => None,
-            Err(_) => return None,
+        let listed = self.state().catalog.as_ref().map(|catalog| catalog.get(name).cloned());
+        let id = match listed {
+            Some(id) => id,
+            None => {
+                if budget.get() == 0 {
+                    return None;
+                }
+                budget.set(budget.get() - 1);
+                match self.api.get(&format!("/emoji/name/{name}"), &[]) {
+                    Ok(body) => body["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
+                    // Not one, and will not be: remembered. Any other failure may pass, so it is not.
+                    Err(Fault::Missing(_)) => None,
+                    Err(_) => return None,
+                }
+            }
         };
-        let file = found.as_ref().map(|(id, _)| MediaFile::new(format!("emoji:{name}:{id}"), MediaKind::Emoji));
-        if let (Some(file), Some((_, url))) = (&file, &found) {
+        let url = id.as_ref().map(|id| format!("{}/emoji/{id}/image", self.api.base()));
+        let file = id.as_ref().map(|id| MediaFile::new(format!("emoji:{name}:{id}"), MediaKind::Emoji));
+        if let (Some(file), Some(url)) = (&file, &url) {
             if let Err(err) = self.ctx.media(&[(file.clone(), url.clone())]) {
                 tracing::warn!("chatd: Mattermost: an emoji could not be recorded: {err}");
             }

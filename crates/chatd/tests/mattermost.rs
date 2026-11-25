@@ -49,6 +49,8 @@ struct Fake {
     shakes: Mutex<Vec<String>>,
     /// Channels read on another device: the server then says the member is caught up.
     read: Mutex<Vec<String>>,
+    /// Emoji made after chatd connected.
+    fresh: Mutex<Vec<Value>>,
 }
 
 impl Fake {
@@ -60,6 +62,7 @@ impl Fake {
             sockets: Mutex::new(Vec::new()),
             shakes: Mutex::new(Vec::new()),
             read: Mutex::new(Vec::new()),
+            fresh: Mutex::new(Vec::new()),
         });
         let serving = fake.clone();
         std::thread::spawn(move || {
@@ -173,6 +176,14 @@ impl Fake {
             ("GET", ["users", "me", "teams"]) => ok(fixture("teams")),
             ("GET", ["users", "me", "channels"]) => ok(fixture("channels")),
             ("GET", ["users", "me", "teams", team, "channels", "members"]) => ok(fixture(&format!("members_{team}"))),
+            // The whole list, as pages of at most 30: the reader must not take a short page for the end.
+            ("GET", ["emoji"]) => {
+                let mut all: Vec<Value> = vec![json!({"id": "em_parrot", "name": "partyparrot", "delete_at": 0}), json!({"id": "em_my", "name": "mycustom", "delete_at": 0})];
+                all.extend((1..=40).map(|n| json!({"id": format!("em_m{n:02}"), "name": format!("many{n:02}"), "delete_at": 0})));
+                all.extend(self.fresh.lock().unwrap().iter().cloned());
+                let page: usize = call.query.get("page").and_then(|page| page.parse().ok()).unwrap_or(0);
+                ok(Value::Array(all.into_iter().skip(page * 30).take(30).collect()))
+            }
             ("GET", ["emoji", "name", name]) => match *name {
                 "partyparrot" => ok(json!({"id": "em_parrot", "name": "partyparrot"})),
                 "mycustom" => ok(json!({"id": "em_my", "name": "mycustom"})),
@@ -598,8 +609,8 @@ fn files_pictures_and_custom_emoji_come_from_the_server_with_the_session() {
         assert!(found.iter().all(|call| call.bearer == SESSION), "{path} went without the session");
     }
     assert_eq!(asked("/users/u_robin/image")[0].query.get("_").map(String::as_str), Some("7"));
-    // An emoji name is asked about once, however many messages use it.
-    assert_eq!(asked("/emoji/name/partyparrot").len(), 1);
+    // The server's emoji came as a list, read once, and no name was asked about one by one.
+    assert!(asked("/emoji/name/partyparrot").is_empty());
 }
 
 /// What the shell is told when it says which people are on screen: their names, if chatd has them.
@@ -631,6 +642,37 @@ fn everyone_who_reacted_is_a_known_person_even_if_they_never_wrote() {
     world.fake.push("reaction_added", json!({"reaction": json!({"user_id": "u_late", "post_id": "live2", "emoji_name": "tada"}).to_string()}), "c_town");
     world.until("the reaction", || world.message("c_town", "live2").filter(|message| !message.reactions.is_empty()));
     assert_eq!(named(&world, &["u_late"]), ["Late Comer"]);
+}
+
+#[test]
+fn a_page_full_of_custom_emoji_shows_every_one_and_a_new_one_shows_at_once() {
+    let world = World::start();
+    world.ready();
+    let town = world.until("the newest page", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 6));
+    // Forty different custom emoji on one message, more than a page may ask the server about one by
+    // one. Each is a picture, because the server's list was read once.
+    let many = town.iter().find(|message| message.id == "p6").unwrap();
+    assert_eq!(many.reactions.len(), 40);
+    for (at, reaction) in many.reactions.iter().enumerate() {
+        let want = format!("emoji:many{:02}:em_m{:02}", at + 1, at + 1);
+        assert_eq!(reaction.file.as_ref().map(|file| file.id.as_str()), Some(want.as_str()), "{}", reaction.emoji);
+    }
+    assert!(world.fake.calls("GET", "/emoji/name/many01").is_empty(), "no name was asked about one by one");
+    assert!(world.fake.calls("GET", "/emoji").len() >= 2, "a page of 30 is not the end of the list");
+
+    // A name that is not in the list stays text, and is not asked about.
+    world.fake.push("posted", json!({"post": json!({"id": "live3", "create_at": 1_760_000_050_000_i64, "user_id": "u_robin", "channel_id": "c_town", "message": "not :nosuchemoji: here", "metadata": {}}).to_string()}), "c_town");
+    let plain = world.until("the message", || world.message("c_town", "live3"));
+    assert!(plain.spans.iter().all(|span| !matches!(span.style, Style::Emoji { .. })));
+    assert!(world.fake.calls("GET", "/emoji/name/nosuchemoji").is_empty());
+
+    // An emoji the server announces is known from then on.
+    world.fake.fresh.lock().unwrap().push(json!({"id": "em_fresh", "name": "fresh", "delete_at": 0}));
+    world.fake.push("emoji_added", json!({"emoji": json!({"id": "em_fresh", "name": "fresh"}).to_string()}), "");
+    sleep(Duration::from_millis(300));
+    world.fake.push("posted", json!({"post": json!({"id": "live4", "create_at": 1_760_000_060_000_i64, "user_id": "u_robin", "channel_id": "c_town", "message": "new :fresh:", "metadata": {}}).to_string()}), "c_town");
+    let fresh = world.until("the message", || world.message("c_town", "live4"));
+    assert!(fresh.spans.iter().any(|span| matches!(&span.style, Style::Emoji { file } if file.id == "emoji:fresh:em_fresh")), "{:?}", fresh.spans);
 }
 
 #[test]

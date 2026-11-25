@@ -69,6 +69,14 @@ impl Mattermost {
                 let reaction = super::model::reactions(std::slice::from_ref(&reacted), &self.me, &custom).remove(0);
                 Ok(self.ctx.reacted_by(channel, &reacted.post_id, &reaction, event == "reaction_added", Some(&who))?)
             }
+            "emoji_added" => {
+                if let Some(emoji) = inner::<Value>(data, "emoji") {
+                    if let (Some(name), Some(id)) = (emoji["name"].as_str(), emoji["id"].as_str()) {
+                        self.emoji_added(name, id);
+                    }
+                }
+                Ok(())
+            }
             "typing" => {
                 let user = data["user_id"].as_str().unwrap_or_default();
                 if !user.is_empty() && user != self.me {
