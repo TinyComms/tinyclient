@@ -61,7 +61,9 @@ impl Mattermost {
             event @ ("reaction_added" | "reaction_removed") => {
                 let Some(reacted) = inner::<Reacted>(data, "reaction") else { return Ok(()) };
                 let who = self.name_of(&reacted.user_id);
-                let reaction = super::model::reactions(std::slice::from_ref(&reacted), &self.me).remove(0);
+                let budget = std::cell::Cell::new(1);
+                let custom = |name: &str| self.emoji_file(name, &budget);
+                let reaction = super::model::reactions(std::slice::from_ref(&reacted), &self.me, &custom).remove(0);
                 Ok(self.ctx.reacted_by(channel, &reacted.post_id, &reaction, event == "reaction_added", Some(&who))?)
             }
             "typing" => {

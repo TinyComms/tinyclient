@@ -124,6 +124,13 @@ impl Fake {
         reader.read_exact(&mut body).unwrap();
         let call = Call { method, path: path.to_owned(), query, bearer, body: serde_json::from_slice(&body).unwrap_or(Value::Null) };
         self.calls.lock().unwrap().push(call.clone());
+        if let Some(picture) = self.picture(&call) {
+            let mut stream = stream;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", picture.len());
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&picture);
+            return;
+        }
         let (status, headers, answer) = self.answer(&call);
         let reason = if status == 200 { "OK" } else { "Error" };
         let body = answer.to_string();
@@ -135,6 +142,18 @@ impl Fake {
         let mut stream = stream;
         let _ = stream.write_all(out.as_bytes());
         let _ = stream.write_all(body.as_bytes());
+    }
+
+    /// A file, a preview, an emoji or a person's picture: a real image, to anyone with the session.
+    fn picture(&self, call: &Call) -> Option<Vec<u8>> {
+        use base64::Engine;
+        let path = call.path.strip_prefix("/api/v4")?;
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let is_picture = call.method == "GET"
+            && matches!(segments.as_slice(), ["files", _] | ["files", _, "preview"] | ["emoji", _, "image"] | ["users", _, "image"]);
+        // The session or nothing: a picture is not for whoever asks.
+        (is_picture && call.bearer == SESSION)
+            .then(|| base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==").unwrap())
     }
 
     fn answer(&self, call: &Call) -> (u16, Vec<(&'static str, String)>, Value) {
@@ -154,6 +173,11 @@ impl Fake {
             ("GET", ["users", "me", "teams"]) => ok(fixture("teams")),
             ("GET", ["users", "me", "channels"]) => ok(fixture("channels")),
             ("GET", ["users", "me", "teams", team, "channels", "members"]) => ok(fixture(&format!("members_{team}"))),
+            ("GET", ["emoji", "name", name]) => match *name {
+                "partyparrot" => ok(json!({"id": "em_parrot", "name": "partyparrot"})),
+                "mycustom" => ok(json!({"id": "em_my", "name": "mycustom"})),
+                _ => (404, Vec::new(), json!({"id": "app.emoji.get_by_name.app_error", "message": "no such emoji", "status_code": 404})),
+            },
             ("POST", ["users", "ids"]) => {
                 let wanted: Vec<&str> = call.body.as_array().map(|ids| ids.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
                 ok(Value::Array(self.users().into_iter().filter(|user| wanted.contains(&user["id"].as_str().unwrap())).collect()))
@@ -490,7 +514,7 @@ fn history_reads_as_it_does_in_mattermost() {
     let by_id = |id: &str| town.iter().find(|message| message.id == id).unwrap_or_else(|| panic!("{id}"));
 
     let plan = by_id("p1");
-    assert_eq!(plan.text, "Plan\none\ntwo\nfmt.Println()\nsee docs\n\u{1F4CE} trail.jpg");
+    assert_eq!(plan.text, "Plan\none\ntwo\nfmt.Println()\nsee docs");
     let styled = |message: &Message, text: &str, style: Style| message.spans.iter().any(|span| span.style == style && message.text.get(span.start as usize..span.end as usize) == Some(text));
     assert!(styled(plan, "Plan", Style::Heading { level: 1 }) && styled(plan, "one", Style::ListItem { ordered: false, depth: 0 }));
     assert!(styled(plan, "fmt.Println()", Style::CodeBlock { language: "go".into() }));
@@ -498,7 +522,7 @@ fn history_reads_as_it_does_in_mattermost() {
     assert_eq!(plan.sender.name, "Robin Vale");
 
     let heads_up = by_id("p5");
-    assert_eq!(heads_up.text, "Heads up @sam the creek route is on \u{1F604}");
+    assert_eq!(heads_up.text, "Heads up @sam the creek route is on \u{1F604} :partyparrot:");
     assert!(styled(heads_up, "creek route", Style::Bold) && heads_up.mentions_me);
     let thumbs: Vec<(u32, bool)> = heads_up.reactions.iter().map(|reaction| (reaction.count, reaction.mine)).collect();
     assert_eq!(thumbs, [(2, true), (1, false)]);
@@ -516,6 +540,66 @@ fn history_reads_as_it_does_in_mattermost() {
     let _ = older;
     world.until("the page before p1", || world.message("c_town", "p0"));
     assert_eq!(world.fake.calls("GET", "/channels/c_town/posts").iter().filter(|call| call.query.get("before").map(String::as_str) == Some("p1")).count(), 1);
+}
+
+/// What the shell asks when it draws a picture: the file, once it is on disk.
+fn fetched(world: &World, id: &str) -> protocol::MediaFile {
+    world.until("the file to be on disk", || {
+        let asked = Request::Fetch { retry: false, size: None, account: world.key("c_town").account(), ids: vec![id.to_owned()], span: None };
+        match world.ask(asked) {
+            Response::Media { mut files } => files.pop().filter(|file| file.path.is_some()),
+            other => panic!("{other:?}"),
+        }
+    })
+}
+
+#[test]
+fn files_pictures_and_custom_emoji_come_from_the_server_with_the_session() {
+    let world = World::start();
+    world.ready();
+    let town = world.until("the newest page", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
+    let by_id = |id: &str| town.iter().find(|message| message.id == id).unwrap();
+
+    // A picture in a post is an attachment, drawn from the server's preview and opened whole.
+    let plan = by_id("p1");
+    assert_eq!(plan.attachments.len(), 1);
+    let shown = &plan.attachments[0];
+    assert_eq!((shown.name.as_str(), shown.file.id.as_str(), shown.mime.as_str()), ("trail.jpg", "file:f_trail", "image/jpeg"));
+    let thumb = shown.thumb.as_ref().expect("a preview");
+    assert_eq!(thumb.id, "preview:f_trail");
+    assert!(fetched(&world, &thumb.id).path.is_some());
+    assert!(fetched(&world, &shown.file.id).path.is_some());
+
+    // A custom emoji is a picture in the text, and in a reaction. A name that is not one stays text.
+    let heads_up = by_id("p5");
+    let parrot = heads_up.spans.iter().find_map(|span| match &span.style {
+        Style::Emoji { file } => Some((file.clone(), &heads_up.text[span.start as usize..span.end as usize])),
+        _ => None,
+    });
+    let (parrot, typed) = parrot.expect("the custom emoji is drawn");
+    assert_eq!((parrot.id.as_str(), typed), ("emoji:partyparrot:em_parrot", ":partyparrot:"));
+    assert!(fetched(&world, &parrot.id).path.is_some());
+    let reacted = heads_up.reactions[1].file.as_ref().expect("a custom reaction carries its picture");
+    assert_eq!(reacted.id, "emoji:mycustom:em_my");
+    assert!(heads_up.reactions[0].file.is_none(), "a standard emoji needs none");
+    assert!(fetched(&world, &reacted.id).path.is_some());
+
+    // A person's picture, by when it last changed.
+    let avatar = plan.sender.avatar.as_ref().expect("Robin has a picture");
+    assert_eq!(avatar.id, "avatar:u_robin:7");
+    assert!(fetched(&world, &avatar.id).path.is_some());
+
+    // Every picture was asked for with the session, and from the server alone.
+    let calls = world.fake.calls.lock().unwrap();
+    let asked = |path: &str| calls.iter().filter(|call| call.path == format!("/api/v4{path}")).collect::<Vec<_>>();
+    for path in ["/files/f_trail", "/files/f_trail/preview", "/emoji/em_parrot/image", "/emoji/em_my/image", "/users/u_robin/image"] {
+        let found = asked(path);
+        assert!(!found.is_empty(), "{path} was not asked for");
+        assert!(found.iter().all(|call| call.bearer == SESSION), "{path} went without the session");
+    }
+    assert_eq!(asked("/users/u_robin/image")[0].query.get("_").map(String::as_str), Some("7"));
+    // An emoji name is asked about once, however many messages use it.
+    assert_eq!(asked("/emoji/name/partyparrot").len(), 1);
 }
 
 #[test]

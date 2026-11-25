@@ -16,13 +16,15 @@ pub(super) enum Fault {
     SignedOut(String),
     /// The server could not be reached at all.
     Unreachable(String),
+    /// There is no such thing on the server (a 404): an emoji name that is not one.
+    Missing(String),
     Failed(String),
 }
 
 impl Fault {
     pub(super) fn words(&self) -> &str {
         match self {
-            Fault::SignedOut(words) | Fault::Unreachable(words) | Fault::Failed(words) => words,
+            Fault::SignedOut(words) | Fault::Unreachable(words) | Fault::Missing(words) | Fault::Failed(words) => words,
         }
     }
 }
@@ -59,6 +61,11 @@ impl Api {
             None => self.base.replacen("http://", "ws://", 1),
         };
         format!("{socket}/websocket")
+    }
+
+    /// `https://host/api/v4`: every address of a file or a picture starts with it.
+    pub(super) fn base(&self) -> &str {
+        &self.base
     }
 
     pub(super) fn bearer(&self) -> &str {
@@ -136,6 +143,7 @@ impl Api {
             200..=299 => Ok(body),
             300..=399 => Err(Fault::Failed("The server moved. Sign in again with its new address.".to_owned())),
             401 => Err(Fault::SignedOut("Your Mattermost session has ended. Sign in again.".to_owned())),
+            404 => Err(Fault::Missing(refusal(status, &body))),
             _ => Err(Fault::Failed(refusal(status, &body))),
         }
     }

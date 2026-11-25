@@ -17,7 +17,8 @@
     "nickname": "",
     "email": "robin@example.test",
     "is_bot": false,
-    "delete_at": 0
+    "delete_at": 0,
+    "last_picture_update": 7
   },
   {
     "id": "u_ines",

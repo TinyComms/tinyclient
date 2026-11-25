@@ -24,12 +24,13 @@ mod markdown;
 mod model;
 pub mod signin;
 
-use super::{keep_connected, serve_commands, Command, Context, Failure, Refusal, Signed};
+use super::{keep_connected, serve_commands, Command, Context, Download, Failure, Refusal, Signed};
 use api::{Api, Fault};
 use model::{Cast, Chan, Member, Page, Post, Team, User};
-use protocol::{Capabilities, Group, GroupKind, Link, Message};
+use protocol::{Capabilities, Group, GroupKind, Link, MediaFile, MediaKind, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,8 @@ const SPACE: &str = "server";
 /// The section of direct and group chats, and of channels whose team is not in the list.
 const DIRECTS: &str = "directs";
 const OTHER: &str = "other";
+/// How many emoji names one page may ask the server about.
+const EMOJI_ASKS: u32 = 30;
 /// Posts to ask for in one page.
 const PAGE: &str = "60";
 /// Most people and channels held in memory. A server with more is read as it is used.
@@ -159,6 +162,9 @@ struct State {
     channels: HashMap<String, Chan>,
     /// My own `@handle`, without the `@`.
     handle: String,
+    /// The server's own emoji asked about, by name: its picture, or `None` for a name that is not
+    /// one. Asked once.
+    emojis: HashMap<String, Option<MediaFile>>,
 }
 
 struct Mattermost {
@@ -166,6 +172,8 @@ struct Mattermost {
     api: Api,
     me: String,
     host: String,
+    /// The server's address as the user gave it. Files are fetched only from under it.
+    url: String,
     state: Mutex<State>,
 }
 
@@ -178,6 +186,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         api: Api::new(&saved.url, &saved.token),
         me: saved.user_id.clone(),
         host: saved.host(),
+        url: saved.url.clone(),
         state: Mutex::new(State::default()),
     });
     let live = mm.clone();
@@ -199,7 +208,7 @@ impl From<Fault> for Failure {
     fn from(fault: Fault) -> Failure {
         match fault {
             Fault::SignedOut(words) => Failure::SignedOut(words),
-            Fault::Unreachable(words) | Fault::Failed(words) => Failure::Dropped(words),
+            Fault::Unreachable(words) | Fault::Missing(words) | Fault::Failed(words) => Failure::Dropped(words),
         }
     }
 }
@@ -233,6 +242,7 @@ impl Mattermost {
             state.handle = me.username.clone();
             state.users.insert(me.id.clone(), me.clone());
         }
+        self.pictures(std::slice::from_ref(&me));
         self.ctx.describe(&me.display(), &me.id)?;
         self.ctx.people(&[me.person()])?;
         self.sync_chats()?;
@@ -279,7 +289,16 @@ impl Mattermost {
         groups.retain(|group| channels.iter().any(|chan| section_of(chan) == group.id));
         let rows: Vec<crate::store::ConversationRow> = {
             let name_of = |id: &str| self.name_of(id);
-            channels.iter().enumerate().map(|(position, chan)| model::row(chan, &self.me, &name_of, SPACE, &section_of(chan), position as i32)).collect()
+            channels
+                .iter()
+                .enumerate()
+                .map(|(position, chan)| {
+                    let mut row = model::row(chan, &self.me, &name_of, SPACE, &section_of(chan), position as i32);
+                    // A chat wears the other person's picture.
+                    row.avatar = chan.peer(&self.me).and_then(|peer| self.state().users.get(&peer).map(|user| user.avatar().id));
+                    row
+                })
+                .collect()
         };
         self.ctx.tree(SPACE, &groups, &rows)?;
         for chan in &channels {
@@ -317,6 +336,7 @@ impl Mattermost {
         for batch in missing.chunks(100) {
             let users: Vec<User> = serde_json::from_value(self.api.post("/users/ids", &json!(batch))?).unwrap_or_default();
             let rows: Vec<_> = users.iter().map(User::person).collect();
+            self.pictures(&users);
             {
                 let mut state = self.state();
                 if state.users.len() > KEEP {
@@ -345,8 +365,60 @@ impl Mattermost {
         let direct = self.direct(conversation);
         let handle = self.state().handle.clone();
         let name_of = |id: &str| self.name_of(id);
-        let cast = Cast { me: &self.me, my_handle: &handle, name_of: &name_of };
-        posts.iter().map(|post| model::message(post, &cast, roots, direct)).collect()
+        // A page asks the server about at most this many names it has not met.
+        let budget = Cell::new(EMOJI_ASKS);
+        let emoji = |name: &str| self.emoji_file(name, &budget);
+        let avatar = |id: &str| self.state().users.get(id).map(User::avatar);
+        let cast = Cast { me: &self.me, my_handle: &handle, name_of: &name_of, api: self.api.base(), emoji: &emoji, avatar: &avatar };
+        let mut found = model::Files::default();
+        let made = posts.iter().map(|post| model::message(post, &cast, roots, direct, &mut found)).collect();
+        // Before anything refers to them.
+        if let Err(err) = self.ctx.media(&found.files) {
+            tracing::warn!("chatd: Mattermost: the files of a page could not be recorded: {err}");
+        }
+        made
+    }
+
+    /// Records where people's pictures are, so the shell can fetch them when it draws them.
+    fn pictures(&self, users: &[User]) {
+        let base = self.api.base();
+        let files: Vec<(MediaFile, String)> = users.iter().map(|user| (user.avatar(), format!("{base}/users/{}/image?_={}", user.id, user.last_picture_update))).collect();
+        if let Err(err) = self.ctx.media(&files) {
+            tracing::warn!("chatd: Mattermost: pictures could not be recorded: {err}");
+        }
+    }
+
+    /// The picture of the server's own emoji `name`, or `None` for a name that is not one. The
+    /// server is asked once for each name, and `budget` caps the asking for one page.
+    fn emoji_file(&self, name: &str, budget: &Cell<u32>) -> Option<MediaFile> {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c)) {
+            return None;
+        }
+        if let Some(known) = self.state().emojis.get(name) {
+            return known.clone();
+        }
+        if budget.get() == 0 {
+            return None;
+        }
+        budget.set(budget.get() - 1);
+        let found = match self.api.get(&format!("/emoji/name/{name}"), &[]) {
+            Ok(body) => body["id"].as_str().filter(|id| !id.is_empty()).map(|id| (id.to_owned(), format!("{}/emoji/{id}/image", self.api.base()))),
+            // Not one, and will not be: remembered. Any other failure may pass, so it is not.
+            Err(Fault::Missing(_)) => None,
+            Err(_) => return None,
+        };
+        let file = found.as_ref().map(|(id, _)| MediaFile::new(format!("emoji:{name}:{id}"), MediaKind::Emoji));
+        if let (Some(file), Some((_, url))) = (&file, &found) {
+            if let Err(err) = self.ctx.media(&[(file.clone(), url.clone())]) {
+                tracing::warn!("chatd: Mattermost: an emoji could not be recorded: {err}");
+            }
+        }
+        let mut state = self.state();
+        if state.emojis.len() > KEEP {
+            state.emojis.clear();
+        }
+        state.emojis.insert(name.to_owned(), file.clone());
+        file
     }
 
     /// A page of history for `conversation`, stored as it arrives.
@@ -392,6 +464,15 @@ impl Mattermost {
             Command::React { conversation_id, message_id, emoji, on, reply, .. } => {
                 let done = self.react(&conversation_id, &message_id, &emoji, on);
                 answer(reply, done);
+            }
+            Command::Download { url, reply, .. } => {
+                // The session goes to the server the user signed in to, and to nothing else.
+                let done = if same_server(&self.url, &url) {
+                    Ok(Download { url, headers: vec![("Authorization".to_owned(), self.api.bearer().to_owned())], sealed: None })
+                } else {
+                    Err(Refusal::Refused("That file is on another server.".to_owned()))
+                };
+                let _ = reply.send(done);
             }
             Command::MarkRead { conversation_id, .. } => {
                 let body = json!({"channel_id": conversation_id});
@@ -465,9 +546,19 @@ impl Mattermost {
         } else {
             self.api.delete(&format!("/users/{}/posts/{message}/reactions/{name}", self.me)).map_err(refused)?;
         }
-        let reaction = model::reactions(&[model::Reacted { user_id: self.me.clone(), post_id: message.to_owned(), emoji_name: name }], &self.me).remove(0);
+        let budget = Cell::new(1);
+        let custom = |name: &str| self.emoji_file(name, &budget);
+        let reaction = model::reactions(&[model::Reacted { user_id: self.me.clone(), post_id: message.to_owned(), emoji_name: name }], &self.me, &custom).remove(0);
         self.ctx.reacted(conversation, message, &reaction, on).map_err(|err| Refusal::Refused(err.to_string()))
     }
+}
+
+/// Whether `url` is on the server whose address is `base`: the same scheme, host and port, then a
+/// slash. Not a lookalike (`host.evil.net`), and not an address that hides another host behind
+/// a user part (`host@evil.net`).
+fn same_server(base: &str, url: &str) -> bool {
+    let base = base.trim_end_matches('/');
+    !base.is_empty() && (url == base || url.starts_with(&format!("{base}/")))
 }
 
 fn refused(fault: Fault) -> Refusal {
@@ -476,4 +567,28 @@ fn refused(fault: Fault) -> Refusal {
 
 fn answer(reply: super::Reply<()>, done: Result<(), Refusal>) {
     let _ = reply.send(done);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_fetched_with_the_session_only_from_under_the_servers_address() {
+        let base = "https://mm.example.com";
+        assert!(same_server(base, "https://mm.example.com/api/v4/files/x"));
+        assert!(same_server(base, "https://mm.example.com"));
+        assert!(same_server("https://mm.example.com/", "https://mm.example.com/api/v4/users/u/image?_=7"));
+        // Not another host that starts the same, not one hidden behind a user part, not another scheme.
+        assert!(!same_server(base, "https://mm.example.com.evil.net/api/v4/files/x"));
+        assert!(!same_server(base, "https://mm.example.com@evil.net/api/v4/files/x"));
+        assert!(!same_server(base, "http://mm.example.com/api/v4/files/x"));
+        assert!(!same_server(base, "https://evil.net/https://mm.example.com/"));
+        assert!(!same_server(base, "https://MM.example.com/api"), "a different spelling is not trusted");
+        assert!(!same_server("", "https://mm.example.com/x"));
+        // A server under a path keeps to it.
+        assert!(same_server("https://host/chat", "https://host/chat/api/v4/files/x"));
+        assert!(!same_server("https://host/chat", "https://host/chatter/x"));
+        assert!(!same_server("https://host/chat", "https://host/other"));
+    }
 }

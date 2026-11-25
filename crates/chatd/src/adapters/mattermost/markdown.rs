@@ -5,10 +5,13 @@
 //! It is its own reader and not Discord's: there `__x__` is underline and `||x||` a spoiler, and
 //! here `__x__` is bold and `||` is nothing.
 
-use protocol::{Span, Style};
+use protocol::{MediaFile, Span, Style};
+
+/// The picture of a custom emoji by its name, if it is one.
+pub(super) type Custom<'a> = &'a dyn Fn(&str) -> Option<MediaFile>;
 
 /// The text without its markers, and the ranges that carry what the markers asked for.
-pub(super) fn read(source: &str) -> (String, Vec<Span>) {
+pub(super) fn read(source: &str, custom: Custom) -> (String, Vec<Span>) {
     let mut out = String::with_capacity(source.len());
     let mut spans = Vec::new();
     let mut lines = source.split('\n').peekable();
@@ -35,16 +38,16 @@ pub(super) fn read(source: &str) -> (String, Vec<Span>) {
         let start = out.len();
         let (indent, rest) = split_indent(line);
         let block = if let Some((level, rest)) = heading(rest) {
-            inline(rest, &mut out, &mut spans);
+            inline(rest, &mut out, &mut spans, custom);
             Some(Style::Heading { level })
         } else if let Some(rest) = rest.strip_prefix("> ").or_else(|| rest.strip_prefix('>')) {
-            inline(rest, &mut out, &mut spans);
+            inline(rest, &mut out, &mut spans, custom);
             Some(Style::Quote)
         } else if let Some((ordered, rest)) = list_item(rest) {
-            inline(rest, &mut out, &mut spans);
+            inline(rest, &mut out, &mut spans, custom);
             Some(Style::ListItem { ordered, depth: (indent / 2).min(6) as u8 })
         } else {
-            inline(line, &mut out, &mut spans);
+            inline(line, &mut out, &mut spans, custom);
             None
         };
         if let Some(style) = block {
@@ -90,7 +93,7 @@ fn list_item(line: &str) -> Option<(bool, &str)> {
 }
 
 /// One line's inline markup, appended to `out` with its ranges.
-fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>) {
+fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>, custom: Custom) {
     let mut at = 0;
     while at < text.len() {
         let rest = &text[at..];
@@ -111,7 +114,7 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>) {
             let word_edge = marker == "__" && before.is_some_and(char::is_alphanumeric);
             if !word_edge {
                 if let Some(close) = closing(rest, marker.len(), marker, false) {
-                    wrap(&rest[marker.len()..close], style, out, spans);
+                    wrap(&rest[marker.len()..close], style, out, spans, custom);
                     at += close + marker.len();
                     continue;
                 }
@@ -121,7 +124,7 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>) {
             let word_edge = first == '_' && before.is_some_and(char::is_alphanumeric);
             if !word_edge {
                 if let Some(close) = closing(rest, 1, &first.to_string(), first == '_') {
-                    wrap(&rest[1..close], Style::Italic, out, spans);
+                    wrap(&rest[1..close], Style::Italic, out, spans, custom);
                     at += close + 1;
                     continue;
                 }
@@ -142,7 +145,7 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>) {
         if first == '[' {
             if let Some((label, url, used)) = link(rest) {
                 let start = out.len();
-                inline(label, out, spans);
+                inline(label, out, spans, custom);
                 span(spans, start, out.len(), Style::Link { url: url.to_owned() });
                 at += used;
                 continue;
@@ -153,6 +156,16 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>) {
                 out.push_str(&emoji);
                 at += used;
                 continue;
+            }
+            // Not a standard emoji: the server's own, which stays as typed and is drawn as its picture.
+            if let Some((name, used)) = shortcode_name(rest) {
+                if let Some(file) = custom(name) {
+                    let start = out.len();
+                    out.push_str(&rest[..used]);
+                    span(spans, start, out.len(), Style::Emoji { file });
+                    at += used;
+                    continue;
+                }
             }
         }
         if first == 'h' && !before.is_some_and(char::is_alphanumeric) && (rest.starts_with("https://") || rest.starts_with("http://")) {
@@ -170,9 +183,9 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>) {
     }
 }
 
-fn wrap(inner: &str, style: Style, out: &mut String, spans: &mut Vec<Span>) {
+fn wrap(inner: &str, style: Style, out: &mut String, spans: &mut Vec<Span>, custom: Custom) {
     let start = out.len();
-    inline(inner, out, spans);
+    inline(inner, out, spans, custom);
     span(spans, start, out.len(), style);
 }
 
@@ -216,14 +229,21 @@ fn link(text: &str) -> Option<(&str, &str, usize)> {
         .then_some((label, url, label_end + 2 + close + 1))
 }
 
-/// `:name:` for a standard emoji, as the emoji, and how much it took.
-fn shortcode(text: &str) -> Option<(String, usize)> {
+/// The name in a `:name:` at the start of `text`, and how much the whole took. The closing colon must
+/// be there: a time like `10:30:45` has a name that is not one.
+fn shortcode_name(text: &str) -> Option<(&str, usize)> {
     let name = text[1..].split(':').next()?;
-    if name.is_empty() || name.len() > 40 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c)) {
+    let closed = text[1 + name.len()..].starts_with(':');
+    if !closed || name.is_empty() || name.len() > 40 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c)) {
         return None;
     }
-    let emoji = super::super::slack::emoji::standard(name)?;
-    Some((emoji, name.len() + 2))
+    Some((name, name.len() + 2))
+}
+
+/// `:name:` for a standard emoji, as the emoji, and how much it took.
+fn shortcode(text: &str) -> Option<(String, usize)> {
+    let (name, used) = shortcode_name(text)?;
+    Some((super::super::slack::emoji::standard(name)?, used))
 }
 
 fn bare_link(text: &str) -> usize {
@@ -243,13 +263,17 @@ fn bare_link(text: &str) -> usize {
 mod tests {
     use super::*;
 
+    fn none(_: &str) -> Option<MediaFile> {
+        None
+    }
+
     fn has(spans: &[Span], text: &str, wanted: &str, style: Style) -> bool {
         spans.iter().any(|s| s.style == style && text.get(s.start as usize..s.end as usize) == Some(wanted))
     }
 
     #[test]
     fn inline_styles_lose_their_markers() {
-        let (text, spans) = read("a **bold** and *it* and ~~gone~~ and `code` and __also bold__");
+        let (text, spans) = read("a **bold** and *it* and ~~gone~~ and `code` and __also bold__", &none);
         assert_eq!(text, "a bold and it and gone and code and also bold");
         assert!(has(&spans, &text, "bold", Style::Bold) && has(&spans, &text, "also bold", Style::Bold));
         assert!(has(&spans, &text, "it", Style::Italic) && has(&spans, &text, "gone", Style::Strike));
@@ -258,27 +282,27 @@ mod tests {
 
     #[test]
     fn nesting_and_escapes_and_stray_marks() {
-        let (text, spans) = read("**bold *and it***");
+        let (text, spans) = read("**bold *and it***", &none);
         assert_eq!(text, "bold and it");
         assert!(has(&spans, &text, "bold and it", Style::Bold) && has(&spans, &text, "and it", Style::Italic));
-        assert_eq!(read(r"\*plain\*").0, "*plain*");
-        assert_eq!(read("2 * 3 * 4").0, "2 * 3 * 4");
-        assert_eq!(read("snake_case_name").0, "snake_case_name");
-        assert_eq!(read("**open").0, "**open");
+        assert_eq!(read(r"\*plain\*", &none).0, "*plain*");
+        assert_eq!(read("2 * 3 * 4", &none).0, "2 * 3 * 4");
+        assert_eq!(read("snake_case_name", &none).0, "snake_case_name");
+        assert_eq!(read("**open", &none).0, "**open");
     }
 
     #[test]
     fn links_are_spans_and_bare_addresses_too() {
-        let (text, spans) = read("see [the docs](https://example.com/a) or https://example.org/b.");
+        let (text, spans) = read("see [the docs](https://example.com/a) or https://example.org/b.", &none);
         assert_eq!(text, "see the docs or https://example.org/b.");
         assert!(has(&spans, &text, "the docs", Style::Link { url: "https://example.com/a".into() }));
         assert!(has(&spans, &text, "https://example.org/b", Style::Link { url: "https://example.org/b".into() }));
-        assert_eq!(read("[x](javascript:alert(1))").0, "[x](javascript:alert(1))");
+        assert_eq!(read("[x](javascript:alert(1))", &none).0, "[x](javascript:alert(1))");
     }
 
     #[test]
     fn blocks_lose_their_markers_and_keep_their_lines() {
-        let (text, spans) = read("# Title\n> quoted\n- one\n  - nested\n1. first\nplain");
+        let (text, spans) = read("# Title\n> quoted\n- one\n  - nested\n1. first\nplain", &none);
         assert_eq!(text, "Title\nquoted\none\nnested\nfirst\nplain");
         assert!(has(&spans, &text, "Title", Style::Heading { level: 1 }));
         assert!(has(&spans, &text, "quoted", Style::Quote));
@@ -289,17 +313,29 @@ mod tests {
 
     #[test]
     fn a_fence_keeps_its_body_untouched_and_names_its_language() {
-        let (text, spans) = read("before\n```rust\nlet a = **b**;\n```\nafter");
+        let (text, spans) = read("before\n```rust\nlet a = **b**;\n```\nafter", &none);
         assert_eq!(text, "before\nlet a = **b**;\nafter");
         assert!(has(&spans, &text, "let a = **b**;", Style::CodeBlock { language: "rust".into() }));
         // Never closed: the rest is code.
-        assert_eq!(read("```\nx\ny").0, "x\ny");
+        assert_eq!(read("```\nx\ny", &none).0, "x\ny");
     }
 
     #[test]
     fn emoji_shortcodes_become_emoji_and_unknown_names_stay() {
-        assert_eq!(read("hi :smile:").0, "hi \u{1F604}");
-        assert_eq!(read("at 10:30:45 ok").0, "at 10:30:45 ok");
-        assert_eq!(read(":notanemojiname:").0, ":notanemojiname:");
+        assert_eq!(read("hi :smile:", &none).0, "hi \u{1F604}");
+        assert_eq!(read("at 10:30:45 ok", &none).0, "at 10:30:45 ok");
+        assert_eq!(read(":notanemojiname:", &none).0, ":notanemojiname:");
+    }
+
+    #[test]
+    fn a_custom_emoji_stays_as_typed_and_is_drawn_as_its_picture() {
+        let known = |name: &str| (name == "partyparrot").then(|| MediaFile::new("emoji:partyparrot:e1", protocol::MediaKind::Emoji));
+        let (text, spans) = read("go :partyparrot: go :unknown: 10:30:45", &known);
+        assert_eq!(text, "go :partyparrot: go :unknown: 10:30:45");
+        let wearing: Vec<&str> = spans.iter().filter(|s| matches!(s.style, Style::Emoji { .. })).map(|s| &text[s.start as usize..s.end as usize]).collect();
+        assert_eq!(wearing, [":partyparrot:"]);
+        // A standard name never asks for the server's.
+        let never = |_: &str| -> Option<MediaFile> { panic!("asked about a standard emoji") };
+        assert_eq!(read(":smile:", &never).0, "\u{1F604}");
     }
 }

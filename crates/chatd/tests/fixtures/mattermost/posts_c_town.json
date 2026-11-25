@@ -22,7 +22,14 @@
       "metadata": {
         "files": [
           {
-            "name": "trail.jpg"
+            "id": "f_trail",
+            "name": "trail.jpg",
+            "extension": "jpg",
+            "size": 2048,
+            "mime_type": "image/jpeg",
+            "width": 4000,
+            "height": 3000,
+            "has_preview_image": true
           }
         ],
         "reactions": null
@@ -85,7 +92,7 @@
       "user_id": "u_robin",
       "channel_id": "c_town",
       "root_id": "",
-      "message": "Heads up @sam the **creek route** is on :smile:",
+      "message": "Heads up @sam the **creek route** is on :smile: :partyparrot:",
       "type": "",
       "pending_post_id": "",
       "metadata": {

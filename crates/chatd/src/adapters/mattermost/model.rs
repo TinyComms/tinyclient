@@ -2,7 +2,7 @@
 //! into the rows and messages chatd stores.
 
 use crate::store::{ConversationRow, PersonRow};
-use protocol::{ConversationKind, Message, MessageKind, Reaction, ReplyTo};
+use protocol::{Attachment, ConversationKind, MediaFile, MediaKind, Message, MessageKind, Reaction, ReplyTo};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -95,9 +95,18 @@ pub(super) struct User {
     pub nickname: String,
     #[serde(default)]
     pub is_bot: bool,
+    /// When the picture last changed, in milliseconds. It is in the file's id, so a new one is
+    /// fetched.
+    #[serde(default)]
+    pub last_picture_update: i64,
 }
 
 impl User {
+    /// The picture. Mattermost makes one with the first letter for someone who set none.
+    pub(super) fn avatar(&self) -> MediaFile {
+        MediaFile { width: 128, height: 128, ..MediaFile::new(format!("avatar:{}:{}", self.id, self.last_picture_update), MediaKind::Avatar) }
+    }
+
     /// The name people go by: the full name, else the nickname, else the handle.
     pub(super) fn display(&self) -> String {
         let full = format!("{} {}", self.first_name, self.last_name).trim().to_owned();
@@ -109,6 +118,7 @@ impl User {
             id: self.id.clone(),
             name: self.display(),
             handle: format!("@{}", self.username),
+            avatar: Some(self.avatar().id),
             bot: self.is_bot,
             ..PersonRow::default()
         }
@@ -125,7 +135,20 @@ pub(super) struct Reacted {
 #[derive(Deserialize, Default, Clone, Debug)]
 pub(super) struct File {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// The server made a smaller picture (`/preview`).
+    #[serde(default)]
+    pub has_preview_image: bool,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -182,7 +205,56 @@ pub(super) struct Cast<'a> {
     pub me: &'a str,
     pub my_handle: &'a str,
     pub name_of: &'a dyn Fn(&str) -> String,
+    /// `https://host/api/v4`, where the files are.
+    pub api: &'a str,
+    /// The picture of a custom emoji by its name, or `None` for a name that is not one.
+    pub emoji: &'a dyn Fn(&str) -> Option<MediaFile>,
+    /// A person's picture, for a person already known.
+    pub avatar: &'a dyn Fn(&str) -> Option<MediaFile>,
 }
+
+/// What a post's files and pictures came to: each with the address it is fetched from.
+#[derive(Default)]
+pub(super) struct Files {
+    pub files: Vec<(MediaFile, String)>,
+}
+
+/// A post's file as an attachment. Every address is on the server and is fetched with the session.
+fn attachment(file: &File, api: &str, found: &mut Files) -> Attachment {
+    let kind = match file.mime_type.as_str() {
+        "image/gif" => MediaKind::Gif,
+        mime if mime.starts_with("image/") => MediaKind::Image,
+        mime if mime.starts_with("video/") => MediaKind::Video,
+        mime if mime.starts_with("audio/") => MediaKind::Audio,
+        _ => MediaKind::File,
+    };
+    let whole = MediaFile { width: file.width, height: file.height, bytes: file.size, ..MediaFile::new(format!("file:{}", file.id), kind) };
+    found.files.push((whole.clone(), format!("{api}/files/{}", file.id)));
+    let longest = file.width.max(file.height);
+    // A picture is drawn in the row from a smaller copy when the server made one: the preview is
+    // 1024 wide at most. A small one, or a GIF that has to move, is drawn from itself.
+    let thumb = match kind {
+        MediaKind::Image if file.has_preview_image && longest > PREVIEW => {
+            let (width, height) = if file.width >= file.height {
+                (PREVIEW, (u64::from(file.height) * u64::from(PREVIEW) / u64::from(file.width.max(1))) as u32)
+            } else {
+                ((u64::from(file.width) * u64::from(PREVIEW) / u64::from(file.height.max(1))) as u32, PREVIEW)
+            };
+            let preview = MediaFile { width, height, ..MediaFile::new(format!("preview:{}", file.id), MediaKind::Image) };
+            found.files.push((preview.clone(), format!("{api}/files/{}/preview", file.id)));
+            Some(preview)
+        }
+        MediaKind::Image | MediaKind::Gif => Some(whole.clone()),
+        _ => None,
+    };
+    let mut attached = Attachment::new(if file.name.is_empty() { "untitled" } else { &file.name }, whole);
+    attached.thumb = thumb;
+    attached.mime = file.mime_type.clone();
+    attached
+}
+
+/// The longest side of the server's preview of a picture.
+const PREVIEW: u32 = 1024;
 
 /// `@handle` as a word, or a broadcast, in `text`.
 fn names_me(text: &str, handle: &str) -> bool {
@@ -196,19 +268,14 @@ fn names_me(text: &str, handle: &str) -> bool {
     (!handle.is_empty() && mention(handle)) || ["all", "channel", "here"].into_iter().any(mention)
 }
 
-pub(super) fn message(post: &Post, cast: &Cast, roots: &HashMap<String, Post>, direct: bool) -> Message {
+pub(super) fn message(post: &Post, cast: &Cast, roots: &HashMap<String, Post>, direct: bool, found: &mut Files) -> Message {
     let outgoing = post.user_id == cast.me;
-    let (mut text, spans) = super::markdown::read(&post.message);
-    // Files are not fetched yet: they are named, so a post of only a picture is not blank.
-    for file in &post.metadata.files {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&format!("\u{1F4CE} {}", file.name));
-    }
+    let (text, spans) = super::markdown::read(&post.message, cast.emoji);
     let name = (cast.name_of)(&post.user_id);
     let mut message = Message::plain(post.id.clone(), name, text, post.create_at / 1000, outgoing);
     message.sender.id = post.user_id.clone();
+    message.sender.avatar = (cast.avatar)(&post.user_id);
+    message.attachments = post.metadata.files.iter().filter(|file| !file.id.is_empty()).map(|file| attachment(file, cast.api, found)).collect();
     message.sent_subsec_millis = (post.create_at % 1000) as u32;
     message.spans = spans;
     message.edited = post.edit_at > 0;
@@ -226,25 +293,27 @@ pub(super) fn message(post: &Post, cast: &Cast, roots: &HashMap<String, Post>, d
             Some(root) => ReplyTo {
                 id: root.id.clone(),
                 sender: (cast.name_of)(&root.user_id),
-                snippet: super::markdown::read(&root.message).0.chars().take(120).collect(),
+                snippet: super::markdown::read(&root.message, &|_: &str| None).0.chars().take(120).collect(),
                 ..ReplyTo::default()
             },
             None => ReplyTo { id: post.root_id.clone(), ..ReplyTo::default() },
         });
     }
-    message.reactions = reactions(&post.metadata.reactions, cast.me);
+    message.reactions = reactions(&post.metadata.reactions, cast.me, cast.emoji);
     message
 }
 
 /// Each emoji once, in the order first used, with who used it.
-pub(super) fn reactions(all: &[Reacted], me: &str) -> Vec<Reaction> {
+pub(super) fn reactions(all: &[Reacted], me: &str, custom: &dyn Fn(&str) -> Option<MediaFile>) -> Vec<Reaction> {
     let mut out: Vec<Reaction> = Vec::new();
     for reacted in all {
-        let emoji = super::super::slack::emoji::standard(&reacted.emoji_name).unwrap_or_else(|| format!(":{}:", reacted.emoji_name));
+        let standard = super::super::slack::emoji::standard(&reacted.emoji_name);
+        let file = if standard.is_none() { custom(&reacted.emoji_name) } else { None };
+        let emoji = standard.unwrap_or_else(|| format!(":{}:", reacted.emoji_name));
         let at = match out.iter().position(|reaction| reaction.emoji == emoji) {
             Some(at) => at,
             None => {
-                out.push(Reaction { emoji, ..Reaction::default() });
+                out.push(Reaction { emoji, file, ..Reaction::default() });
                 out.len() - 1
             }
         };
@@ -291,8 +360,16 @@ mod tests {
         }
     }
 
+    fn no_emoji(_: &str) -> Option<MediaFile> {
+        None
+    }
+
     fn cast() -> Cast<'static> {
-        Cast { me: "u1", my_handle: "sam", name_of: &name_of }
+        Cast { me: "u1", my_handle: "sam", name_of: &name_of, api: "https://mm.example/api/v4", emoji: &no_emoji, avatar: &no_emoji }
+    }
+
+    fn make(post: &Post, roots: &HashMap<String, Post>, direct: bool) -> Message {
+        message(post, &cast(), roots, direct, &mut Files::default())
     }
 
     #[test]
@@ -302,7 +379,7 @@ mod tests {
             "message": "hi **all**", "metadata": {"reactions": null}
         }))
         .unwrap();
-        let message = message(&post, &cast(), &HashMap::new(), false);
+        let message = make(&post, &HashMap::new(), false);
         assert_eq!((message.sent, message.sent_subsec_millis), (1_700_000_000, 123));
         assert_eq!((message.text.as_str(), message.sender.name.as_str()), ("hi all", "Robin Vale"));
         assert!(!message.outgoing && !message.edited && message.reactions.is_empty());
@@ -313,44 +390,87 @@ mod tests {
         assert!(names_me("hey @sam, look", "sam") && names_me("@here now", "sam") && names_me("@channel", ""));
         assert!(!names_me("email sam@example.test", "sam") && !names_me("@samantha", "sam"));
         let post = Post { id: "p".into(), user_id: "u2".into(), message: "ping @sam".into(), ..Post::default() };
-        assert!(message(&post, &cast(), &HashMap::new(), false).mentions_me);
+        assert!(make(&post, &HashMap::new(), false).mentions_me);
         let mine = Post { user_id: "u1".into(), ..post.clone() };
-        assert!(!message(&mine, &cast(), &HashMap::new(), false).mentions_me, "never my own");
+        assert!(!make(&mine, &HashMap::new(), false).mentions_me, "never my own");
         let plain = Post { message: "no".into(), ..post };
-        assert!(message(&plain, &cast(), &HashMap::new(), true).mentions_me, "everything in a direct chat names me");
+        assert!(make(&plain, &HashMap::new(), true).mentions_me, "everything in a direct chat names me");
     }
 
     #[test]
     fn our_own_nonce_comes_back_as_the_client_id() {
         let post = Post { id: "p".into(), user_id: "u1".into(), pending_post_id: "u1:client-7".into(), ..Post::default() };
-        assert_eq!(message(&post, &cast(), &HashMap::new(), false).client_id.as_deref(), Some("client-7"));
+        assert_eq!(make(&post, &HashMap::new(), false).client_id.as_deref(), Some("client-7"));
         let theirs = Post { user_id: "u2".into(), ..post };
-        assert_eq!(message(&theirs, &cast(), &HashMap::new(), false).client_id, None);
+        assert_eq!(make(&theirs, &HashMap::new(), false).client_id, None);
     }
 
     #[test]
     fn reactions_group_by_emoji_and_know_which_are_mine() {
         let used = |who: &str, emoji: &str| Reacted { user_id: who.into(), post_id: "p".into(), emoji_name: emoji.into() };
         let all = [used("u2", "+1"), used("u1", "+1"), used("u2", "my_custom")];
-        let grouped = reactions(&all, "u1");
+        let grouped = reactions(&all, "u1", &|name: &str| (name == "my_custom").then(|| MediaFile::new("emoji:my_custom:e9", MediaKind::Emoji)));
         assert_eq!(grouped.len(), 2);
         assert_eq!((grouped[0].count, grouped[0].mine, grouped[0].who.len()), (2, true, 2));
         assert_eq!((grouped[1].emoji.as_str(), grouped[1].mine), (":my_custom:", false));
     }
 
     #[test]
-    fn a_reply_quotes_its_root_and_files_are_named() {
+    fn a_reply_quotes_its_root() {
         let root = Post { id: "r".into(), user_id: "u2".into(), message: "**start** here".into(), ..Post::default() };
         let roots = HashMap::from([("r".to_owned(), root)]);
-        let reply = Post {
-            id: "p".into(), user_id: "u1".into(), root_id: "r".into(), message: "ok".into(),
-            metadata: Meta { files: vec![File { name: "trail.jpg".into() }], ..Meta::default() },
-            ..Post::default()
-        };
-        let message = message(&reply, &cast(), &roots, false);
-        let quoted = message.reply_to.unwrap();
+        let reply = Post { id: "p".into(), user_id: "u1".into(), root_id: "r".into(), message: "ok".into(), ..Post::default() };
+        let quoted = make(&reply, &roots, false).reply_to.unwrap();
         assert_eq!((quoted.sender.as_str(), quoted.snippet.as_str()), ("Robin Vale", "start here"));
-        assert_eq!(message.text, "ok\n\u{1F4CE} trail.jpg");
+    }
+
+    fn with_file(file: File) -> Post {
+        Post { id: "p".into(), user_id: "u2".into(), metadata: Meta { files: vec![file], ..Meta::default() }, ..Post::default() }
+    }
+
+    #[test]
+    fn a_big_picture_is_drawn_from_the_servers_preview_and_opens_whole() {
+        let file = File { id: "f1".into(), name: "trail.jpg".into(), size: 3_000_000, mime_type: "image/jpeg".into(), width: 4000, height: 3000, has_preview_image: true };
+        let mut found = Files::default();
+        let message = message(&with_file(file), &cast(), &HashMap::new(), false, &mut found);
+        let shown = &message.attachments[0];
+        assert_eq!((shown.name.as_str(), shown.mime.as_str(), shown.file.id.as_str(), shown.file.kind), ("trail.jpg", "image/jpeg", "file:f1", MediaKind::Image));
+        assert_eq!((shown.file.width, shown.file.height, shown.file.bytes), (4000, 3000, 3_000_000));
+        let thumb = shown.thumb.as_ref().expect("a preview to draw from");
+        assert_eq!((thumb.id.as_str(), thumb.width, thumb.height), ("preview:f1", 1024, 768));
+        let addresses: Vec<&str> = found.files.iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(addresses, ["https://mm.example/api/v4/files/f1", "https://mm.example/api/v4/files/f1/preview"]);
+    }
+
+    #[test]
+    fn a_small_picture_a_gif_and_a_plain_file_each_come_as_what_they_are() {
+        let make_file = |id: &str, mime: &str, width: u32, preview: bool| File { id: id.into(), name: format!("{id}.x"), size: 10, mime_type: mime.into(), width, height: width, has_preview_image: preview };
+        let small = make(&with_file(make_file("a", "image/png", 300, true)), &HashMap::new(), false);
+        assert_eq!(small.attachments[0].thumb.as_ref().unwrap().id, "file:a", "small enough to draw from itself");
+        let gif = make(&with_file(make_file("b", "image/gif", 2000, true)), &HashMap::new(), false);
+        assert_eq!((gif.attachments[0].file.kind, gif.attachments[0].thumb.as_ref().unwrap().id.as_str()), (MediaKind::Gif, "file:b"));
+        let pdf = make(&with_file(make_file("c", "application/pdf", 0, false)), &HashMap::new(), false);
+        assert_eq!((pdf.attachments[0].file.kind, pdf.attachments[0].thumb.is_none()), (MediaKind::File, true));
+        let none = Post { id: "p".into(), metadata: Meta { files: vec![File::default()], ..Meta::default() }, ..Post::default() };
+        assert!(make(&none, &HashMap::new(), false).attachments.is_empty(), "a file with no id is not one");
+    }
+
+    #[test]
+    fn a_custom_emoji_reaction_carries_its_picture_and_a_standard_one_does_not() {
+        let used = |emoji: &str| Reacted { user_id: "u2".into(), post_id: "p".into(), emoji_name: emoji.into() };
+        let custom = |name: &str| (name == "my_custom").then(|| MediaFile::new("emoji:my_custom:e9", MediaKind::Emoji));
+        let both = reactions(&[used("+1"), used("my_custom")], "u1", &custom);
+        assert!(both[0].file.is_none());
+        assert_eq!((both[1].emoji.as_str(), both[1].file.as_ref().map(|f| f.id.as_str())), (":my_custom:", Some("emoji:my_custom:e9")));
+    }
+
+    #[test]
+    fn the_sender_wears_their_picture_when_one_is_known() {
+        let wears = |id: &str| (id == "u2").then(|| MediaFile::new("avatar:u2:5", MediaKind::Avatar));
+        let cast = Cast { avatar: &wears, ..cast() };
+        let post = Post { id: "p".into(), user_id: "u2".into(), ..Post::default() };
+        let message = message(&post, &cast, &HashMap::new(), false, &mut Files::default());
+        assert_eq!(message.sender.avatar.map(|file| file.id), Some("avatar:u2:5".to_owned()));
     }
 
     #[test]

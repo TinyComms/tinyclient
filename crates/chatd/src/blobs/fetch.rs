@@ -51,7 +51,9 @@ impl Hosts {
         // Files on a Tiny server are fetched with that server's bearer. This is before the
         // local-host shortcut, so a test server on 127.0.0.1 still asks Download. The adapter
         // attaches the bearer only when the address is its own.
-        if network == Network::Tiny {
+        // The same for Mattermost, whose files are on the user's own server: the adapter adds the
+        // session only to an address under that server's.
+        if network == Network::Tiny || network == Network::Mattermost {
             return Some(Trust::Session);
         }
         if let Some((_, trust)) = self.local.iter().find(|(local, _)| *local == host) {
@@ -88,7 +90,7 @@ impl Hosts {
             Network::Messages => (&[], &[]),
             // Already returned above, before the local-host shortcut. Kept so the match is complete.
             Network::Tiny => (&[], &[]),
-            // Its files sit on the user's own server, and need the session. Not fetched yet.
+            // Returned above, with Tiny.
             Network::Mattermost => (&[], &[]),
         };
         if session.iter().any(|name| under(&host, name)) {
@@ -743,6 +745,9 @@ mod tests {
         assert_eq!(trust(Network::Tiny, "https://chat.example/v1/media/a"), Some(Trust::Session));
         assert_eq!(trust(Network::Tiny, "http://127.0.0.1:9/v1/media/a"), Some(Trust::Session));
         assert_eq!(trust(Network::Tiny, "https://chat.example@evil.example/v1/media/a"), None);
+        // Mattermost is the same: the address is the user's own server, and its adapter adds the
+        // session only to one under that server (`same_server`), so the host is not decided here.
+        assert_eq!(trust(Network::Mattermost, "https://mm.example/api/v4/files/a"), Some(Trust::Session));
     }
 
     #[test]
