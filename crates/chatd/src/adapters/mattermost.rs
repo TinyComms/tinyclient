@@ -151,7 +151,16 @@ pub(crate) fn combine(existing: &str, fresh: &str) -> Result<String, String> {
 
 /// What a Mattermost account can do at most, for the capability table.
 pub fn capability_ceiling() -> Capabilities {
-    Capabilities { text_limit: TEXT_LIMIT, ..Capabilities::default() }
+    Capabilities {
+        text_limit: TEXT_LIMIT,
+        // What the adapter does. The shell draws a menu item or a button only for what is said
+        // here, so a thing left out is hidden, however well it works underneath.
+        reply: true,
+        edit: true,
+        delete: true,
+        reactions: true,
+        ..Capabilities::default()
+    }
 }
 
 #[derive(Default)]
@@ -539,7 +548,11 @@ impl Mattermost {
 
     /// `emoji` is the character the picker gave, or `:name:` for one that has no character.
     fn react(&self, conversation: &str, message: &str, emoji: &str, on: bool) -> Result<(), Refusal> {
-        let name = super::slack::emoji::name(emoji).unwrap_or_else(|| emoji.trim_matches(':').to_owned());
+        // A custom one comes as its registered file's id (`emoji:name:id`) or as `:name:`.
+        let name = match emoji.strip_prefix("emoji:") {
+            Some(file) => file.split(':').next().unwrap_or_default().to_owned(),
+            None => super::slack::emoji::name(emoji).unwrap_or_else(|| emoji.trim_matches(':').to_owned()),
+        };
         if on {
             let body = json!({"user_id": self.me, "post_id": message, "emoji_name": name});
             self.api.post("/reactions", &body).map_err(refused)?;
@@ -572,6 +585,14 @@ fn answer(reply: super::Reply<()>, done: Result<(), Refusal>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_account_says_what_the_adapter_does_and_nothing_it_does_not() {
+        let can = capability_ceiling();
+        assert!(can.reply && can.edit && can.delete && can.reactions);
+        // Not built yet: each would draw a control that does nothing.
+        assert!(!can.reactors && !can.pins && !can.threads && !can.forward && !can.search);
+    }
 
     #[test]
     fn a_file_is_fetched_with_the_session_only_from_under_the_servers_address() {

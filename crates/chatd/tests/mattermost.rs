@@ -673,6 +673,12 @@ fn sending_editing_deleting_reacting_and_reading_go_to_the_server() {
     assert_eq!(world.ask(Request::React { conversation: town.clone(), message_id: "p5".into(), emoji: "\u{1F440}".into(), on: false, burst: false }), Response::Ok);
     assert_eq!(world.fake.calls("DELETE", "/users/u_me/posts/p5/reactions/eyes").len(), 1);
 
+    // A custom emoji is reacted with as the shell has it: its file's id, or `:name:`.
+    for spelled in ["emoji:mycustom:em_my", ":mycustom:"] {
+        assert_eq!(world.ask(Request::React { conversation: town.clone(), message_id: "p4".into(), emoji: spelled.into(), on: true, burst: false }), Response::Ok, "{spelled}");
+        assert_eq!(world.fake.calls("POST", "/reactions").pop().unwrap().body["emoji_name"], "mycustom", "{spelled}");
+    }
+
     // Mattermost deletes for everyone only.
     let alone = world.ask(Request::Delete { conversation: town.clone(), message_id: "p3".into(), scope: protocol::DeleteScope::Me });
     assert!(matches!(alone, Response::Error { code: ErrorCode::Refused, .. }), "{alone:?}");
