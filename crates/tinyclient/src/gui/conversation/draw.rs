@@ -3107,8 +3107,10 @@ impl Pane {
             && (page.starts_with("https://") || page.starts_with("http://"))
             && self.open.as_ref().is_some_and(|open| open.key.network == protocol::Network::Discord);
         let tile = match shape {
-            MediaShape::Video => self.moving(message, attachment, tile, cx),
-            MediaShape::Gif if media::is_video(attachment) => self.moving(message, attachment, tile, cx),
+            MediaShape::Video => self.moving(message, attachment, tile, false, cx),
+            // A GIF Discord also sends as video, whose poster is an animated image: it is playing
+            // already, so there is nothing for a play button to offer.
+            MediaShape::Gif if media::is_video(attachment) => self.moving(message, attachment, tile, frames, cx),
             _ => {
                 // A GIF says so where it does not play by itself. One held still (the setting
                 // is Never, the network sent a still, or there was no room) shows that a click
