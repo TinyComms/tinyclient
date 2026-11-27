@@ -26,6 +26,9 @@ fn waiting(attention: u32, unread: bool) -> String {
     }
 }
 
+/// Servers a rail list shows before it says how many more there are.
+const FLYOUT_SHOWN: usize = 5;
+
 /// A list of servers hanging off a rail icon. `button` and `list`: the pointer is on the icon, on
 /// the list. `shown`: the beat before it appears has passed.
 #[derive(Clone, Debug)]
@@ -172,7 +175,8 @@ impl Shell {
             _ => None,
         };
         let mut menu = super::components::menu().w(px(260.)).child(super::components::menu_label(format!("{} · {}", network.label(), if network == Network::Slack { "Workspaces" } else { "Servers" })));
-        for (ix, space) in here.iter().enumerate() {
+        let more = here.len().saturating_sub(FLYOUT_SHOWN);
+        for (ix, space) in here.iter().take(FLYOUT_SHOWN).enumerate() {
             let key = space.key.clone();
             let icon = self.media_path(&space.key, space.icon.as_ref());
             menu = menu.child(
@@ -201,6 +205,28 @@ impl Shell {
                     .child(Avatar::new(&space.key, &space.name, 20.).shape(Shape::Place).image_at(icon).build())
                     .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(space.name.clone()))
                     .children(super::components::rollup_badge(space.attention, space.unread)),
+            );
+        }
+        if more > 0 {
+            menu = menu.child(
+                div()
+                    .id("rail-flyout-more")
+                    .h(px(28.))
+                    .px(px(8.))
+                    .mx(px(4.))
+                    .rounded(px(theme::R_CONTROL))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.layout_state.flyout = None;
+                        this.visit(Mode::Network(network), window, cx);
+                    }))
+                    .child(div().size(px(20.)).flex_none().flex().items_center().justify_center().child(glyph("icons/ellipsis.svg", 14., theme::text_faint())))
+                    .child(div().flex_1().min_w_0().type_ui().text_color(theme::text_soft()).child(format!("{more} more")))
+                    .child(glyph("icons/chevron-right.svg", 12., theme::text_faint())),
             );
         }
         let menu = menu.id("rail-flyout-list").on_hover(cx.listener(move |this, over: &bool, _, cx| {
