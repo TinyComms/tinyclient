@@ -178,7 +178,11 @@ fn denial(status: u16, body: &Value) -> Denied {
 fn refusal(status: u16, body: &Value) -> String {
     match status {
         403 => "Mattermost says you may not do that.".to_owned(),
-        404 => "Mattermost could not find that.".to_owned(),
+        // Its own words say what: a post that is gone, an emoji it does not know, a missing channel.
+        404 => match body["message"].as_str().filter(|words| !words.is_empty()) {
+            Some(words) => format!("Mattermost could not find that: {}", words.chars().take(160).collect::<String>()),
+            None => "Mattermost could not find that.".to_owned(),
+        },
         413 => "That is too big for this Mattermost server.".to_owned(),
         429 => "Mattermost asks to slow down. Try again in a moment.".to_owned(),
         500..=599 => "Mattermost is having a problem. Try again in a moment.".to_owned(),
@@ -217,6 +221,8 @@ mod tests {
     #[test]
     fn a_refusal_is_in_words_and_never_an_error_code() {
         assert_eq!(refusal(403, &Value::Null), "Mattermost says you may not do that.");
+        assert_eq!(refusal(404, &json!({"message": "Unable to find the emoji."})), "Mattermost could not find that: Unable to find the emoji.");
+        assert_eq!(refusal(404, &Value::Null), "Mattermost could not find that.");
         assert!(refusal(500, &Value::Null).contains("problem"));
         assert_eq!(refusal(400, &json!({"message": "Message is too long."})), "Message is too long.");
         assert_eq!(refusal(418, &Value::Null), "Mattermost answered 418.");
