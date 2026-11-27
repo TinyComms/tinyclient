@@ -775,6 +775,49 @@ fn a_thread_is_a_conversation_of_its_own_with_its_root_and_replies() {
 }
 
 #[test]
+fn the_picker_lists_the_servers_emoji_and_reactions_may_use_them() {
+    let world = World::start();
+    world.ready();
+    let account = world.key("c_town").account();
+    let page = |query: &str, cursor: Option<String>| match world.ask(Request::Catalog { account: account.clone(), kind: protocol::CatalogKind::Emoji, space: None, query: query.into(), cursor }) {
+        Response::Catalog { items, cursor } => (items, cursor),
+        other => panic!("{other:?}"),
+    };
+    // Every one the server has, by name, a page at a time, each with its picture.
+    let (first, next) = page("", None);
+    assert_eq!(first.len(), 42, "two named and forty numbered");
+    assert!(next.is_none());
+    assert_eq!(first[0].name, ":many01:");
+    assert_eq!(first[0].file.as_ref().map(|file| file.id.as_str()), Some("emoji:many01:em_m01"));
+    assert!(first.iter().any(|item| item.name == ":partyparrot:"));
+    // Narrowed by what was typed, colons and capitals ignored.
+    let (found, _) = page(":Parrot", None);
+    assert_eq!(found.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), [":partyparrot:"]);
+    // A picked emoji is a picture the shell can fetch.
+    assert!(fetched(&world, "emoji:partyparrot:em_parrot").path.is_some());
+
+    world.until("history", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
+    // The conversation takes the server's emoji as reactions, beside the standard ones.
+    match world.ask(Request::Reactions { conversation: world.key("c_town") }) {
+        Response::Reactions { rules, .. } => assert_eq!(rules.custom, protocol::EmojiScope::All),
+        other => panic!("{other:?}"),
+    }
+    let react = |emoji: &str| world.ask(Request::React { conversation: world.key("c_town"), message_id: "p5".into(), emoji: emoji.into(), on: true, burst: false });
+    assert_eq!(react("emoji:partyparrot:em_parrot"), Response::Ok);
+    assert_eq!(world.fake.calls("POST", "/reactions").pop().unwrap().body["emoji_name"], "partyparrot");
+    assert_eq!(react("\u{1F389}"), Response::Ok);
+    assert_eq!(world.fake.calls("POST", "/reactions").pop().unwrap().body["emoji_name"], "tada");
+    // One Slack's table lacks still has a name, from the full list: a beetle is `beetle`.
+    assert_eq!(react("\u{1FAB2}"), Response::Ok);
+    assert_eq!(world.fake.calls("POST", "/reactions").pop().unwrap().body["emoji_name"], "beetle");
+    // Something that is no emoji at all is refused in words, and nothing is sent.
+    let sent = world.fake.calls("POST", "/reactions").len();
+    let refused = react("\u{e000}");
+    assert!(matches!(refused, Response::Error { code: ErrorCode::Refused, ref detail } if detail.contains("name of that emoji")), "{refused:?}");
+    assert_eq!(world.fake.calls("POST", "/reactions").len(), sent);
+}
+
+#[test]
 fn a_direct_chat_names_every_message_as_for_the_user() {
     let world = World::start();
     world.ready();

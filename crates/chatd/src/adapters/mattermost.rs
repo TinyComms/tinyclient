@@ -22,12 +22,13 @@ mod api;
 mod live;
 mod markdown;
 mod model;
+mod names;
 pub mod signin;
 
-use super::{keep_connected, serve_commands, Command, Context, Download, Failure, Refusal, Signed};
+use super::{keep_connected, serve_commands, CatalogPage, Command, Context, Download, Failure, Refusal, Signed};
 use api::{Api, Fault};
 use model::{Cast, Chan, Member, Page, Post, Team, User};
-use protocol::{Capabilities, Group, GroupKind, Link, MediaFile, MediaKind, Message};
+use protocol::{Capabilities, CatalogItem, CatalogKind, EmojiScope, Group, GroupKind, Link, MediaFile, MediaKind, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -177,6 +178,8 @@ pub fn capability_ceiling() -> Capabilities {
         edit: true,
         delete: true,
         reactions: true,
+        // The server's own emoji, beside the standard ones, in the picker and in reactions.
+        custom_emoji: EmojiScope::All,
         threads: true,
         direct_threads: true,
         ..Capabilities::default()
@@ -483,6 +486,31 @@ impl Mattermost {
         Ok(())
     }
 
+    /// The picker's list of the server's emoji, by name, matching `query`, a page at a time.
+    fn emoji_catalog(&self, query: &str, cursor: Option<&str>) -> Result<CatalogPage, Fault> {
+        if self.state().catalog.is_none() {
+            self.load_emoji()?;
+        }
+        let query = query.trim().trim_matches(':').to_lowercase();
+        let mut named: Vec<(String, String)> = {
+            let state = self.state();
+            let Some(catalog) = state.catalog.as_ref() else { return Ok(CatalogPage::default()) };
+            catalog.iter().filter(|(name, _)| query.is_empty() || name.to_lowercase().contains(&query)).map(|(name, id)| (name.clone(), id.clone())).collect()
+        };
+        named.sort();
+        let from: usize = cursor.and_then(|cursor| cursor.parse().ok()).unwrap_or(0);
+        let page: Vec<&(String, String)> = named.iter().skip(from).take(protocol::CATALOG_LIMIT).collect();
+        let (mut items, mut files) = (Vec::new(), Vec::new());
+        for (name, id) in &page {
+            let file = MediaFile::new(format!("emoji:{name}:{id}"), MediaKind::Emoji);
+            files.push((file.clone(), format!("{}/emoji/{id}/image", self.api.base())));
+            items.push(CatalogItem { id: file.id.clone(), name: format!(":{name}:"), file: Some(file), pack: String::new(), animated: false, set: String::new(), locked: false });
+        }
+        self.ctx.media(&files).map_err(|err| Fault::Failed(err.to_string()))?;
+        let next = from + page.len();
+        Ok(CatalogPage { items, cursor: (next < named.len()).then(|| next.to_string()) })
+    }
+
     /// The server announced a new emoji.
     pub(super) fn emoji_added(&self, name: &str, id: &str) {
         let mut state = self.state();
@@ -668,6 +696,12 @@ impl Mattermost {
                 };
                 let _ = reply.send(done);
             }
+            Command::Catalog { kind: CatalogKind::Emoji, query, cursor, reply, .. } => {
+                let _ = reply.send(self.emoji_catalog(&query, cursor.as_deref()).map_err(refused));
+            }
+            Command::ReactionRules { reply, .. } => {
+                let _ = reply.send(Ok(reaction_rules()));
+            }
             Command::NamesChanged => self.rename(),
             // A thread has no read marker of its own on a server without collapsed threads.
             Command::MarkRead { conversation_id, .. } if thread_of(&conversation_id).is_some() => {}
@@ -751,7 +785,13 @@ impl Mattermost {
         // A custom one comes as its registered file's id (`emoji:name:id`) or as `:name:`.
         let name = match emoji.strip_prefix("emoji:") {
             Some(file) => file.split(':').next().unwrap_or_default().to_owned(),
-            None => super::slack::emoji::name(emoji).unwrap_or_else(|| emoji.trim_matches(':').to_owned()),
+            None if emoji.is_ascii() => emoji.trim_matches(':').to_owned(),
+            // A standard emoji goes by a name: Slack's table first, which also does skin tones, then
+            // the full Unicode list. Mattermost knows them by the same GitHub-style names.
+            None => match super::slack::emoji::name(emoji).or_else(|| standard_name(emoji)) {
+                Some(name) => name,
+                None => return Err(Refusal::Refused("tinyclient does not know the name of that emoji yet.".to_owned())),
+            },
         };
         if on {
             let body = json!({"user_id": self.me, "post_id": message, "emoji_name": name});
@@ -772,6 +812,18 @@ impl Mattermost {
 fn same_server(base: &str, url: &str) -> bool {
     let base = base.trim_end_matches('/');
     !base.is_empty() && (url == base || url.starts_with(&format!("{base}/")))
+}
+
+/// The name of a standard emoji from the full Unicode list, ignoring a variation selector.
+fn standard_name(emoji: &str) -> Option<String> {
+    let plain = |text: &str| text.replace('\u{fe0f}', "");
+    let wanted = plain(emoji);
+    names::NAMES.iter().find(|(glyph, _)| plain(glyph) == wanted).map(|(_, name)| (*name).to_owned())
+}
+
+/// What a reaction here may be: any standard emoji, and any of the server's own.
+pub(crate) fn reaction_rules() -> protocol::ReactionRules {
+    protocol::ReactionRules { custom: EmojiScope::All, ..protocol::ReactionRules::default() }
 }
 
 fn refused(fault: Fault) -> Refusal {
@@ -812,5 +864,25 @@ mod tests {
         assert!(same_server("https://host/chat", "https://host/chat/api/v4/files/x"));
         assert!(!same_server("https://host/chat", "https://host/chatter/x"));
         assert!(!same_server("https://host/chat", "https://host/other"));
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn every_standard_emoji_has_a_name_not_only_those_slack_lists() {
+        // In both tables, and the same.
+        assert_eq!(standard_name("\u{1F389}").as_deref(), Some("tada"));
+        // With or without the variation selector a keyboard may add.
+        assert_eq!(standard_name("\u{2764}\u{fe0f}"), standard_name("\u{2764}"));
+        // One the full list has and Slack's does not: a beetle, Emoji 13.
+        assert!(super::super::slack::emoji::name("\u{1FAB2}").is_none());
+        assert_eq!(standard_name("\u{1FAB2}").as_deref(), Some("beetle"));
+        // The whole set is there, and a name is a word, never empty or spaced.
+        assert!(names::NAMES.len() > 1_850);
+        assert!(names::NAMES.iter().all(|(glyph, name)| !glyph.is_empty() && !name.is_empty() && !name.contains(' ')));
+        assert_eq!(standard_name("not an emoji"), None);
     }
 }

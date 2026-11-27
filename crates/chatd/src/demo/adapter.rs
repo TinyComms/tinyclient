@@ -658,7 +658,7 @@ impl Demo {
             Network::Signal => crate::adapters::signal::reaction_rules(),
             Network::Messages => crate::adapters::messages::reaction_rules(),
             Network::Tiny => crate::adapters::messages::reaction_rules(),
-            Network::Mattermost => crate::adapters::messages::reaction_rules(),
+            Network::Mattermost => crate::adapters::mattermost::reaction_rules(),
         }
     }
 
