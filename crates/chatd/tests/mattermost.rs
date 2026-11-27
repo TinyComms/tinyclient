@@ -235,6 +235,8 @@ impl Fake {
                 self.echo("post_deleted", &json!({"id": id, "channel_id": "c_town", "user_id": ME}));
                 ok(json!({"status": "OK"}))
             }
+            // The server's own emoji list is the limit: a standard emoji newer than its release is turned down.
+            ("POST", ["reactions"]) if call.body["emoji_name"] == "beans" => (404, Vec::new(), json!({"id": "app.emoji.get_by_name.app_error", "message": "We couldn't find the emoji.", "status_code": 404})),
             ("POST", ["reactions"]) | ("DELETE", ["users", _, "posts", _, "reactions", _]) | ("POST", ["channels", "members", _, "view"]) => ok(json!({"status": "OK"})),
             _ => (404, Vec::new(), json!({"id": "api.not_found", "message": "No route", "status_code": 404})),
         }
@@ -810,6 +812,9 @@ fn the_picker_lists_the_servers_emoji_and_reactions_may_use_them() {
     // One Slack's table lacks still has a name, from the full list: a beetle is `beetle`.
     assert_eq!(react("\u{1FAB2}"), Response::Ok);
     assert_eq!(world.fake.calls("POST", "/reactions").pop().unwrap().body["emoji_name"], "beetle");
+    // A standard emoji this server's own list lacks is turned down by the server, and says so in words.
+    let beans = react("\u{1FAD8}");
+    assert!(matches!(beans, Response::Error { code: ErrorCode::Refused, ref detail } if detail == "This Mattermost server does not have that emoji."), "{beans:?}");
     // Something that is no emoji at all is refused in words, and nothing is sent.
     let sent = world.fake.calls("POST", "/reactions").len();
     let refused = react("\u{e000}");

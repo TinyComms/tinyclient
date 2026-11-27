@@ -795,7 +795,12 @@ impl Mattermost {
         };
         if on {
             let body = json!({"user_id": self.me, "post_id": message, "emoji_name": name});
-            self.api.post("/reactions", &body).map_err(refused)?;
+            self.api.post("/reactions", &body).map_err(|fault| match fault {
+                // The server checks the name against its own emoji, and one added after its release is
+                // not there: a newer standard emoji on an older server. Not a fault in the post.
+                Fault::Missing(_) => Refusal::Refused("This Mattermost server does not have that emoji.".to_owned()),
+                other => refused(other),
+            })?;
         } else {
             self.api.delete(&format!("/users/{}/posts/{message}/reactions/{name}", self.me)).map_err(refused)?;
         }
