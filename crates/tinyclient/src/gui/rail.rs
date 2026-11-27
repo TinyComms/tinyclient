@@ -8,11 +8,12 @@ use super::phone::tokens;
 use super::people::presence;
 use super::sidebar::Mode;
 use super::state::{Shell, Snapshot};
-use super::theme;
+use super::theme::{self, Type};
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Div, ElementId, MouseButton, SharedString, Stateful,
+    div, prelude::*, px, AnyElement, Bounds, Context, Div, ElementId, MouseButton, Pixels, SharedString, Stateful,
     Window,
 };
+use std::time::Duration;
 use protocol::{Link, Network};
 
 /// What a rail button's tooltip says after its name.
@@ -23,6 +24,17 @@ fn waiting(attention: u32, unread: bool) -> String {
         (1, _) => " · 1 waiting".to_owned(),
         (count, _) => format!(" · {count} waiting"),
     }
+}
+
+/// A list of servers hanging off a rail icon. `button` and `list`: the pointer is on the icon, on
+/// the list. `shown`: the beat before it appears has passed.
+#[derive(Clone, Debug)]
+pub struct Flyout {
+    pub network: Network,
+    pub at: Bounds<Pixels>,
+    pub button: bool,
+    pub list: bool,
+    pub shown: bool,
 }
 
 /// One button of the rail.
@@ -57,6 +69,7 @@ impl Shell {
         let phone = super::phone::active();
         const KEYS: [&str; 9] = ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"];
         let label = format!("{name}{}", waiting(attention, unread));
+        let flies = !phone && matches!(mode, Mode::Network(Network::Slack | Network::Mattermost | Network::Discord));
         div()
             .id(id)
             .role(gpui::Role::Button)
@@ -76,6 +89,10 @@ impl Shell {
             .when(!lit && !phone, |button| button.hover(|style| style.bg(theme::hover())))
             .when(phone, |button| button.active(|style| style.bg(theme::pressed())))
             .tooltip(tip(label, KEYS.get(place).copied()))
+            .when_some(flies.then_some(mode.clone()), |button, mode| {
+                let Mode::Network(network) = mode else { return button };
+                button.on_hover(cx.listener(move |this, over: &bool, window, cx| this.rail_hover(network, *over, window, cx)))
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.visit(mode.clone(), window, cx)))
             .child(div().when(faint, |content| content.opacity(0.4)).child(content))
             .children(rail_badge(attention, unread, mention, counted))
@@ -92,6 +109,107 @@ impl Shell {
                         .border_color(theme::rail()),
                 )
             })
+    }
+
+    /// The pointer came to rest on a network's rail icon, or left it: after a beat the list of
+    /// that network's servers or workspaces hangs off the icon, and goes when the pointer has
+    /// left both.
+    fn rail_hover(&mut self, network: Network, over: bool, window: &mut Window, cx: &mut Context<Self>) {
+        const WAIT: Duration = Duration::from_millis(250);
+        const GRACE: Duration = Duration::from_millis(200);
+        if over {
+            let y = f32::from(window.mouse_position().y) - 22.;
+            let at = super::components::place::anchor(0., y.max(0.), super::layout::RAIL_WIDTH, 44.);
+            let shown = self.layout_state.flyout.as_ref().is_some_and(|f| f.shown);
+            self.layout_state.flyout = Some(Flyout { network, at, button: true, list: false, shown });
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(if shown { Duration::ZERO } else { WAIT }).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(flyout) = this.layout_state.flyout.as_mut().filter(|f| f.network == network && f.button) {
+                        flyout.shown = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            if let Some(flyout) = self.layout_state.flyout.as_mut().filter(|f| f.network == network) {
+                flyout.button = false;
+            }
+            self.rail_flyout_lapse(GRACE, cx);
+        }
+    }
+
+    /// After a grace, drop the flyout if the pointer is on neither the icon nor the list.
+    fn rail_flyout_lapse(&mut self, grace: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(grace).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.layout_state.flyout.as_ref().is_some_and(|f| !f.button && !f.list) {
+                    this.layout_state.flyout = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The list that hangs off a rail icon: the network's servers (Discord, Mattermost) or
+    /// workspaces (Slack), the current one marked. Picking one goes there.
+    pub(super) fn rail_flyout_layer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let flyout = self.layout_state.flyout.as_ref().filter(|f| f.shown)?;
+        let network = flyout.network;
+        let here: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == network).collect();
+        let single = network != Network::Discord;
+        if here.len() < if single { 2 } else { 1 } {
+            return None;
+        }
+        let current = match (&self.sidebar_state.mode, single) {
+            (Mode::Space(key), _) => Some(key.clone()),
+            (_, true) => self.workspace_space(network),
+            _ => None,
+        };
+        let mut menu = super::components::menu().w(px(260.)).child(super::components::menu_label(if network == Network::Slack { "Workspaces" } else { "Servers" }));
+        for (ix, space) in here.iter().enumerate() {
+            let key = space.key.clone();
+            let icon = self.media_path(&space.key, space.icon.as_ref());
+            menu = menu.child(
+                div()
+                    .id(("rail-flyout-row", ix))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .mx(px(4.))
+                    .rounded(px(theme::R_CONTROL))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .when(current.as_ref() == Some(&space.key), |row| row.bg(theme::selected()))
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.layout_state.flyout = None;
+                        if network == Network::Discord {
+                            this.visit(Mode::Space(key.clone()), window, cx);
+                        } else {
+                            this.sidebar_state.slack = Some(key.clone());
+                            this.visit(Mode::Network(network), window, cx);
+                            this.show_mode(cx);
+                        }
+                    }))
+                    .child(Avatar::new(&space.key, &space.name, 20.).shape(Shape::Place).image_at(icon).build())
+                    .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(space.name.clone()))
+                    .children(super::components::rollup_badge(space.attention, space.unread)),
+            );
+        }
+        let menu = menu.id("rail-flyout-list").on_hover(cx.listener(move |this, over: &bool, _, cx| {
+            if let Some(flyout) = this.layout_state.flyout.as_mut() {
+                flyout.list = *over;
+            }
+            if !*over {
+                this.rail_flyout_lapse(Duration::from_millis(200), cx);
+            }
+        }));
+        Some(super::components::placed("rail-flyout", super::components::Place::Beside(flyout.at), super::components::Layer::Popover, window, menu))
     }
 
     /// A rail click: the place opens in the sidebar. In a window too narrow to keep the
