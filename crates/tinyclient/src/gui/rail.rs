@@ -69,7 +69,9 @@ impl Shell {
         let phone = super::phone::active();
         const KEYS: [&str; 9] = ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"];
         let label = format!("{name}{}", waiting(attention, unread));
-        let flies = !phone && matches!(mode, Mode::Network(Network::Slack | Network::Mattermost | Network::Discord));
+        let flies = !phone
+            && matches!(mode, Mode::Network(net @ (Network::Slack | Network::Mattermost | Network::Discord))
+                if self.spaces.iter().filter(|s| s.key.network == net).count() >= if net == Network::Discord { 1 } else { 2 });
         div()
             .id(id)
             .role(gpui::Role::Button)
@@ -88,7 +90,7 @@ impl Shell {
             .when(lit, |button| button.bg(theme::selected()))
             .when(!lit && !phone, |button| button.hover(|style| style.bg(theme::hover())))
             .when(phone, |button| button.active(|style| style.bg(theme::pressed())))
-            .tooltip(tip(label, KEYS.get(place).copied()))
+            .when(!flies, |button| button.tooltip(tip(label, KEYS.get(place).copied())))
             .when_some(flies.then_some(mode.clone()), |button, mode| {
                 let Mode::Network(network) = mode else { return button };
                 button.on_hover(cx.listener(move |this, over: &bool, window, cx| this.rail_hover(network, *over, window, cx)))
@@ -169,7 +171,7 @@ impl Shell {
             (_, true) => self.workspace_space(network),
             _ => None,
         };
-        let mut menu = super::components::menu().w(px(260.)).child(super::components::menu_label(if network == Network::Slack { "Workspaces" } else { "Servers" }));
+        let mut menu = super::components::menu().w(px(260.)).child(super::components::menu_label(format!("{} · {}", network.label(), if network == Network::Slack { "Workspaces" } else { "Servers" })));
         for (ix, space) in here.iter().enumerate() {
             let key = space.key.clone();
             let icon = self.media_path(&space.key, space.icon.as_ref());
