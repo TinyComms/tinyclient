@@ -4,7 +4,7 @@
 
 # tinyclient
 
-**One native app for Slack, Discord, Telegram, Teams, Signal, and Messages. Small, local, and open source.**
+**One native app for Slack, Discord, Telegram, Teams, Mattermost, Signal, and Messages. Small, local, and open source.**
 
 [![CI](https://github.com/TinyComms/tinyclient/actions/workflows/ci.yml/badge.svg)](https://github.com/TinyComms/tinyclient/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/TinyComms/tinyclient)](https://github.com/TinyComms/tinyclient/releases/latest)
@@ -439,7 +439,7 @@ flowchart LR
     mediad["mediad<br/>one call, or --play, or --sound"]
     db[("chat.sqlite<br/>media/")]
     keys[("system<br/>credential store")]
-    nets(["Slack · Discord · Teams<br/>Telegram · Signal · Messages<br/>a Tiny server you run"])
+    nets(["Slack · Discord · Teams<br/>Telegram · Signal · Messages<br/>Mattermost · a Tiny server you run"])
     voice(["Discord voice,<br/>a Tiny room's calls"])
 
     shell <-->|"local socket<br/>length-prefixed JSON"| chatd
@@ -501,7 +501,7 @@ The data directory is `~/Library/Application Support/tinyclient` on macOS, `$XDG
 - **Chats** go to the networks you sign in to, and to a Tiny server you added, if you added one. They do not go to tinyclient.io.
 - **Update check.** About once an hour while the window is open, and again shortly after launch, the window asks GitHub's public releases API whether a newer release exists. Each of those requests sends only `User-Agent: tinyclient/<version>`. When the newest release has this copy's version, a second request asks GitHub's compare API about this build's commit. With automatic install on, and only for an installed copy, the archive is downloaded from that GitHub release, checked against `SHA256SUMS`, and on macOS checked with `codesign`, then replaces this copy when you quit.
 - **Media** is fetched only from an allow-list of hosts in `crates/chatd/src/blobs/fetch.rs`, and a session's credentials go only to the hosts that need them. Discord's GIF search returns cells on `media.tenor.com`. Teams' Giphy GIFs come from `giphy.com`. Link previews are the ones the network sends. chatd never fetches a URL from a message.
-- **Sign-in** shows Slack, Discord, or Teams in a separate window, and that page loads what the network's page loads. Signal, Telegram, and Messages sign in in the main window. A Tiny server's sign-in opens in your browser, at the provider that server uses, and comes back once to chatd. chatd listens on `127.0.0.1` for that one request and then stops.
+- **Sign-in** shows Slack, Discord, or Teams in a separate window, and that page loads what the network's page loads. Signal, Telegram, Messages, and Mattermost sign in in the main window. A Tiny server's sign-in opens in your browser, at the provider that server uses, and comes back once to chatd. chatd listens on `127.0.0.1` for that one request and then stops.
 - **Calls** connect mediad to Discord's voice servers, Telegram's voice reflectors/SFU, or the Tiny server's own media port. Telegram 1:1 voice calls use MTProto 2.0 end-to-end encryption with 4 verification emoji; Telegram group voice chats join via WebRTC (DTLS-SRTP) and are not end-to-end encrypted. A Tiny server call is end-to-end encrypted only when that server offers `e2ee_calls` and every app in the call can do it. Otherwise the call says "Encrypted to the server". What that lock does and does not promise is in [SECURITY.md](SECURITY.md). When a Tiny call turns on screen share, camera, or watching a picture, and Cisco's OpenH264 library is not already on disk, mediad downloads it from Cisco. A voice-only call does not.
 - **Messages** texts go through the paired Android phone. The phone has to stay online.
 - **TLS** is the operating system's (Security.framework, SChannel, OpenSSL) for every network but Signal, whose libraries use rustls pinned to Signal's own certificate authority.
@@ -519,7 +519,7 @@ tinyclient is an independent project. It is not made or endorsed by Slack, Disco
 - **Discord.** Discord's terms disallow third-party clients on user accounts. In practice its enforcement goes after automation, self-bots, and spam. tinyclient automates nothing. It only does what you do, and asks for members and presence only for what is on screen, like the official app. It identifies as Discord's web client in a browser, the same one you signed in with.
 - **Teams.** Signs in as Microsoft's own Teams client. Your organization's policy applies, and an organization can turn third-party sign-ins off. Work and school accounts only.
 - **Telegram.** Telegram welcomes third-party clients. Its rules mean read receipts and typing indicators are always sent. Secret chats are not supported. A build carries the Telegram app id of whoever built it.
-- **Mattermost.** Signs in with the user name or email and password you use on your server, and the code from your authenticator app if the account has one. The server's session token is what tinyclient keeps. The password is not saved, and it goes only to your server. Mattermost publishes its API for clients, and your server's administrator sets the rules for yours. A server that signs in through single sign-on only (Google, SAML) cannot be used yet. Files, pictures, and avatars are not shown yet: a post with a file shows its name.
+- **Mattermost.** Signs in with the user name or email and password you use on your server, and the code from your authenticator app if the account has one. The server's session token is what tinyclient keeps. The password is not saved, and it goes only to your server. Mattermost publishes its API for clients, and your server's administrator sets the rules for yours. A server that signs in through single sign-on only (Google, SAML) cannot be used yet. Files, pictures, avatars, and the server's custom emoji are fetched from your server with the session, and from nowhere else.
 - **Signal.** Links as one more device, like Signal Desktop, using Signal's own libsignal through presage. It never registers a phone number. It receives what arrives after it is linked, and signing out removes the device.
 - **Messages.** Pairs this device to Google Messages on an Android phone by scanning a QR code (no Google account in a browser needed) or signing in with your Google account and confirming an emoji on the phone, the same pairing messages.google.com uses. Google does not publish this protocol and can change it. The phone is the account: it has to stay online, and a text is sent through it. This is not iMessage, and it is not a second phone number.
 - **A Tiny server.** Optional. Someone runs it for their own community. tinyclient is its app. tinyclient.io does not run it, does not take its credentials, and does not proxy its messages. There is no official app and no third-party terms of the kind above.
