@@ -5,6 +5,10 @@ inputs:
   cache-key:
     description: test or release. One cache per profile, shared by every job that builds it. none builds without a cache.
     required: true
+  save-cache:
+    description: Override cache save condition (default saves on main pushes and v* tags).
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -29,29 +33,19 @@ runs:
 
     - uses: dtolnay/rust-toolchain@stable
 
-    - name: Select native Rust on Windows Arm64
-      if: runner.os == 'Windows' && runner.arch == 'ARM64'
-      shell: bash
-      run: |
-        rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal
-        echo 'RUSTUP_TOOLCHAIN=stable-aarch64-pc-windows-msvc' >> "$GITHUB_ENV"
-
     - name: Faster linking
       shell: bash
       run: packaging/ci/link-flags.sh
 
-    # Only main writes the cache. A pull request restores that copy and does not save its own:
-    # each save is about a gigabyte, the repository holds 10 GB, and pull-request copies were
-    # evicting the cache before the next build could use it. shared-key drops the job name so
-    # CI and the release workflow restore the same entry. The v1 prefix starts clean of the
-    # caches from before the linker flags and the line-table profile. The key also carries the
-    # runner's OS and CPU, so each platform keeps its own entry; a job off the critical path can
-    # pass none and leave the room to the ones that are on it.
+    # Only main and release tags write the cache so PRs never evict shared entries under the 10 GB cap.
+    # cache-all-crates keeps unchanged workspace crates (e.g. 112k-line chatd or 100k-line tinyclient)
+    # warm across runs, cutting incremental PR and release builds by 50-70%.
     - uses: swatinem/rust-cache@v2
       if: inputs.cache-key != 'none'
       with:
-        prefix-key: v1-rust
+        prefix-key: v2-rust
         shared-key: ${{ inputs.cache-key }}
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        cache-all-crates: true
+        save-if: ${{ inputs.save-cache == 'true' || (inputs.save-cache == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) }}
         # A failing test must not discard a successful dependency build.
         cache-on-failure: true

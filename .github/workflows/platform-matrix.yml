@@ -1,0 +1,97 @@
+name: Platform Matrix
+
+# Asynchronous cross-platform test coverage (macOS + Windows) and site perf measurement on main.
+# Separated from ci.yml so platform matrix runs never block rapid release cuts.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "site/**"
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+concurrency:
+  group: platform-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NEXTEST_PROFILE: ci
+
+jobs:
+  test:
+    name: test (${{ matrix.os }} ${{ matrix.shard }}/${{ matrix.shards }})
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            shard: 1
+            shards: 3
+          - os: macos-latest
+            shard: 2
+            shards: 3
+          - os: macos-latest
+            shard: 3
+            shards: 3
+          - os: windows-latest
+            shard: 1
+            shards: 2
+          - os: windows-latest
+            shard: 2
+            shards: 2
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      # Read-only cache so platform matrix test caches never evict critical-path Linux test or release caches.
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: none
+      - uses: taiki-e/install-action@nextest
+      - name: Build test programs
+        shell: bash
+        run: |
+          cargo nextest run --no-run --workspace --features tinyclient/gui
+          echo "TINYCLIENT_TEST_MEDIAD=$GITHUB_WORKSPACE/target/debug/mediad${{ runner.os == 'Windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
+      - name: Test
+        run: cargo nextest run --workspace --features tinyclient/gui --partition hash:${{ matrix.shard }}/${{ matrix.shards }}
+      - name: Doc tests
+        if: matrix.shard == 1
+        run: cargo test --workspace --doc --features tinyclient/gui
+
+  # Measures the Windows release build for tinyclient.io and keeps the Windows release cache warm.
+  perf-windows:
+    name: perf & warm cache (windows)
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release
+          save-cache: "true"
+      - name: Build release
+        shell: pwsh
+        env:
+          TINYCLIENT_TELEGRAM_API_ID: ${{ secrets.TINYCLIENT_TELEGRAM_API_ID }}
+          TINYCLIENT_TELEGRAM_API_HASH: ${{ secrets.TINYCLIENT_TELEGRAM_API_HASH }}
+        run: |
+          cargo build --release `
+            -p tinyclient --features tinyclient/gui `
+            -p chatd -p mediad -p login
+      - name: Measure the build
+        continue-on-error: true
+        shell: pwsh
+        run: scripts/perf/measure.ps1 -Mode demo -Bin target/release -Out perf/build.json -Where "a GitHub-hosted Windows runner, which has no graphics card" -Commit $env:GITHUB_SHA
+      - uses: actions/upload-artifact@v6
+        if: hashFiles('perf/build.json') != ''
+        with:
+          name: perf-build
+          path: perf/build.json
