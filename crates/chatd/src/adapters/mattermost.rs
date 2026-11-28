@@ -839,6 +839,36 @@ fn answer(reply: super::Reply<()>, done: Result<(), Refusal>) {
     let _ = reply.send(done);
 }
 
+/// The lab's mattermost-network driver. A Mattermost session is read back as one account named
+/// by its server, a post turns into a message that names who sent it and strips its markdown, a
+/// reply opens a thread, and a file is never fetched with the session from another host. A build
+/// without this stays up, so the driver fails there.
+pub fn prove_network() -> Result<(), String> {
+    let session = json!({"url": "https://chat.example.test", "token": "tokenfortheproof", "user_id": "u1", "username": "sam", "name": "Sam Rivers"}).to_string();
+    let accounts = accounts(&session)?;
+    if accounts.len() != 1 || accounts[0].name != "chat.example.test" {
+        return Err("a saved session is not one account named by its server".to_owned());
+    }
+    if without(&session, &accounts[0].account).is_some() {
+        return Err("signing out the only server keeps a session".to_owned());
+    }
+    let name_of = |id: &str| if id == "u2" { "Robin Vale".to_owned() } else { id.to_owned() };
+    let none = |_: &str| None;
+    let cast = Cast { me: "u1", my_handle: "sam", name_of: &name_of, api: "https://chat.example.test/api/v4", emoji: &none, avatar: &none };
+    let post = Post { id: "r".into(), channel_id: "c".into(), user_id: "u2".into(), message: "ping @sam, **now**".into(), reply_count: 2, ..Post::default() };
+    let message = model::message(&post, &cast, false, &mut model::Files::default());
+    if message.text != "ping @sam, now" || message.sender.name != "Robin Vale" || !message.mentions_me {
+        return Err(format!("a post read as {:?} from {:?}", message.text, message.sender.name));
+    }
+    if message.thread.as_ref().map(|thread| thread.id.as_str()) != Some("c:r") {
+        return Err("a post with replies does not open a thread".to_owned());
+    }
+    if !same_server("https://chat.example.test", "https://chat.example.test/api/v4/files/f1") || same_server("https://chat.example.test", "https://chat.example.test.evil.test/f") {
+        return Err("a file may be fetched with the session from another host".to_owned());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4600,6 +4600,12 @@ pub fn prove_teams_markdown() -> Result<(), String> {
     teams::prove_teams_markdown()
 }
 
+/// The lab's mattermost-network driver. A saved Mattermost session is one account, a post reads as a
+/// message with its sender and thread, and the session goes only to the server's own address.
+pub fn prove_mattermost_network() -> Result<(), String> {
+    mattermost::prove_network()
+}
+
 /// The lab's slack-custom-emoji driver. A custom emoji is a picture, and renaming it keeps
 /// that picture under the new name.
 pub fn prove_slack_custom_emoji() -> Result<(), String> {
