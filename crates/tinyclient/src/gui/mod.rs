@@ -65,6 +65,11 @@ pub(crate) fn prove_focus_ring() -> Result<(), &'static str> {
     }
 }
 
+/// The lab's popout-close driver. ⌘W with a pop-out in front closes that window, not the app.
+pub(crate) fn prove_popout_close() -> Result<(), &'static str> {
+    app::menubar::prove_popout_close()
+}
+
 /// The lab's Tiny STUN-watchdog driver. A short gap on a live call is not a reconnect.
 pub(crate) fn prove_stun_watchdog() -> Result<(), &'static str> {
     if protocol::TINY_STUN_SILENCE_MS >= 10_000 {
@@ -1779,6 +1784,7 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
             let tray = prefs.choices.tray;
             let opened = cx.open_window(options, |window, cx| {
                 theme::set_system_appearance(window.appearance());
+                app::menubar::set_main_window(window.window_handle());
                 window
                     .observe_window_appearance(|window, cx| {
                         theme::set_system_appearance(window.appearance());

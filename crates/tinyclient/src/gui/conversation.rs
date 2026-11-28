@@ -32,7 +32,7 @@ mod wiki;
 use protocol::highlight;
 
 pub(in crate::gui) use player::glyph as player_glyph;
-pub(in crate::gui) use popout::{modifier_click, modifier_held, press_opens_row};
+pub(in crate::gui) use popout::{close_popout, modifier_click, modifier_held, press_opens_row};
 
 
 use super::components::{button, empty_state, glyph, ButtonKind};

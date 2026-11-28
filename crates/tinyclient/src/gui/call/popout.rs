@@ -133,6 +133,21 @@ pub fn preferred_frame_owner(call: &Call, focused_stream: Option<&str>) -> Optio
         .map(|p| (p.id.clone(), p.sharing))
 }
 
+/// ⌘W on the pop-out: what its close button does, then the window goes.
+pub(in crate::gui) fn close_popout(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
+    let Some(window) = handle.downcast::<CallPopout>() else {
+        return false;
+    };
+    let _ = window.update(cx, |this, window, cx| {
+        let _ = this.shell.update(cx, |shell, cx| {
+            shell.call_state.popout = None;
+            cx.notify();
+        });
+        window.remove_window();
+    });
+    true
+}
+
 pub struct CallPopout {
     shell: WeakEntity<Shell>,
     hovered: bool,
