@@ -2136,6 +2136,11 @@ fn heard_frame(
                 text(frame, "display_name").or_else(|| seat.names.get(user).map(String::as_str));
             super::messages::heard_typing(ctx, named, frame);
         }
+        // A device transfer signed another device of this person in. Durable or not, the same.
+        "session.handoff_added" if frame.get("seq").is_none() => {
+            tracing::info!("chatd: Tiny: a new device was signed in by a device transfer");
+            ctx.community_changed();
+        }
         _ if frame.get("seq").is_some() => durable(ctx, saved, seat, kind, frame),
         _ if super::messages::live_kind(kind) => {
             super::messages::on_live(ctx, saved, &seat.names, kind, frame);
@@ -3754,6 +3759,13 @@ fn durable(ctx: &Context, saved: &super::Saved, seat: &mut Seat, kind: &str, fra
             if let Some(user) = text(frame, "user_id") {
                 seat.names.remove(user);
             }
+        }
+        // Another device of this person was handed a session of its own by a device transfer
+        // (`POST /v1/auth/device-handoff/redeem`). Nothing in the frame is logged: the server
+        // page's sessions and audit are read again, and they say which device it was.
+        "session.handoff_added" => {
+            tracing::info!("chatd: Tiny: a new device was signed in by a device transfer");
+            ctx.community_changed();
         }
         // The room's `call.left` frames may come before or after this; either way it is empty.
         "room.deleted" => {

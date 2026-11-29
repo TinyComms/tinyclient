@@ -9,6 +9,7 @@
 //! * `codec`: VideoToolbox H.264, Annex B in and out.
 //! * `web`: Discord, Slack and Teams in a `WKWebView` presented over the GPUI window.
 //! * `auth`: a Tiny server's OIDC page in `ASWebAuthenticationSession` (passkeys work there).
+//! * `qr`: the transfer sheet's QR scanner, `AVCaptureMetadataOutput` in a sheet.
 //!
 //! mediad and chatd call these from their own threads. Everything UIKit, WebKit or
 //! AuthenticationServices needs is done on the main thread through [`on_main`]; the waiting
@@ -23,6 +24,7 @@ mod codec;
 mod location;
 mod unified;
 mod pixels;
+mod qr;
 mod screen;
 mod selftest;
 mod web;
@@ -45,6 +47,7 @@ pub(super) fn register() {
     protocol::web_sign_in::register(phone.clone());
     protocol::device_approval::register(Arc::new(approval::IosApproval));
     protocol::location::register(Arc::new(location::IosLocation));
+    protocol::qr_scan::register(Arc::new(qr::IosQrScanner));
     audio::register_hooks();
     camera::register_hooks();
     selftest::maybe_start(phone);

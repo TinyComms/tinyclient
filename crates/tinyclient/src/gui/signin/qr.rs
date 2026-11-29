@@ -4,6 +4,9 @@
 //! penalties, format and version information.
 //!
 //! The sheet draws what `encode` returns as filled squares; nothing here knows about pixels.
+//! `read` goes the other way, for a phone's scanner.
+
+pub(in crate::gui) mod read;
 
 /// The largest version made here. Past it a code is too fine for the 200 pt it is drawn in.
 const MAX_VERSION: usize = 15;

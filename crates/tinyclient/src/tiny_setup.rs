@@ -38,7 +38,10 @@ pub fn stale(setup: &TinySetup, server: Option<&TinyServerInfo>) -> bool {
     };
     let said = server.posture();
     let says_choices = !said.provider_profile.is_empty() || !said.activity_visibility.is_empty() || !said.sign_in_methods.is_empty();
-    (says_choices && said != setup.current) || (setup.needed && !server.setup_completed_at.is_empty())
+    let handoff_changed = setup.device_handoff.is_some()
+        && server.device_handoff.is_some()
+        && server.device_handoff != setup.device_handoff;
+    (says_choices && said != setup.current) || (setup.needed && !server.setup_completed_at.is_empty()) || handoff_changed
 }
 
 /// What the window holds of setup, as far as deciding what to do next goes.
@@ -97,12 +100,14 @@ pub struct Form {
     pub erase_emails: bool,
     /// Go on although members have no passkey yet. Only set after the server refused for it.
     pub allow_lockout: bool,
+    /// Whether members can hand off their session to a new device. `None` on older servers.
+    pub device_handoff: Option<bool>,
 }
 
 impl Form {
     /// The form as it starts: every choice as the server has it now, no preset picked.
     pub fn starting(setup: &TinySetup) -> Form {
-        Form { picked: setup.current.clone(), ..Form::default() }
+        Form { picked: setup.current.clone(), device_handoff: setup.device_handoff, ..Form::default() }
     }
 
     /// Picks a preset: all three choices become what it sets. One this server cannot do (or one it
@@ -138,10 +143,11 @@ impl Form {
         self.picked.value(choice) == Some(option)
     }
 
-    /// Something in the form differs from what the server keeps now: a choice, or the email
-    /// addresses to be erased. A preset that sets what is already set is not a change.
+    /// Something in the form differs from what the server keeps now: a choice, the email
+    /// addresses to be erased, or the device handoff switch. A preset that sets what is already
+    /// set is not a change.
     pub fn changed(&self, setup: &TinySetup) -> bool {
-        self.picked != setup.current || self.erases(setup)
+        self.picked != setup.current || self.erases(setup) || (setup.device_handoff.is_some() && self.device_handoff != setup.device_handoff)
     }
 
     /// The form can be applied as it stands: a preset was picked, or something differs.
@@ -169,6 +175,9 @@ impl Form {
             let now = self.picked.value(choice)?;
             (base.value(choice) != Some(now)).then(|| now.to_owned())
         };
+        let device_handoff = (setup.device_handoff.is_some() && self.device_handoff != setup.device_handoff)
+            .then_some(self.device_handoff)
+            .flatten();
         TinySetupApply {
             preset: preset.map(|preset| preset.id.clone()),
             provider_profile: differs("provider_profile"),
@@ -176,6 +185,7 @@ impl Form {
             sign_in_methods: differs("sign_in_methods"),
             erase_emails: self.erases(setup),
             allow_lockout: self.allow_lockout,
+            device_handoff,
         }
     }
 
@@ -540,6 +550,7 @@ mod tests {
                 },
             ],
             always: vec!["There are no usernames.".into()],
+            device_handoff: None,
         }
     }
 
@@ -547,7 +558,7 @@ mod tests {
     /// the protocol crate's to test.
     fn answer(preset: Option<&str>, choices: [Option<&str>; 3], erase_emails: bool, allow_lockout: bool) -> TinySetupApply {
         let [provider_profile, activity_visibility, sign_in_methods] = choices.map(|choice| choice.map(str::to_owned));
-        TinySetupApply { preset: preset.map(str::to_owned), provider_profile, activity_visibility, sign_in_methods, erase_emails, allow_lockout }
+        TinySetupApply { preset: preset.map(str::to_owned), provider_profile, activity_visibility, sign_in_methods, erase_emails, allow_lockout, device_handoff: None }
     }
 
     fn community(features: &[&str], owner: bool) -> TinyCommunity {
@@ -1011,5 +1022,31 @@ mod tests {
         assert!(stale(&done, Some(&says("full", "admins", "any", "2026-11-01T10:00:00Z"))));
         // An older server says none of it.
         assert!(!stale(&setup, Some(&TinyServerInfo::default())));
+        // Device handoff change is tracked on newer servers and ignored on older ones.
+        let mut handoff_setup = setup.clone();
+        handoff_setup.device_handoff = Some(true);
+        assert!(stale(&handoff_setup, Some(&TinyServerInfo { device_handoff: Some(false), ..says("full", "everyone", "any", "") })));
+        assert!(!stale(&handoff_setup, Some(&TinyServerInfo { device_handoff: Some(true), ..says("full", "everyone", "any", "") })));
+    }
+
+    #[test]
+    fn device_handoff_toggle_round_trips_only_when_server_supports_it() {
+        let legacy = setup();
+        let legacy_form = Form::starting(&legacy);
+        assert_eq!(legacy_form.device_handoff, None);
+        assert_eq!(legacy_form.apply(&legacy).device_handoff, None);
+
+        let mut modern = setup();
+        modern.device_handoff = Some(true);
+        let mut form = Form::starting(&modern);
+        assert_eq!(form.device_handoff, Some(true));
+        assert!(!form.changed(&modern));
+        assert_eq!(form.apply(&modern).device_handoff, None);
+
+        form.device_handoff = Some(false);
+        assert!(form.changed(&modern));
+        assert!(form.unsaved(&modern));
+        assert_eq!(form.apply(&modern).device_handoff, Some(false));
+        assert_eq!(form.apply(&modern).preset, None);
     }
 }

@@ -601,6 +601,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             activity_visibility: String::new(),
             sign_in_methods: String::new(),
             setup_completed_at: String::new(),
+            device_handoff: None,
             icon_path,
         }),
         roles,

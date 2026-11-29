@@ -235,6 +235,61 @@ impl Default for Prefs {
     }
 }
 
+
+impl Prefs {
+    /// The preferences that can safely travel to another device.
+    pub fn export_portable(&self) -> protocol::PortableShellPrefs {
+        protocol::PortableShellPrefs {
+            pins: self.pins.clone(),
+            autoplay: Some(self.autoplay.word().to_owned()),
+            tiny_members: Some(self.tiny_members),
+            trusted_links: self.trusted_links.iter().map(str::to_owned).collect(),
+            details_channels: Some(self.details_channels),
+            details_directs: Some(self.details_directs),
+            text_step: (!crate::gui::phone::active()).then_some(self.text_step),
+            ..Default::default()
+        }
+    }
+
+    /// Whether portable fields differ from their initial values on this device.
+    pub fn has_custom_portable(&self) -> bool {
+        let default = Self::default();
+        self.pins != default.pins || self.autoplay != default.autoplay
+            || self.tiny_members != default.tiny_members || self.trusted_links != default.trusted_links
+            || self.details_channels != default.details_channels || self.details_directs != default.details_directs
+            || (!crate::gui::phone::active() && self.text_step != default.text_step)
+    }
+
+    /// Overwrite portable values or merge into fields still at their defaults.
+    pub fn apply_portable(&mut self, incoming: &protocol::PortableShellPrefs, overwrite: bool) {
+        let default = Self::default();
+        if overwrite {
+            self.pins = incoming.pins.clone();
+            self.trusted_links = Trusted::from_lines(incoming.trusted_links.iter().map(String::as_str));
+        } else {
+            for pin in &incoming.pins {
+                if !self.pins.contains(pin) { self.pins.push(pin.clone()); }
+            }
+            for domain in &incoming.trusted_links { self.trusted_links.add(domain); }
+        }
+        if overwrite || self.autoplay == default.autoplay {
+            if let Some(value) = incoming.autoplay.as_deref().and_then(Autoplay::from_word) { self.autoplay = value; }
+        }
+        if overwrite || self.tiny_members == default.tiny_members {
+            if let Some(value) = incoming.tiny_members { self.tiny_members = value; }
+        }
+        if overwrite || self.details_channels == default.details_channels {
+            if let Some(value) = incoming.details_channels { self.details_channels = value; }
+        }
+        if overwrite || self.details_directs == default.details_directs {
+            if let Some(value) = incoming.details_directs { self.details_directs = value; }
+        }
+        if !crate::gui::phone::active() && (overwrite || self.text_step == default.text_step) {
+            if let Some(value) = incoming.text_step { self.text_step = value.clamp(-1, 3); }
+        }
+    }
+}
+
 fn network_word(network: Network) -> &'static str {
     match network {
         Network::Telegram => "telegram",
@@ -489,6 +544,42 @@ mod tests {
 
     fn key(network: Network, id: &str) -> Key {
         Key { network, account: "T1".into(), id: id.into() }
+    }
+
+    #[test]
+    fn portable_preferences_leave_geometry_and_lock_on_this_device() {
+        let source = Prefs {
+            pins: vec![key(Network::Slack, "channel")],
+            frame: Some((10., 20., 900., 700.)),
+            autoplay: Autoplay::Hover,
+            tiny_members: false,
+            details_channels: true,
+            details_directs: true,
+            trusted_links: Trusted::from_lines(["example.com"]),
+            text_step: 2,
+            ..Prefs::default()
+        };
+        let portable = source.export_portable();
+        for overwrite in [true, false] {
+            let mut target = Prefs { frame: Some((50., 60., 1000., 800.)), sidebar: 333., lock: crate::gui::lock::Policy { on_screen_lock: true, ..Default::default() }, ..Prefs::default() };
+            let lock = target.lock.clone();
+            target.apply_portable(&portable, overwrite);
+            assert_eq!(target.frame, Some((50., 60., 1000., 800.)));
+            assert_eq!(target.sidebar, 333.);
+            assert_eq!(target.lock, lock);
+            assert_eq!(target.pins, source.pins);
+            assert_eq!(target.trusted_links, source.trusted_links);
+            assert_eq!(target.autoplay, source.autoplay);
+            assert_eq!(target.tiny_members, source.tiny_members);
+            assert_eq!(target.details_channels, source.details_channels);
+            assert_eq!(target.details_directs, source.details_directs);
+            if !crate::gui::phone::active() { assert_eq!(target.text_step, 2); }
+            assert!(target.has_custom_portable());
+        }
+        let mut target = Prefs { autoplay: Autoplay::Never, pins: vec![key(Network::Discord, "existing")], ..Prefs::default() };
+        target.apply_portable(&portable, false);
+        assert_eq!(target.autoplay, Autoplay::Never);
+        assert_eq!(target.pins.len(), 2);
     }
 
     #[test]

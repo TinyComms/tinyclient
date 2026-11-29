@@ -612,6 +612,10 @@ pub struct TinyServerInfo {
     /// When the owner first made those choices. Empty until then, and on an older server.
     #[serde(default, deserialize_with = "text_or_null", skip_serializing_if = "String::is_empty")]
     pub setup_completed_at: String,
+    /// Whether members can hand off their session to a new device without re-running browser auth.
+    /// `None` on an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_handoff: Option<bool>,
     /// The icon as a file on this computer, filled in by chatd. Empty while there is none or it
     /// could not be fetched.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -643,6 +647,7 @@ impl Default for TinyServerInfo {
             activity_visibility: String::new(),
             sign_in_methods: String::new(),
             setup_completed_at: String::new(),
+            device_handoff: None,
             icon_path: String::new(),
         }
     }
@@ -935,6 +940,10 @@ pub struct TinyServerEdit {
 
 /// The server lists this when it has setup. Without it, nothing about setup is shown.
 pub const TINY_FEATURE_FIRST_RUN_SETUP: &str = "first_run_setup";
+/// The server supports `POST /v1/auth/device-handoff` and `POST /v1/auth/device-handoff/redeem`.
+pub const TINY_FEATURE_DEVICE_HANDOFF: &str = "device_handoff";
+/// The server supports blind transfer rendezvous mailboxes under `/v1/transfer`.
+pub const TINY_FEATURE_TRANSFER_RELAY: &str = "transfer_relay";
 
 /// Words chatd answers a Tiny request with that a client also acts on, so both read one copy: the
 /// client hides what an older server can't do, and says why the last passkey stays before it asks.
@@ -1108,6 +1117,10 @@ pub struct TinySetup {
     /// Facts that hold whatever is chosen.
     #[serde(default, deserialize_with = "readable_rows")]
     pub always: Vec<String>,
+    /// Whether signed-in members can hand off their session to a new device without re-running
+    /// browser auth. `None` on an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_handoff: Option<bool>,
 }
 
 /// `PUT /v1/setup`. A preset sets all three choices and any named choice then overrides it; `{}`
@@ -1128,6 +1141,9 @@ pub struct TinySetupApply {
     /// Choose passkeys only although some members have no passkey yet.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub allow_lockout: bool,
+    /// Enable or disable member device session handoff. `None` leaves it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_handoff: Option<bool>,
 }
 
 /// What `PUT /v1/setup` answered: the whole settings, and what applying did beyond the choices.
@@ -2356,10 +2372,11 @@ mod tests {
             sign_in_methods: Some("any".into()),
             erase_emails: true,
             allow_lockout: true,
+            device_handoff: Some(false),
         };
         assert_eq!(
             body(&every),
-            r#"{"preset":"privacy","provider_profile":"name","activity_visibility":"admins","sign_in_methods":"any","erase_emails":true,"allow_lockout":true}"#
+            r#"{"preset":"privacy","provider_profile":"name","activity_visibility":"admins","sign_in_methods":"any","erase_emails":true,"allow_lockout":true,"device_handoff":false}"#
         );
         assert_eq!(serde_json::from_str::<TinySetupApply>(&body(&every)).unwrap(), every);
     }

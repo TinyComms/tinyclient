@@ -535,6 +535,16 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    // The lab's device-transfer driver. A build without this opens the window below and stays up.
+    #[cfg(feature = "gui")]
+    if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("device-transfer") {
+        if let Err(err) = gui::prove_device_transfer() {
+            eprintln!("device-transfer: {err}");
+            return ExitCode::from(1);
+        }
+        println!("device-transfer: ok");
+        return ExitCode::SUCCESS;
+    }
     // The lab's slack-channel-visibility driver. A build without this opens the window below and stays up.
     #[cfg(feature = "gui")]
     if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("slack-channel-visibility") {

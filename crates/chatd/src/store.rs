@@ -680,6 +680,11 @@ fn is_uuid(id: &str) -> bool {
         && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
+/// A network's stored word, or `None` for one this build does not know.
+fn network_of(word: &str) -> Option<protocol::Network> {
+    serde_json::from_value(serde_json::Value::String(word.to_owned())).ok()
+}
+
 fn from_word<T: DeserializeOwned>(word: String) -> rusqlite::Result<T> {
     serde_json::from_value(serde_json::Value::String(word))
         .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
@@ -1819,6 +1824,74 @@ impl Store {
             conversations,
             total,
         }))
+    }
+
+    // What a device transfer carries of the user's own curation (no schema change: these read
+    // and write the columns that are already here).
+
+    /// Every stored setting but the schema's version row.
+    pub fn all_stored_settings(&self) -> rusqlite::Result<Vec<protocol::settings::Setting>> {
+        Ok(self
+            .settings()?
+            .into_iter()
+            .filter(|row| !(row.scope.is_empty() && row.key == protocol::settings::VERSION))
+            .collect())
+    }
+
+    /// The conversations the user starred.
+    pub fn starred_conversations(&self) -> rusqlite::Result<Vec<Key>> {
+        let mut query = self.db.prepare("SELECT network, account, id FROM conversation WHERE starred ORDER BY network, account, id")?;
+        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?;
+        let mut keys = Vec::new();
+        for row in rows {
+            let (network, account, id) = row?;
+            if let Some(network) = network_of(&network) {
+                keys.push(Key { network, account, id });
+            }
+        }
+        Ok(keys)
+    }
+
+    /// The groups (sections) the user collapsed: each Space with the group's id.
+    pub fn collapsed_groups(&self) -> rusqlite::Result<Vec<(Key, String)>> {
+        let mut query = self.db.prepare("SELECT network, account, space, id FROM section WHERE collapsed ORDER BY network, account, space, id")?;
+        let rows = query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        })?;
+        let mut groups = Vec::new();
+        for row in rows {
+            let (network, account, space, id) = row?;
+            if let Some(network) = network_of(&network) {
+                groups.push((Key { network, account, id: space }, id));
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Stars each conversation that is cached. Answers how many rows changed; one not here yet
+    /// is left for a later call.
+    pub fn set_starred_keys(&mut self, keys: &[Key]) -> rusqlite::Result<usize> {
+        let mut changed = 0;
+        for key in keys {
+            if self.set_starred(key, true)? {
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Collapses each group that is cached. Answers how many rows changed.
+    pub fn set_collapsed_groups(&mut self, groups: &[(Key, String)]) -> rusqlite::Result<usize> {
+        let mut changed = 0;
+        for (space, group) in groups {
+            let done = self.db.execute(
+                "UPDATE section SET collapsed = 1
+                  WHERE network = ?1 AND account = ?2 AND space = ?3 AND id = ?4 AND NOT collapsed",
+                params![word(&space.network), space.account, space.id, group],
+            )?;
+            changed += done;
+        }
+        Ok(changed)
     }
 
     pub fn set_collapsed(&mut self, space: &Key, group: &str, collapsed: bool) -> rusqlite::Result<bool> {

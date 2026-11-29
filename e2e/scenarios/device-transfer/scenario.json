@@ -1,0 +1,12 @@
+{
+  "id": "device-transfer",
+  "title": "Whole-client device transfer: portable shell preferences (merge vs overwrite, geometry and screen lock stay, text size desktop-only), a real-sized tiny-transfer-1 code drawn as a QR that reads back from a picture, the approval's scope and mode, the staged settings policy, the post-transfer checklist, and chatd's transfer engine",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window or a separate chatd; the Camera2 scanner's decoder (gui::signin::qr::read) is the same Rust code the desktop proof reads a QR picture with.",
+    "ios": "The phone proof build does not run the desktop window or a separate chatd; the AVCaptureMetadataOutput scanner needs a camera and a person to point it."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

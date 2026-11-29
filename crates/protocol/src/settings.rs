@@ -377,6 +377,64 @@ fn kind(key: &str) -> Option<Kind> {
     })
 }
 
+/// Where a setting may travel when a person moves or adds a device (`tiny-transfer-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Portability {
+    /// Transfers across all platforms (PC↔PC, PC↔Mobile, Mobile↔Mobile).
+    Portable,
+    /// Transfers only between desktop platforms (Windows/macOS/Linux).
+    DesktopOnly,
+    /// Never transferred (hardware-bound, geometry, or local operational state).
+    DeviceLocal,
+}
+
+/// Where `key` may travel. `Some` for every key [`kind`] knows (a test holds every key constant
+/// in this file to it) and for [`HANDLE_NETWORK_SCHEMES`]; `None` for anything else, which is
+/// never transferred. A custom sound's row (`custom_sound`) travels with its file, checked
+/// against its id.
+pub fn portability(key: &str) -> Option<Portability> {
+    Some(match key {
+        // Appearance.
+        DARK_THEME | LIGHT_THEME | ACCENT => Portability::Portable,
+        // Notifications and cues.
+        NOTIFY | NOTIFY_ABOUT | NOTIFY_DIRECT | NOTIFY_GROUPS | NOTIFY_MENTIONS | NOTIFY_TINY | NOTIFY_REACTIONS | NOTIFY_THREADS
+        | NOTIFY_KEYWORDS | PREVIEW | PREVIEW_LOCKED | CALLS | IN_CALL | QUIET_HOURS | QUIET_FROM | QUIET_TO | CALLS_THROUGH | FLASH
+        | BADGE | SOUNDS | MESSAGE_SOUND | MENTION_SOUND | RING_SOUND | SOUND | RINGBACK | CUE_JOINS | CUE_MINE | CUE_CONNECTION
+        | CUSTOM_SOUND => Portability::Portable,
+        // Privacy and behaviour.
+        TYPING | RECEIPTS | PRESENCE_ACTIVITY | REQUIRE_CALL_E2EE | TELEGRAM_ALWAYS_RELAY | SIGNAL_ALWAYS_RELAY | LINK_PREVIEWS
+        | LINK_PREVIEWS_UNKNOWN | KEEP_DAYS | TRANSLATE_TO | TRANSLATE_LANG | STREAMER_MODE | STREAMER_HIDE_WINDOW
+        | STREAMER_DETECT_OBS | TELEGRAM_DOWNLOAD_PHOTOS | TELEGRAM_DOWNLOAD_PRIVATE | TELEGRAM_DOWNLOAD_GROUPS
+        | TELEGRAM_DOWNLOAD_CHANNELS => Portability::Portable,
+        // Voice and video preferences that name no hardware.
+        JOIN_MUTED | MUTED_TALK | AUTO_WATCH_SHARE | VOICE_VOLUME | SOUNDBOARD_VOLUME | SOUNDBOARD_FAVORITES | ECHO_CANCELLATION
+        | NOISE_SUPPRESSION | AUTO_GAIN | VOICE_QUALITY | SHARE_QUALITY | SHARE_RESOLUTION | SHARE_FPS | VIDEO_QUALITY
+        | CAMERA_QUALITY | CAMERA_MIRROR | CAMERA_BLUR => Portability::Portable,
+        _ if gain_user(key).is_some() => Portability::Portable,
+        // Global keys and desktop shell behaviour.
+        PTT_KEY | PRIORITY_KEY | MUTE_KEY | DEAFEN_KEY | PUSH_TO_TALK | PTT_RELEASE_MS | KEEP_RUNNING | HANDLE_NETWORK_SCHEMES => {
+            Portability::DesktopOnly
+        }
+        // Hardware and its calibration.
+        INPUT | OUTPUT | CAMERA | SENSITIVITY | INPUT_VOLUME | ALERT_VOLUME | CUE_VOLUME => Portability::DeviceLocal,
+        // Local operations and network.
+        CACHE_MB | LOG_LEVEL | LOG_RING | LOG_EXPORT | PAUSED_UNTIL | PROXY_MODE | PROXY_SCHEME | PROXY_HOST | PROXY_PORT | PROXY_USER => {
+            Portability::DeviceLocal
+        }
+        _ => return None,
+    })
+}
+
+/// Whether a setting may go from a device of one kind to another: everything portable, and the
+/// desktop-only ones only from a desktop to a desktop.
+pub fn transfers(key: &str, from_desktop: bool, to_desktop: bool) -> bool {
+    match portability(key) {
+        Some(Portability::Portable) => true,
+        Some(Portability::DesktopOnly) => from_desktop && to_desktop,
+        Some(Portability::DeviceLocal) | None => false,
+    }
+}
+
 /// Whether `id` names a custom sound: sixteen lower-case hexadecimal characters, the start of
 /// the file's SHA-256, so a name chosen by the user never reaches a path.
 pub fn sound_id(id: &str) -> bool {
@@ -1076,6 +1134,57 @@ mod tests {
 
     fn account(network: Network) -> AccountKey {
         AccountKey { network, account: "T1".into() }
+    }
+
+    /// Every `pub const NAME: &str = "value";` in this file, as `(NAME, value)`.
+    fn key_constants() -> Vec<(String, String)> {
+        include_str!("settings.rs")
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("pub const ")?;
+                let (name, rest) = rest.split_once(": &str = \"")?;
+                let (value, _) = rest.split_once("\";")?;
+                Some((name.to_owned(), value.to_owned()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_setting_key_says_where_it_may_travel() {
+        let constants = key_constants();
+        assert!(constants.len() > 80, "the scan found {} constants", constants.len());
+        let mut known = 0;
+        for (name, value) in &constants {
+            if kind(value).is_some() {
+                known += 1;
+                assert!(portability(value).is_some(), "{name} (`{value}`) has no Portability");
+            }
+        }
+        assert!(known > 80, "only {known} keys are known");
+        // Not settings: scopes, prefixes, the schema version, the stored word for a default.
+        for not_a_key in [GLOBAL, SYSTEM_DEFAULT, GAIN_PREFIX, SOUND_SCOPE_PREFIX, VERSION, "proxy"] {
+            assert_eq!(portability(not_a_key), None, "{not_a_key}");
+        }
+        // Spot checks against the transfer design (section 7).
+        assert_eq!(portability(&gain_key("U123")), Some(Portability::Portable));
+        assert_eq!(portability(CUSTOM_SOUND), Some(Portability::Portable));
+        assert_eq!(portability(ACCENT), Some(Portability::Portable));
+        assert_eq!(portability(NOTIFY_KEYWORDS), Some(Portability::Portable));
+        assert_eq!(portability(STREAMER_MODE), Some(Portability::Portable));
+        assert_eq!(portability(CAMERA_BLUR), Some(Portability::Portable));
+        assert_eq!(portability(TYPING), Some(Portability::Portable));
+        assert_eq!(portability(TELEGRAM_DOWNLOAD_PHOTOS), Some(Portability::Portable));
+        assert_eq!(portability(PTT_KEY), Some(Portability::DesktopOnly));
+        assert_eq!(portability(KEEP_RUNNING), Some(Portability::DesktopOnly));
+        assert_eq!(portability(HANDLE_NETWORK_SCHEMES), Some(Portability::DesktopOnly));
+        assert_eq!(portability(INPUT), Some(Portability::DeviceLocal));
+        assert_eq!(portability(ALERT_VOLUME), Some(Portability::DeviceLocal));
+        assert_eq!(portability(PROXY_HOST), Some(Portability::DeviceLocal));
+        assert_eq!(portability(PAUSED_UNTIL), Some(Portability::DeviceLocal));
+        assert_eq!(portability(LOG_LEVEL), Some(Portability::DeviceLocal));
+        assert!(transfers(ACCENT, true, false) && transfers(ACCENT, false, false));
+        assert!(transfers(PTT_KEY, true, true) && !transfers(PTT_KEY, true, false) && !transfers(PTT_KEY, false, true));
+        assert!(!transfers(INPUT, true, true) && !transfers("nonsense", true, true));
     }
 
     #[test]

@@ -48,6 +48,13 @@ pub(in crate::gui) mod streamer;
 mod theme;
 mod tiny;
 mod time;
+mod transfer;
+
+/// The lab's device-transfer driver (`transfer::prove_device_transfer`).
+pub(crate) use transfer::prove_device_transfer;
+/// A phone's QR scanner without a platform decoder reads camera frames with this.
+#[cfg_attr(not(target_os = "android"), allow(unused_imports))]
+pub(crate) use signin::qr::read::luma as read_qr_luma;
 
 /// The lab's focus-ring driver. A keyboard scroll frame uses an inset ring, not a fill.
 pub(crate) fn prove_focus_ring() -> Result<(), &'static str> {

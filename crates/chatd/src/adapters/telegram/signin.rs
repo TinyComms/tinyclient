@@ -214,6 +214,23 @@ pub fn step(hub: &Arc<Hub>, input: Option<SignInInput>, adopt: Adopt) -> Result<
     })
 }
 
+/// The login token the QR way shows now (`auth.exportLoginToken`), for a device transfer: the
+/// other device accepts it (`auth.acceptLoginToken`) and this sign-in then finishes on its own.
+/// `None` off the QR way or before Telegram answered.
+pub(crate) fn qr_token() -> Option<Vec<u8>> {
+    use base64::Engine;
+    let flow = current().as_ref().cloned()?;
+    let state = flow.state();
+    if state.way != Way::Qr {
+        return None;
+    }
+    let SignInStep::Qr { link, .. } = &state.step else {
+        return None;
+    };
+    let token = link.strip_prefix("tg://login?token=")?;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token).ok().filter(|token| !token.is_empty())
+}
+
 /// The user closed the sheet. The wire goes with the flow; nothing was kept.
 pub fn cancel() {
     if let Some(flow) = current().take() {

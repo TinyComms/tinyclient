@@ -805,6 +805,28 @@ impl Shell {
                             .child(
                                 div()
                                     .mt(px(16.))
+                                    .w(px(440.))
+                                    .max_w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        button("first-run-transfer", ButtonKind::Secondary, "Transfer from another device")
+                                            .w_full()
+                                            .h(px(36.))
+                                            .on_click(cx.listener(|this, _, _, cx| this.transfer_receive(cx))),
+                                    )
+                                    .child(
+                                        div()
+                                            .type_small()
+                                            .text_color(theme::text_soft())
+                                            .child("Already signed in on another PC or phone? Bring it all over at once."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(16.))
                                     .type_small()
                                     .text_color(theme::text_faint())
                                     .child(crate::host::sign_in_kept()),
@@ -2271,6 +2293,7 @@ impl Render for Shell {
             self.prefer_tiny(account, cx);
         }
         let root = root.when(keyboard > 0., |root| root.pb(px(keyboard)));
+        let root = root.children(super::transfer::layer(window, cx));
         let root = root.children(super::signin::layer(window, cx));
         #[cfg(feature = "gui-shot")]
         if self.sheet {

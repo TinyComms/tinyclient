@@ -125,7 +125,99 @@ fn account_row(network: Network, name: SharedString, line: SharedString, dot: Op
         .child(action)
 }
 
+/// A row of the Devices & Transfer card: a glyph where an account row has its network's icon.
+fn device_row(icon: &'static str, name: &'static str, line: &'static str, action: AnyElement) -> Div {
+    if phone::active() {
+        return div()
+            .min_h(px(68.))
+            .px(px(tokens::GUTTER))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(glyph(icon, 24., theme::text_soft()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().phone_row().font_weight(theme::MEDIUM).text_color(theme::text()).child(name))
+                            .child(div().phone_preview().whitespace_normal().text_color(theme::text_soft()).child(line)),
+                    ),
+            )
+            .child(action);
+    }
+    div()
+        .min_h(px(52.))
+        .px(px(12.))
+        .py(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(div().size(px(32.)).flex_none().flex().items_center().justify_center().child(glyph(icon, 20., theme::text_soft())))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().type_ui().text_color(theme::text()).truncate().child(name))
+                .child(div().type_small().whitespace_normal().text_color(theme::text_soft()).child(line)),
+        )
+        .child(action)
+}
+
 impl SettingsWindow {
+    /// Settings > Accounts > Devices & Transfer: the whole client to another device, from either
+    /// end, or through a transfer file. Each opens the transfer sheet in the main window.
+    fn devices_card(&self, cx: &mut Context<Self>) -> Div {
+        let touch = |button: gpui::Stateful<Div>| {
+            if phone::active() {
+                button.w_full().h(px(44.)).rounded(px(12.)).text_size(px(tokens::scaled(15.)))
+            } else {
+                button
+            }
+        };
+        let offer = touch(button("transfer-offer", ButtonKind::Primary, "Add or move to another device\u{2026}"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let _ = this.shell.update(cx, |shell, cx| shell.transfer_offer(cx));
+                cx.notify();
+            }))
+            .into_any_element();
+        let receive = touch(button("transfer-receive", ButtonKind::Secondary, "Receive from another device\u{2026}"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let _ = this.shell.update(cx, |shell, cx| shell.transfer_receive(cx));
+                cx.notify();
+            }))
+            .into_any_element();
+        let file = touch(button("transfer-file", ButtonKind::Secondary, "Transfer file\u{2026}"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let _ = this.shell.update(cx, |shell, cx| shell.transfer_file(cx));
+                cx.notify();
+            }))
+            .into_any_element();
+        let card = card()
+            .child(device_row("icons/arrow-right-left.svg", "Another device", "Sign in your accounts, settings and sounds on a new PC or phone. Encrypted end to end.", offer))
+            .child(rule())
+            .child(device_row("icons/smartphone.svg", "Set up this device", "Bring everything over from a device that is already signed in.", receive))
+            .child(rule())
+            .child(device_row("icons/file.svg", "Transfer file", "Off your network, with no Tiny server in common: a passphrase-protected .tnyt1 file.", file));
+        div()
+            .flex()
+            .flex_col()
+            .child(group_label("Devices & Transfer"))
+            .child(card)
+            .child(caption("Server Settings \u{203a} Encryption \u{203a} Link a device still links one Tiny server on its own."))
+    }
+
     pub(super) fn accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         // A thumb-sized button on a phone; the desktop's own size elsewhere.
         let touch = |button: gpui::Stateful<Div>| {
@@ -142,7 +234,7 @@ impl SettingsWindow {
         let accounts = shell.snapshot.as_ref().map(|s| s.accounts.clone()).unwrap_or_default();
         let (signing_in, failed) = (shell.signing_in, shell.sign_in_failed.clone());
         let mut tiny_line = None;
-        let mut pane = div().flex().flex_col().gap(px(20.));
+        let mut pane = div().flex().flex_col().gap(px(20.)).child(self.devices_card(cx));
         for network in NETWORK_ORDER {
             let mine: Vec<&AccountStatus> = accounts.iter().filter(|a| a.key.network == network && a.link != Link::SignedOut).collect();
             // A phone offers every network supported on phone (`signin::welcome::on_phone`).
