@@ -17,7 +17,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-$release = Join-Path $root "target\release"
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
+$release = Join-Path $targetDir "release"
 $version = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $Label) { $Label = "v$version" }
 $name = "tinyclient-$Label-windows-$Arch"

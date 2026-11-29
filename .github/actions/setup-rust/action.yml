@@ -32,6 +32,15 @@ runs:
       run: packaging/ci/protoc.sh
 
     - uses: dtolnay/rust-toolchain@stable
+      if: runner.environment != 'self-hosted'
+
+    - name: Enable sccache
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        if command -v sccache >/dev/null 2>&1; then
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+        fi
 
     - name: Faster linking
       shell: bash
@@ -41,7 +50,7 @@ runs:
     # cache-all-crates keeps unchanged workspace crates (e.g. 112k-line chatd or 100k-line tinyclient)
     # warm across runs, cutting incremental PR and release builds by 50-70%.
     - uses: swatinem/rust-cache@v2
-      if: inputs.cache-key != 'none'
+      if: inputs.cache-key != 'none' && runner.environment != 'self-hosted'
       with:
         prefix-key: v2-rust
         shared-key: ${{ inputs.cache-key }}

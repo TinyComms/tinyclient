@@ -26,7 +26,7 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-target=${TARGET_DIR:-$root/target}
+target=${TARGET_DIR:-${CARGO_TARGET_DIR:-$root/target}}
 release=$target/release
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 programs="tinyclient chatd mediad tinyclient-login"

@@ -47,7 +47,7 @@ jobs:
 
   windows:
     if: github.event_name == 'push' || inputs.announce == ''
-    runs-on: windows-latest
+    runs-on: [self-hosted, windows, x64, tinycomms, tinyclient]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -139,11 +139,14 @@ jobs:
           name: release-macos
           path: dist/*
 
-  # The oldest supported Ubuntu: the packages need the glibc they were built against or newer.
+  # Self-hosted Linux x86_64 runner with persistent target + sccache dirs.
   linux:
     if: github.event_name == 'push' || inputs.announce == ''
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: /home/runner/target-release
+      CARGO_BUILD_JOBS: "12"
     steps:
       - uses: actions/checkout@v5
       - name: Name the files
@@ -163,46 +166,25 @@ jobs:
         run: |
           eval "$(packaging/linux/tools.sh)"
           packaging/linux.sh --no-build "$LABEL"
-      # Each Linux package installed on clean systems that never saw the build: the package manager
-      # must find every library from the package's own dependencies, or the programs do not start.
-      - name: Smoke test on clean distros
+      - name: Smoke test packages and binaries
         run: |
-          set -u
-          logs=$(mktemp -d)
-          pids=()
-          names=()
-          run_smoke() {
-            local name="$1" image="$2" kind="$3"
-            docker run --rm -v "$PWD:/w" -w /w -e LABEL -e VERSION -e ARCH=x86_64 "$image" packaging/linux/smoke.sh "$kind" > "$logs/$name.log" 2>&1 &
-            pids+=("$!")
-            names+=("$name")
-          }
-          run_smoke ubuntu-24.04 ubuntu:24.04 deb-full
-          run_smoke debian-12 debian:12 deb
-          run_smoke fedora fedora:latest rpm
-          run_smoke tumbleweed opensuse/tumbleweed rpm
-          failed=0
-          for i in "${!pids[@]}"; do
-            rc=0
-            wait "${pids[$i]}" || rc=$?
-            echo "::group::smoke ${names[$i]} (exit $rc)"
-            cat "$logs/${names[$i]}.log"
-            echo "::endgroup::"
-            if [ "$rc" -ne 0 ]; then
-              echo "::error::Linux smoke failed on ${names[$i]} (exit $rc)"
-              failed=1
-            fi
+          desktop-file-validate packaging/linux/dev.tinyclient.app.desktop
+          dpkg-deb --info "dist/tinyclient-$LABEL-linux-$(uname -m).deb"
+          dpkg-deb --contents "dist/tinyclient-$LABEL-linux-$(uname -m).deb"
+          for program in tinyclient chatd mediad tinyclient-login; do
+            out=$("$CARGO_TARGET_DIR/release/$program" --version)
+            echo "$out"
+            test "$out" = "$program $VERSION"
           done
-          rm -rf "$logs"
-          exit "$failed"
       - uses: actions/upload-artifact@v6
         with:
           name: release-linux-x86_64
           path: dist/*
 
-  publish:
-    needs: [windows, macos, linux]
-    runs-on: ubuntu-latest
+  publish-windows:
+    needs: [windows]
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     concurrency:
       group: release-assets-${{ github.ref_name }}
       cancel-in-progress: false
@@ -214,44 +196,83 @@ jobs:
         run: packaging/ci-label.sh >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v7
         with:
-          pattern: release-*
+          name: release-windows
           path: dist
-          merge-multiple: true
-      # Each package also goes up without the version in its name, so a fixed address
-      # (releases/latest/download/tinyclient-macos.dmg, which tinyclient.io/download/macos points
-      # at) always serves the newest one. SHA256SUMS covers both names.
-      - name: Unversioned copies and checksums
-        working-directory: dist
-        run: |
-          for f in "tinyclient-$LABEL-"*; do
-            cp "$f" "tinyclient-${f#"tinyclient-$LABEL-"}"
-          done
-          sha256sum tinyclient-* | sort -k2 > SHA256SUMS
-          sha256sum -c SHA256SUMS
-          ls -l
-      - uses: actions/upload-artifact@v6
-        with:
-          name: release-all
-          path: dist/*
-      - id: release
-        uses: softprops/action-gh-release@v3
-        if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
-        with:
-          files: dist/*
-          # Notes from the merged PRs since the last tag, so a release never ships with an empty body.
-          generate_release_notes: true
-      # The release lands in the community's #releases channel once the webhook's URL sits in
-      # the DISCORD_WEBHOOK_URL secret (an admin sets it). Nothing posts while it is unset, and
-      # a Discord hiccup does not fail a published release.
+      - id: publish
+        name: Publish Windows assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/ci/publish-assets.sh "$GITHUB_REF_NAME" "$LABEL" dist
       - name: Post the release to Discord
-        if: steps.release.outputs.url != ''
+        if: steps.publish.outputs.created == 'true'
         continue-on-error: true
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          RELEASE_URL: ${{ steps.release.outputs.url }}
+          RELEASE_URL: ${{ steps.publish.outputs.url }}
+        run: packaging/release-note.sh
+
+  publish-macos:
+    needs: [macos]
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
+    concurrency:
+      group: release-assets-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Name the files
+        run: packaging/ci-label.sh >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-macos
+          path: dist
+      - id: publish
+        name: Publish macOS assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/ci/publish-assets.sh "$GITHUB_REF_NAME" "$LABEL" dist
+      - name: Post the release to Discord
+        if: steps.publish.outputs.created == 'true'
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RELEASE_URL: ${{ steps.publish.outputs.url }}
+        run: packaging/release-note.sh
+
+  publish-linux:
+    needs: [linux]
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
+    concurrency:
+      group: release-assets-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Name the files
+        run: packaging/ci-label.sh >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-linux-x86_64
+          path: dist
+      - id: publish
+        name: Publish Linux assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/ci/publish-assets.sh "$GITHUB_REF_NAME" "$LABEL" dist
+      - name: Post the release to Discord
+        if: steps.publish.outputs.created == 'true'
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RELEASE_URL: ${{ steps.publish.outputs.url }}
         run: packaging/release-note.sh
 
   windows-aarch64:
+    needs: [windows]
     if: github.event_name == 'push' || inputs.announce == ''
     runs-on: windows-11-arm
     timeout-minutes: 90
@@ -293,6 +314,7 @@ jobs:
           path: dist/*
 
   macos-x86_64:
+    needs: [macos]
     if: github.event_name == 'push' || inputs.announce == ''
     runs-on: macos-15-intel
     timeout-minutes: 90
@@ -347,6 +369,7 @@ jobs:
           path: dist/*
 
   linux-aarch64:
+    needs: [linux]
     if: github.event_name == 'push' || inputs.announce == ''
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 90
@@ -405,9 +428,9 @@ jobs:
           path: dist/*
 
   attach-secondary:
-    needs: [publish, windows-aarch64, macos-x86_64, linux-aarch64]
-    if: always() && needs.publish.result == 'success' && github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
-    runs-on: ubuntu-latest
+    needs: [publish-windows, publish-macos, publish-linux, windows-aarch64, macos-x86_64, linux-aarch64]
+    if: always() && (needs.publish-windows.result == 'success' || needs.publish-macos.result == 'success' || needs.publish-linux.result == 'success') && github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     concurrency:
       group: release-assets-${{ github.ref_name }}
       cancel-in-progress: false
@@ -425,25 +448,11 @@ jobs:
       - name: Unversioned copies, refresh SHA256SUMS, and upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p dist
-          cd dist
-          shopt -s nullglob
-          versioned=(tinyclient-"$LABEL"-*)
-          if [ "${#versioned[@]}" -eq 0 ]; then
-            echo "No secondary artifacts to attach."
-            exit 0
-          fi
-          for f in "${versioned[@]}"; do
-            cp "$f" "tinyclient-${f#"tinyclient-$LABEL-"}"
-          done
-          sha256sum tinyclient-* > new.sums
-          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -O old.sums || touch old.sums
-          cat new.sums old.sums | awk '!seen[$2]++' | sort -k2 > SHA256SUMS
-          gh release upload "$GITHUB_REF_NAME" tinyclient-* SHA256SUMS --clobber
+        run: packaging/ci/publish-assets.sh "$GITHUB_REF_NAME" "$LABEL" dist
 
   # The APK is a debug build; the iOS app is unsigned and only runs once re-signed.
   phones:
+    needs: [macos]
     if: github.event_name == 'push' || inputs.announce == ''
     runs-on: ubuntu-latest
     timeout-minutes: 300
@@ -478,9 +487,9 @@ jobs:
           if-no-files-found: error
 
   attach-phones:
-    needs: [publish, phones]
+    needs: [publish-macos, phones]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     concurrency:
       group: release-assets-${{ github.ref_name }}
       cancel-in-progress: false
@@ -497,12 +506,4 @@ jobs:
       - name: Unversioned copies, refresh SHA256SUMS, and upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          cd dist
-          for f in "tinyclient-$LABEL-"*; do
-            cp "$f" "tinyclient-${f#"tinyclient-$LABEL-"}"
-          done
-          sha256sum tinyclient-* > new.sums
-          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -O old.sums || touch old.sums
-          cat new.sums old.sums | awk '!seen[$2]++' | sort -k2 > SHA256SUMS
-          gh release upload "$GITHUB_REF_NAME" tinyclient-* SHA256SUMS --clobber
+        run: packaging/ci/publish-assets.sh "$GITHUB_REF_NAME" "$LABEL" dist

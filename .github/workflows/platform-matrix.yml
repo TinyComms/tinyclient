@@ -3,12 +3,8 @@ name: Platform Matrix
 # Asynchronous cross-platform test coverage (macOS + Windows) and site perf measurement on main.
 # Separated from ci.yml so platform matrix runs never block rapid release cuts.
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - "site/**"
-      - "docs/**"
-      - "**/*.md"
+  schedule:
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
 concurrency:

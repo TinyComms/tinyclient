@@ -10,16 +10,6 @@ name: Mobile
 #   NDK r30 LTS 30.0.16248370 · cargo-ndk 4.1.2 · AGP 9.5.0 · Gradle 9.6 · JDK 17+
 #   macos-26 (Xcode 26.6) until the April 2027 iOS 27 SDK mandate.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "crates/tinyclient/**"
-      - "crates/protocol/**"
-      - "mobile/**"
-      - "scripts/mobile/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/mobile.yml"
   pull_request:
     paths:
       - "crates/tinyclient/src/mobile/**"
@@ -27,11 +17,13 @@ on:
       - "mobile/**"
       - "scripts/mobile/**"
       - ".github/workflows/mobile.yml"
+  schedule:
+    - cron: "47 6 * * *"
   workflow_dispatch:
 
 concurrency:
   group: mobile-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
