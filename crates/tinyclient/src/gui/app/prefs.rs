@@ -178,6 +178,8 @@ pub struct Prefs {
     pub frame: Option<(f32, f32, f32, f32)>,
     /// The call pop-out window's remembered frame in screen points: x, y, width, height (`#267`).
     pub call_popout_frame: Option<(f32, f32, f32, f32)>,
+    /// The in-chat call video pane's remembered height in screen points.
+    pub call_picture_height: Option<f32>,
     /// Conversation windows left open, and where each sat (`#756`).
     pub conversation_windows: Vec<(Key, (f32, f32, f32, f32))>,
     /// The conversation that was open, and its title for the strip until its row is read.
@@ -214,6 +216,7 @@ impl Default for Prefs {
             pins: Vec::new(),
             frame: None,
             call_popout_frame: None,
+            call_picture_height: None,
             conversation_windows: Vec::new(),
             open: None,
             mode: Mode::Inbox,
@@ -285,6 +288,11 @@ pub fn parse(text: &str) -> Prefs {
                 let numbers: Vec<f32> = fields.filter_map(|n| n.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
                 if let [x, y, w, h] = numbers[..] {
                     prefs.call_popout_frame = Some((x, y, w.max(240.), h.max(135.)));
+                }
+            }
+            "call_picture_height" => {
+                if let Some(h) = fields.next().and_then(|n| n.parse::<f32>().ok()).filter(|h| h.is_finite()) {
+                    prefs.call_picture_height = Some(h.clamp(160., 1200.));
                 }
             }
             "conversation_window" => {
@@ -381,6 +389,9 @@ pub fn write(prefs: &Prefs) -> String {
     }
     if let Some((x, y, w, h)) = prefs.call_popout_frame {
         text.push_str(&format!("call_popout_frame\t{x}\t{y}\t{w}\t{h}\n"));
+    }
+    if let Some(h) = prefs.call_picture_height {
+        text.push_str(&format!("call_picture_height\t{h}\n"));
     }
     for (window, (x, y, w, h)) in &prefs.conversation_windows {
         text.push_str(&format!("conversation_window\t{}\t{x}\t{y}\t{w}\t{h}\n", key(window)));
@@ -488,6 +499,7 @@ mod tests {
             pins: vec![key(Network::Slack, "T1"), key(Network::Discord, "9")],
             frame: Some((120., 80., 1300., 800.)),
             call_popout_frame: Some((1400., 760., 368., 207.)),
+            call_picture_height: Some(360.),
             conversation_windows: vec![(key(Network::Telegram, "dm"), (40., 40., 720., 640.))],
             open: Some((key(Network::Discord, "c1"), "#general\twith a tab".into())),
             mode: Mode::Space(key(Network::Discord, "9")),

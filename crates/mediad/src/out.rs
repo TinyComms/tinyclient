@@ -61,6 +61,7 @@ impl Queue {
             }
             MediaResponse::Levels { .. } => !full,
             MediaResponse::Picture { path, .. } if !path.is_empty() => !full,
+            MediaResponse::SelfView { path, .. } if !path.is_empty() => !full,
             _ => true,
         }
     }

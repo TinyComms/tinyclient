@@ -927,7 +927,7 @@ impl Shell {
                             .border_color(theme::border())
                             .bg(theme::media_stage())
                             .shadow(theme::shadow_popover())
-                            .child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                            .child(super::video_frame(frame, ObjectFit::Contain))
                     });
                     return base
                         .p(px(16.))
@@ -1228,7 +1228,7 @@ impl Shell {
                 return div()
                     .size_full()
                     .relative()
-                    .child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                    .child(super::video_frame(frame, ObjectFit::Contain))
                     .child(
                         div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(
                             div()
@@ -1246,7 +1246,7 @@ impl Shell {
                     )
                     .into_any_element();
             }
-            return img(frame).size_full().object_fit(ObjectFit::Contain).into_any_element();
+            return super::video_frame(frame, ObjectFit::Contain);
         }
         let small = size == Size::Strip;
         let large = matches!(size, Size::Big(_));
@@ -1277,7 +1277,7 @@ impl Shell {
                 return div()
                     .size_full()
                     .relative()
-                    .child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                    .child(super::video_frame(frame, ObjectFit::Contain))
                     .when(!small, |tile| {
                         let stop_box = div()
                             .p(px(2.))
@@ -2068,7 +2068,7 @@ impl Shell {
             );
         let tile = if let Some(frame) = camera_frame {
             base_tile
-                .child(img(frame).size_full().object_fit(ObjectFit::Cover))
+                .child(super::video_frame(frame, ObjectFit::Cover))
                 .child(caption(if me { format!("{name} (You)") } else { name }, small, false, false))
         } else {
             base_tile

@@ -361,23 +361,94 @@ pub struct Outgoing {
     camera: Camera,
     cost: Cost,
     camera_cost: GrabCost,
+    /// Time spent blocked inside `camera.frame()` waiting for the webcam hardware on the last
+    /// capture round, so the frame scheduler does not mistake hardware cadence for encoder lag.
+    camera_wait: Duration,
     /// My own camera, painted for me.
     selfie: Selfie,
     /// My own share, painted for me. Apart from the camera's: both can be on at once.
     screen_selfie: Selfie,
 }
 
-/// One of my own pictures shrunk and written as a JPEG a few times a second, for my own tile.
+enum SelfieJob {
+    Paint { rgb: Vec<u8>, width: u32, height: u32, generation: u64, epoch: u64 },
+    Forget(Sender<()>),
+    #[cfg(test)]
+    Flush(Sender<()>),
+}
+
+struct SelfieWorker {
+    jobs: Option<Sender<SelfieJob>>,
+    done: Receiver<(u64, Painted)>,
+    busy: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SelfieWorker {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// One of my own pictures written as a JPEG on a background worker thread, so local preview
+/// stays smooth (up to 60 fps) without ever stalling capture or H.264 encoding.
 #[derive(Default)]
 struct Selfie {
-    canvas: Canvas,
+    worker: Option<SelfieWorker>,
     at: Option<Instant>,
     generation: u64,
+    epoch: u64,
     painted: Option<Painted>,
 }
 
 impl Selfie {
-    /// Paints this grab, unless the last was painted less than [`super::SELF_VIEW_EVERY`] ago.
+    fn start(&mut self) -> Option<&mut SelfieWorker> {
+        if self.worker.is_none() {
+            let (jobs_tx, jobs_rx) = channel::<SelfieJob>();
+            let (done_tx, done_rx) = channel::<(u64, Painted)>();
+            let busy = Arc::new(AtomicBool::new(false));
+            let busy_worker = busy.clone();
+            let handle = std::thread::Builder::new()
+                .name("mediad-selfie".into())
+                .spawn(move || {
+                    rt::worker_thread();
+                    let mut canvas = Canvas::default();
+                    for job in jobs_rx {
+                        match job {
+                            SelfieJob::Paint { rgb, width, height, generation, epoch } => {
+                                if let Some(painted) = canvas.paint(&rgb, width, height, generation) {
+                                    let _ = done_tx.send((epoch, painted));
+                                }
+                                busy_worker.store(false, Ordering::Release);
+                            }
+                            SelfieJob::Forget(ack) => {
+                                canvas.forget();
+                                let _ = ack.send(());
+                            }
+                            #[cfg(test)]
+                            SelfieJob::Flush(ack) => {
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                    canvas.forget();
+                })
+                .ok()?;
+            self.worker = Some(SelfieWorker {
+                jobs: Some(jobs_tx),
+                done: done_rx,
+                busy,
+                handle: Some(handle),
+            });
+        }
+        self.worker.as_mut()
+    }
+
+    /// Paints this grab, unless the last was painted less than [`super::SELF_VIEW_EVERY`] ago
+    /// or the worker is still finishing the previous JPEG.
     fn shoot(&mut self, grabbed: &Rgba) {
         self.shoot_mirrored(grabbed, false, Instant::now());
     }
@@ -387,28 +458,70 @@ impl Selfie {
         if self.at.is_some_and(|at| now.saturating_duration_since(at) < super::SELF_VIEW_EVERY) {
             return;
         }
+        let Some(worker) = self.start() else {
+            return;
+        };
+        if worker.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
         self.at = Some(now);
         let (width, height) = fit(grabbed.width, grabbed.height, super::SELF_VIEW.0, super::SELF_VIEW.1);
-        let mut rgb = super::screens::shrink(grabbed, width, height);
+        let mut rgb = super::screens::shrink_smooth(grabbed, width, height);
         if mirror {
             super::mirror_rgb_horizontal(&mut rgb, width, height);
         }
         self.generation = self.generation.wrapping_add(1);
-        if let Some(painted) = self.canvas.paint(&rgb, width, height, self.generation) {
-            self.painted = Some(painted);
+        let generation = self.generation;
+        let epoch = self.epoch;
+        if let Some(worker) = self.worker.as_ref() {
+            let sent = worker
+                .jobs
+                .as_ref()
+                .is_some_and(|tx| tx.send(SelfieJob::Paint { rgb, width, height, generation, epoch }).is_ok());
+            if !sent {
+                worker.busy.store(false, Ordering::Release);
+            }
         }
     }
 
     /// The last picture painted and not yet taken.
     fn take(&mut self) -> Option<Painted> {
+        if let Some(worker) = &self.worker {
+            for (epoch, painted) in worker.done.try_iter() {
+                if epoch == self.epoch {
+                    self.painted = Some(painted);
+                }
+            }
+        }
         self.painted.take()
     }
 
     /// The picture's file goes, and the next shot is due at once.
     fn forget(&mut self) {
-        self.canvas.forget();
+        self.epoch = self.epoch.wrapping_add(1);
         self.painted = None;
         self.at = None;
+        if let Some(worker) = &self.worker {
+            if let Some(tx) = &worker.jobs {
+                let (ack_tx, ack_rx) = channel();
+                if tx.send(SelfieJob::Forget(ack_tx)).is_ok() {
+                    let _ = ack_rx.recv();
+                }
+            }
+            for _ in worker.done.try_iter() {}
+        }
+    }
+
+    #[cfg(test)]
+    fn flush(&mut self) {
+        if let Some(worker) = &self.worker {
+            if let Some(tx) = &worker.jobs {
+                let (ack_tx, ack_rx) = channel();
+                if tx.send(SelfieJob::Flush(ack_tx)).is_ok() {
+                    let _ = ack_rx.recv();
+                }
+            }
+        }
     }
 }
 
@@ -505,12 +618,19 @@ impl Outgoing {
         self.screen_selfie.take()
     }
 
+    /// Time spent waiting for the webcam hardware on the last capture round.
+    pub fn take_camera_wait(&mut self) -> Duration {
+        std::mem::take(&mut self.camera_wait)
+    }
+
     /// The camera's two layers, high then low, or why the camera could not be read. A layer with
     /// no `Ask` is stopped: nothing is spent on it and it comes back empty.
     pub fn camera(&mut self, high: Option<Ask>, low: Option<Ask>) -> Result<(Encoded, Encoded), String> {
         let began = Instant::now();
         let mut grabbed = self.camera.frame()?;
-        self.camera_cost.note(began.elapsed(), (grabbed.width, grabbed.height));
+        let waited = began.elapsed();
+        self.camera_wait = waited;
+        self.camera_cost.note(waited, (grabbed.width, grabbed.height));
         if super::camera_blur() {
             super::apply_background_blur(&mut grabbed);
         }
@@ -1656,6 +1776,7 @@ mod tests {
         let mut outgoing = Outgoing::default();
         let now = Instant::now();
         outgoing.screen_selfie.shoot_mirrored(&screen(), false, now);
+        outgoing.screen_selfie.flush();
         let first = outgoing.share_view().expect("the first grab is painted at once");
         assert_eq!((first.width, first.height), super::super::SELF_VIEW);
         assert!(first.path.exists());
@@ -1663,6 +1784,7 @@ mod tests {
         assert!(outgoing.self_view().is_none(), "the camera's slot is a different one");
 
         outgoing.screen_selfie.shoot_mirrored(&screen(), false, now);
+        outgoing.screen_selfie.flush();
         assert!(outgoing.share_view().is_none(), "a grab inside the interval is not painted");
 
         let mut next = first.clone();
@@ -1670,6 +1792,7 @@ mod tests {
         for _ in 0..super::CANVAS_RING {
             tick += SELF_VIEW_EVERY;
             outgoing.screen_selfie.shoot_mirrored(&screen(), false, tick);
+            outgoing.screen_selfie.flush();
             next = outgoing.share_view().unwrap();
         }
         assert_ne!(next.generation, first.generation);
@@ -1684,6 +1807,8 @@ mod tests {
         let mut outgoing = Outgoing::default();
         outgoing.screen_selfie.shoot(&screen());
         outgoing.selfie.shoot(&screen());
+        outgoing.screen_selfie.flush();
+        outgoing.selfie.flush();
         let files = [outgoing.share_view().unwrap().path, outgoing.self_view().unwrap().path];
         assert!(files.iter().all(|file| file.exists()));
         // `Video::stop` ends the capture thread without turning the share off first.

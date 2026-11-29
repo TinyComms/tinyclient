@@ -45,9 +45,8 @@ const RECEIVED: usize = 45;
 /// the frame is decoded and not painted, which is the real bound (about 20 to 30 a second at
 /// 1080p on a desktop).
 const PAINT_EVERY: Duration = Duration::from_millis(16);
-/// Small multi-stream tiles paint at most ten frames a second so four tiles do not crowd the main
-/// stream's painters or the GUI thread.
-const PAINT_EVERY_SMALL: Duration = Duration::from_millis(100);
+/// Small multi-stream tiles paint at up to 30 fps (320×180 JPEGs are tiny and paint off-thread).
+const PAINT_EVERY_SMALL: Duration = Duration::from_millis(33);
 /// How long a hang-up waits for each thread to finish what it is doing. A camera read is the
 /// longest of it. The process is exiting anyway: this is so a file is not left behind.
 const STOP_WITHIN: Duration = Duration::from_millis(300);
@@ -347,7 +346,7 @@ impl Schedule {
             (true, false) => picture::share_fps(),
             (true, true) => picture::share_fps().min((cam * 2).min(picture::SHARE_FPS_MOST)),
             (false, true) => cam,
-            (false, false) => FPS,
+            (false, false) => if wants.preview_camera { cam } else { FPS },
         };
         if full != self.full {
             self.full = full;
@@ -373,8 +372,15 @@ impl Schedule {
     }
 
     /// A round that began at `began` ended at `ended`.
+    #[cfg(test)]
     fn done(&mut self, began: Instant, ended: Instant) {
-        let work = ended.saturating_duration_since(began);
+        self.done_with_wait(began, ended, Duration::ZERO);
+    }
+
+    /// A round that began at `began` ended at `ended`, with `waited` spent blocked on the camera
+    /// hardware's own frame cadence rather than CPU/encoder work.
+    fn done_with_wait(&mut self, began: Instant, ended: Instant, waited: Duration) {
+        let work = ended.saturating_duration_since(began).saturating_sub(waited);
         let period = self.period();
         self.over = if work > period { self.over + 1 } else { 0 };
         self.easy = if work * 3 < period { self.easy + 1 } else { 0 };
@@ -444,6 +450,10 @@ pub trait Source {
     fn share_view(&mut self) -> Option<Painted> {
         None
     }
+    /// Time spent blocked waiting on camera hardware during the last round.
+    fn camera_wait(&mut self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 impl Source for Outgoing {
@@ -458,6 +468,10 @@ impl Source for Outgoing {
 
     fn share_view(&mut self) -> Option<Painted> {
         Outgoing::share_view(self)
+    }
+
+    fn camera_wait(&mut self) -> Duration {
+        Outgoing::take_camera_wait(self)
     }
 
     fn share(&mut self, ask: Ask) -> Result<Encoded, String> {
@@ -738,7 +752,8 @@ fn capture<S: Source>(mut work: Capture<S>, orders: &Orders) {
         if !work.round(&wants, began, schedule.fps()) {
             return;
         }
-        schedule.done(began, Instant::now());
+        let waited = work.source.camera_wait();
+        schedule.done_with_wait(began, Instant::now(), waited);
     }
 }
 
@@ -1594,6 +1609,24 @@ mod tests {
             now += period * 2;
         }
         assert_eq!(schedule.slower, 1, "a step back each RELAXED rounds");
+    }
+
+    #[test]
+    fn camera_hardware_wait_does_not_throttle_capture_rate() {
+        let mut now = Instant::now();
+        let mut schedule = Schedule::new(now);
+        schedule.full = 30;
+        let period = schedule.period();
+        // A 30 fps webcam blocks ~period waiting for the next sensor frame, then encodes in 4 ms.
+        // Elapsed wall time exceeds period, but actual work does not.
+        for _ in 0..OVERRUN * 3 {
+            let waited = period;
+            let ended = now + waited + Duration::from_millis(4);
+            schedule.done_with_wait(now, ended, waited);
+            now = ended;
+        }
+        assert_eq!(schedule.slower, 1, "hardware frame wait is not encoder overrun");
+        assert_eq!(schedule.fps(), 30.0);
     }
 
     #[test]

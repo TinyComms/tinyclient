@@ -82,10 +82,12 @@ pub(crate) fn camera_chosen() -> Option<String> {
     CAMERA.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
 }
 
-/// The size my own camera is shown to me at. Smaller than what is sent: it is a corner.
-pub const SELF_VIEW: (u32, u32) = (640, 360);
-/// How often my own camera is painted for me.
-pub const SELF_VIEW_EVERY: Duration = Duration::from_millis(100);
+/// The size my own camera or share preview is shown to me at: crisp up to 720p so a resized
+/// in-chat preview or stage tile stays sharp, and 1:1 with a 720p webcam capture.
+pub const SELF_VIEW: (u32, u32) = (1280, 720);
+/// How often my own camera or share preview is painted for me (~60 fps ceiling, matching
+/// remote `PAINT_EVERY`, so local video stays as smooth as the capture).
+pub const SELF_VIEW_EVERY: Duration = Duration::from_millis(16);
 pub mod convert;
 /// Built everywhere, so host tests drive it with `platform::fake`.
 pub mod phone;
@@ -695,7 +697,7 @@ fn write_jpeg(rgb: &[u8], width: u32, height: u32, generation: u64) -> io::Resul
     // Buffered: the encoder writes a few bytes at a time, and each write straight to the file
     // was a system call. That made a 1080p picture cost half a second instead of 15 ms.
     let mut file = io::BufWriter::with_capacity(1 << 16, options.open(&path)?);
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 70);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 82);
     let written = encoder.encode(rgb, width, height, image::ExtendedColorType::Rgb8).map_err(io::Error::other).and_then(|()| file.into_inner().map_err(|err| err.into_error())).and_then(|mut file| io::Write::flush(&mut file));
     if let Err(err) = written {
         let _ = std::fs::remove_file(&path);
@@ -751,7 +753,7 @@ pub struct Tag {
 
 /// How many recent JPEG files each painter keeps on disk before evicting the oldest, so the
 /// GUI thread reading the previous frame never races a 60 fps deletion.
-const CANVAS_RING: usize = 3;
+const CANVAS_RING: usize = 4;
 
 /// The recent pictures a painter painted, cleaned up in ring order and all removed on `forget`.
 #[derive(Default)]

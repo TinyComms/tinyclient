@@ -11,7 +11,7 @@ use crate::gui::components::{glyph, tip, Avatar};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{
-    div, img, point, prelude::*, px, size, AnyElement, App, Bounds, Context, FontWeight,
+    div, point, prelude::*, px, size, AnyElement, App, Bounds, Context, FontWeight,
     MouseButton, ObjectFit, Subscription, WeakEntity, Window, WindowBounds, WindowHandle,
     WindowKind, WindowOptions,
 };
@@ -267,10 +267,7 @@ impl Render for CallPopout {
         };
 
         let body: AnyElement = if let Some(frame) = data.main_frame {
-            img(frame)
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element()
+            super::video_frame(frame, ObjectFit::Contain)
         } else {
             let ring = if data.speaker_speaking {
                 theme::positive()
@@ -320,7 +317,7 @@ impl Render for CallPopout {
                 .border_1()
                 .border_color(theme::border())
                 .bg(theme::media_stage())
-                .child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                .child(super::video_frame(frame, ObjectFit::Contain))
         });
 
         let shell_mute = self.shell.clone();

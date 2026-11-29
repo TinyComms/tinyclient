@@ -1,0 +1,12 @@
+{
+  "id": "call-video-preview-ux",
+  "title": "Uncropped call video preview in dock and resizable in-chat video pane with smooth self-view",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop dock or resizable in-chat call video pane.",
+    "ios": "The phone proof build does not run the desktop dock or resizable in-chat call video pane."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}
