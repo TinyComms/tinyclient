@@ -32,16 +32,16 @@ runs:
       run: packaging/ci/protoc.sh
 
     - uses: dtolnay/rust-toolchain@stable
+      if: env.TINYCOMMS_SELF_HOSTED != '1'
 
     - name: Faster linking
       shell: bash
       run: packaging/ci/link-flags.sh
 
-    # Only main and release tags write the cache so PRs never evict shared entries under the 10 GB cap.
-    # cache-all-crates keeps unchanged workspace crates (e.g. 112k-line chatd or 100k-line tinyclient)
-    # warm across runs, cutting incremental PR and release builds by 50-70%.
+    # Hosted runners use swatinem/rust-cache@v2. Self-hosted atomicstudio runners keep warm local
+    # NVMe sccache + per-runner target dirs, so skipping Actions cache transfer saves minutes.
     - uses: swatinem/rust-cache@v2
-      if: inputs.cache-key != 'none'
+      if: inputs.cache-key != 'none' && env.TINYCOMMS_SELF_HOSTED != '1'
       with:
         prefix-key: v2-rust
         shared-key: ${{ inputs.cache-key }}

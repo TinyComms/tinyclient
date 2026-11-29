@@ -1,11 +1,12 @@
 name: CI
 
-# Fast blocking gate for both pull requests and main: Linux tests sharded 8 ways, doc tests, and
-# the mobile feature check (~2-3 minutes on a warm cache).
+# Fast blocking gate for both pull requests and main on TinyComms self-hosted Linux runners
+# (atomicstudio i7-14700K with local NVMe sccache + mold): 2 test shards, doc tests, and
+# the mobile feature check (~1-2 minutes on a warm cache, zero GitHub runner queue).
 #
-# Full cross-platform macOS/Windows tests and perf measurement run asynchronously in
-# platform-matrix.yml on main pushes so they catch platform regressions without blocking releases.
-# Release builds run directly on v* tags in release.yml (~3-4 minutes for primary desktop).
+# Cross-platform macOS/Windows test sweeps run on a nightly schedule (and manual dispatch) in
+# platform-matrix.yml so they never saturate GitHub's org-wide concurrency cap on main pushes.
+# Release builds run directly on v* tags in release.yml.
 on:
   push:
     branches: [main]
@@ -24,9 +25,10 @@ on:
       - ".github/pull_request_template.md"
   workflow_dispatch:
 
+# Cancel superseded runs on every ref including main so rapid merges never pile up.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -37,16 +39,16 @@ env:
   NEXTEST_PROFILE: ci
 
 jobs:
-  # The tests are CPU-bound, so splitting 8 ways on ubuntu-22.04 keeps test execution under ~60s
-  # while sharing the single warm v2-rust-test Linux cache (with cache-all-crates).
+  # Split 2 ways on self-hosted 14700K runners (4 client runners total = 2 concurrent PRs/pushes
+  # with zero queueing and warm NVMe sccache).
   test:
-    name: test (ubuntu-22.04 ${{ matrix.shard }}/8)
+    name: test (linux ${{ matrix.shard }}/2)
     if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    runs-on: ubuntu-22.04
+        shard: [1, 2]
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -55,19 +57,20 @@ jobs:
           cache-key: test
           save-cache: ${{ matrix.shard == 1 && github.ref == 'refs/heads/main' && 'true' || 'false' }}
       - uses: taiki-e/install-action@nextest
+        if: env.TINYCOMMS_SELF_HOSTED != '1'
       - name: Build test programs
         shell: bash
         run: |
           cargo nextest run --no-run --workspace --features tinyclient/gui
           echo "TINYCLIENT_TEST_MEDIAD=$GITHUB_WORKSPACE/target/debug/mediad" >> "$GITHUB_ENV"
       - name: Test
-        run: cargo nextest run --workspace --features tinyclient/gui --partition hash:${{ matrix.shard }}/8
+        run: cargo nextest run --workspace --features tinyclient/gui --partition hash:${{ matrix.shard }}/2
 
-  # Linux's doc tests and the mobile feature check. Runs beside the test shards and shares their cache.
+  # Linux's doc tests and the mobile feature check.
   extras:
     name: doc tests and mobile check
     if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -84,7 +87,7 @@ jobs:
   changes:
     name: what changed
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 5
     permissions:
       contents: read
@@ -106,12 +109,11 @@ jobs:
           fi
 
   # Proves release compilation and Linux packaging when a PR touches packaging/Cargo manifests.
-  # Runs only the warm-cached linux-x86_64 target on PRs; full desktop + secondary targets build in release.yml.
   package:
     name: package (linux-x86_64)
     needs: [changes]
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.packaging == 'true')) }}
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5

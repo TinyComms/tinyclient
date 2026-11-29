@@ -4,6 +4,10 @@
 set -eu
 
 version=29.3
+if command -v protoc >/dev/null 2>&1 && protoc --version 2>/dev/null | grep -qx "libprotoc $version"; then
+    echo "protoc.sh: libprotoc $version is already on PATH"
+    exit 0
+fi
 case "$(uname -s)" in
     Linux)
         case "$(uname -m)" in

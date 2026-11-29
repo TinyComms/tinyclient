@@ -16,6 +16,13 @@ packages="build-essential pkg-config libssl-dev libasound2-dev libgtk-3-dev libw
     libsoup-3.0-dev libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev
     libxcb1-dev libfontconfig1-dev librsvg2-bin desktop-file-utils dpkg-dev patchelf mold"
 
+# Pre-baked self-hosted runners already carry every package above: skip apt entirely.
+# shellcheck disable=SC2086
+if dpkg -s $packages >/dev/null 2>&1; then
+    echo "apt.sh: all required system libraries are already installed"
+    exit 0
+fi
+
 # apt <seconds> <apt-get arguments...>
 apt() {
     limit=$1

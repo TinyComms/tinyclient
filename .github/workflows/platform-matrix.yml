@@ -1,14 +1,11 @@
 name: Platform Matrix
 
-# Asynchronous cross-platform test coverage (macOS + Windows) and site perf measurement on main.
-# Separated from ci.yml so platform matrix runs never block rapid release cuts.
+# Nightly & manual cross-platform test coverage (macOS + Windows) and site perf measurement.
+# Kept off push-to-main so macOS/Windows matrix jobs never saturate GitHub's org runner quota
+# while PRs and releases are active.
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - "site/**"
-      - "docs/**"
-      - "**/*.md"
+  schedule:
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
 concurrency:

@@ -35,7 +35,7 @@ env:
 jobs:
   note:
     if: github.event_name == 'workflow_dispatch' && inputs.announce != ''
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     steps:
       - uses: actions/checkout@v5
       - name: Post the release to Discord
@@ -140,9 +140,10 @@ jobs:
           path: dist/*
 
   # The oldest supported Ubuntu: the packages need the glibc they were built against or newer.
+  # Self-hosted atomicstudio runners are ubuntu:22.04 (exact glibc 2.35 match) with NVMe sccache.
   linux:
     if: github.event_name == 'push' || inputs.announce == ''
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -202,7 +203,7 @@ jobs:
 
   publish:
     needs: [windows, macos, linux]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     concurrency:
       group: release-assets-${{ github.ref_name }}
       cancel-in-progress: false
@@ -407,7 +408,7 @@ jobs:
   attach-secondary:
     needs: [publish, windows-aarch64, macos-x86_64, linux-aarch64]
     if: always() && needs.publish.result == 'success' && github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     concurrency:
       group: release-assets-${{ github.ref_name }}
       cancel-in-progress: false
@@ -480,7 +481,7 @@ jobs:
   attach-phones:
     needs: [publish, phones]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     concurrency:
       group: release-assets-${{ github.ref_name }}
       cancel-in-progress: false
