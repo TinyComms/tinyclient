@@ -4451,7 +4451,7 @@ impl Shell {
         } else {
             self.strip(open, link, window, cx)
         })
-        .children((!phone && !forum_board).then(|| self.call_conversation_picture(snapshot, open, cx)).flatten())
+        .children((!phone && !forum_board).then(|| self.call_conversation_picture(snapshot, open, window, cx)).flatten())
         .child(
             div()
                 .relative()

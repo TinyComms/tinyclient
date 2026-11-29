@@ -143,6 +143,10 @@ impl Outgoing {
         None
     }
 
+    pub fn take_camera_wait(&mut self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
     /// The button is off: a phone's camera light goes off with it.
     pub fn close_camera(&mut self) {
         self.camera = None;

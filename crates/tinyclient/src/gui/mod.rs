@@ -617,6 +617,40 @@ pub(crate) fn prove_slack_channel_visibility() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The lab's call-video-preview-ux driver. Verifies proportional uncropped dock preview sizing,
+/// resizable in-chat call video height clamping & prefs persistence, and ObjectFit::Contain bounds
+/// staying strictly inside wide containers.
+pub(crate) fn prove_call_video_preview_ux() -> Result<(), &'static str> {
+    if (call::dock_picture_height(316., Some((1280, 720))) - 169.).abs() > 0.5 {
+        return Err("dock video preview did not match 16:9 proportion at default sidebar width");
+    }
+    if call::dock_picture_height(316., Some((640, 480))) < 200. {
+        return Err("dock video preview squeezed 4:3 camera too short");
+    }
+    if call::clamp_call_picture_height(100., 900.) != call::CALL_PICTURE_MIN {
+        return Err("in-chat video pane did not clamp to minimum height");
+    }
+    if (call::clamp_call_picture_height(900., 900.) - 648.).abs() > 0.5 {
+        return Err("in-chat video pane did not clamp to 72% viewport ceiling");
+    }
+    let mut prefs = app::prefs::Prefs::default();
+    prefs.call_picture_height = Some(420.);
+    let parsed = app::prefs::parse(&app::prefs::write(&prefs));
+    if parsed.call_picture_height != Some(420.) {
+        return Err("call_picture_height did not survive prefs round-trip");
+    }
+    // Wide in-chat box (1920x260) with a 16:9 (1280x720) frame must fit vertically without clipping.
+    let container = Bounds { origin: point(px(0.), px(0.)), size: size(px(1920.), px(260.)) };
+    let fitted = gpui::ObjectFit::Contain.get_bounds(
+        container,
+        size(gpui::DevicePixels(1280), gpui::DevicePixels(720)),
+    );
+    if fitted.origin.y < container.origin.y || fitted.bottom() > container.bottom() {
+        return Err("ObjectFit::Contain overflowed container vertically");
+    }
+    Ok(())
+}
+
 use gpui::{point, prelude::*, px, size, App, Bounds, Context, Div, KeyBinding, MenuItem, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions};
 use state::Shell;
 

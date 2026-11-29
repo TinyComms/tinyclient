@@ -382,6 +382,7 @@ impl Shell {
         shell.sidebar_state.remember_telegram_folder(prefs.telegram_folder.clone());
         shell.tiny_state.set_members_open(prefs.tiny_members);
         shell.call_state.popout_frame = prefs.call_popout_frame;
+        shell.call_state.picture_height = prefs.call_picture_height;
         app::prefs::set_me(prefs.me.clone());
         // Before the first snapshot, so a conversation window is not forgotten on the first write.
         shell.conversation_state.windows.set_pending(prefs.conversation_windows);

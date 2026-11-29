@@ -487,6 +487,15 @@ pub struct State {
     pub(in crate::gui) popout: Option<gpui::WindowHandle<popout::CallPopout>>,
     /// Remembered `(x, y, width, height)` for the call pop-out window, persisted in `shell.prefs`.
     pub(in crate::gui) popout_frame: Option<(f32, f32, f32, f32)>,
+    /// Remembered height (in screen points) for the resizable in-chat call video pane.
+    pub(in crate::gui) picture_height: Option<f32>,
+    /// Whether the in-chat call video pane is collapsed to its compact bar.
+    pub(in crate::gui) picture_collapsed: bool,
+    /// When both a peer video and a local self-view are active, swaps which one fills the main
+    /// in-chat / dock video box and which sits in the PiP corner.
+    pub(in crate::gui) picture_swap: bool,
+    /// Last painted bounds of the in-chat call video box, used for vertical drag-resizing.
+    pub(in crate::gui) picture_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// Snapshot of the active call and its already-decoded frames for [`popout::CallPopout`].
@@ -507,6 +516,123 @@ pub(super) struct PopoutSnapshot {
 const DISCORD_SPEAKER_DEBOUNCE: Duration = Duration::from_millis(800);
 /// How long a refused watch list waits before the next picture frame may ask again.
 const WATCH_AGAIN: Duration = Duration::from_secs(2);
+
+/// Default, minimum, and collapsed heights (in screen points) for the resizable in-chat call video
+/// pane shown when "Show chat" is active during a call with live video.
+pub(in crate::gui) const CALL_PICTURE_DEFAULT: f32 = 320.;
+pub(in crate::gui) const CALL_PICTURE_MIN: f32 = 160.;
+const CALL_PICTURE_COLLAPSED: f32 = 40.;
+const DOCK_PICTURE_MIN: f32 = 140.;
+const DOCK_PICTURE_MAX: f32 = 210.;
+
+/// Clamps the in-chat call video pane height so chat messages and composer always remain usable.
+pub(in crate::gui) fn clamp_call_picture_height(height: f32, viewport_h: f32) -> f32 {
+    let max_h = if viewport_h > 0. {
+        (viewport_h * 0.72).floor().max(CALL_PICTURE_MIN)
+    } else {
+        720.
+    };
+    height.clamp(CALL_PICTURE_MIN, max_h)
+}
+
+/// Computes the ideal height for the compact sidebar dock video preview from the sidebar width
+/// and the live frame's aspect ratio (defaulting to 16:9), so a camera or screen share fills the
+/// card cleanly without awkward letterboxing or vertical clipping.
+pub(in crate::gui) fn dock_picture_height(sidebar_width: f32, frame_size: Option<(u32, u32)>) -> f32 {
+    let box_w = (sidebar_width - 16.).max(160.);
+    let ratio = frame_size
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .map(|(w, h)| (w as f32 / h as f32).clamp(4. / 3., 21. / 9.))
+        .unwrap_or(16. / 9.);
+    (box_w / ratio).round().clamp(DOCK_PICTURE_MIN, DOCK_PICTURE_MAX)
+}
+
+/// Paints a decoded video frame fitted inside its parent's exact bounds.
+///
+/// `gpui::img` attaches the frame's intrinsic `aspect_ratio` to its Taffy leaf style, which causes
+/// Taffy's `compute_leaf_layout` to expand the element's height to `width / aspect_ratio` whenever
+/// the container is wider than the frame — pushing the bottom of the picture past `overflow_hidden`.
+/// Painting via `canvas` keeps the element sized strictly to its container and applies `ObjectFit`
+/// accurately with zero clipping.
+pub(super) fn video_frame(
+    frame: std::sync::Arc<gpui::RenderImage>,
+    fit: gpui::ObjectFit,
+) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            if frame.frame_count() == 0
+                || bounds.size.width <= px(0.)
+                || bounds.size.height <= px(0.)
+            {
+                return;
+            }
+            let fitted = fit.get_bounds(bounds, frame.size(0));
+            let _ = window.paint_image(
+                bounds,
+                fitted,
+                gpui::Corners::all(px(0.)),
+                0.,
+                frame.clone(),
+                0,
+                false,
+            );
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
+fn picture_icon_btn(
+    id: &'static str,
+    icon: &'static str,
+    fill: Rgba,
+    color: Rgba,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .size(px(26.))
+        .rounded(px(6.))
+        .bg(fill)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.86))
+        .tooltip(tip(label, shortcut))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(glyph(icon, 13., color))
+}
+
+fn picture_circle_btn(
+    id: &'static str,
+    icon: &'static str,
+    fill: Rgba,
+    color: Rgba,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .size(px(28.))
+        .rounded_full()
+        .bg(fill)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.86))
+        .tooltip(tip(label, None))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(glyph(icon, 13., color))
+}
 
 /// ShareWatch replaces mediad's source list with one share. On Tiny, once `call.watch` has been
 /// sent, that list is the subscription.
@@ -1257,6 +1383,8 @@ impl Shell {
         }
         match call {
             None => {
+                self.call_state.picture_collapsed = false;
+                self.call_state.picture_swap = false;
                 self.call_close_popout(cx);
                 self.call_menu_set(None, cx);
                 let state = &mut self.call_state;
@@ -2814,6 +2942,7 @@ impl Shell {
         &self,
         snapshot: &Snapshot,
         open: &protocol::Conversation,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let call = self.call_shown(snapshot).filter(|call| {
@@ -2821,7 +2950,8 @@ impl Shell {
                 && call.conversation == open.key
                 && self.tiny_room(&call.conversation).is_none()
         })?;
-        self.call_picture_box(&call, false, cx)
+        let viewport_h = f32::from(window.viewport_size().height);
+        self.call_picture_box(&call, false, viewport_h, cx)
     }
 
     /// Compact picture tile shown above the dock card when a non-room call has live video while
@@ -2838,10 +2968,10 @@ impl Shell {
         if snapshot.open.as_ref().is_some_and(|open| open.key == call.conversation) {
             return None;
         }
-        self.call_picture_box(call, true, cx)
+        self.call_picture_box(call, true, 0., cx)
     }
 
-    fn call_picture_box(&self, call: &Call, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
+    fn call_picture_box(&self, call: &Call, compact: bool, viewport_h: f32, cx: &mut Context<Self>) -> Option<Div> {
         let peer_picture = call.picture.as_ref().filter(|p| !p.path.is_empty());
         let peer_sender = call.participants.iter().find(|p| p.sharing || p.camera);
         let peer_id = peer_picture
@@ -2856,12 +2986,6 @@ impl Shell {
             .or_else(|| peer_sender.map(|p| p.sharing))
             .unwrap_or(false);
         let peer_kind = if peer_is_share { protocol::PictureKind::Share } else { protocol::PictureKind::Camera };
-        let volume = (!compact)
-            .then_some(peer_id)
-            .flatten()
-            .filter(|_| peer_is_share)
-            .and_then(|id| self.call_stream_volume(call, id, cx))
-            .map(|controls| controls.absolute().bottom(px(8.)).left(px(8.)));
         let peer_frame = peer_id.and_then(|id| self.call_frame(Some(call), id, peer_kind));
         let my_share = self.call_self_frame(Some(call), true);
         let my_camera = self.call_self_frame(Some(call), false);
@@ -2872,12 +2996,77 @@ impl Shell {
         if !has_peer && self_frame.is_none() {
             return None;
         }
-        let height = if compact { 126. } else { 260. };
+
+        // Determine main view and optional PiP view (swappable when two video streams exist).
+        enum Slot {
+            Peer,
+            SelfShare,
+            SelfCamera,
+        }
+        let (main_slot, pip_slot) = if has_peer {
+            let local_slot = if my_share.is_some() {
+                Some(Slot::SelfShare)
+            } else if my_camera.is_some() {
+                Some(Slot::SelfCamera)
+            } else {
+                None
+            };
+            if self.call_state.picture_swap && peer_frame.is_some() && local_slot.is_some() {
+                (local_slot.unwrap(), Some(Slot::Peer))
+            } else {
+                (Slot::Peer, local_slot)
+            }
+        } else if my_share.is_some() && my_camera.is_some() {
+            if self.call_state.picture_swap {
+                (Slot::SelfCamera, Some(Slot::SelfShare))
+            } else {
+                (Slot::SelfShare, Some(Slot::SelfCamera))
+            }
+        } else if self_is_share {
+            (Slot::SelfShare, None)
+        } else {
+            (Slot::SelfCamera, None)
+        };
+
+        let slot_frame = |slot: &Slot| match slot {
+            Slot::Peer => peer_frame.clone(),
+            Slot::SelfShare => my_share.clone(),
+            Slot::SelfCamera => my_camera.clone(),
+        };
+        let main_frame = slot_frame(&main_slot);
+        let pip_frame = pip_slot.as_ref().and_then(slot_frame);
+        let main_is_peer = matches!(main_slot, Slot::Peer);
+        let main_is_share = match main_slot {
+            Slot::Peer => peer_is_share,
+            Slot::SelfShare => true,
+            Slot::SelfCamera => false,
+        };
+        let caption = match main_slot {
+            Slot::Peer => format!("{peer_name}'s {}", if peer_is_share { "screen" } else { "camera" }),
+            Slot::SelfShare => "Your screen".to_owned(),
+            Slot::SelfCamera => "Your camera".to_owned(),
+        };
+        let show_live_badge = main_is_share;
+
+        let camera_on = call.self_view.is_some()
+            || call
+                .video
+                .iter()
+                .any(|v| v.direction == protocol::Direction::Encode && v.content == protocol::Content::Camera);
+        let share_on = call.share_view.is_some()
+            || call
+                .video
+                .iter()
+                .any(|v| v.direction == protocol::Direction::Encode && v.content == protocol::Content::Share);
+        let can_pictures = call.state == CallState::Joined && protocol::call_pictures(call.conversation.network);
+        let muted = call.muted || call.deafened;
+        let deafened = call.deafened;
+
         if self.call_popout_open() {
             let placeholder = div()
                 .relative()
                 .w_full()
-                .h(px(if compact { 64. } else { 112. }))
+                .h(px(if compact { 64. } else { 84. }))
                 .flex_none()
                 .rounded(px(if compact { theme::R_CARD } else { 10. }))
                 .bg(theme::raised())
@@ -2887,7 +3076,7 @@ impl Shell {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(8.))
+                .gap(px(6.))
                 .child(
                     div()
                         .flex()
@@ -2924,62 +3113,8 @@ impl Shell {
                 Some(div().w_full().flex_none().px(px(16.)).pt(px(10.)).pb(px(4.)).child(placeholder))
             };
         }
-        let main_is_peer = has_peer;
 
-        let main_body = if main_is_peer {
-            if let Some(frame) = peer_frame {
-                gpui::img(frame).size_full().object_fit(gpui::ObjectFit::Contain).into_any_element()
-            } else {
-                let id = peer_id.unwrap_or_default().to_owned();
-                let is_watching = watching(call, &id);
-                let label = if is_watching { "Connecting…" } else if peer_is_share { "Watch stream" } else { "Watch camera" };
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .child(div().type_small().text_color(theme::on_media_soft()).child(format!(
-                        "{peer_name} is {}",
-                        if peer_is_share { "sharing their screen" } else { "on camera" }
-                    )))
-                    .child(
-                        div()
-                            .id("call-picture-watch")
-                            .h(px(28.))
-                            .px(px(12.))
-                            .rounded_full()
-                            .bg(if is_watching { theme::overlay() } else { theme::accent() })
-                            .text_color(if is_watching { theme::text_soft() } else { theme::on_accent() })
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .type_micro()
-                            .font_weight(theme::SEMIBOLD)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.call_watch_user(id.clone(), cx);
-                            }))
-                            .child(label),
-                    )
-                    .into_any_element()
-            }
-        } else {
-            gpui::img(self_frame.clone().unwrap())
-                .size_full()
-                .object_fit(gpui::ObjectFit::Contain)
-                .into_any_element()
-        };
-
-        let caption = if main_is_peer {
-            format!("{peer_name}'s {}", if peer_is_share { "screen" } else { "camera" })
-        } else if self_is_share {
-            "Your screen".to_owned()
-        } else {
-            "Your camera".to_owned()
-        };
-        let badge = (main_is_peer && peer_is_share).then(|| {
+        let badge = show_live_badge.then(|| {
             div()
                 .flex_none()
                 .px(px(6.))
@@ -2991,11 +3126,221 @@ impl Shell {
                 .font_weight(FontWeight::BOLD)
                 .child("LIVE")
         });
+
+        let call_key = call.conversation.clone();
+
+        // Collapsed compact bar for the in-chat video pane.
+        if !compact && self.call_state.picture_collapsed {
+            let call_key_open = call_key.clone();
+            let call_cam = call.clone();
+            let bar = div()
+                .id("call-picture-collapsed-bar")
+                .w_full()
+                .h(px(CALL_PICTURE_COLLAPSED))
+                .px(px(10.))
+                .rounded(px(10.))
+                .bg(theme::raised())
+                .border_1()
+                .border_color(theme::hairline())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme::border()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.call_state.picture_collapsed = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(glyph(
+                            if main_is_share { "icons/monitor-up.svg" } else { "icons/video.svg" },
+                            14.,
+                            theme::positive(),
+                        ))
+                        .children(badge)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .type_small()
+                                .font_weight(theme::MEDIUM)
+                                .text_color(theme::text())
+                                .child(caption),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(picture_icon_btn(
+                            "call-picture-collapsed-mute",
+                            if muted { "icons/mic-off.svg" } else { "icons/mic.svg" },
+                            if muted { theme::danger_soft() } else { theme::selected() },
+                            if muted { theme::danger() } else { theme::text() },
+                            if muted { "Unmute" } else { "Mute" },
+                            None,
+                        ).on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.call_mute(cx);
+                        })))
+                        .children(can_pictures.then(|| {
+                            picture_icon_btn(
+                                "call-picture-collapsed-camera",
+                                if camera_on { "icons/video.svg" } else { "icons/video-off.svg" },
+                                if camera_on { theme::accent_soft() } else { theme::selected() },
+                                if camera_on { theme::accent() } else { theme::text() },
+                                if camera_on { "Turn camera off" } else { "Turn camera on" },
+                                None,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.call_camera_clicked(&call_cam, camera_on, cx);
+                            }))
+                        }))
+                        .children(can_pictures.then(|| {
+                            picture_icon_btn(
+                                "call-picture-collapsed-share",
+                                if share_on { "icons/monitor-off.svg" } else { "icons/monitor-up.svg" },
+                                if share_on { theme::accent_soft() } else { theme::selected() },
+                                if share_on { theme::accent() } else { theme::text() },
+                                if share_on { "Stop sharing" } else { "Share screen" },
+                                None,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if share_on {
+                                    this.tiny_stop_share(cx);
+                                } else {
+                                    this.tiny_share(window, cx);
+                                }
+                            }))
+                        }))
+                        .child(
+                            picture_icon_btn(
+                                "call-picture-collapsed-popout",
+                                "icons/picture-in-picture-2.svg",
+                                theme::selected(),
+                                theme::text(),
+                                "Pop out video",
+                                Some("⇧⌘O"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.call_toggle_popout(cx);
+                            })),
+                        )
+                        .child(
+                            picture_icon_btn(
+                                "call-picture-collapsed-full",
+                                "icons/maximize.svg",
+                                theme::selected(),
+                                theme::text(),
+                                "Full call view",
+                                None,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.call_state.stage_dismissed_for = None;
+                                this.call_open_view(call_key_open.clone(), cx);
+                            })),
+                        )
+                        .child(
+                            picture_icon_btn(
+                                "call-picture-collapsed-expand",
+                                "icons/chevron-down.svg",
+                                theme::selected(),
+                                theme::text(),
+                                "Expand video",
+                                None,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.call_state.picture_collapsed = false;
+                                cx.notify();
+                            })),
+                        ),
+                );
+            return Some(div().w_full().flex_none().px(px(16.)).pt(px(8.)).pb(px(4.)).child(bar));
+        }
+
+        let main_frame_dims = main_frame.as_ref().and_then(|frame| {
+            (frame.frame_count() > 0).then(|| {
+                let sz = frame.size(0);
+                (u32::from(sz.width), u32::from(sz.height))
+            })
+        });
+        let height = if compact {
+            dock_picture_height(self.sidebar_state.width.get(), main_frame_dims)
+        } else {
+            let desired = self.call_state.picture_height.unwrap_or(CALL_PICTURE_DEFAULT);
+            clamp_call_picture_height(desired, viewport_h)
+        };
+
+        let volume = (!compact)
+            .then_some(peer_id)
+            .flatten()
+            .filter(|_| main_is_peer && peer_is_share)
+            .and_then(|id| self.call_stream_volume(call, id, cx))
+            .map(|controls| controls.absolute().bottom(px(10.)).left(px(10.)));
+
+        let main_body = if let Some(frame) = main_frame {
+            video_frame(frame, gpui::ObjectFit::Contain)
+        } else {
+            let id = peer_id.unwrap_or_default().to_owned();
+            let is_watching = watching(call, &id);
+            let label = if is_watching {
+                "Connecting…"
+            } else if peer_is_share {
+                "Watch stream"
+            } else {
+                "Watch camera"
+            };
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(div().type_small().text_color(theme::on_media_soft()).child(format!(
+                    "{peer_name} is {}",
+                    if peer_is_share { "sharing their screen" } else { "on camera" }
+                )))
+                .child(
+                    div()
+                        .id("call-picture-watch")
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .bg(if is_watching { theme::overlay() } else { theme::accent() })
+                        .text_color(if is_watching { theme::text_soft() } else { theme::on_accent() })
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .type_micro()
+                        .font_weight(theme::SEMIBOLD)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.call_watch_user(id.clone(), cx);
+                        }))
+                        .child(label),
+                )
+                .into_any_element()
+        };
+
         let action_btn = if main_is_peer && peer_id.is_some_and(|id| watching(call, id)) {
             Some(
                 div()
-                    .id("call-picture-stop-watch")
-                    .h(px(24.))
+                    .id(if compact { "call-picture-stop-watch-compact" } else { "call-picture-stop-watch" })
+                    .h(px(26.))
                     .px(px(8.))
                     .rounded(px(6.))
                     .bg(theme::overlay())
@@ -3003,18 +3348,21 @@ impl Shell {
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    .hover(|s| s.bg(theme::pressed()))
                     .type_micro()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.call_stop_watch_user(cx);
                     }))
                     .child("Stop watching"),
             )
-        } else if !main_is_peer {
+        } else if !main_is_peer && compact {
+            let stop_share = matches!(main_slot, Slot::SelfShare);
             Some(
                 div()
                     .id("call-picture-stop-self")
-                    .h(px(24.))
+                    .h(px(26.))
                     .px(px(8.))
                     .rounded(px(6.))
                     .bg(theme::danger())
@@ -3022,10 +3370,13 @@ impl Shell {
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
                     .type_micro()
+                    .font_weight(theme::SEMIBOLD)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if self_is_share {
+                        if stop_share {
                             this.tiny_stop_share(cx);
                         } else {
                             this.call_ask(Request::Media(protocol::MediaRequest::Camera { on: false }), cx);
@@ -3036,22 +3387,202 @@ impl Shell {
         } else {
             None
         };
-        let pip = (main_is_peer && !compact).then(|| self_frame).flatten().map(|frame| {
+
+        let swap_btn = (!compact && pip_frame.is_some()).then(|| {
+            picture_icon_btn(
+                "call-picture-swap",
+                "icons/arrow-right-left.svg",
+                theme::overlay(),
+                theme::text(),
+                "Swap main video and preview",
+                None,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.call_state.picture_swap = !this.call_state.picture_swap;
+                cx.notify();
+            }))
+        });
+
+        let pip = pip_frame.map(|frame| {
+            let (pip_w, pip_h, bottom_inset, right_inset, radius) = if compact {
+                (76., 44., 6., 6., 6.)
+            } else {
+                let w = (height * 0.44).clamp(112., 168.).round();
+                let h = (w * 9. / 16.).round();
+                (w, h, 10., 10., 8.)
+            };
             div()
+                .id(if compact { "call-picture-pip-compact" } else { "call-picture-pip" })
                 .absolute()
-                .bottom(px(8.))
-                .right(px(8.))
-                .w(px(112.))
-                .h(px(64.))
-                .rounded(px(8.))
+                .bottom(px(bottom_inset))
+                .right(px(right_inset))
+                .w(px(pip_w))
+                .h(px(pip_h))
+                .rounded(px(radius))
                 .overflow_hidden()
                 .border_1()
                 .border_color(theme::border())
                 .bg(theme::media_stage())
-                .child(gpui::img(frame).size_full().object_fit(gpui::ObjectFit::Contain))
+                .shadow(theme::shadow_popover())
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme::accent()))
+                .tooltip(tip("Click to swap view", None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.call_state.picture_swap = !this.call_state.picture_swap;
+                    cx.notify();
+                }))
+                .child(video_frame(frame, gpui::ObjectFit::Contain))
         });
 
+        let call_key_full = call_key.clone();
+        let full_btn = (!compact).then(|| {
+            picture_icon_btn(
+                "call-picture-full",
+                "icons/maximize.svg",
+                theme::overlay(),
+                theme::text(),
+                "Full call view",
+                None,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.call_state.stage_dismissed_for = None;
+                this.call_open_view(call_key_full.clone(), cx);
+            }))
+        });
+        let collapse_btn = (!compact).then(|| {
+            picture_icon_btn(
+                "call-picture-collapse",
+                "icons/chevron-up.svg",
+                theme::overlay(),
+                theme::text(),
+                "Collapse video",
+                None,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.call_state.picture_collapsed = true;
+                cx.notify();
+            }))
+        });
+
+        let floating_controls = (!compact).then(|| {
+            let call_cam = call.clone();
+            let call_cam_right = call.clone();
+            let camera_limit = call.video_limit_reason(camera_on);
+            let camera_enabled = camera_limit.is_none();
+            let camera_tip: SharedString = match &camera_limit {
+                Some(reason) => reason.clone().into(),
+                None if camera_on => "Turn camera off · Right-click to switch".into(),
+                None => "Turn camera on · Right-click to pick".into(),
+            };
+            div()
+                .absolute()
+                .bottom(px(10.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(theme::overlay())
+                        .border_1()
+                        .border_color(theme::hairline())
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            picture_circle_btn(
+                                "call-picture-mute",
+                                if muted { "icons/mic-off.svg" } else { "icons/mic.svg" },
+                                if muted { theme::danger_soft() } else { theme::raised() },
+                                if muted { theme::danger() } else { theme::text() },
+                                if muted { "Unmute" } else { "Mute" },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.call_mute(cx);
+                            })),
+                        )
+                        .child(
+                            picture_circle_btn(
+                                "call-picture-deafen",
+                                if deafened { "icons/headphone-off.svg" } else { "icons/headphones.svg" },
+                                if deafened { theme::danger_soft() } else { theme::raised() },
+                                if deafened { theme::danger() } else { theme::text() },
+                                if deafened { "Undeafen" } else { "Deafen" },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.call_deafen(cx);
+                            })),
+                        )
+                        .children(can_pictures.then(|| {
+                            picture_circle_btn(
+                                "call-picture-camera",
+                                if camera_on { "icons/video.svg" } else { "icons/video-off.svg" },
+                                if camera_on { theme::accent_soft() } else { theme::raised() },
+                                if camera_on { theme::accent() } else { theme::text() },
+                                camera_tip,
+                            )
+                            .when(camera_enabled, |btn| {
+                                btn.on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.call_camera_picker_toggle(&call_cam_right, camera_on, cx);
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.call_camera_clicked(&call_cam, camera_on, cx);
+                                }))
+                            })
+                        }))
+                        .children(can_pictures.then(|| {
+                            picture_circle_btn(
+                                "call-picture-share",
+                                if share_on { "icons/monitor-off.svg" } else { "icons/monitor-up.svg" },
+                                if share_on { theme::accent_soft() } else { theme::raised() },
+                                if share_on { theme::accent() } else { theme::text() },
+                                if share_on { "Stop sharing" } else { "Share screen" },
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if share_on {
+                                    this.tiny_stop_share(cx);
+                                } else {
+                                    this.tiny_share(window, cx);
+                                }
+                            }))
+                        }))
+                        .child(
+                            picture_circle_btn(
+                                "call-picture-leave",
+                                "icons/phone-off.svg",
+                                theme::danger(),
+                                theme::on_accent(),
+                                "Leave call",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.call_leave(cx);
+                            })),
+                        ),
+                )
+        });
+
+        let picture_bounds = self.call_state.picture_bounds.clone();
+        let call_key_dbl = call_key;
         let box_div = div()
+            .id(if compact { "call-dock-picture" } else { "call-conversation-picture" })
             .relative()
             .w_full()
             .h(px(height))
@@ -3061,6 +3592,29 @@ impl Shell {
             .border_1()
             .border_color(theme::hairline())
             .overflow_hidden()
+            .when(compact, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.border_color(theme::border()))
+                    .tooltip(tip("Return to call", Some("⌘⇧J")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.call_jump(cx);
+                    }))
+            })
+            .when(!compact, |el| {
+                el.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        this.call_state.stage_dismissed_for = None;
+                        this.call_open_view(call_key_dbl.clone(), cx);
+                    }
+                }))
+                .child(
+                    canvas(move |bounds, _, _| picture_bounds.set(Some(bounds)), |_, _, _, _| {})
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                )
+            })
             .child(main_body)
             .children(volume)
             .child(
@@ -3068,16 +3622,23 @@ impl Shell {
                     .absolute()
                     .top(px(8.))
                     .left(px(8.))
-                    .max_w(px(if compact { 160. } else { 320. }))
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(theme::overlay())
-                    .children(badge)
-                    .child(div().min_w_0().truncate().type_micro().text_color(theme::text()).child(caption)),
+                    .child(
+                        div()
+                            .max_w(px(if compact { 168. } else { 320. }))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(theme::overlay())
+                            .children(badge)
+                            .child(div().min_w_0().truncate().type_micro().text_color(theme::text()).child(caption)),
+                    )
+                    .children(swap_btn),
             )
             .child(
                 div()
@@ -3087,32 +3648,71 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .children(full_btn)
                     .child(
-                        div()
-                            .id(if compact { "call-picture-popout-compact" } else { "call-picture-popout" })
-                            .size(px(24.))
-                            .rounded(px(6.))
-                            .bg(theme::overlay())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::pressed()))
-                            .tooltip(tip("Pop out video", Some("⇧⌘O")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.call_toggle_popout(cx);
-                            }))
-                            .child(glyph("icons/picture-in-picture-2.svg", 13., theme::text())),
+                        picture_icon_btn(
+                            if compact { "call-picture-popout-compact" } else { "call-picture-popout" },
+                            "icons/picture-in-picture-2.svg",
+                            theme::overlay(),
+                            theme::text(),
+                            "Pop out video",
+                            Some("⇧⌘O"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.call_toggle_popout(cx);
+                        })),
                     )
+                    .children(collapse_btn)
                     .children(action_btn),
             )
+            .children(floating_controls)
             .children(pip);
 
         if compact {
             Some(div().w_full().pb(px(6.)).child(box_div))
         } else {
-            Some(div().w_full().flex_none().px(px(16.)).pt(px(10.)).pb(px(4.)).child(box_div))
+            let dragging = self.layout_state.resizing == Some(super::layout::Edge::CallPicture);
+            let resize_bar = div()
+                .id("call-picture-resize")
+                .w_full()
+                .h(px(12.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_row_resize()
+                .tooltip(tip("Drag to resize · Double-click to reset", None))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.dismiss_transient_overlays(cx);
+                        this.layout_state.resizing = Some(super::layout::Edge::CallPicture);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        this.call_state.picture_height = Some(CALL_PICTURE_DEFAULT);
+                        this.save_prefs(cx);
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(40.))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(if dragging { theme::accent() } else { theme::border() }),
+                );
+            Some(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(16.))
+                    .pt(px(10.))
+                    .child(box_div)
+                    .child(resize_bar),
+            )
         }
     }
 
@@ -4567,5 +5167,26 @@ mod tests {
         assert!(after.iter().any(|s| s.user_id == "ada" && s.kind == protocol::PictureKind::Camera));
         assert!(after.iter().any(|s| s.user_id == "cy" && s.kind == protocol::PictureKind::Camera));
         assert!(!after.iter().any(|s| s.user_id == "ada" && s.kind == protocol::PictureKind::Share));
+    }
+
+    #[test]
+    fn dock_picture_height_matches_aspect_ratio_and_clamps_cleanly() {
+        // Default 316 pt sidebar (300 pt inner width): 16:9 frame fills edge-to-edge (~169 pt).
+        assert_eq!(dock_picture_height(316., Some((1280, 720))), 169.);
+        assert_eq!(dock_picture_height(316., None), 169.);
+        // 4:3 webcam caps cleanly at DOCK_PICTURE_MAX (210 pt).
+        assert_eq!(dock_picture_height(316., Some((640, 480))), DOCK_PICTURE_MAX);
+        // Narrow sidebar floors cleanly at DOCK_PICTURE_MIN (140 pt).
+        assert_eq!(dock_picture_height(260., Some((1280, 720))), DOCK_PICTURE_MIN);
+        // Wide sidebar caps cleanly at DOCK_PICTURE_MAX (210 pt).
+        assert_eq!(dock_picture_height(420., Some((1280, 720))), DOCK_PICTURE_MAX);
+    }
+
+    #[test]
+    fn call_picture_height_clamps_between_min_and_viewport_ceiling() {
+        assert_eq!(clamp_call_picture_height(80., 900.), CALL_PICTURE_MIN);
+        assert_eq!(clamp_call_picture_height(360., 900.), 360.);
+        assert_eq!(clamp_call_picture_height(900., 900.), 648.);
+        assert_eq!(clamp_call_picture_height(400., 200.), CALL_PICTURE_MIN);
     }
 }

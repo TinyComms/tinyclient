@@ -142,6 +142,7 @@ const FOLDER_COLOURS: [u32; 8] = [0x5865F2, 0x57F287, 0xFEE75C, 0xEB459E, 0xED42
 pub enum Edge {
     Sidebar,
     Right,
+    CallPicture,
 }
 
 /// The toast on show: which one, its glyph and color, its words.
@@ -502,6 +503,14 @@ impl Shell {
             self.save_prefs(cx);
             return;
         }
+        if edge == Edge::CallPicture {
+            let y = f32::from(event.position.y);
+            let viewport_h = f32::from(window.viewport_size().height);
+            let top = self.call_state.picture_bounds.get().map(|b| f32::from(b.origin.y)).unwrap_or(56.);
+            self.call_state.picture_height = Some(super::call::clamp_call_picture_height((y - top).round(), viewport_h));
+            cx.notify();
+            return;
+        }
         let x = f32::from(event.position.x);
         let viewport = f32::from(window.viewport_size().width);
         let right_open = self.layout_state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| self.layout_state.right_width);
@@ -519,6 +528,7 @@ impl Shell {
                 let max_w = (viewport - RAIL_WIDTH - overview - sidebar_in_row - CONVERSATION_MIN).clamp(RIGHT_RANGE.0, RIGHT_RANGE.1);
                 state.right_width = (viewport - x).round().clamp(RIGHT_RANGE.0, max_w);
             }
+            Edge::CallPicture => unreachable!(),
         }
         cx.notify();
     }
@@ -529,6 +539,7 @@ impl Shell {
             .id(match edge {
                 Edge::Sidebar => "resize-sidebar",
                 Edge::Right => "resize-right",
+                Edge::CallPicture => "resize-call-picture",
             })
             .absolute()
             .top_0()
@@ -548,6 +559,7 @@ impl Shell {
                     match edge {
                         Edge::Sidebar => this.layout_state.sidebar_width = SIDEBAR_WIDTH,
                         Edge::Right => this.layout_state.right_width = RIGHT_WIDTH,
+                        Edge::CallPicture => this.call_state.picture_height = Some(super::call::CALL_PICTURE_DEFAULT),
                     }
                     this.save_prefs(cx);
                     cx.notify();
@@ -555,7 +567,7 @@ impl Shell {
             }));
         match edge {
             Edge::Sidebar => handle.right(px(-3.)),
-            Edge::Right => handle.left(px(-3.)),
+            Edge::Right | Edge::CallPicture => handle.left(px(-3.)),
         }
     }
 

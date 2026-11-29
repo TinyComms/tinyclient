@@ -21,7 +21,7 @@ use crate::gui::components::{button_disabled, button_with_icon, glyph, menu_item
 use crate::gui::settings;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
-use gpui::{div, img, prelude::*, px, AnyElement, Context, Div, FontWeight, ObjectFit, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, ObjectFit, SharedString};
 use protocol::settings::{DeviceChoice, CAMERA, GLOBAL, INPUT, OUTPUT};
 use protocol::{AudioDevice, Call, CallState, CameraSource, MediaRequest, Request};
 use std::time::{Duration, Instant};
@@ -749,10 +749,7 @@ impl Shell {
                 .into_any_element()
         } else {
             match self.call_self_frame(Some(call), false) {
-                Some(frame) => img(frame)
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
+                Some(frame) => super::video_frame(frame, ObjectFit::Contain),
                 None => div()
                     .size_full()
                     .flex()

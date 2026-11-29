@@ -94,6 +94,76 @@ pub(super) fn shrink(grab: &Rgba, width: u32, height: u32) -> Vec<u8> {
     rgb
 }
 
+/// RGB at `width` × `height`: 1:1 copy when sizes already match, else bilinear sampling so
+/// downscaled screen text and camera previews stay clean instead of aliased.
+pub(super) fn shrink_smooth(grab: &Rgba, width: u32, height: u32) -> Vec<u8> {
+    let dst_w = width as usize;
+    let dst_h = height as usize;
+    let src_w = grab.width as usize;
+    let src_h = grab.height as usize;
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
+        return vec![0; dst_w * dst_h * 3];
+    }
+    let expected = src_w.saturating_mul(src_h).saturating_mul(4);
+    if grab.pixels.len() < expected {
+        return vec![0; dst_w * dst_h * 3];
+    }
+    let mut rgb = Vec::with_capacity(dst_w * dst_h * 3);
+    if dst_w == src_w && dst_h == src_h {
+        if grab.bgra {
+            for px in grab.pixels[..expected].chunks_exact(4) {
+                rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
+        } else {
+            for px in grab.pixels[..expected].chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+        }
+        return rgb;
+    }
+    // Precompute horizontal sample indices and 8-bit fixed-point weights.
+    let mut xs = Vec::with_capacity(dst_w);
+    let max_x = src_w - 1;
+    for x in 0..dst_w {
+        let fp = ((x as u64 * 2 + 1) * src_w as u64 * 128 / dst_w as u64).saturating_sub(128);
+        let x0 = ((fp >> 8) as usize).min(max_x);
+        let x1 = (x0 + 1).min(max_x);
+        let wx = if x0 == x1 { 0 } else { (fp & 0xff) as u32 };
+        xs.push((x0 * 4, x1 * 4, wx));
+    }
+    let max_y = src_h - 1;
+    let stride = src_w * 4;
+    let (c0, c1, c2) = if grab.bgra { (2, 1, 0) } else { (0, 1, 2) };
+    let pixels = &grab.pixels[..expected];
+    for y in 0..dst_h {
+        let fp = ((y as u64 * 2 + 1) * src_h as u64 * 128 / dst_h as u64).saturating_sub(128);
+        let y0 = ((fp >> 8) as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let wy = if y0 == y1 { 0 } else { (fp & 0xff) as u32 };
+        let iwy = 256 - wy;
+        let row0 = &pixels[y0 * stride..(y0 + 1) * stride];
+        let row1 = &pixels[y1 * stride..(y1 + 1) * stride];
+        for &(x0, x1, wx) in &xs {
+            let iwx = 256 - wx;
+            let w00 = iwx * iwy;
+            let w10 = wx * iwy;
+            let w01 = iwx * wy;
+            let w11 = wx * wy;
+            let mix = |ch: usize| -> u8 {
+                let sum = row0[x0 + ch] as u32 * w00
+                    + row0[x1 + ch] as u32 * w10
+                    + row1[x0 + ch] as u32 * w01
+                    + row1[x1 + ch] as u32 * w11;
+                ((sum + 32768) >> 16) as u8
+            };
+            rgb.push(mix(c0));
+            rgb.push(mix(c1));
+            rgb.push(mix(c2));
+        }
+    }
+    rgb
+}
+
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn listed() -> Vec<ScreenSource> {
     if super::session::current() == super::session::Kind::X11 {
