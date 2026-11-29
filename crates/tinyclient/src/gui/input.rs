@@ -82,7 +82,11 @@ actions!(
         FormatItalic,
         FormatUnderline,
         FormatStrike,
+        FormatLink,
+        FormatBulletList,
+        FormatOrderedList,
         FormatCode,
+        FormatCodeBlock,
         FormatQuote,
         FormatSpoiler,
     ]
@@ -413,8 +417,8 @@ pub struct TextInput {
     spell_generation: u64,
     checking: bool,
     edit_menu: Option<EditMenu>,
-    /// Discord drafts paint markdown in place. Other fields keep the plain marker dimming.
-    format_discord: bool,
+    /// Network whose markdown this draft paints and formats. `None` for plain fields.
+    format_network: Option<protocol::Network>,
 }
 
 #[derive(Clone)]
@@ -462,14 +466,14 @@ impl TextInput {
             spell_generation: 0,
             checking: false,
             edit_menu: None,
-            format_discord: false,
+            format_network: None,
         }
     }
 
-    /// Paint Discord markdown while this draft is open. Off for every other field.
-    pub fn set_format_discord(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.format_discord != on {
-            self.format_discord = on;
+    /// Paint and format markdown for `network` while this draft is open. `None` for plain fields.
+    pub fn set_format_network(&mut self, network: Option<protocol::Network>, cx: &mut Context<Self>) {
+        if self.format_network != network {
+            self.format_network = network;
             cx.notify();
         }
     }
@@ -851,7 +855,10 @@ impl TextInput {
     }
 
     fn apply_format(&mut self, kind: super::composer::format::Kind, cx: &mut Context<Self>) {
-        if !self.format_discord || self.secret {
+        let supported = self
+            .format_network
+            .is_some_and(|network| super::composer::format::supports(network, kind));
+        if !supported || self.secret {
             return;
         }
         let (text, range) = super::composer::format::apply(self.editor.text(), self.editor.selection(), kind);
@@ -872,9 +879,12 @@ impl TextInput {
         self.apply_format(super::composer::format::Kind::Italic, cx);
     }
 
-    /// ⌘U is also Attach File. A field that is not a Discord draft gives the key back.
+    /// ⌘U is also Attach File. A field whose network does not support underline gives the key back.
     fn format_underline(&mut self, _: &FormatUnderline, window: &mut Window, cx: &mut Context<Self>) {
-        if self.format_discord {
+        if self
+            .format_network
+            .is_some_and(|network| super::composer::format::supports(network, super::composer::format::Kind::Underline))
+        {
             self.apply_format(super::composer::format::Kind::Underline, cx);
         } else {
             window.dispatch_action(Box::new(crate::gui::AttachFile), cx);
@@ -885,8 +895,24 @@ impl TextInput {
         self.apply_format(super::composer::format::Kind::Strike, cx);
     }
 
+    fn format_link(&mut self, _: &FormatLink, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format(super::composer::format::Kind::Link, cx);
+    }
+
+    fn format_bullet_list(&mut self, _: &FormatBulletList, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format(super::composer::format::Kind::BulletList, cx);
+    }
+
+    fn format_ordered_list(&mut self, _: &FormatOrderedList, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format(super::composer::format::Kind::OrderedList, cx);
+    }
+
     fn format_code(&mut self, _: &FormatCode, _: &mut Window, cx: &mut Context<Self>) {
         self.apply_format(super::composer::format::Kind::Code, cx);
+    }
+
+    fn format_code_block(&mut self, _: &FormatCodeBlock, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format(super::composer::format::Kind::CodeBlock, cx);
     }
 
     fn format_quote(&mut self, _: &FormatQuote, _: &mut Window, cx: &mut Context<Self>) {
@@ -916,7 +942,11 @@ impl TextInput {
             Pasted::Image(image) => cx.emit(InputPaste::Image(image)),
             Pasted::Text => {
                 if let Some(text) = item.text() {
-                    if self.format_discord && !self.secret {
+                    if self
+                        .format_network
+                        .is_some_and(|network| super::composer::format::supports(network, super::composer::format::Kind::Link))
+                        && !self.secret
+                    {
                         if let Some((next, range)) = super::composer::format::mask_link(self.editor.text(), self.editor.selection(), &text) {
                             let end = self.editor.text().len();
                             self.editor.replace(0..end, &next);
@@ -1352,7 +1382,7 @@ impl Shaping {
         let code_wash: Hsla = theme::field().into_color();
         let spoiler_wash: Hsla = theme::segment().into_color();
         let quote_wash: Hsla = theme::accent_wash().into_color();
-        let formatting = input.format_discord && !input.secret;
+        let formatting = input.format_network.is_some() && !input.secret;
         let styled = if formatting && !content.is_empty() { super::composer::format::paint(content) } else { Vec::new() };
         let mut lines = Vec::new();
         let mut rows = Vec::new();
@@ -1666,7 +1696,7 @@ impl Element for TextElement {
                 )
             })
             .collect();
-        let quotes = if input.format_discord {
+        let quotes = if input.format_network.is_some() {
             let source = input.editor.text();
             laid.rows
                 .iter()
@@ -1813,7 +1843,11 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::format_italic))
             .on_action(cx.listener(Self::format_underline))
             .on_action(cx.listener(Self::format_strike))
+            .on_action(cx.listener(Self::format_link))
+            .on_action(cx.listener(Self::format_bullet_list))
+            .on_action(cx.listener(Self::format_ordered_list))
             .on_action(cx.listener(Self::format_code))
+            .on_action(cx.listener(Self::format_code_block))
             .on_action(cx.listener(Self::format_quote))
             .on_action(cx.listener(Self::format_spoiler))
             .on_action(cx.listener(Self::paste))

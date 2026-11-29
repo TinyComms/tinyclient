@@ -523,6 +523,26 @@ pub(crate) fn prove_clean_composer() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The lab's composer-format-toolbar driver. Verifies the unified bottom composer toolbar,
+/// per-network formatting actions, empty-caret insertion, active-state detection, and icons.
+pub(crate) fn prove_composer_format_toolbar() -> Result<(), &'static str> {
+    composer::format::prove_toolbar()?;
+    let discord_w = composer::unified_toolbar_min_width(protocol::Network::Discord, true, false, true, true);
+    if discord_w >= 550. {
+        return Err("unified Discord toolbar min width exceeded desktop threshold");
+    }
+    let registry = gpui::AssetRegistry::from(assets::Assets);
+    for group in composer::format::TOOLBAR_GROUPS {
+        for spec in *group {
+            let path = assets::glyph_asset(spec.icon, 15.);
+            if registry.load(&path).is_none() {
+                return Err("a formatting toolbar icon asset is missing from the registry");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The lab's calls-tiny-responsive driver. Verifies responsive call popover clamping, incoming
 /// overlay live-bar clearance, stream tile clamping, Tiny Server phone/sidebar/dock layout guards,
 /// Discord modal narrow stacking, and searchable full-list channel pickers.
@@ -830,7 +850,11 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-i", input::FormatItalic, field),
         KeyBinding::new("secondary-u", input::FormatUnderline, field),
         KeyBinding::new("secondary-shift-x", input::FormatStrike, field),
+        KeyBinding::new("secondary-shift-u", input::FormatLink, field),
+        KeyBinding::new("secondary-shift-8", input::FormatBulletList, field),
+        KeyBinding::new("secondary-shift-7", input::FormatOrderedList, field),
         KeyBinding::new("secondary-shift-e", input::FormatCode, field),
+        KeyBinding::new("secondary-alt-c", input::FormatCodeBlock, field),
         KeyBinding::new("secondary-shift-q", input::FormatQuote, field),
         KeyBinding::new("secondary-shift-p", input::FormatSpoiler, field),
     ]);
