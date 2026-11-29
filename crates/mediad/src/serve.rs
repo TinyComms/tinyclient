@@ -131,9 +131,13 @@ impl Call {
                         return MediaResponse::Refused { detail: words };
                     }
                 }
+                let was = self.video.share_encode;
                 self.video.share_encode = on;
                 if self.voice.is_some() || self.tiny.is_some() {
                     self.controls.set_share(on);
+                    if on != was {
+                        self.controls.cue(if on { protocol::Cue::ShareStarted } else { protocol::Cue::ShareStopped });
+                    }
                 }
             }
             MediaRequest::Camera { on } => {
@@ -146,9 +150,13 @@ impl Call {
                         return MediaResponse::Refused { detail: words };
                     }
                 }
+                let was = self.video.camera_encode;
                 self.video.camera_encode = on;
                 if self.voice.is_some() || self.tiny.is_some() {
                     self.controls.set_camera(on);
+                    if on != was {
+                        self.controls.cue(if on { protocol::Cue::VideoStarted } else { protocol::Cue::VideoStopped });
+                    }
                 }
             }
             MediaRequest::CameraPreview { on } => {

@@ -1,0 +1,12 @@
+{
+  "id": "sound-suite-and-share-hud",
+  "title": "Lyria 3 sound suite, share/camera/viewer/call cues, and always-on-top screen-share viewer HUD",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window or floating desktop screen-share HUD.",
+    "ios": "The phone proof build does not run the desktop window or floating desktop screen-share HUD."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

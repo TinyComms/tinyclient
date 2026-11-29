@@ -4333,6 +4333,7 @@ impl Chat {
         let Some(conversation) = self.hub.calls.incoming(&self.hub) else {
             return call_error(CallError::NoCall);
         };
+        self.hub.notify(crate::notify::Event::CallFeedback("call_accept"));
         if conversation.network == Network::Tiny {
             let group = self.hub.store().conversation(&conversation).ok().flatten().is_some_and(|row| row.kind == ConversationKind::Group);
             self.hub.calls.clicked(&conversation);
@@ -6879,8 +6880,10 @@ impl Chat {
             // take that ring into the slot, so the next call the user places is not that ring.
             Request::CallDecline => {
                 if let Some(conversation) = self.hub.calls.decline_waiting(&self.hub) {
+                    self.hub.notify(crate::notify::Event::CallFeedback("call_decline"));
                     self.command(&conversation.account(), Command::CallLeave(conversation.id));
                 } else if let Some(conversation) = self.hub.calls.end(&self.hub) {
+                    self.hub.notify(crate::notify::Event::CallFeedback("call_decline"));
                     self.command(&conversation.account(), Command::CallLeave(conversation.id));
                 }
                 self.status()

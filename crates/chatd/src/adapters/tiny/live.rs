@@ -2055,6 +2055,35 @@ fn heard_frame(
                 }
             }
         }
+        "call.share_viewers" => {
+            if let Some(room) = text(frame, "room_id") {
+                let target = direct_key(seat, room, frame)
+                    .or_else(|| text(frame, "group_id").map(str::to_owned))
+                    .unwrap_or_else(|| room.to_owned());
+                let viewers: Vec<Participant> = frame
+                    .get("user_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .take(SEATS)
+                    .map(|id| {
+                        let name = seat
+                            .names
+                            .get(id)
+                            .filter(|n| !n.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| "Someone".to_owned());
+                        Participant {
+                            id: id.to_owned(),
+                            name,
+                            ..Participant::default()
+                        }
+                    })
+                    .collect();
+                ctx.set_viewers(&target, viewers);
+            }
+        }
         "call.ringing" => hear_ring(ctx, seat, frame),
         "call.accepted" => hear_accepted(ctx, seat, frame),
         "call.declined" => hear_declined(ctx, seat, frame),
@@ -2074,6 +2103,7 @@ fn heard_frame(
                     who.heard(frame);
                     let reread = who.reread(&before);
                     if user == seat.me && before.sharing && !who.sharing {
+                        ctx.set_viewers(room, Vec::new());
                         ctx.tell_media(
                             room,
                             MediaRequest::ShareSend {

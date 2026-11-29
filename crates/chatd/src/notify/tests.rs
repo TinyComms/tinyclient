@@ -576,7 +576,7 @@ fn ours(sound: &str) -> Option<&str> {
 #[test]
 fn a_ring_back_plays_while_i_call_and_stops_when_the_settings_or_the_call_do() {
     let values = Values::default();
-    assert_eq!(ringback_word(&values).as_deref(), Some("soft_ring"), "on by default");
+    assert_eq!(ringback_word(&values).as_deref(), Some("ringback"), "dedicated outgoing call tone on by default");
     let mut off = Values::default();
     set(&mut off, GLOBAL, settings::RINGBACK, "off");
     assert_eq!(ringback_word(&off), None, "S14 off is silence");
@@ -588,7 +588,10 @@ fn a_ring_back_plays_while_i_call_and_stops_when_the_settings_or_the_call_do() {
     assert_eq!(ringback_word(&silent_ring), None, "a ring of None rings back as nothing");
     let mut chosen = Values::default();
     set(&mut chosen, GLOBAL, settings::RING_SOUND, "classic_ring");
-    assert_eq!(ringback_word(&chosen).as_deref(), Some("classic_ring"), "the ring I chose rings them too");
+    assert_eq!(ringback_word(&chosen).as_deref(), Some("ringback"), "built-in rings still use the dedicated outgoing ringback");
+    let mut custom = Values::default();
+    set(&mut custom, GLOBAL, settings::RING_SOUND, "custom:0123456789abcdef");
+    assert_eq!(ringback_word(&custom).as_deref(), Some("custom:0123456789abcdef"), "a custom ringtone rings back as itself");
 }
 
 #[test]

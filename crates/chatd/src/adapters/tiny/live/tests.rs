@@ -2704,3 +2704,32 @@ fn a_group_start_for_another_direct_does_not_take_this_call() {
     assert_eq!(call.conversation, running.key(DIRECT));
     assert!(group_call(&running).is_none());
 }
+
+#[test]
+fn share_viewers_frame_updates_call_viewers_with_member_names() {
+    let fake = fake(&[], move |_, mut conn| {
+        conn.send(ready(1, &[ME, BEA], json!([{"room_id": ROOM, "participants": [{"user_id": BEA}]}])));
+        let join = conn.next(Duration::from_secs(5)).expect("call.join");
+        conn.send(json!({"type": "ok", "ref": join["ref"]}));
+        conn.send(json!({"type": "call.joined", "room_id": ROOM, "user_id": ME}));
+        conn.send(json!({"type": "call.share_viewers", "room_id": ROOM, "user_ids": [BEA]}));
+        conn.idle(Duration::from_millis(500));
+        conn.send(json!({"type": "call.share_viewers", "room_id": ROOM, "user_ids": []}));
+        conn.idle(Duration::from_secs(2));
+    });
+    let running = run(&fake.base, QUICK);
+    until("connected", || running.link().0 == Link::Connected);
+    running.hub.calls.place(&running.hub, running.key(ROOM)).unwrap();
+    assert_eq!(running.ask(|reply| Ask::Join { room_id: ROOM.into(), reply }), Ok(()));
+    until("bea watching", || {
+        running
+            .hub
+            .calls
+            .describe()
+            .0
+            .is_some_and(|call| call.viewers.len() == 1 && call.viewers[0].id == BEA && call.viewers[0].name == "Bea")
+    });
+    until("viewers cleared", || {
+        running.hub.calls.describe().0.is_some_and(|call| call.viewers.is_empty())
+    });
+}
