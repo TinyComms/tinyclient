@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: /home/runner/target
-      CARGO_BUILD_JOBS: "12"
+      CARGO_BUILD_JOBS: "8"
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust
@@ -60,7 +60,7 @@ jobs:
           cargo nextest run --no-run --workspace --features tinyclient/gui
           echo "TINYCLIENT_TEST_MEDIAD=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/debug/mediad" >> "$GITHUB_ENV"
       - name: Test
-        run: cargo nextest run --workspace --features tinyclient/gui
+        run: cargo nextest run --workspace --features tinyclient/gui --test-threads 8
 
   # Whether a PR touches packaging, release config, Cargo manifests, or mobile paths.
   changes:
@@ -101,7 +101,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: /home/runner/target
-      CARGO_BUILD_JOBS: "12"
+      CARGO_BUILD_JOBS: "8"
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust
@@ -120,7 +120,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: /home/runner/target-release
-      CARGO_BUILD_JOBS: "12"
+      CARGO_BUILD_JOBS: "8"
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust
