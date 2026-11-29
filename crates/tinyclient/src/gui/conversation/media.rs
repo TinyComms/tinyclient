@@ -123,22 +123,21 @@ pub fn shape(attachment: &Attachment) -> Shape {
     if attachment.view_once {
         return Shape::ViewOnce;
     }
-    let has_still = attachment.thumb.is_some();
     match attachment.file.kind {
         _ if attachment.sticker => Shape::Sticker,
         MediaKind::Gif => Shape::Gif,
-        MediaKind::Video if has_still => Shape::Video,
+        MediaKind::Video => Shape::Video,
         MediaKind::Image | MediaKind::Emoji | MediaKind::Avatar | MediaKind::Icon => Shape::Image,
         MediaKind::Audio if !attachment.waveform.is_empty() => Shape::Voice,
         MediaKind::Audio => Shape::Audio,
-        MediaKind::Video | MediaKind::File => Shape::File,
+        MediaKind::File => Shape::File,
     }
 }
 
-/// A GIF that is a video underneath (Discord's `gifv` from Tenor and Giphy, Telegram's
-/// animations): it plays only where video does, and its still stands in until then.
+/// A video attachment, or a GIF that is a video underneath (Discord's `gifv` from Tenor and
+/// Giphy, Telegram's animations, Signal MP4 GIFs).
 pub fn is_video(attachment: &Attachment) -> bool {
-    attachment.mime.starts_with("video/")
+    attachment.file.kind == MediaKind::Video || attachment.mime.starts_with("video/")
 }
 
 /// Covered until the user asks to see it.
@@ -438,7 +437,8 @@ mod tests {
         };
         assert_eq!(shape(&attachment("a.png", MediaKind::Image, "image/png", true, 0)), Shape::Image);
         assert_eq!(shape(&attachment("a.mp4", MediaKind::Video, "video/mp4", true, 84)), Shape::Video);
-        assert_eq!(shape(&attachment("a.mp4", MediaKind::Video, "video/mp4", false, 84)), Shape::File);
+        assert_eq!(shape(&attachment("a.mp4", MediaKind::Video, "video/mp4", false, 84)), Shape::Video);
+        assert!(is_video(&attachment("a.mp4", MediaKind::Video, "", false, 0)));
         let mut voice = attachment("voice.ogg", MediaKind::Audio, "audio/ogg", false, 47);
         assert_eq!(shape(&voice), Shape::Audio, "no waveform: the audio player");
         voice.waveform = vec![10, 200, 40];
@@ -532,5 +532,37 @@ mod tests {
         assert!(card_field_inline(&card, 0) && card_field_inline(&card, 9));
         card.inline = vec![true, false];
         assert!(card_field_inline(&card, 0) && !card_field_inline(&card, 1) && card_field_inline(&card, 2));
+    }
+
+    #[test]
+    fn videos_across_messengers_stay_playable_with_or_without_thumbnails_or_mime() {
+        // Tiny / Teams / Signal / Google Messages: MediaKind::Video with no thumbnail and empty mime.
+        let bare = Attachment::new("clip.mp4", MediaFile::new("v1", MediaKind::Video));
+        assert_eq!(shape(&bare), Shape::Video);
+        assert!(is_video(&bare));
+
+        // Discord / Slack / Telegram: MediaKind::Video with thumbnail and video/webm or video/quicktime mime.
+        let mut webm = Attachment::new("clip.webm", MediaFile::new("v2", MediaKind::Video));
+        webm.thumb = Some(MediaFile::new("t2", MediaKind::Image));
+        webm.mime = "video/webm".into();
+        assert_eq!(shape(&webm), Shape::Video);
+        assert!(is_video(&webm));
+
+        // Signal / Telegram MP4 GIF: MediaKind::Gif with video/mp4 mime.
+        let mut mp4_gif = Attachment::new("funny.mp4", MediaFile::new("g1", MediaKind::Gif));
+        mp4_gif.mime = "video/mp4".into();
+        assert_eq!(shape(&mp4_gif), Shape::Gif);
+        assert!(is_video(&mp4_gif));
+
+        // Telegram round video note.
+        let mut round = Attachment::new("Video message", MediaFile::new("r1", MediaKind::Video));
+        round.round = true;
+        assert_eq!(shape(&round), Shape::Video);
+        assert!(is_video(&round));
+
+        // Regular file with video/* mime is still recognized as playable video.
+        let mut file_vid = Attachment::new("recording.mov", MediaFile::new("f1", MediaKind::File));
+        file_vid.mime = "video/quicktime".into();
+        assert!(is_video(&file_vid));
     }
 }

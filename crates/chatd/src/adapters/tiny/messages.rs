@@ -3729,9 +3729,11 @@ fn sealed_attachments(saved: &Saved, opened: &e2ee::Opened, media: &mut Vec<(Med
             MediaKind::Audio
         } else {
             match media_kind("", &file.mime) {
-                // A picture is shown as one only in a format the cache checks; anything else is a file.
+                // A picture is shown as one only in a format the cache checks; videos keep their
+                // kind so they open in the video player; anything else stays a file.
                 MediaKind::Image if matches!(file.mime.as_str(), "image/png" | "image/jpeg" | "image/webp") => MediaKind::Image,
                 MediaKind::Gif => MediaKind::Gif,
+                MediaKind::Video => MediaKind::Video,
                 _ => MediaKind::File,
             }
         };

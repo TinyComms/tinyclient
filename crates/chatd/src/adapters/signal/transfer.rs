@@ -2277,7 +2277,7 @@ impl<'a> ImportState<'a> {
                     }
                     let mut proto_att = Attachment::new(att_name, mf);
                     proto_att.mime = ptr.content_type.clone();
-                    if kind == MediaKind::Video {
+                    if kind == MediaKind::Video || (kind == MediaKind::Gif && ptr.content_type.starts_with("video/")) {
                         proto_att.thumb = preview.clone();
                     }
                     if ptr.is_voice() {

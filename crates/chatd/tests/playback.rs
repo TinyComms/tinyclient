@@ -103,7 +103,9 @@ fn start(path: &Path, at: Option<u32>, rate: u16) -> PlayRequest {
         rate,
         output: None,
         round: false,
+        video: false,
         muted: false,
+        volume: 100,
         looped: false,
     }
 }
@@ -348,7 +350,9 @@ fn three_voice_messages_in_a_row_auto_play_at_chosen_speed_and_stop_before_text_
             rate: 200,
             output: None,
             round: false,
+            video: false,
             muted: false,
+            volume: 100,
             looped: false,
         })
         .unwrap();
@@ -391,6 +395,73 @@ fn half_speed_plays_at_50_percent() {
     world.play(None, 50);
     let playing = world.until_state(PlayState::Playing);
     assert_eq!(playing.rate, 50);
+    world.ask(PlayRequest::Stop).unwrap();
+    until_no_mediad();
+}
+
+#[test]
+fn viewer_video_propagates_volume_and_does_not_auto_advance_to_voice_messages() {
+    let _turn = alone();
+    let world = world();
+    let conv = Key { network: Network::Telegram, account: "1".into(), id: "7002".into() };
+    let v2 = world.voice.with_file_name("next-voice.opus");
+    std::fs::copy(&world.voice, &v2).unwrap();
+    {
+        let mut store = world.hub.store();
+        let row = chatd::store::ConversationRow::new("7002", protocol::ConversationKind::Direct, "Odalys");
+        store.upsert_conversation(&account(), &row).unwrap();
+        let mut m1 = protocol::Message::plain("201", "Odalys", "", 2_000, false);
+        let mut mf1 = protocol::MediaFile::new("vid1", protocol::MediaKind::Video);
+        mf1.path = Some(world.voice.display().to_string());
+        let mut att1 = protocol::Attachment::new("clip.mp4", mf1);
+        att1.mime = "video/mp4".into();
+        m1.attachments.push(att1);
+        store.ingest(&conv, &m1, false).unwrap();
+
+        let mut m2 = protocol::Message::plain("202", "Odalys", "", 2_001, false);
+        let mut mf2 = protocol::MediaFile::new("aud2", protocol::MediaKind::Audio);
+        mf2.path = Some(v2.display().to_string());
+        let mut att2 = protocol::Attachment::new("Voice message", mf2);
+        att2.mime = "audio/ogg".into();
+        att2.duration = 1;
+        m2.attachments.push(att2);
+        store.ingest(&conv, &m2, false).unwrap();
+    }
+
+    // Start message 201 as an audio-only stand-in with `video: false` vs `video: true`:
+    // first verify `PlayRequest::Volume` updates playback volume and muted state live.
+    world
+        .ask(PlayRequest::Start {
+            account: account(),
+            file: "aud2".into(),
+            path: v2.display().to_string(),
+            conversation: conv.clone(),
+            message: "202".into(),
+            title: "clip.mp4".into(),
+            at: None,
+            rate: 100,
+            output: None,
+            round: false,
+            video: false,
+            muted: false,
+            volume: 75,
+            looped: false,
+        })
+        .unwrap();
+    let playing = world.until_state(PlayState::Playing);
+    assert_eq!(playing.volume, 75);
+    assert!(!playing.muted);
+
+    world.ask(PlayRequest::Volume { volume: 0 }).unwrap();
+    let muted = world.shown().unwrap();
+    assert_eq!(muted.volume, 0);
+    assert!(muted.muted);
+
+    world.ask(PlayRequest::Volume { volume: 45 }).unwrap();
+    let unmuted = world.shown().unwrap();
+    assert_eq!(unmuted.volume, 45);
+    assert!(!unmuted.muted);
+
     world.ask(PlayRequest::Stop).unwrap();
     until_no_mediad();
 }

@@ -1807,7 +1807,7 @@ fn message(account: &Account, conversation: &str, text: &Text, outgoing: bool) -
             }
             let mut attachment = Attachment::new(att_name, media);
             attachment.mime = ptr.content_type.clone();
-            if kind == MediaKind::Video {
+            if kind == MediaKind::Video || (kind == MediaKind::Gif && ptr.content_type.starts_with("video/")) {
                 attachment.thumb = preview.clone();
             }
             if ptr.is_voice() {
@@ -5007,7 +5007,7 @@ fn serve(account: &Arc<Account>, command: Command) {
         Command::Handoff { conversation_id, reply } => {
             let _ = reply.send(call_link_handoff(account, &conversation_id));
         }
-        Command::Wanted(ids) => wanted(account, &ids),
+        Command::Wanted(ids) | Command::WantedSpan { ids, .. } => wanted(account, &ids),
         Command::SearchShared { conversation_id, kind, before, limit, reply } => {
             let _ = reply.send(shared(account, &conversation_id, kind, before.as_deref(), limit));
         }

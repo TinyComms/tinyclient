@@ -800,8 +800,10 @@ impl Shell {
                 title: format!("Voicemail from {caller}"),
                 at: None,
                 round: false,
+                video: false,
                 muted: false,
                 looped: false,
+                volume: 100,
             }, cx);
         });
     }

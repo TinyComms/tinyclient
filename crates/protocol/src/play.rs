@@ -11,6 +11,15 @@ use serde::{Deserialize, Serialize};
 /// Speeds a voice message can play at, in percent.
 pub const RATES: [u16; 4] = [50, 100, 150, 200];
 
+/// Default playback volume (100%).
+pub fn default_volume() -> u8 {
+    100
+}
+
+fn is_full_volume(volume: &u8) -> bool {
+    *volume == 100
+}
+
 /// One decoded frame of a round video message: a JPEG mediad wrote, the way a call picture is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayPicture {
@@ -68,6 +77,7 @@ pub fn round_should_autoplay(always: bool, hover_setting: bool, hovered: bool, r
 }
 
 /// AVCDecoderConfigurationRecord (`avcC`): the NAL length size, and the SPS and PPS as Annex B.
+#[derive(Debug, Clone)]
 pub struct AvcConfig {
     pub nal_length: usize,
     pub parameter_sets: Vec<u8>,
@@ -197,10 +207,16 @@ pub struct Playback {
     /// Another playable voice or round message immediately precedes this one in the conversation.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_previous: bool,
-    /// Sound is held back: a round video looping on screen before a click.
+    /// Sound is held back: a round video or GIF looping on screen before unmuting.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub muted: bool,
-    /// The newest frame of a round video message. Absent for a voice message.
+    /// Video playback (full video, GIFv, story, or round video message) rather than audio-only.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub video: bool,
+    /// Playback volume percent (`0..=100`). Defaults to `100`.
+    #[serde(default = "default_volume", skip_serializing_if = "is_full_volume")]
+    pub volume: u8,
+    /// The newest decoded frame of a playing video or round video message. Absent for audio-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<PlayPicture>,
 }
@@ -243,13 +259,19 @@ pub enum PlayRequest {
         /// The speaker picked in the call menu. `None` follows the system default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
-        /// A round video message: demux the picture as well as the sound. Anything else is audio.
+        /// A round video message: demux the picture as well as the sound, and mark listened.
         #[serde(default, skip_serializing_if = "crate::is_false")]
         round: bool,
+        /// A video or MP4 GIF: demux and decode the picture track as well as audio.
+        #[serde(default, skip_serializing_if = "crate::is_false")]
+        video: bool,
         /// Play the picture and hold the sound. A click starts it again with sound.
         #[serde(default, skip_serializing_if = "crate::is_false")]
         muted: bool,
-        /// At the end, start again from the beginning. Round notes loop.
+        /// Playback volume percent (`0..=100`). Defaults to `100`.
+        #[serde(default = "default_volume", skip_serializing_if = "is_full_volume")]
+        volume: u8,
+        /// At the end, start again from the beginning. Round notes and GIFs loop.
         #[serde(default, skip_serializing_if = "crate::is_false")]
         looped: bool,
     },
@@ -257,6 +279,8 @@ pub enum PlayRequest {
     /// Moves to `at` milliseconds, playing or paused.
     Seek { at: u32 },
     Rate { rate: u16 },
+    /// Sets playback volume percent (`0..=100`, `0` mutes).
+    Volume { volume: u8 },
     /// Jumps to the next consecutive voice or round message in the same conversation, if any.
     Next,
     /// Jumps to the previous consecutive voice or round message in the same conversation, if any.
@@ -276,18 +300,25 @@ pub enum PlayerRequest {
         rate: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
-        /// Decode the H.264 picture of a round video message and send it as [`PlayerEvent::Frame`].
+        /// Decode the picture of a round video message and send it as [`PlayerEvent::Frame`].
         #[serde(default, skip_serializing_if = "crate::is_false")]
         round: bool,
+        /// Decode the video track of a video or MP4 GIF and send it as [`PlayerEvent::Frame`].
+        #[serde(default, skip_serializing_if = "crate::is_false")]
+        video: bool,
         /// The picture plays and the speaker is fed silence.
         #[serde(default, skip_serializing_if = "crate::is_false")]
         muted: bool,
+        /// Playback volume percent (`0..=100`). Defaults to `100`.
+        #[serde(default = "default_volume", skip_serializing_if = "is_full_volume")]
+        volume: u8,
         /// Seek back to the start when the file ends, instead of [`PlayerEvent::Ended`].
         #[serde(default, skip_serializing_if = "crate::is_false")]
         looped: bool,
     },
     Seek { at: u32 },
     Rate { rate: u16 },
+    Volume { volume: u8 },
 }
 
 /// `mediad --play` to chatd, over its stdout.
@@ -386,6 +417,8 @@ mod tests {
             has_next: false,
             has_previous: false,
             muted: false,
+            video: false,
+            volume: 100,
             picture: None,
         }
     }
@@ -417,13 +450,16 @@ mod tests {
             rate: 50,
             output: None,
             round: false,
+            video: false,
             muted: false,
+            volume: 100,
             looped: false,
         };
         let json = serde_json::to_string(&start).unwrap();
         assert!(json.contains(r#""play":"start""#), "{json}");
+        assert!(!json.contains("video") && !json.contains("volume"), "defaults stay omitted: {json}");
         assert_eq!(serde_json::from_str::<PlayRequest>(&json).unwrap(), start);
-        for step in [PlayRequest::Next, PlayRequest::Previous] {
+        for step in [PlayRequest::Next, PlayRequest::Previous, PlayRequest::Volume { volume: 50 }] {
             let wire = serde_json::to_string(&step).unwrap();
             assert_eq!(serde_json::from_str::<PlayRequest>(&wire).unwrap(), step);
         }

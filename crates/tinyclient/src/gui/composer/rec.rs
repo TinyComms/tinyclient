@@ -206,8 +206,10 @@ pub(super) fn preview(recording: &Option<Recording>, chip: &super::attach::Stage
         title: if video { "Video message preview".to_owned() } else { "Voice message preview".to_owned() },
         at: None,
         round: video,
+        video,
         muted: false,
         looped: video,
+        volume: 100,
     })
 }
 
@@ -288,7 +290,7 @@ mod tests {
         let mut playback = protocol::Playback {
             account: target().account(), file: "voice.opus".into(), conversation: target(),
             message: String::new(), title: "Voice message preview".into(),
-            state: protocol::PlayState::Loading, at: 0, since: 1000, duration: 0, rate: 100, has_next: false, has_previous: false, muted: false, picture: None,
+            state: protocol::PlayState::Loading, at: 0, since: 1000, duration: 0, rate: 100, has_next: false, has_previous: false, muted: false, picture: None, video: false, volume: 100,
         };
         assert_eq!(preview_caption(12_000, None, 1000, false), "Voice note · 0:12");
         assert_eq!(preview_caption(12_000, Some(&playback), 1000, false), "Loading · 0:00 / 0:12");

@@ -2980,7 +2980,12 @@ impl Pane {
     ) -> AnyElement {
         let attachment = &message.attachments[index];
         let shape = media::shape(attachment);
-        let still = attachment.thumb.as_ref().unwrap_or(&attachment.file).clone();
+        let is_video = media::is_video(attachment);
+        let still = if is_video {
+            attachment.thumb.clone()
+        } else {
+            Some(attachment.thumb.as_ref().unwrap_or(&attachment.file).clone())
+        };
         let edge_line = || div().absolute().inset_0().rounded(px(theme::R_CARD)).border_1().border_color(theme::hairline());
         let tile = div()
             .id(("tile", index))
@@ -3015,14 +3020,16 @@ impl Pane {
                 .into_any_element();
         }
 
-        if self.held_back(&still) {
-            let what = match shape {
-                MediaShape::Video => "Video",
-                MediaShape::Gif => "GIF",
-                _ => "Image",
-            };
-            let bytes = attachment.file.bytes;
-            return self.load_box(tile, &still, what, bytes, width >= 160., cx).child(edge_line()).into_any_element();
+        if let Some(ref still) = still {
+            if self.held_back(still) {
+                let what = match shape {
+                    MediaShape::Video => "Video",
+                    MediaShape::Gif => "GIF",
+                    _ => "Image",
+                };
+                let bytes = attachment.file.bytes;
+                return self.load_box(tile, still, what, bytes, width >= 160., cx).child(edge_line()).into_any_element();
+            }
         }
 
         let natural = natural(attachment);
@@ -3047,23 +3054,47 @@ impl Pane {
                 ),
             )
         };
-        let tile = match self.still(&still, size, edge, crop, cx) {
-            Picture::Ready(image) => {
-                let object_fit = if fit == Fit::Contain { ObjectFit::Contain } else { ObjectFit::Cover };
-                frames = image.frame_count() > 1;
-                moves = self.images.moves(&image);
-                placed(tile, image, object_fit)
-            }
-            // Until the still is decoded, the few pixels the message carried stand in for it,
-            // stretched over its whole place.
-            Picture::Loading => match self.preview(attachment, crop, cx) {
-                Some(preview) => placed(tile, preview, ObjectFit::Cover),
-                None => tile.child(in_box(Icon::Image, None)),
+        let tile = match still {
+            Some(still) => match self.still(&still, size, edge, crop, cx) {
+                Picture::Ready(image) => {
+                    let object_fit = if fit == Fit::Contain { ObjectFit::Contain } else { ObjectFit::Cover };
+                    frames = image.frame_count() > 1;
+                    moves = self.images.moves(&image);
+                    placed(tile, image, object_fit)
+                }
+                // Until the still is decoded, the few pixels the message carried stand in for it,
+                // stretched over its whole place.
+                Picture::Loading => match self.preview(attachment, crop, cx) {
+                    Some(preview) => placed(tile, preview, ObjectFit::Cover),
+                    None => tile.child(in_box(if is_video { Icon::Video } else { Icon::Image }, None)),
+                },
+                Picture::Failed => {
+                    if is_video {
+                        // A broken poster must not stop the user from clicking to play the video.
+                        tile.child(in_box(Icon::Video, None))
+                    } else {
+                        let tile = self.failed_box(tile, &still, height >= 100. && width >= 180., cx);
+                        return tile.child(edge_line()).into_any_element();
+                    }
+                }
             },
-            Picture::Failed => {
-                let tile = self.failed_box(tile, &still, height >= 100. && width >= 180., cx);
-                return tile.child(edge_line()).into_any_element();
-            }
+            None => match self.preview(attachment, crop, cx) {
+                Some(preview) => placed(tile, preview, ObjectFit::Cover),
+                None => {
+                    let label = (!attachment.name.is_empty() && width >= 140.).then(|| {
+                        div()
+                            .absolute()
+                            .top(px(8.))
+                            .left(px(10.))
+                            .right(px(10.))
+                            .truncate()
+                            .type_small()
+                            .text_color(theme::text_soft())
+                            .child(attachment.name.clone())
+                    });
+                    tile.children(label)
+                }
+            },
         };
 
         // A video, or a GIF that is really an MP4: what says it moves, and what a click does,

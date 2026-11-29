@@ -500,6 +500,7 @@ fn media_kind(mime: &str, name: &str) -> MediaKind {
         mime if mime.starts_with("video/") => MediaKind::Video,
         mime if mime.starts_with("audio/") => MediaKind::Audio,
         "" if lower.ends_with(".gif") => MediaKind::Gif,
+        "" if [".mp4", ".mov", ".webm", ".m4v", ".mkv"].iter().any(|end| lower.ends_with(end)) => MediaKind::Video,
         "" if [".png", ".jpg", ".jpeg", ".webp"].iter().any(|end| lower.ends_with(end)) => MediaKind::Image,
         _ => MediaKind::File,
     }

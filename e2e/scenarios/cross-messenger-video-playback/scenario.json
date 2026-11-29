@@ -1,0 +1,12 @@
+{
+  "id": "cross-messenger-video-playback",
+  "title": "Cross-messenger video playback decodes real frames, handles volume/seek, and classifies thumb-less videos",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop viewer or sibling mediad --play subprocess.",
+    "ios": "The phone proof build does not run the desktop viewer or sibling mediad --play subprocess."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

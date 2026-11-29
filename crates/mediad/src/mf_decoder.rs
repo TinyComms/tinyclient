@@ -15,10 +15,13 @@ use windows::core::{Interface, Result};
 
 pub(crate) struct Decoder {
     transform: IMFTransform,
-    _manager: IMFDXGIDeviceManager,
+    _manager: Option<IMFDXGIDeviceManager>,
     size: (u32, u32),
+    stride: Option<i32>,
     aperture: Option<Aperture>,
     time: i64,
+    alloc_output: bool,
+    output_size: u32,
     _platform: Platform,
 }
 
@@ -27,42 +30,75 @@ impl Decoder {
         let platform = mf_encoder::platform()?;
         // SAFETY: COM and MF remain initialized on this decode worker. The manager owns its
         // device and remains alive until after the MFT is dropped.
-        unsafe { Self::start(platform) }
+        unsafe { Self::start(platform, true, false) }
             .map_err(|e| format!("open Media Foundation D3D11 H.264 decoder: {e}"))
     }
 
-    unsafe fn start(platform: Platform) -> Result<Self> {
+    /// Opens the system H.264 decoder for file playback (Baseline, Main, High, B-frames).
+    /// Tries D3D11 hardware acceleration first and falls back to CPU Media Foundation when no
+    /// D3D11 video decoder is available (for example on a VM or remote session).
+    pub(crate) fn open_playback() -> std::result::Result<Self, String> {
+        let platform = mf_encoder::platform()?;
+        // SAFETY: COM and MF remain initialized on this playback worker.
+        if let Ok(hw) = unsafe { Self::start(platform, false, false) } {
+            return Ok(hw);
+        }
+        let platform = mf_encoder::platform()?;
+        unsafe { Self::start(platform, false, true) }
+            .map_err(|e| format!("open Media Foundation H.264 playback decoder: {e}"))
+    }
+
+    pub(crate) fn flush(&mut self) {
+        // SAFETY: valid initialized MFT on this worker thread.
         unsafe {
-            let mut device: Option<ID3D11Device> = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )?;
-            let device = device.ok_or_else(invalid)?;
-            let _ = device
-                .cast::<ID3D11Multithread>()?
-                .SetMultithreadProtected(true);
-            let mut token = 0;
-            let mut manager = None;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-            let manager = manager.ok_or_else(invalid)?;
-            manager.ResetDevice(&device, token)?;
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+    }
+
+    unsafe fn start(platform: Platform, low_latency: bool, cpu_only: bool) -> Result<Self> {
+        unsafe {
+            let manager = if cpu_only {
+                None
+            } else {
+                let mut device: Option<ID3D11Device> = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )?;
+                let device = device.ok_or_else(invalid)?;
+                let _ = device
+                    .cast::<ID3D11Multithread>()?
+                    .SetMultithreadProtected(true);
+                let mut token = 0;
+                let mut manager = None;
+                MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+                let manager = manager.ok_or_else(invalid)?;
+                manager.ResetDevice(&device, token)?;
+                Some(manager)
+            };
 
             let transform: IMFTransform =
                 CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
             let attributes = transform.GetAttributes()?;
-            if attributes.GetUINT32(&MF_SA_D3D11_AWARE)? == 0 {
-                return Err(invalid());
+            if let Some(ref manager) = manager {
+                if attributes.GetUINT32(&MF_SA_D3D11_AWARE)? == 0 {
+                    return Err(invalid());
+                }
+                transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
             }
-            let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
-            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+            if low_latency {
+                let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
@@ -71,8 +107,11 @@ impl Decoder {
                 transform,
                 _manager: manager,
                 size: (0, 0),
+                stride: None,
                 aperture: None,
                 time: 0,
+                alloc_output: false,
+                output_size: 0,
                 _platform: platform,
             };
             decoder.output_type()?;
@@ -98,7 +137,13 @@ impl Decoder {
                 self.transform.SetOutputType(0, &output, 0)?;
                 let size = output.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
                 self.size = ((size >> 32) as u32, size as u32);
+                self.stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok().map(|v| v as i32);
                 self.aperture = display_aperture(&output);
+                let info = self.transform.GetOutputStreamInfo(0)?;
+                let provides = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32;
+                self.alloc_output = (info.dwFlags & provides) == 0;
+                self.output_size = info.cbSize.max(self.size.0.saturating_mul(self.size.1).saturating_mul(3) / 2);
                 return Ok(());
             }
         }
@@ -135,6 +180,12 @@ impl Decoder {
             // them before the next ProcessInput and show the newest frame.
             for _ in 0..32 {
                 let mut slot = [MFT_OUTPUT_DATA_BUFFER::default()];
+                if self.alloc_output {
+                    let out_sample = MFCreateSample()?;
+                    let out_buf = MFCreateMemoryBuffer(self.output_size.max(64))?;
+                    out_sample.AddBuffer(&out_buf)?;
+                    slot[0].pSample = ManuallyDrop::new(Some(out_sample));
+                }
                 let mut flags = 0;
                 let result = self.transform.ProcessOutput(0, &mut slot, &mut flags);
                 let sample = ManuallyDrop::take(&mut slot[0].pSample);
@@ -154,6 +205,9 @@ impl Decoder {
     }
 
     fn read_frame(&self, sample: &IMFSample) -> Result<VideoFrame> {
+        if self._manager.is_none() {
+            return self.read_cpu_frame(sample);
+        }
         // SAFETY: verify the MFT wrote a D3D11 NV12 surface, then stage it to CPU through
         // IMF2DBuffer2. The locked allocation bounds both copied planes including padding.
         unsafe {
@@ -239,6 +293,68 @@ impl Decoder {
                 Some(data)
             })();
             rows.Unlock2D()?;
+            Ok(VideoFrame {
+                width,
+                height,
+                format: PixelFormat::Nv12,
+                data: packed.ok_or_else(invalid)?,
+                timestamp_us: 0,
+            })
+        }
+    }
+
+    fn read_cpu_frame(&self, sample: &IMFSample) -> Result<VideoFrame> {
+        // SAFETY: the sample buffer is owned by this worker for the duration of Lock/Unlock.
+        unsafe {
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            let coded_w = self.size.0;
+            let coded_h = self.size.1;
+            let (x, y, width, height) = match &self.aperture {
+                Some(area) => (area.x, area.y, area.width, area.height),
+                None => (0, 0, coded_w, coded_h),
+            };
+            let (width, height) = (width & !1, height & !1);
+            if width == 0
+                || height == 0
+                || coded_w == 0
+                || coded_h == 0
+                || x.saturating_add(width) > coded_w
+                || y.saturating_add(height) > coded_h
+            {
+                return Err(invalid());
+            }
+            let stride = self
+                .stride
+                .and_then(|s| usize::try_from(s).ok())
+                .filter(|&s| s >= coded_w as usize)
+                .unwrap_or(coded_w as usize);
+            let mut ptr = null_mut();
+            let mut max_len = 0;
+            let mut cur_len = 0;
+            buffer.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))?;
+            let packed = (|| {
+                let len = cur_len as usize;
+                let (w, h) = (width as usize, height as usize);
+                let luma = stride.checked_mul(y as usize)?.checked_add(x as usize)?;
+                let chroma = stride
+                    .checked_mul((coded_h + y / 2) as usize)?
+                    .checked_add(x as usize)?;
+                let end = chroma.checked_add(stride.checked_mul(h / 2 - 1)?)?.checked_add(w)?;
+                if ptr.is_null() || end > len {
+                    return None;
+                }
+                let mut data = Vec::with_capacity(w * h * 3 / 2);
+                for (start, count) in [(luma, h), (chroma, h / 2)] {
+                    for row in 0..count {
+                        data.extend_from_slice(std::slice::from_raw_parts(
+                            ptr.add(start + row * stride),
+                            w,
+                        ));
+                    }
+                }
+                Some(data)
+            })();
+            buffer.Unlock()?;
             Ok(VideoFrame {
                 width,
                 height,

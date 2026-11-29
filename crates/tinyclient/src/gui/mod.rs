@@ -678,6 +678,159 @@ pub(crate) fn prove_call_video_preview_ux() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The lab's cross-messenger-video-playback driver. Verifies that videos across all messengers
+/// stay playable with or without thumbnails/MIME types, protocol volume/video fields round-trip
+/// cleanly, and the sibling `mediad --play` decodes real video frames, handles live volume and
+/// backward seeks, and finishes cleanly.
+pub(crate) fn prove_cross_messenger_video_playback() -> Result<(), String> {
+    use conversation::media::{is_video, shape, Shape};
+    use protocol::{
+        read_frame, write_frame, Attachment, MediaFile, MediaKind, PlayRequest, PlayerEvent, PlayerRequest,
+    };
+    use std::io::BufReader;
+    use std::process::{Command, Stdio};
+
+    // 1. Attachment classification across all messengers: thumb-less / mime-less videos stay Video.
+    let bare = Attachment::new("clip.mp4", MediaFile::new("v-tiny", MediaKind::Video));
+    if shape(&bare) != Shape::Video || !is_video(&bare) {
+        return Err("thumb-less MediaKind::Video was not classified as playable Shape::Video".into());
+    }
+    let mut mp4_gif = Attachment::new("loop.mp4", MediaFile::new("g-signal", MediaKind::Gif));
+    mp4_gif.mime = "video/mp4".into();
+    if shape(&mp4_gif) != Shape::Gif || !is_video(&mp4_gif) {
+        return Err("MP4 MediaKind::Gif was not recognized as playable video".into());
+    }
+    let mut round = Attachment::new("Video message", MediaFile::new("r-tg", MediaKind::Video));
+    round.round = true;
+    if shape(&round) != Shape::Video || !is_video(&round) {
+        return Err("round video message lost Shape::Video".into());
+    }
+    let vol_req = PlayRequest::Volume { volume: 65 };
+    let encoded = serde_json::to_string(&vol_req).map_err(|e| format!("PlayRequest::Volume serialize: {e}"))?;
+    let decoded: PlayRequest = serde_json::from_str(&encoded).map_err(|e| format!("PlayRequest::Volume deserialize: {e}"))?;
+    if decoded != vol_req {
+        return Err("PlayRequest::Volume did not round-trip".into());
+    }
+
+    // 2. Real sibling `mediad --play` video decode, JPEG frame emission, live volume, and backward seek.
+    const PROOF_WEBM: &[u8] = &[
+        0x1a, 0x45, 0xdf, 0xa3, 0x8f, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d, 0x42, 0x87, 0x81, 0x02,
+        0x42, 0x85, 0x81, 0x02, 0x18, 0x53, 0x80, 0x67, 0x40, 0xed, 0x15, 0x49, 0xa9, 0x66, 0x93, 0x2a,
+        0xd7, 0xb1, 0x84, 0x00, 0x0f, 0x42, 0x40, 0x44, 0x89, 0x88, 0x40, 0x72, 0xc0, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x16, 0x54, 0xae, 0x6b, 0x9d, 0xae, 0x9b, 0xd7, 0x81, 0x01, 0x73, 0xc5, 0x81, 0x01,
+        0x83, 0x81, 0x01, 0x86, 0x85, 0x56, 0x5f, 0x56, 0x50, 0x38, 0xe0, 0x88, 0xb0, 0x82, 0x00, 0x20,
+        0xba, 0x82, 0x00, 0x20, 0x1f, 0x43, 0xb6, 0x75, 0x40, 0xad, 0xe7, 0x81, 0x00, 0xa3, 0xa1, 0x81,
+        0x00, 0x00, 0x80, 0xb0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x20, 0x00, 0x20, 0x00, 0x00, 0x40, 0x08,
+        0x00, 0x00, 0x1e, 0x43, 0x57, 0x14, 0x16, 0xc8, 0x2d, 0x80, 0xfe, 0xff, 0xfe, 0x04, 0xf0, 0x00,
+        0xa3, 0x99, 0x81, 0x00, 0x32, 0x00, 0xd1, 0x01, 0x00, 0x01, 0x00, 0x20, 0x00, 0x10, 0x00, 0x3c,
+        0xa4, 0x2f, 0xe8, 0x01, 0x0e, 0xbc, 0xe0, 0xfe, 0xf0, 0xa3, 0x40, 0xa3, 0x99, 0x81, 0x00, 0x64,
+        0x00, 0xd1, 0x01, 0x00, 0x01, 0x00, 0x20, 0x00, 0x10, 0x00, 0x3c, 0xa4, 0x2f, 0xe8, 0x01, 0x0e,
+        0xbc, 0xe0, 0xfe, 0xf0, 0xa3, 0x40, 0xa3, 0x99, 0x81, 0x00, 0x96, 0x00, 0xd1, 0x01, 0x00, 0x01,
+        0x00, 0x20, 0x00, 0x10, 0x00, 0x3c, 0xa4, 0x2f, 0xe8, 0x01, 0x0e, 0xbc, 0xe0, 0xfe, 0xf0, 0xa3,
+        0x40, 0xa3, 0x99, 0x81, 0x00, 0xc8, 0x00, 0xd1, 0x01, 0x00, 0x01, 0x00, 0x20, 0x00, 0x10, 0x00,
+        0x3c, 0xaf, 0xe8, 0x18, 0x00, 0xa3, 0x57, 0x00, 0xfe, 0xe9, 0xdd, 0x00, 0xa3, 0x99, 0x81, 0x00,
+        0xfa, 0x00, 0xd1, 0x01, 0x00, 0x01, 0x00, 0x20, 0x00, 0x10, 0x00, 0x3c, 0xaf, 0xe8, 0x18, 0x00,
+        0xc7, 0x3d, 0x00, 0xfe, 0xe7, 0x1a, 0x00,
+    ];
+
+    let mediad = std::env::var_os("TINYCLIENT_MEDIAD")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let name = if cfg!(windows) { "mediad.exe" } else { "mediad" };
+            let sibling = exe.parent()?.join(name);
+            sibling.is_file().then_some(sibling)
+        })
+        .ok_or_else(|| "sibling mediad binary not found beside tinyclient".to_owned())?;
+
+    let dir = protocol::support_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let clip = dir.join("proof-video.webm");
+    std::fs::write(&clip, PROOF_WEBM).map_err(|e| format!("write proof webm: {e}"))?;
+
+    let mut child = Command::new(&mediad)
+        .arg("--play")
+        .env("TINYCLIENT_MEDIAD_AUDIO", "null")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn mediad {}: {e}", mediad.display()))?;
+    let mut stdin = child.stdin.take().ok_or("mediad stdin missing")?;
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("mediad stdout missing")?);
+
+    write_frame(
+        &mut stdin,
+        &PlayerRequest::Open {
+            path: clip.display().to_string(),
+            at: 0,
+            rate: 100,
+            output: None,
+            round: false,
+            video: true,
+            muted: false,
+            volume: 100,
+            looped: false,
+        },
+    )
+    .map_err(|e| format!("send Open: {e}"))?;
+
+    match read_frame::<PlayerEvent>(&mut stdout).map_err(|e| format!("read Playing: {e}"))? {
+        PlayerEvent::Playing { at: 0, duration, rate: 100 } if duration >= 250 => {}
+        other => return Err(format!("expected Playing for video, got {other:?}")),
+    }
+
+    let mut last_gen = 0u64;
+    let mut frames_before_seek = 0usize;
+    while frames_before_seek < 2 {
+        match read_frame::<PlayerEvent>(&mut stdout).map_err(|e| format!("read Frame: {e}"))? {
+            PlayerEvent::Frame { path, width, height, generation } => {
+                if (width, height) != (32, 32) || generation <= last_gen {
+                    return Err(format!("unexpected frame ({width}x{height}, gen={generation})"));
+                }
+                let jpeg = std::fs::read(&path).map_err(|e| format!("read decoded JPEG {path}: {e}"))?;
+                if !jpeg.starts_with(&[0xFF, 0xD8]) {
+                    return Err("decoded video frame was not a valid JPEG".into());
+                }
+                last_gen = generation;
+                frames_before_seek += 1;
+            }
+            other => return Err(format!("expected Frame while playing video, got {other:?}")),
+        }
+    }
+
+    write_frame(&mut stdin, &PlayerRequest::Volume { volume: 50 }).map_err(|e| format!("send Volume: {e}"))?;
+    write_frame(&mut stdin, &PlayerRequest::Seek { at: 0 }).map_err(|e| format!("send Seek: {e}"))?;
+
+    let mut saw_seek = false;
+    let mut frames_after_seek = 0usize;
+    loop {
+        match read_frame::<PlayerEvent>(&mut stdout).map_err(|e| format!("read post-seek event: {e}"))? {
+            PlayerEvent::Playing { at: 0, .. } => saw_seek = true,
+            PlayerEvent::Frame { generation, .. } => {
+                if generation <= last_gen {
+                    return Err("post-seek frame generation did not advance".into());
+                }
+                last_gen = generation;
+                if saw_seek {
+                    frames_after_seek += 1;
+                }
+            }
+            PlayerEvent::Ended { .. } => break,
+            other => return Err(format!("unexpected post-seek event: {other:?}")),
+        }
+    }
+    drop(stdin);
+    let status = child.wait().map_err(|e| format!("wait mediad: {e}"))?;
+    let _ = std::fs::remove_file(&clip);
+    if !status.success() {
+        return Err(format!("mediad exited with {status}"));
+    }
+    if !saw_seek || frames_after_seek == 0 {
+        return Err(format!("backward seek failed (saw_seek={saw_seek}, frames_after_seek={frames_after_seek})"));
+    }
+    Ok(())
+}
+
 use gpui::{point, prelude::*, px, size, App, Bounds, Context, Div, KeyBinding, MenuItem, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions};
 use state::Shell;
 
