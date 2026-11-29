@@ -1,8 +1,8 @@
 name: CI
 
 # Fast blocking gate for both pull requests and main on TinyComms self-hosted Linux runners
-# (atomicstudio i7-14700K with local NVMe sccache + mold): 2 test shards, doc tests, and
-# the mobile feature check (~1-2 minutes on a warm cache, zero GitHub runner queue).
+# (atomicstudio with persistent NVMe CARGO_TARGET_DIR + sccache + mold): one unified job compiles
+# once and runs nextest, doc tests, and the mobile feature check (~1-2 minutes warm, zero queue).
 #
 # Cross-platform macOS/Windows test sweeps run on a nightly schedule (and manual dispatch) in
 # platform-matrix.yml so they never saturate GitHub's org-wide concurrency cap on main pushes.
@@ -39,45 +39,32 @@ env:
   NEXTEST_PROFILE: ci
 
 jobs:
-  # Split 2 ways on self-hosted 14700K runners (4 client runners total = 2 concurrent PRs/pushes
-  # with zero queueing and warm NVMe sccache).
-  test:
-    name: test (linux ${{ matrix.shard }}/2)
+  # Single unified Linux job on one self-hosted runner: builds the workspace ONCE using persistent
+  # NVMe CARGO_TARGET_DIR + sccache + mold across all 12 dedicated cores, then runs all nextest
+  # tests, doc tests, and the mobile feature check against that exact same target dir.
+  check:
+    name: check (linux)
     if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
     runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: /home/runner/target
+      CARGO_BUILD_JOBS: "12"
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: test
-          save-cache: ${{ matrix.shard == 1 && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          save-cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
       - uses: taiki-e/install-action@nextest
         if: runner.environment != 'self-hosted'
       - name: Build test programs
         shell: bash
         run: |
           cargo nextest run --no-run --workspace --features tinyclient/gui
-          echo "TINYCLIENT_TEST_MEDIAD=$GITHUB_WORKSPACE/target/debug/mediad" >> "$GITHUB_ENV"
+          echo "TINYCLIENT_TEST_MEDIAD=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/debug/mediad" >> "$GITHUB_ENV"
       - name: Test
-        run: cargo nextest run --workspace --features tinyclient/gui --partition hash:${{ matrix.shard }}/2
-
-  # Linux's doc tests and the mobile feature check.
-  extras:
-    name: doc tests and mobile check
-    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
-    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: test
-          save-cache: "false"
+        run: cargo nextest run --workspace --features tinyclient/gui
       - name: Doc tests
         run: cargo test --workspace --doc --features tinyclient/gui
       - name: Window with the mobile feature enabled
@@ -109,12 +96,15 @@ jobs:
           fi
 
   # Proves release compilation and Linux packaging when a PR touches packaging/Cargo manifests.
+  # Runs after check so it never competes with check for the same host cores.
   package:
     name: package (linux-x86_64)
-    needs: [changes]
+    needs: [changes, check]
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.packaging == 'true')) }}
     runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "12"
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust
