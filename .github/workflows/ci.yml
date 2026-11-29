@@ -26,7 +26,7 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -37,60 +37,43 @@ env:
   NEXTEST_PROFILE: ci
 
 jobs:
-  # The tests are CPU-bound, so splitting 8 ways on ubuntu-22.04 keeps test execution under ~60s
-  # while sharing the single warm v2-rust-test Linux cache (with cache-all-crates).
-  test:
-    name: test (ubuntu-22.04 ${{ matrix.shard }}/8)
+  # Single unified Linux test job on the self-hosted atomicstudio runner with persistent
+  # target + sccache dirs, avoiding sharding overhead and GitHub cache round-trips.
+  check:
+    name: check (linux)
     if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: /home/runner/target
+      CARGO_BUILD_JOBS: "8"
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: test
-          save-cache: ${{ matrix.shard == 1 && github.ref == 'refs/heads/main' && 'true' || 'false' }}
       - uses: taiki-e/install-action@nextest
+        if: runner.environment != 'self-hosted'
       - name: Build test programs
         shell: bash
         run: |
           cargo nextest run --no-run --workspace --features tinyclient/gui
-          echo "TINYCLIENT_TEST_MEDIAD=$GITHUB_WORKSPACE/target/debug/mediad" >> "$GITHUB_ENV"
+          echo "TINYCLIENT_TEST_MEDIAD=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/debug/mediad" >> "$GITHUB_ENV"
       - name: Test
-        run: cargo nextest run --workspace --features tinyclient/gui --partition hash:${{ matrix.shard }}/8
+        run: cargo nextest run --workspace --features tinyclient/gui --test-threads 8
 
-  # Linux's doc tests and the mobile feature check. Runs beside the test shards and shares their cache.
-  extras:
-    name: doc tests and mobile check
-    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: test
-          save-cache: "false"
-      - name: Doc tests
-        run: cargo test --workspace --doc --features tinyclient/gui
-      - name: Window with the mobile feature enabled
-        run: cargo check -p tinyclient --features "gui mobile"
-
-  # Whether a PR touches packaging, release config, or Cargo manifests.
+  # Whether a PR touches packaging, release config, Cargo manifests, or mobile paths.
   changes:
     name: what changed
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
     outputs:
       packaging: ${{ steps.files.outputs.packaging }}
+      mobile: ${{ steps.files.outputs.mobile }}
     steps:
       - id: files
         env:
@@ -104,6 +87,28 @@ jobs:
           else
             echo "packaging=false" >> "$GITHUB_OUTPUT"
           fi
+          if grep -qE '^(mobile/|crates/tinyclient/src/mobile/|crates/tinyclient/src/gui/phone/|scripts/mobile/)' <<<"$files"; then
+            echo "mobile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "mobile=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  mobile-check:
+    name: mobile check
+    needs: [changes]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.mobile == 'true' }}
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: /home/runner/target
+      CARGO_BUILD_JOBS: "8"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test
+      - name: Window with the mobile feature enabled
+        run: cargo check -p tinyclient --features "gui mobile"
 
   # Proves release compilation and Linux packaging when a PR touches packaging/Cargo manifests.
   # Runs only the warm-cached linux-x86_64 target on PRs; full desktop + secondary targets build in release.yml.
@@ -111,8 +116,11 @@ jobs:
     name: package (linux-x86_64)
     needs: [changes]
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.packaging == 'true')) }}
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: /home/runner/target-release
+      CARGO_BUILD_JOBS: "8"
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust

@@ -45,9 +45,8 @@ done
 if [ -n "$wait_ver" ]; then
     deadline=$(($(date +%s) + 1800))
     while :; do
-        assets=$(gh release view "v$wait_ver" -R "$repo" --json assets --jq '.assets[].name' 2>/dev/null || true)
-        if printf '%s\n' "$assets" | grep -qx 'tinyclient-windows-x86_64-setup.exe' &&
-           printf '%s\n' "$assets" | grep -qx 'SHA256SUMS'; then
+        if curl -fsIL --max-time 10 "https://github.com/$repo/releases/download/v$wait_ver/tinyclient-windows-x86_64-setup.exe" >/dev/null 2>&1 &&
+           curl -fsIL --max-time 10 "https://github.com/$repo/releases/download/v$wait_ver/SHA256SUMS" >/dev/null 2>&1; then
             echo "ready    v$wait_ver (tinyclient-windows-x86_64-setup.exe and SHA256SUMS present)"
             exit 0
         fi
@@ -60,11 +59,9 @@ if [ -n "$wait_ver" ]; then
 fi
 
 if [ -n "$check" ]; then
-    assets=$(gh release view "v$check" -R "$repo" --json assets --jq '.assets[].name') ||
-        { echo "release-cut: no GitHub release v$check" >&2; exit 1; }
     missing=0
     for name in tinyclient-windows-x86_64-setup.exe SHA256SUMS; do
-        if printf '%s\n' "$assets" | grep -qx "$name"; then
+        if curl -fsIL --max-time 10 "https://github.com/$repo/releases/download/v$check/$name" >/dev/null 2>&1; then
             echo "ok       $name"
         else
             echo "MISSING  $name"
@@ -254,7 +251,8 @@ tmp=$(mktemp)
 awk -v v="$next" '!done && /^version = "/ { print "version = \"" v "\""; done = 1; next } { print }' \
     "$root/Cargo.toml" > "$tmp"
 mv "$tmp" "$root/Cargo.toml"
-(cd "$root" && cargo metadata --format-version=1 --offline >/dev/null) ||
+(cd "$root" && cargo metadata --format-version=1 --offline >/dev/null 2>&1) ||
+    (cd "$root" && cargo fetch -q && cargo metadata --format-version=1 --offline >/dev/null) ||
     (cd "$root" && cargo check -q) ||
     die "failed to update Cargo.lock; Cargo.toml is bumped but nothing is committed"
 changed=$(git status --porcelain | awk '{ print $2 }' | sort | tr '\n' ' ')
