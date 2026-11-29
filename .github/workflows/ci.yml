@@ -100,7 +100,7 @@ jobs:
   package:
     name: package (linux-x86_64)
     needs: [changes, check]
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.packaging == 'true')) }}
+    if: ${{ success() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.packaging == 'true')) }}
     runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 45
     env:
