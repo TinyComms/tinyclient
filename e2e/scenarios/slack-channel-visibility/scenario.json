@@ -1,0 +1,12 @@
+{
+  "id": "slack-channel-visibility",
+  "title": "Slack sidebar All mode shows channels even when sections were saved unread_only",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop GPUI sidebar tree.",
+    "ios": "The phone proof build does not run the desktop GPUI sidebar tree."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

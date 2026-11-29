@@ -562,6 +562,61 @@ pub(crate) fn prove_calls_tiny_responsive() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The lab's slack-channel-visibility driver. Verifies that a Slack workspace whose channel
+/// sections were persisted with `unread_only: true` still shows its channel sections and read
+/// channels in All mode, while Unread mode filters them out.
+pub(crate) fn prove_slack_channel_visibility() -> Result<(), &'static str> {
+    use protocol::{Conversation, ConversationKind, Group, GroupKind, Key, Network};
+    use std::rc::Rc;
+
+    let key = |id: &str| Key {
+        network: Network::Slack,
+        account: "T0PREMIER".into(),
+        id: id.into(),
+    };
+    let space = key("T0PREMIER");
+    let mut channels = Group::new("channels", "Channels", 0);
+    channels.unread_only = true;
+    let mut directs = Group::new("directs", "Direct messages", 1);
+    directs.kind = GroupKind::Directs;
+
+    let mut general = Conversation::new(key("C0GEN"), ConversationKind::Channel, "#general");
+    general.space = Some("T0PREMIER".into());
+    general.group = Some("channels".into());
+    let mut random = Conversation::new(key("C0RND"), ConversationKind::Channel, "#random");
+    random.space = Some("T0PREMIER".into());
+    random.group = Some("channels".into());
+    let mut dm = Conversation::new(key("D0DM"), ConversationKind::Direct, "Karlis");
+    dm.space = Some("T0PREMIER".into());
+    dm.group = Some("directs".into());
+
+    let conversations = vec![Rc::new(general), Rc::new(random), Rc::new(dm)];
+    let groups = [channels, directs];
+
+    let all_rules = sidebar::tree::Rules {
+        network: Some(Network::Slack),
+        ..sidebar::tree::Rules::default()
+    };
+    let all_rows = sidebar::tree::flatten(&space, &groups, &conversations, None, 0, &all_rules);
+    let has_channels_group = all_rows.iter().any(|row| matches!(row, sidebar::tree::Row::Group { id, .. } if id == "channels"));
+    let has_general = all_rows.iter().any(|row| row.conversation().is_some_and(|c| c.key.id == "C0GEN"));
+    let has_random = all_rows.iter().any(|row| row.conversation().is_some_and(|c| c.key.id == "C0RND"));
+    if !has_channels_group || !has_general || !has_random {
+        return Err("Slack All mode hid channels from an unread_only section");
+    }
+
+    let unread_rules = sidebar::tree::Rules {
+        network: Some(Network::Slack),
+        unread: true,
+        ..sidebar::tree::Rules::default()
+    };
+    let unread_rows = sidebar::tree::flatten(&space, &groups, &conversations, None, 0, &unread_rules);
+    if !unread_rows.is_empty() {
+        return Err("Slack Unread mode still showed read conversations");
+    }
+    Ok(())
+}
+
 use gpui::{point, prelude::*, px, size, App, Bounds, Context, Div, KeyBinding, MenuItem, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions};
 use state::Shell;
 

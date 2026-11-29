@@ -324,7 +324,7 @@ const CONVERSATION: &str = "
            c.folders, c.archived, c.pin, c.hidden, c.followed, c.bot, c.meeting, c.special, c.mark,
            c.opted_out, c.preview_from, c.preview_mine,
            (c.preview_mine AND c.seen_to != '' AND (length(c.seen_to), c.seen_to) >= (length(c.preview_id), c.preview_id)),
-           (c.updated < CAST(strftime('%s', 'now') AS INTEGER) - 2592000 AND c.unread = 0 AND c.mentions = 0
+           (c.updated > 0 AND c.updated < CAST(strftime('%s', 'now') AS INTEGER) - 2592000 AND c.unread = 0 AND c.mentions = 0
             AND NOT c.starred AND c.draft = ''),
            (c.preview_mine AND c.delivered_to != '' AND (length(c.delivered_to), c.delivered_to) >= (length(c.preview_id), c.preview_id)),
            (c.preview_mine AND EXISTS (SELECT 1 FROM message f WHERE f.network = c.network AND f.account = c.account
