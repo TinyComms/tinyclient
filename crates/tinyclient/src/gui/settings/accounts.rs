@@ -179,28 +179,34 @@ impl SettingsWindow {
     /// Settings > Accounts > Devices & Transfer: the whole client to another device, from either
     /// end, or through a transfer file. Each opens the transfer sheet in the main window.
     fn devices_card(&self, cx: &mut Context<Self>) -> Div {
+        let phone = phone::active();
         let touch = |button: gpui::Stateful<Div>| {
-            if phone::active() {
+            if phone {
                 button.w_full().h(px(44.)).rounded(px(12.)).text_size(px(tokens::scaled(15.)))
             } else {
-                button
+                button.min_w(px(120.)).flex_none().justify_center()
             }
         };
-        let offer = touch(button("transfer-offer", ButtonKind::Primary, "Add or move to another device\u{2026}"))
+        let offer_label = if phone { "Add or move to another device\u{2026}" } else { "Send\u{2026}" };
+        let receive_label = if phone { "Receive from another device\u{2026}" } else { "Receive\u{2026}" };
+        let offer = touch(button("transfer-offer", ButtonKind::Primary, offer_label))
             .on_click(cx.listener(|this, _, _, cx| {
                 let _ = this.shell.update(cx, |shell, cx| shell.transfer_offer(cx));
+                crate::gui::activate_main_window(cx);
                 cx.notify();
             }))
             .into_any_element();
-        let receive = touch(button("transfer-receive", ButtonKind::Secondary, "Receive from another device\u{2026}"))
+        let receive = touch(button("transfer-receive", ButtonKind::Secondary, receive_label))
             .on_click(cx.listener(|this, _, _, cx| {
                 let _ = this.shell.update(cx, |shell, cx| shell.transfer_receive(cx));
+                crate::gui::activate_main_window(cx);
                 cx.notify();
             }))
             .into_any_element();
         let file = touch(button("transfer-file", ButtonKind::Secondary, "Transfer file\u{2026}"))
             .on_click(cx.listener(|this, _, _, cx| {
                 let _ = this.shell.update(cx, |shell, cx| shell.transfer_file(cx));
+                crate::gui::activate_main_window(cx);
                 cx.notify();
             }))
             .into_any_element();
@@ -358,18 +364,21 @@ impl SettingsWindow {
 
     fn sign_in(&mut self, network: Network, cx: &mut Context<Self>) {
         let _ = self.shell.update(cx, |shell, cx| shell.sign_in(network, cx));
+        crate::gui::activate_main_window(cx);
         cx.refresh_windows();
         cx.notify();
     }
 
     fn sign_in_account(&mut self, account: protocol::AccountKey, cx: &mut Context<Self>) {
         let _ = self.shell.update(cx, |shell, cx| shell.sign_in_account(account, cx));
+        crate::gui::activate_main_window(cx);
         cx.refresh_windows();
         cx.notify();
     }
 
     fn sign_in_personal(&mut self, cx: &mut Context<Self>) {
         let _ = self.shell.update(cx, |shell, cx| shell.sign_in_personal(cx));
+        crate::gui::activate_main_window(cx);
         cx.notify();
     }
 
@@ -1511,7 +1520,7 @@ impl SettingsWindow {
     }
 
     /// The sign-out question (§6), over the whole window.
-    pub(super) fn sign_out_modal(&self, account: &AccountStatus, cx: &mut Context<Self>) -> Div {
+    pub(super) fn sign_out_modal(&self, account: &AccountStatus, cx: &mut Context<Self>) -> gpui::AnyElement {
         let network = network_name(account.key.network);
         let name = if account.name.is_empty() { network.to_owned() } else { account.name.clone() };
         let key = account.key.clone();
@@ -1536,7 +1545,7 @@ impl SettingsWindow {
     }
 
     /// Own-profile editor modal: shows only fields supported by `account.can`.
-    pub(super) fn edit_profile_modal(&self, account: &AccountStatus, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn edit_profile_modal(&self, account: &AccountStatus, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let network = network_name(account.key.network);
         let key = account.key.clone();
         let can = account.can;
@@ -1863,16 +1872,23 @@ impl SettingsWindow {
             this.confirm = None;
             cx.notify();
         }));
-        let panel = crate::gui::components::modal(format!("Edit {network} profile"))
-            .child(
-                div()
-                    .id("edit-profile-fields")
-                    .mt(px(10.))
-                    .max_h(px(380.))
-                    .overflow_y_scroll()
-                    .child(fields),
-            )
-            .child(crate::gui::components::modal_buttons().child(cancel).child(save));
+        let panel = crate::gui::components::modal_with_close(
+            format!("Edit {network} profile"),
+            "profile-close-x",
+            cx.listener(|this, _, _, cx| {
+                this.confirm = None;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .id("edit-profile-fields")
+                .mt(px(10.))
+                .max_h(px(380.))
+                .overflow_y_scroll()
+                .child(fields),
+        )
+        .child(crate::gui::components::modal_buttons().child(cancel).child(save));
         super::modal_layer(panel, cx)
     }
 }

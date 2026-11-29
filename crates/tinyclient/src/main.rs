@@ -581,6 +581,17 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    // The lab's menus-subwindows-and-mini-players driver (also via --prove-menus-and-windows).
+    #[cfg(feature = "gui")]
+    if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("menus-subwindows-and-mini-players")
+        || args.iter().any(|arg| arg == "--prove-menus-and-windows")
+    {
+        if let Err(err) = gui::prove_menus_subwindows_and_mini_players() {
+            eprintln!("menus-subwindows-and-mini-players: {err}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
     let _log = protocol::log_policy::install("tinyclient", protocol::log_policy::LogPolicy::from_env());
     #[cfg(feature = "gui")]
     if !args.iter().any(|arg| arg == "--text" || arg == "--notify-test") && query.is_none() && export_target.is_none() {

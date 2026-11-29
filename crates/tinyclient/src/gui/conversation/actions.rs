@@ -2307,7 +2307,7 @@ impl Pane {
         let scrim = sheet_scrim(window)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_menu(cx)))
             .child(panel);
-        Some(deferred(anchored().position(point(px(0.), px(0.))).child(fade_in("message-sheet", 160, scrim))).priority(1).into_any_element())
+        Some(deferred(anchored().position(point(px(0.), px(0.))).child(fade_in("message-sheet", 160, scrim))).priority(Layer::Modal as usize).into_any_element())
     }
 
     /// Discord message commands for the open conversation, apps then names.
@@ -2384,7 +2384,7 @@ impl Pane {
                 },
             )));
         }
-        Some(placed("message-apps", Place::Beside(anchor), Layer::Menu, window, list))
+        Some(placed("message-apps", Place::Submenu(anchor), Layer::Submenu, window, list))
     }
 
     fn menu_layer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2646,12 +2646,13 @@ impl Pane {
         let emoji_key = reaction.file.as_ref().map_or_else(|| reaction.emoji.clone(), |file| file.id.clone());
         let mut list = menu().w(px(248.));
         let asked = reactors_asked(reaction, burst, self.open.as_ref().is_some_and(|open| open.can.reactors));
+        let slot = can_mod.then_some(crate::gui::components::NO_GLYPH);
         if !asked && !reaction.who.is_empty() {
             for (ix, id) in reaction.who.iter().enumerate() {
                 if ix == REACTORS_SHOWN {
                     list = list.child(menu_separator()).child(menu_item(
                         "reactors-more",
-                        None,
+                        slot,
                         format!("and {} more", reaction.who.len() - ix),
                         None,
                     ));
@@ -2671,25 +2672,25 @@ impl Pane {
                     })
                 });
                 list = list.child(
-                    menu_item(("reactor", ix), None, label, None).when_some(open, |row, open| row.on_click(open)),
+                    menu_item(("reactor", ix), slot, label, None).when_some(open, |row, open| row.on_click(open)),
                 );
             }
         } else {
             let cache_key = (message.id.clone(), emoji_key.clone(), burst);
             if let Some((reactors, more)) = self.fetched_reactors.get(&cache_key) {
                 if reactors.is_empty() {
-                    list = list.child(menu_item("reactors-empty", None, "No reactions found", None));
+                    list = list.child(menu_item("reactors-empty", slot, "No reactions found", None));
                 } else {
                     for (ix, person) in reactors.iter().enumerate() {
                         if ix == REACTORS_SHOWN {
                             let extra = reactors.len() - ix;
                             let suffix = if *more { format!("and {extra}+ more") } else { format!("and {extra} more") };
-                            list = list.child(menu_separator()).child(menu_item("reactors-more", None, suffix, None));
+                            list = list.child(menu_separator()).child(menu_item("reactors-more", slot, suffix, None));
                             break;
                         }
                         let label = if person.name.is_empty() { "Someone".to_owned() } else { person.name.clone() };
                         let key = person.key.clone();
-                        let row = menu_item(("reactor", ix), None, label, None).on_click(cx.listener(
+                        let row = menu_item(("reactor", ix), slot, label, None).on_click(cx.listener(
                             move |this: &mut Pane, _: &gpui::ClickEvent, window, cx| {
                                 this.close_menu(cx);
                                 let at = window.mouse_position();
@@ -2729,13 +2730,13 @@ impl Pane {
                         }
                     }
                     if reactors.len() <= REACTORS_SHOWN && *more {
-                        list = list.child(menu_separator()).child(menu_item("reactors-more", None, "and more…", None));
+                        list = list.child(menu_separator()).child(menu_item("reactors-more", slot, "and more…", None));
                     }
                 }
             } else if self.reactors_loading.as_ref() == Some(&cache_key) {
-                list = list.child(menu_item("reactors-loading", None, "Loading…", None));
+                list = list.child(menu_item("reactors-loading", slot, "Loading…", None));
             } else {
-                list = list.child(menu_item("reactors-empty", None, "No reactions found", None));
+                list = list.child(menu_item("reactors-empty", slot, "No reactions found", None));
             }
         }
         if can_mod {
@@ -2903,7 +2904,7 @@ impl Pane {
         let toggle = self.super_react_toggle(picking.burst, cx);
         let panel = sheet_panel().children(toggle).child(picking.picker.clone());
         let scrim = sheet_scrim(window).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_picker(cx))).child(panel);
-        Some(deferred(anchored().position(point(px(0.), px(0.))).child(fade_in("picker-sheet", 160, scrim))).priority(1).into_any_element())
+        Some(deferred(anchored().position(point(px(0.), px(0.))).child(fade_in("picker-sheet", 160, scrim))).priority(Layer::Modal as usize).into_any_element())
     }
 
     fn picker_layer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {

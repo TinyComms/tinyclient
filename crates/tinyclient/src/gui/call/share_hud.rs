@@ -24,8 +24,8 @@ pub const HUD_WINDOW_TITLE: &str = "tinyclient-share-hud";
 
 /// Default expanded HUD pill dimensions.
 pub const EXPANDED_SIZE: (f32, f32) = (468., 44.);
-/// Compact collapsed HUD pill dimensions.
-pub const COMPACT_SIZE: (f32, f32) = (188., 44.);
+/// Compact collapsed HUD pill dimensions (room for viewer count, expand, stop, and close).
+pub const COMPACT_SIZE: (f32, f32) = (220., 44.);
 /// Top inset from the display's top edge when no saved position exists.
 const TOP_MARGIN: f32 = 16.;
 
@@ -220,7 +220,7 @@ pub fn open(
         window_min_size: Some(size(px(COMPACT_SIZE.0), px(COMPACT_SIZE.1))),
         titlebar: None,
         kind: popout_window_kind(running_on_wayland()),
-        is_resizable: false,
+        is_resizable: true,
         is_minimizable: false,
         is_movable: true,
         focus: false,
@@ -355,7 +355,7 @@ impl Render for ShareHud {
             "Back to tinyclient",
         )
         .on_click(move |_, _, cx| {
-            cx.activate(true);
+            crate::gui::activate_main_window(cx);
             let _ = shell_focus.update(cx, |_, cx| cx.notify());
         });
 
@@ -371,6 +371,7 @@ impl Render for ShareHud {
         if self.compact {
             return div()
                 .id("share-hud-root")
+                .relative()
                 .size_full()
                 .px(px(10.))
                 .bg(theme::overlay())
@@ -407,8 +408,10 @@ impl Render for ShareHud {
                         .items_center()
                         .gap(px(4.))
                         .child(compact_btn)
-                        .child(stop_btn),
+                        .child(stop_btn)
+                        .child(close_btn),
                 )
+                .children(crate::gui::chrome::borderless_resize_edges(window))
                 .into_any_element();
         }
 
@@ -487,6 +490,7 @@ impl Render for ShareHud {
 
         div()
             .id("share-hud-root")
+            .relative()
             .size_full()
             .px(px(10.))
             .bg(theme::overlay())
@@ -532,6 +536,7 @@ impl Render for ShareHud {
                     .child(stop_btn)
                     .child(close_btn),
             )
+            .children(crate::gui::chrome::borderless_resize_edges(window))
             .into_any_element()
     }
 }

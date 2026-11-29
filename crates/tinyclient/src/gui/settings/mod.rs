@@ -36,8 +36,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// The window's size: fixed, not resizable.
-const SIZE: (f32, f32) = (720., 560.);
+/// Default Settings window size and its resizable minimum.
+pub(in crate::gui) const SIZE: (f32, f32) = (820., 620.);
+pub(in crate::gui) const MIN_SIZE: (f32, f32) = (640., 460.);
 const LIST_WIDTH: f32 = 184.;
 /// A microphone test stops by itself after this.
 const TEST_LIMIT: Duration = Duration::from_secs(30);
@@ -328,14 +329,15 @@ fn open_now(section: Section, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(wanted.0), px(wanted.1)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         titlebar: Some(TitlebarOptions {
             title: Some(section.name().into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(12.), px(16.))),
         }),
         window_decorations: Some(gpui::WindowDecorations::Server),
-        is_resizable: false,
-        is_minimizable: false,
+        is_resizable: true,
+        is_minimizable: true,
         app_id: Some(super::APP_ID.into()),
         ..Default::default()
     };
@@ -1243,6 +1245,7 @@ impl SettingsWindow {
                     .h(px(theme::STRIP))
                     .flex_none()
                     .pl(px(28.))
+                    .pr(px(super::chrome::corner_pad(window, 28.)))
                     .flex()
                     .items_center()
                     .border_b_1()
@@ -1251,7 +1254,19 @@ impl SettingsWindow {
                     .text_color(theme::text())
                     .child(heading),
             )
-            .child(div().flex_1().min_h_0().child(crate::gui::components::scroll_frame("settings-scroll-frame", self.pane_scroll.clone(), scroller.child(div().w(px(controls::COLUMN + 56.)).px(px(28.)).pb(px(28.)).child(body)))))
+            .child(
+                div().flex_1().min_h_0().child(crate::gui::components::scroll_frame(
+                    "settings-scroll-frame",
+                    self.pane_scroll.clone(),
+                    scroller.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(div().w_full().max_w(px(controls::COLUMN + 56.)).px(px(28.)).pb(px(28.)).child(body)),
+                    ),
+                )),
+            )
     }
 }
 
@@ -1300,12 +1315,12 @@ fn read_devices() -> Option<Devices> {
     })
 }
 
-/// A modal: title, sentences, Cancel and the action, over a scrim that cancels on a click.
-pub(super) fn modal_panel(title: impl Into<SharedString>, words: Vec<String>, action: gpui::Stateful<Div>, cx: &mut Context<SettingsWindow>) -> Div {
+/// A modal: title, close button, sentences, Cancel and the action, over a scrim that cancels on a click.
+pub(super) fn modal_panel(title: impl Into<SharedString>, words: Vec<String>, action: gpui::Stateful<Div>, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     if super::phone::active() {
-        return phone_page::modal_sheet(title.into(), words, action, cx);
+        return phone_page::modal_sheet(title.into(), words, action, cx).into_any_element();
     }
-    let panel = super::components::modal(title)
+    let panel = super::components::modal_with_close(title, "settings-modal-close", cx.listener(|this, _, _, cx| this.close_modal(cx)))
         .children(words.into_iter().map(|line| div().mt(px(8.)).type_ui().text_color(theme::text_soft()).child(line)))
         .child(
             div()
@@ -1319,32 +1334,12 @@ pub(super) fn modal_panel(title: impl Into<SharedString>, words: Vec<String>, ac
     modal_layer(panel, cx)
 }
 
-/// A panel over the whole window. A click on the scrim closes it.
-pub(super) fn modal_layer(panel: Div, cx: &mut Context<SettingsWindow>) -> Div {
+/// A panel over the whole window at [`Layer::Modal`]. A click on the scrim closes it.
+pub(super) fn modal_layer(panel: Div, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     if super::phone::active() {
-        return phone_page::sheet_layer(panel, cx);
+        return phone_page::sheet_layer(panel, cx).into_any_element();
     }
-    div()
-        .absolute()
-        .inset_0()
-        .child(
-            div()
-                .id("modal-scrim")
-                .absolute()
-                .inset_0()
-                .bg(theme::scrim())
-                .occlude()
-                .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
-        )
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().id("modal").occlude().on_click(|_, _, cx| cx.stop_propagation()).child(panel)),
-        )
+    super::components::modal_layer_fit("settings-modal-scrim", panel, cx.listener(|this, _, _, cx| this.close_modal(cx)))
 }
 
 impl Render for SettingsWindow {
@@ -1353,7 +1348,11 @@ impl Render for SettingsWindow {
             return self.phone_render(window, cx);
         }
         let modal = self.confirm.clone().map(|confirm| self.modal(&confirm, window, cx));
-        let menu = self.picker.and_then(|picker| self.device_menu(picker, window, cx)).or_else(|| self.choice.and_then(|id| self.choice_menu(id, window, cx)));
+        let menu = if self.confirm.is_some() {
+            None
+        } else {
+            self.picker.and_then(|picker| self.device_menu(picker, window, cx)).or_else(|| self.choice.and_then(|id| self.choice_menu(id, window, cx)))
+        };
         let toast_w = super::components::place::toast_width(f32::from(window.viewport_size().width));
         let toast = self.log_note.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(4)).map(|(_, note)| {
             div().absolute().bottom(px(16.)).left_0().right_0().flex().justify_center().child(
@@ -1449,6 +1448,7 @@ impl Render for SettingsWindow {
             .children(toast)
             .children(modal)
             .children(close)
+            .children(super::chrome::edges(window))
     }
 }
 

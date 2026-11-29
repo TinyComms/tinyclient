@@ -1,0 +1,12 @@
+{
+  "id": "menus-subwindows-and-mini-players",
+  "title": "Submenus, secondary windows, mini players, modal close buttons, and skipped mobile release fallback",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build uses single-window navigation rather than desktop popout windows and chrome.",
+    "ios": "The phone proof build uses single-window navigation rather than desktop popout windows and chrome."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

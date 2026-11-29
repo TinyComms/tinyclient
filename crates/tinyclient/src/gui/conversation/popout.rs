@@ -10,6 +10,7 @@ use super::tokens::Metrics;
 use super::{Pane, PaneEvent};
 use crate::client::ask;
 use crate::gui::app::prefs;
+use crate::gui::chrome;
 use crate::gui::components::{glyph, icon_button, tip};
 use crate::gui::composer::Composer;
 use crate::gui::layout::{self, drags_window, RIGHT_WIDTH, TOP_BAR};
@@ -332,6 +333,7 @@ impl Render for ConversationWindow {
         };
         let thread_note = thread_has_draft.then(|| self.note("The draft stays in the main window."));
         let thread_replaces = self.thread.is_some() && f32::from(window.viewport_size().width) < 620.;
+        let has_thread = self.thread.is_some();
         let thread = self.thread.clone().map(|pane| {
             let close_icon = if thread_replaces { "icons/chevron-left.svg" } else { "icons/x.svg" };
             let close = icon_button("popout-thread-close", close_icon, false)
@@ -356,7 +358,8 @@ impl Render for ConversationWindow {
             };
             let thread_bar = div()
                 .h(px(TOP_BAR))
-                .px(px(12.))
+                .pl(px(12.))
+                .pr(px(chrome::corner_pad(window, 12.)))
                 .when(thread_replaces && cfg!(target_os = "macos"), |bar| bar.pl(px(78.)))
                 .flex_none()
                 .flex()
@@ -374,6 +377,7 @@ impl Render for ConversationWindow {
                 .children(self.thread_composer.clone().filter(|_| !thread_has_draft))
         });
         div()
+            .relative()
             .size_full()
             .font_family(theme::FONT)
             .text_color(theme::text())
@@ -392,7 +396,8 @@ impl Render for ConversationWindow {
                             drags_window(
                                 div()
                                     .h(px(TOP_BAR))
-                                    .px(px(theme::PANE_PAD))
+                                    .pl(px(theme::PANE_PAD))
+                                    .pr(px(if has_thread { theme::PANE_PAD } else { chrome::corner_pad(window, theme::PANE_PAD) }))
                                     .when(cfg!(target_os = "macos"), |bar| bar.pl(px(78.)))
                                     .flex_none()
                                     .flex()
@@ -410,6 +415,8 @@ impl Render for ConversationWindow {
                 )
             })
             .children(thread)
+            .children(chrome::buttons(window, |_, window, _| window.remove_window()))
+            .children(chrome::edges(window))
             .into_any_element()
     }
 }

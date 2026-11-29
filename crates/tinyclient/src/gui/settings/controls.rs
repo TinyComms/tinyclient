@@ -32,12 +32,13 @@ pub fn side() -> f32 {
     }
 }
 
-/// The page's column: 480 on the desktop, the whole width on a phone.
+/// The page's column: up to 480 on the desktop (shrinking cleanly inside narrow windows),
+/// full width on a phone.
 pub fn column() -> Div {
     if phone::active() {
         div().w_full()
     } else {
-        div().w(px(COLUMN))
+        div().w_full().max_w(px(COLUMN))
     }
 }
 

@@ -751,8 +751,9 @@ impl Shell {
         };
         let _ = snapshot;
         let mut card = div()
-            .w(px(if super::phone::active() { 326. } else { 440. }))
-            .max_w_full()
+            .w_full()
+            .flex_shrink_0()
+            .max_w(px(if super::phone::active() { 326. } else { 440. }))
             .rounded(px(theme::R_CARD))
             .bg(theme::raised())
             .border_1()
@@ -783,13 +784,13 @@ impl Shell {
                             .w_full()
                             .min_h_full()
                             .px(px(16.))
-                            .pb(px(TOP_BAR))
+                            .py(px(24.))
                             .flex()
                             .flex_col()
                             .items_center()
                             .justify_center()
                             .child(brand_mark(theme::BRAND_MARK))
-                            .child(div().mt(px(16.)).type_headline().child("Welcome to tinyclient"))
+                            .child(div().mt(px(16.)).text_align(gpui::TextAlign::Center).type_headline().child("Welcome to tinyclient"))
                             .child(
                                 div()
                                     .mt(px(6.))
@@ -805,8 +806,9 @@ impl Shell {
                             .child(
                                 div()
                                     .mt(px(16.))
-                                    .w(px(440.))
-                                    .max_w_full()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .max_w(px(440.))
                                     .flex()
                                     .flex_col()
                                     .items_center()
@@ -815,10 +817,13 @@ impl Shell {
                                         button("first-run-transfer", ButtonKind::Secondary, "Transfer from another device")
                                             .w_full()
                                             .h(px(36.))
+                                            .justify_center()
                                             .on_click(cx.listener(|this, _, _, cx| this.transfer_receive(cx))),
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .text_align(gpui::TextAlign::Center)
                                             .type_small()
                                             .text_color(theme::text_soft())
                                             .child("Already signed in on another PC or phone? Bring it all over at once."),
@@ -827,6 +832,7 @@ impl Shell {
                             .child(
                                 div()
                                     .mt(px(16.))
+                                    .text_align(gpui::TextAlign::Center)
                                     .type_small()
                                     .text_color(theme::text_faint())
                                     .child(crate::host::sign_in_kept()),
@@ -908,15 +914,31 @@ impl Shell {
                 placed("menu-folder-at", Place::Pointer(*position), Layer::Menu, window, fade_in("menu-folder", 120, items))
             }
         };
+        let viewport = window.viewport_size();
+        let catcher_layer = match open {
+            Menu::Add | Menu::Own => Layer::Switcher,
+            _ => Layer::Popover,
+        };
         Some(
             div()
                 .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_menu(cx)))
-                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.close_menu(cx)))
+                .inset_0()
+                .child(
+                    gpui::deferred(
+                        gpui::anchored()
+                            .position(gpui::point(px(0.), px(0.)))
+                            .child(
+                                div()
+                                    .id("menu-click-catcher")
+                                    .w(viewport.width)
+                                    .h(viewport.height)
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_menu(cx)))
+                                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.close_menu(cx))),
+                            ),
+                    )
+                    .priority(catcher_layer as usize),
+                )
                 .child(placed),
         )
     }
@@ -2703,7 +2725,7 @@ impl Shell {
             .on_click(cx.listener(|this, _, _, cx| this.streamer_turn_off(cx)))
             .child(glyph("icons/eye-off.svg", 14., theme::text_soft()))
             .child("Streamer mode");
-        Some(gpui::deferred(chip).priority(4).into_any_element())
+        Some(gpui::deferred(chip).priority(Layer::Toast as usize).into_any_element())
     }
 
     fn streamer_turn_off(&mut self, cx: &mut Context<Self>) {
@@ -2869,7 +2891,11 @@ impl Shell {
 
         let room = f32::from(window.viewport_size().width) - 32.;
         let copy = target.clone();
-        let panel = super::components::modal("Open this link?")
+        let panel = super::components::modal_with_close(
+            "Open this link?",
+            "shell-link-close-x",
+            cx.listener(|this, _, _, cx| this.close_link_ask(cx)),
+        )
             .w(px(if super::phone::active() { room.min(440.) } else { 440. }))
             .child(body)
             .child(

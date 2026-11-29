@@ -2337,7 +2337,7 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    pub(super) fn modal(&mut self, confirm: &Confirm, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn modal(&mut self, confirm: &Confirm, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match confirm.clone() {
             Confirm::SignOut(account) => self.sign_out_modal(&account, cx),
             Confirm::EditProfile(account) => self.edit_profile_modal(&account, window, cx),

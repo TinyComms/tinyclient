@@ -6542,7 +6542,7 @@ impl Composer {
                 .child(panel);
             return Some(
                 gpui::deferred(gpui::anchored().position(gpui::point(px(0.), px(0.))).child(crate::gui::components::fade_in("picker-sheet", 160, scrim)))
-                    .priority(1)
+                    .priority(Layer::Modal as usize)
                     .into_any_element(),
             );
         }
