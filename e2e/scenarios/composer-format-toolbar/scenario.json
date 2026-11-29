@@ -1,0 +1,12 @@
+{
+  "id": "composer-format-toolbar",
+  "title": "Composer shows an always-visible unified formatting toolbar with full per-network markdown controls",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window. The shared composer uses the same format engine, icons, and network filtering.",
+    "ios": "The phone proof build does not run the desktop window. The shared composer uses the same format engine, icons, and network filtering."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

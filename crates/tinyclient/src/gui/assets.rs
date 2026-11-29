@@ -129,6 +129,14 @@ assets!(
     "icons/upload.svg",
     "icons/user-plus.svg",
     "icons/user-x.svg",
+    "icons/bold.svg",
+    "icons/italic.svg",
+    "icons/underline.svg",
+    "icons/strikethrough.svg",
+    "icons/list-ordered.svg",
+    "icons/text-quote.svg",
+    "icons/code.svg",
+    "icons/square-code.svg",
 );
 
 /// The icons, compiled in. Nothing is read from disk or fetched at run time.
@@ -324,9 +332,25 @@ mod tests {
             paths.push(network_asset(network, 32.));
             paths.push(network_asset(network, 14.5));
         }
-        for points in [12., 14., 15.5, 22., 33., 48.] {
+        for points in [12., 14., 15., 15.5, 22., 33., 48.] {
             paths.push(glyph_asset("icons/inbox.svg", points));
             paths.push(glyph_asset("icons/x.svg", points));
+        }
+        for icon in [
+            "icons/bold.svg",
+            "icons/italic.svg",
+            "icons/underline.svg",
+            "icons/strikethrough.svg",
+            "icons/link.svg",
+            "icons/list.svg",
+            "icons/list-ordered.svg",
+            "icons/text-quote.svg",
+            "icons/code.svg",
+            "icons/square-code.svg",
+            "icons/eye-off.svg",
+        ] {
+            paths.push(glyph_asset(icon, 15.));
+            paths.push(glyph_asset(icon, 16.));
         }
         for path in paths {
             assert!(registry.load(&path).is_some(), "{path} is not in the registry");
