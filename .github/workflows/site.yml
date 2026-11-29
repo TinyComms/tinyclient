@@ -11,7 +11,7 @@ on:
     branches: [main]
     paths: ["site/**", ".github/workflows/site.yml", ".github/scripts/dns-aid.py", ".github/scripts/site-perf.py"]
   workflow_run:
-    workflows: [CI]
+    workflows: [Platform Matrix, CI]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -40,11 +40,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for run in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push --limit 15 --json databaseId --jq '.[].databaseId'); do
-            if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name perf-build --dir "$RUNNER_TEMP/perf" 2>/dev/null; then
-              echo "reading from CI run $run"; cat "$RUNNER_TEMP/perf/build.json"
-              break
-            fi
+          for wf in platform-matrix.yml ci.yml; do
+            for run in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$wf" --branch main --event push --limit 10 --json databaseId --jq '.[].databaseId'); do
+              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name perf-build --dir "$RUNNER_TEMP/perf" 2>/dev/null; then
+                echo "reading from $wf run $run"; cat "$RUNNER_TEMP/perf/build.json"
+                break 2
+              fi
+            done
           done
           if [ -f "$RUNNER_TEMP/perf/build.json" ]; then
             python3 .github/scripts/site-perf.py --build "$RUNNER_TEMP/perf/build.json"

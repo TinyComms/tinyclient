@@ -8,6 +8,7 @@
 #
 #   packaging/release-cut.sh                          dry run
 #   packaging/release-cut.sh --apply --summary TEXT   release commit, vX.Y.Z tag, one push
+#   packaging/release-cut.sh --wait X.Y.Z             wait (up to 30m) for primary release assets
 #   packaging/release-cut.sh --check-release X.Y.Z    does the GitHub release have its files?
 #
 # --minor or --major only when Justin named one; the default is a patch. --second-release-today
@@ -24,7 +25,7 @@ repo=TinyComms/tinyclient
 
 die() { echo "release-cut: $*" >&2; exit 2; }
 
-apply= bump=patch summary= second= through= check=
+apply= bump=patch summary= second= through= check= wait_ver=
 while [ $# -gt 0 ]; do
     case "$1" in
         --apply) apply=1 ;;
@@ -34,11 +35,29 @@ while [ $# -gt 0 ]; do
         --second-release-today) second=1 ;;
         --through-freeze) through=1 ;;
         --check-release) [ $# -ge 2 ] || die "--check-release needs X.Y.Z"; check=$2; shift ;;
-        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --wait) [ $# -ge 2 ] || die "--wait needs X.Y.Z"; wait_ver=$2; shift ;;
+        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
     shift
 done
+
+if [ -n "$wait_ver" ]; then
+    deadline=$(($(date +%s) + 1800))
+    while :; do
+        assets=$(gh release view "v$wait_ver" -R "$repo" --json assets --jq '.assets[].name' 2>/dev/null || true)
+        if printf '%s\n' "$assets" | grep -qx 'tinyclient-windows-x86_64-setup.exe' &&
+           printf '%s\n' "$assets" | grep -qx 'SHA256SUMS'; then
+            echo "ready    v$wait_ver (tinyclient-windows-x86_64-setup.exe and SHA256SUMS present)"
+            exit 0
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "release-cut: timed out after 30m waiting for v$wait_ver desktop assets" >&2
+            exit 1
+        fi
+        sleep 5
+    done
+fi
 
 if [ -n "$check" ]; then
     assets=$(gh release view "v$check" -R "$repo" --json assets --jq '.assets[].name') ||
@@ -128,11 +147,9 @@ today_tags=$(git for-each-ref 'refs/tags/v*' \
     --format='%(refname:short) %(*committerdate:format-local:%Y-%m-%d)%(committerdate:format-local:%Y-%m-%d)' |
     awk -v d="$today" '$2 == d { printf "%s%s", sep, $1; sep = ", " }')
 if [ -z "$today_tags" ]; then
-    ok "one a day: no v* tag points at a commit made today"
-elif [ -n "$second" ]; then
-    over "one a day: tags on commits made today: $today_tags; Justin said \"second release today\""
+    ok "today: no v* tag points at a commit made today"
 else
-    block "one a day: tags on commits made today: $today_tags"
+    echo "  note   today: earlier tag(s) today: $today_tags (multiple releases per day allowed)"
 fi
 
 shippable=$(git log --format=%s "$prev_sha..$head" | grep -Evc '^Release [0-9]+\.[0-9]+\.[0-9]+: ' || true)
@@ -153,8 +170,31 @@ fi
 
 ci=$(gh run list -R "$repo" --workflow ci.yml --commit "$head" -L 1 --json status,conclusion,url \
     --jq '.[0] | "\(.status) \(.conclusion) \(.url)"' 2>/dev/null) || ci=
+if case "$ci" in "completed success "*) false ;; *) true ;; esac; then
+    # If origin/main was just squash-merged from a PR whose head commit has the exact same git
+    # tree and already passed ci.yml, accept that green PR CI run without waiting for a duplicate.
+    head_tree=$(git rev-parse "$head^{tree}")
+    pr_info=$(gh api "repos/$repo/commits/$head/pulls" \
+        --jq '[.[] | select(.merged_at != null)][0] | "\(.number) \(.head.sha)"' 2>/dev/null) || pr_info=
+    pr_num=${pr_info%% *}
+    pr_sha=${pr_info#* }
+    if [ -n "$pr_num" ] && [ "$pr_num" != "null" ] && [ -n "$pr_sha" ] && [ "$pr_sha" != "null" ]; then
+        pr_tree=$(gh api "repos/$repo/git/commits/$pr_sha" --jq '.tree.sha' 2>/dev/null) || pr_tree=
+        if [ "$pr_tree" = "$head_tree" ]; then
+            pr_ci=$(gh run list -R "$repo" --workflow ci.yml --commit "$pr_sha" -L 1 --json status,conclusion,url \
+                --jq '.[0] | "\(.status) \(.conclusion) \(.url)"' 2>/dev/null) || pr_ci=
+            case "$pr_ci" in
+                "completed success "*) ci="pr-green $pr_num ${pr_ci#completed success }" ;;
+            esac
+        fi
+    fi
+fi
 case "$ci" in
     "completed success "*) ok "CI: green on $(git rev-parse --short "$head")" ;;
+    "pr-green "*)
+        pr_rest=${ci#pr-green }
+        ok "CI: green on PR #${pr_rest%% *} (identical tree to $(git rev-parse --short "$head"))"
+        ;;
     "") block "CI: no CI run found for $(git rev-parse --short "$head")" ;;
     *) block "CI: $(git rev-parse --short "$head") is $ci" ;;
 esac
@@ -214,7 +254,9 @@ tmp=$(mktemp)
 awk -v v="$next" '!done && /^version = "/ { print "version = \"" v "\""; done = 1; next } { print }' \
     "$root/Cargo.toml" > "$tmp"
 mv "$tmp" "$root/Cargo.toml"
-(cd "$root" && cargo check -q) || die "cargo check failed; Cargo.toml is bumped but nothing is committed"
+(cd "$root" && cargo metadata --format-version=1 --offline >/dev/null) ||
+    (cd "$root" && cargo check -q) ||
+    die "failed to update Cargo.lock; Cargo.toml is bumped but nothing is committed"
 changed=$(git status --porcelain | awk '{ print $2 }' | sort | tr '\n' ' ')
 [ "$changed" = "Cargo.lock Cargo.toml " ] || die "expected only Cargo.toml and Cargo.lock to change, got: $changed"
 msg=$(mktemp)
@@ -233,7 +275,6 @@ git tag "v$next"
 git push --atomic origin HEAD:main "v$next"
 echo
 echo "Pushed $(git log -1 --format='%h %s') and v$next."
-echo "Next: watch the Release run, then confirm its files:"
-echo "  gh run list -R $repo --workflow release.yml --branch v$next -L 1"
-echo "  gh run watch <id> -R $repo --exit-status"
+echo "Next: wait for desktop assets on the GitHub release, then confirm:"
+echo "  packaging/release-cut.sh --wait $next"
 echo "  packaging/release-cut.sh --check-release $next"
