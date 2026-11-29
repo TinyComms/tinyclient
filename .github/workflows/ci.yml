@@ -57,7 +57,7 @@ jobs:
           cache-key: test
           save-cache: ${{ matrix.shard == 1 && github.ref == 'refs/heads/main' && 'true' || 'false' }}
       - uses: taiki-e/install-action@nextest
-        if: env.TINYCOMMS_SELF_HOSTED != '1'
+        if: runner.environment != 'self-hosted'
       - name: Build test programs
         shell: bash
         run: |

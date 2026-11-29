@@ -32,7 +32,7 @@ runs:
       run: packaging/ci/protoc.sh
 
     - uses: dtolnay/rust-toolchain@stable
-      if: env.TINYCOMMS_SELF_HOSTED != '1'
+      if: runner.environment != 'self-hosted'
 
     - name: Faster linking
       shell: bash
@@ -41,7 +41,7 @@ runs:
     # Hosted runners use swatinem/rust-cache@v2. Self-hosted atomicstudio runners keep warm local
     # NVMe sccache + per-runner target dirs, so skipping Actions cache transfer saves minutes.
     - uses: swatinem/rust-cache@v2
-      if: inputs.cache-key != 'none' && env.TINYCOMMS_SELF_HOSTED != '1'
+      if: inputs.cache-key != 'none' && runner.environment != 'self-hosted'
       with:
         prefix-key: v2-rust
         shared-key: ${{ inputs.cache-key }}
