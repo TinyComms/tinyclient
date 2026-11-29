@@ -2091,14 +2091,32 @@ impl Calls {
     /// People watching our own share, as the network named them.
     pub fn set_viewers(&self, hub: &Hub, conversation: &Key, viewers: Vec<Participant>) {
         let mut changed = false;
+        let mut cue = None;
         let known = self.update(hub, conversation, |live| {
             if live.call.viewers != viewers {
+                let sharing = live.call.state == CallState::Joined
+                    && live.call.video.iter().any(|v| {
+                        v.direction == protocol::Direction::Encode
+                            && v.content == protocol::Content::Share
+                    });
+                if sharing {
+                    let had = |id: &str| live.call.viewers.iter().any(|v| v.id == id);
+                    let has = |id: &str| viewers.iter().any(|v| v.id == id);
+                    if viewers.iter().any(|v| !had(&v.id)) {
+                        cue = Some(Cue::ViewerJoined);
+                    } else if live.call.viewers.iter().any(|v| !has(&v.id)) {
+                        cue = Some(Cue::ViewerLeft);
+                    }
+                }
                 live.call.viewers = viewers.clone();
                 changed = true;
             }
         });
         if known && changed {
             self.tell(hub);
+        }
+        if let Some(cue) = cue {
+            let _ = self.request(hub, &MediaRequest::Cue { cue });
         }
     }
 
@@ -2890,8 +2908,9 @@ impl Calls {
     }
 }
 
-/// The cue a new roster calls for: someone joined or left a call that has been up a moment,
-/// and at most [`OCCUPANTS_LIMIT`] people are in it (a busy channel would chime all day).
+/// The cue a new roster calls for: someone joined or left, or started/stopped sharing their
+/// screen or camera in a call that has been up a moment, and at most [`OCCUPANTS_LIMIT`] people
+/// are in it (a busy channel would chime all day).
 fn arrival(call: &Call, roster: &[Participant], now: i64) -> Option<Cue> {
     if call.state != CallState::Joined || call.joined == 0 || now - call.joined < SETTLING || roster.len() > OCCUPANTS_LIMIT {
         return None;
@@ -2899,9 +2918,39 @@ fn arrival(call: &Call, roster: &[Participant], now: i64) -> Option<Cue> {
     let had = |id: &str| call.participants.iter().any(|p| !p.ringing && p.id == id);
     let has = |id: &str| roster.iter().any(|p| !p.ringing && p.id == id);
     if roster.iter().any(|p| !p.ringing && !had(&p.id)) {
-        Some(Cue::Joined)
-    } else if call.participants.iter().any(|p| !p.ringing && !has(&p.id)) {
-        Some(Cue::Left)
+        return Some(Cue::Joined);
+    }
+    if call.participants.iter().any(|p| !p.ringing && !has(&p.id)) {
+        return Some(Cue::Left);
+    }
+    // Check remote screen-share and camera transitions on participants already in the call.
+    let mut share_started = false;
+    let mut share_stopped = false;
+    let mut video_started = false;
+    let mut video_stopped = false;
+    for next in roster.iter().filter(|p| !p.ringing) {
+        let Some(prev) = call.participants.iter().find(|p| !p.ringing && p.id == next.id) else {
+            continue;
+        };
+        if !prev.sharing && next.sharing {
+            share_started = true;
+        } else if prev.sharing && !next.sharing {
+            share_stopped = true;
+        }
+        if !prev.camera && next.camera {
+            video_started = true;
+        } else if prev.camera && !next.camera {
+            video_stopped = true;
+        }
+    }
+    if share_started {
+        Some(Cue::ShareStarted)
+    } else if share_stopped {
+        Some(Cue::ShareStopped)
+    } else if video_started {
+        Some(Cue::VideoStarted)
+    } else if video_stopped {
+        Some(Cue::VideoStopped)
     } else {
         None
     }
@@ -3342,6 +3391,29 @@ mod tests {
         assert_eq!(arrival(&live.call, &crowd, 1_010), None, "a crowded channel stays quiet");
         live.enter(CallState::Reconnecting);
         assert_eq!(arrival(&live.call, &[person("a"), person("b")], 1_010), None);
+    }
+
+    #[test]
+    fn remote_share_and_camera_transitions_emit_media_cues() {
+        let mut live = live(CallState::Joined);
+        live.call.joined = 1_000;
+        let base = person("a");
+        live.call.participants = vec![base.clone()];
+
+        let mut sharing = base.clone();
+        sharing.sharing = true;
+        assert_eq!(arrival(&live.call, &[sharing.clone()], 1_010), Some(Cue::ShareStarted));
+
+        live.call.participants = vec![sharing.clone()];
+        assert_eq!(arrival(&live.call, &[base.clone()], 1_010), Some(Cue::ShareStopped));
+
+        live.call.participants = vec![base.clone()];
+        let mut camera = base.clone();
+        camera.camera = true;
+        assert_eq!(arrival(&live.call, &[camera.clone()], 1_010), Some(Cue::VideoStarted));
+
+        live.call.participants = vec![camera];
+        assert_eq!(arrival(&live.call, &[base], 1_010), Some(Cue::VideoStopped));
     }
 
     #[test]

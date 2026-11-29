@@ -13,6 +13,7 @@ mod permission;
 pub(crate) mod phone;
 pub(in crate::gui) mod popout;
 pub(in crate::gui) mod security;
+pub(in crate::gui) mod share_hud;
 #[cfg(feature = "gui-shot")]
 mod shot;
 pub(in crate::gui) mod discord_ux;
@@ -496,6 +497,18 @@ pub struct State {
     pub(in crate::gui) picture_swap: bool,
     /// Last painted bounds of the in-chat call video box, used for vertical drag-resizing.
     pub(in crate::gui) picture_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// Always-on-top floating HUD overlay showing who is watching our active screen share.
+    pub(in crate::gui) share_hud: Option<gpui::WindowHandle<share_hud::ShareHud>>,
+    /// Remembered `(x, y)` position for the floating screen-share HUD during this session.
+    pub(in crate::gui) share_hud_pos: Option<(f32, f32)>,
+    /// User closed the share HUD for the current share session; resets when sharing stops.
+    pub(in crate::gui) share_hud_dismissed: bool,
+    /// Previous viewers snapshot while sharing, for detecting join/leave flash banners.
+    share_hud_viewers: Vec<protocol::Participant>,
+    /// Transient "Alex is watching" / "Maya stopped watching" banner shown on the share HUD.
+    share_hud_activity: Option<share_hud::ViewerActivity>,
+    /// Clears `share_hud_activity` and refreshes the HUD when its display window expires.
+    share_hud_flash_timer: Option<Task<()>>,
 }
 
 /// Snapshot of the active call and its already-decoded frames for [`popout::CallPopout`].
@@ -1386,6 +1399,11 @@ impl Shell {
                 self.call_state.picture_collapsed = false;
                 self.call_state.picture_swap = false;
                 self.call_close_popout(cx);
+                self.call_close_share_hud(cx);
+                self.call_state.share_hud_dismissed = false;
+                self.call_state.share_hud_viewers.clear();
+                self.call_state.share_hud_activity = None;
+                self.call_state.share_hud_flash_timer = None;
                 self.call_menu_set(None, cx);
                 let state = &mut self.call_state;
                 state.device_notice = None;
@@ -1454,6 +1472,7 @@ impl Shell {
                 self.call_auto_watch(call, cx);
                 self.call_discord_speaker(call, cx);
                 self.call_refresh_popout(cx);
+                self.call_sync_share_hud(call, cx);
                 if let Some((asked_id, _)) = &self.call_state.watch_asked {
                     if call.picture.as_ref().is_some_and(|p| !p.path.is_empty() && p.user_id == *asked_id) {
                         self.call_state.watch_asked = None;
@@ -2737,15 +2756,6 @@ impl Shell {
         let Some(id) = started else {
             return;
         };
-        if !cfg!(feature = "gui-shot") && !super::streamer::is_active() {
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = ask(&Request::Media(protocol::MediaRequest::Cue {
-                        cue: protocol::Cue::ShareStarted,
-                    }));
-                })
-                .detach();
-        }
         let auto_watch = super::app::prefs::values().on(protocol::settings::AUTO_WATCH_SHARE);
         if should_auto_watch_share(auto_watch, self.call_looking_at(call), self.call_state.focus.is_some()) {
             self.call_state.share_prompt = None;
@@ -3851,6 +3861,135 @@ impl Shell {
             speaker_speaking,
             speaker_avatar,
             live_badge,
+        })
+    }
+
+    /// Synchronizes the floating screen-share viewer HUD with the active call: opens it
+    /// automatically when sharing begins, highlights viewer join/leave changes, and closes it
+    /// when sharing stops.
+    fn call_sync_share_hud(&mut self, call: &Call, cx: &mut Context<Self>) {
+        if crate::gui::phone::active() || cfg!(feature = "gui-shot") {
+            return;
+        }
+        let sharing = super::streamer::sharing(Some(call));
+        if !sharing {
+            self.call_close_share_hud(cx);
+            self.call_state.share_hud_dismissed = false;
+            self.call_state.share_hud_viewers.clear();
+            self.call_state.share_hud_activity = None;
+            self.call_state.share_hud_flash_timer = None;
+            return;
+        }
+        if call.viewers != self.call_state.share_hud_viewers {
+            if let Some((text, joined)) =
+                share_hud::viewer_activity_diff(&self.call_state.share_hud_viewers, &call.viewers)
+            {
+                let hold = Duration::from_secs(if joined { 5 } else { 4 });
+                self.call_state.share_hud_activity = Some(share_hud::ViewerActivity {
+                    text,
+                    joined,
+                    until: Instant::now() + hold,
+                });
+                self.call_state.share_hud_flash_timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(hold + Duration::from_millis(50)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .call_state
+                            .share_hud_activity
+                            .as_ref()
+                            .is_some_and(|a| Instant::now() >= a.until)
+                        {
+                            this.call_state.share_hud_activity = None;
+                            this.call_refresh_share_hud(cx);
+                        }
+                    });
+                }));
+            }
+            self.call_state.share_hud_viewers = call.viewers.clone();
+        }
+        if self.call_state.share_hud.is_none() && !self.call_state.share_hud_dismissed {
+            self.call_open_share_hud(cx);
+        } else {
+            self.call_refresh_share_hud(cx);
+        }
+    }
+
+    pub(in crate::gui) fn call_open_share_hud(&mut self, cx: &mut Context<Self>) {
+        if crate::gui::phone::active() || self.call_state.share_hud.is_some() {
+            return;
+        }
+        let call = self.snapshot.as_ref().and_then(|s| self.call_shown(s));
+        if !super::streamer::sharing(call.as_ref()) {
+            return;
+        }
+        self.call_state.share_hud_dismissed = false;
+        let shell = cx.weak_entity();
+        let saved = self.call_state.share_hud_pos;
+        cx.defer(move |cx| {
+            if let Some(handle) = share_hud::open(shell.clone(), saved, cx) {
+                let _ = shell.update(cx, |this, cx| {
+                    this.call_state.share_hud = Some(handle);
+                    cx.notify();
+                });
+            }
+        });
+    }
+
+    pub(in crate::gui) fn call_close_share_hud(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.call_state.share_hud.take() else {
+            return;
+        };
+        cx.notify();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
+    }
+
+    pub(in crate::gui) fn call_toggle_share_hud(&mut self, cx: &mut Context<Self>) {
+        if self.call_state.share_hud.is_some() {
+            self.call_state.share_hud_dismissed = true;
+            self.call_close_share_hud(cx);
+        } else {
+            self.call_open_share_hud(cx);
+        }
+    }
+
+    pub(in crate::gui) fn call_refresh_share_hud(&self, cx: &mut Context<Self>) {
+        let Some(handle) = self.call_state.share_hud else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, _, cx| cx.notify());
+        });
+    }
+
+    /// Reads the current screen-share state and viewer list for [`share_hud::ShareHud`].
+    pub(super) fn call_share_hud_snapshot(&self) -> Option<share_hud::ShareHudSnapshot> {
+        let snapshot = self.snapshot.as_ref()?;
+        let call = self.call_shown(snapshot).filter(|c| super::streamer::sharing(Some(c)))?;
+        let source_name = self
+            .tiny_state
+            .shared
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Sharing".to_owned());
+        let viewers = call
+            .viewers
+            .iter()
+            .map(|v| {
+                let avatar = self.call_speaker_avatar(&call, Some(v), None);
+                share_hud::HudViewer {
+                    id: v.id.clone(),
+                    name: v.name.clone(),
+                    avatar,
+                }
+            })
+            .collect();
+        Some(share_hud::ShareHudSnapshot {
+            source_name,
+            muted: call.muted || call.deafened,
+            viewers,
+            activity: self.call_state.share_hud_activity.clone(),
         })
     }
 

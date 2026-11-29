@@ -796,6 +796,8 @@ pub enum Event {
     Test(Sender<(bool, String)>),
     /// S11: a sound, played once whatever S1 says.
     Play(String),
+    /// Tactile call lifecycle feedback (e.g., accept / decline), played when sounds are on.
+    CallFeedback(&'static str),
     /// A reminder was set or taken back: the next one due is at another time, and one may be
     /// due already.
     Remind,
@@ -933,9 +935,18 @@ const RINGBACK_FOR: u64 = 62;
 const RINGBACK_GAP: u64 = 2_000;
 
 /// The word a ring back plays, if it should play at all (S14, S1 and S4).
+/// Uses the dedicated outgoing calling sound (`ringback`) unless the user chose a custom file
+/// or turned rings off.
 fn ringback_word(values: &Values) -> Option<String> {
     let word = values.word(GLOBAL, settings::RING_SOUND);
-    (values.on(settings::SOUNDS) && values.ringback() && word != "none").then(|| word.to_owned())
+    if !values.on(settings::SOUNDS) || !values.ringback() || word == "none" {
+        return None;
+    }
+    if word.starts_with("custom:") {
+        Some(word.to_owned())
+    } else {
+        Some("ringback".to_owned())
+    }
 }
 
 fn stop(child: &mut Option<MediaChild>) {
@@ -958,6 +969,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
     // The word a running ring back plays, so a change to S4 replaces it rather than layering
     // a second tone over the first.
     let mut back: Option<(String, MediaChild)> = None;
+    let mut was_ringing_out = false;
     let mut playing: Vec<MediaChild> = Vec::new();
     loop {
         let event = match reminder_wait(hub) {
@@ -1102,6 +1114,10 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
                 let calling = call
                     .as_ref()
                     .is_some_and(|call| call.state == CallState::RingingOut);
+                let outgoing_ended_unanswered = was_ringing_out
+                    && !calling
+                    && call.as_ref().is_none_or(|c| matches!(c.state, CallState::Failed { .. }));
+                was_ringing_out = calling;
                 match (calling, ringback_word(&values)) {
                     (true, Some(word)) => {
                         let already = back.as_ref().is_some_and(|(playing, _)| *playing == word);
@@ -1116,6 +1132,9 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
                         }
                     }
                     _ => stop_back(&mut back),
+                }
+                if outgoing_ended_unanswered && values.on(settings::SOUNDS) {
+                    playing.extend(play("call_decline", volume, None, 0));
                 }
                 let network = ringing.as_ref().map_or("", |key| key.network.label());
                 match notes
@@ -1168,6 +1187,11 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
                 let _ = answer.send((posted, detail));
             }
             Event::Play(word) => playing.extend(play(&word, volume, None, 0)),
+            Event::CallFeedback(word) => {
+                if values.on(settings::SOUNDS) {
+                    playing.extend(play(word, volume, None, 0));
+                }
+            }
             Event::Remind => due(hub, &mut notes, &values),
             Event::ScheduledEvent {
                 space,

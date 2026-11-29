@@ -986,8 +986,8 @@ fn a_mute_is_heard_as_one_quiet_cue_at_the_chosen_volume_and_not_at_all_when_swi
     let (mute, test) = (heard[0], heard[1]);
     assert!((db(mute.2) + 20.).abs() < 1., "at 100 % a cue peaks at -20 dBFS, not {}", db(mute.2));
     assert!((db(test.2) + 26.).abs() < 1., "at 50 % it is 6 dB lower, not {}", db(test.2));
-    // Stereo: twice the samples of the 60 ms tick and of the 180 ms join cue.
-    assert!((mute.1 - mute.0) <= 2 * 48 * 60, "the mute cue lasts {} samples", mute.1 - mute.0);
+    // Stereo: twice the samples of the 140 ms double-click mute cue and of the 260 ms test cue.
+    assert!((mute.1 - mute.0) <= 2 * 48 * 150, "the mute cue lasts {} samples", mute.1 - mute.0);
     assert!((test.1 - test.0) > 2 * 48 * 150, "the test sound lasts {} samples", test.1 - test.0);
     let _ = std::fs::remove_file(played_to);
 }

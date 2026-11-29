@@ -1279,11 +1279,31 @@ impl Shell {
                     .relative()
                     .child(super::video_frame(frame, ObjectFit::Contain))
                     .when(!small, |tile| {
+                        let hud_open = self.call_state.share_hud.is_some();
                         let stop_box = div()
                             .p(px(2.))
                             .rounded(px(10.))
                             .bg(theme::overlay())
-                            .child(stop.h(px(28.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()));
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .when(stream.share, |box_div| {
+                                box_div.child(
+                                    button_with_icon(
+                                        "tiny-stream-preview-hud-toggle",
+                                        ButtonKind::Secondary,
+                                        "icons/users.svg",
+                                        if hud_open { "Hide overlay" } else { "Viewer overlay" },
+                                    )
+                                    .h(px(28.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.call_toggle_share_hud(cx);
+                                    })),
+                                )
+                            })
+                            .child(stop.h(px(28.)));
                         let positioned = if matches!(size, Size::Grid(..)) {
                             div().absolute().top(px(8.)).right(px(8.)).child(stop_box)
                         } else {
@@ -1378,7 +1398,30 @@ impl Shell {
                     body.child(div().text_center().whitespace_normal().type_small().text_color(theme::on_media_soft()).child(line))
                 })
                 .when(!small, |body| {
-                    body.child(stop.h(px(28.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
+                    let hud_open = self.call_state.share_hud.is_some();
+                    body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .when(stream.share, |row| {
+                                row.child(
+                                    button_with_icon(
+                                        "tiny-stream-hud-toggle",
+                                        ButtonKind::Secondary,
+                                        "icons/users.svg",
+                                        if hud_open { "Hide viewer overlay" } else { "Show viewer overlay" },
+                                    )
+                                    .h(px(28.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.call_toggle_share_hud(cx);
+                                    })),
+                                )
+                            })
+                            .child(stop.h(px(28.))),
+                    )
                 })
                 .into_any_element();
         }

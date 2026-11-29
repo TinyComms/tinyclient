@@ -138,6 +138,21 @@ fn hear_group_media(ctx: &Context, seat: &mut Seat, kind: &str, frame: &Value) {
         }
         "call.slots" => hear_group_slots(ctx, seat, &group_id, frame),
         "call.state" => hear_group_person(ctx, seat, frame, false),
+        "call.share_viewers" => {
+            let viewers: Vec<Participant> = speaking_ids(frame)
+                .into_iter()
+                .map(|id| {
+                    let name = seat
+                        .names
+                        .get(&id)
+                        .filter(|n| !n.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "Someone".to_owned());
+                    Participant { id, name, ..Participant::default() }
+                })
+                .collect();
+            ctx.set_viewers(&group_id, viewers);
+        }
         _ => {}
     }
 }

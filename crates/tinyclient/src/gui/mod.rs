@@ -1782,6 +1782,66 @@ fn os_window_alive() -> bool {
     }
 }
 
+/// Proof helper for `TINYCLIENT_PROVE=sound-suite-and-share-hud`.
+pub fn prove_sound_suite_and_share_hud() -> Result<(), String> {
+    use call::share_hud::{hud_bounds, viewer_activity_diff, viewer_summary, HudViewer, COMPACT_SIZE, EXPANDED_SIZE};
+
+    // 1. Verify all new protocol media/viewer/PTT cues serialize round-trip.
+    let new_cues = [
+        protocol::Cue::ShareStopped,
+        protocol::Cue::VideoStarted,
+        protocol::Cue::VideoStopped,
+        protocol::Cue::ViewerJoined,
+        protocol::Cue::ViewerLeft,
+        protocol::Cue::PttOn,
+        protocol::Cue::PttOff,
+    ];
+    for cue in new_cues {
+        let json = serde_json::to_string(&cue).map_err(|e| format!("serialize {cue:?}: {e}"))?;
+        let back: protocol::Cue = serde_json::from_str(&json).map_err(|e| format!("deserialize {cue:?}: {e}"))?;
+        if back != cue {
+            return Err(format!("cue round-trip mismatch for {cue:?}"));
+        }
+    }
+
+    // 2. Verify Share HUD bounds, viewer summary, and join/leave activity diff.
+    let displays = [(0.0, 0.0, 1920.0, 1080.0)];
+    let (x, y, w, h) = hud_bounds(None, false, &displays);
+    if (w, h) != EXPANDED_SIZE || (x - (1920.0 - EXPANDED_SIZE.0) / 2.0).abs() > 0.5 || y < 1.0 {
+        return Err(format!("unexpected default HUD bounds: ({x}, {y}, {w}, {h})"));
+    }
+    let (_, _, cw, ch) = hud_bounds(Some((200.0, 40.0)), true, &displays);
+    if (cw, ch) != COMPACT_SIZE {
+        return Err(format!("unexpected compact HUD size: ({cw}, {ch})"));
+    }
+
+    let alex = HudViewer { id: "u1".into(), name: "Alex".into(), avatar: None };
+    let maya = HudViewer { id: "u2".into(), name: "Maya".into(), avatar: None };
+    let (short, tooltip) = viewer_summary(&[alex, maya]);
+    if !short.contains("2 watching") || !tooltip.contains("Alex") || !tooltip.contains("Maya") {
+        return Err(format!("unexpected viewer summary: {short:?} / {tooltip:?}"));
+    }
+    let p_alex = protocol::Participant {
+        id: "u1".into(),
+        name: "Alex".into(),
+        ..Default::default()
+    };
+    let p_maya = protocol::Participant {
+        id: "u2".into(),
+        name: "Maya".into(),
+        ..Default::default()
+    };
+    let joined = viewer_activity_diff(&[p_alex.clone()], &[p_alex.clone(), p_maya.clone()]);
+    if joined != Some(("Maya is watching".into(), true)) {
+        return Err(format!("unexpected join diff: {joined:?}"));
+    }
+    let left = viewer_activity_diff(&[p_alex.clone(), p_maya], &[p_alex]);
+    if left != Some(("Maya stopped watching".into(), false)) {
+        return Err(format!("unexpected leave diff: {left:?}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

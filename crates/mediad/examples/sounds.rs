@@ -12,7 +12,9 @@
 //! `sounds strip <file.caf>...` then drops what afconvert adds that nothing plays: the 'free'
 //! padding (3.9 KB a file) and the 'info' strings.
 
-use mediad::cue::{sound, wav, Sound, FILE_RATE};
+use mediad::cue::{caf_ima4, cue, sound, wav, Sound, FILE_RATE};
+use protocol::Cue;
+use sha2::{Digest, Sha256};
 
 /// A CAF file without its 'free' and 'info' chunks. The header is 8 bytes; each chunk is a
 /// four-letter type, a big-endian 64-bit size, then its bytes. A size of -1 (only 'data', last)
@@ -34,13 +36,78 @@ fn strip(bytes: &[u8]) -> Vec<u8> {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    if let Some("strip") = args.next().as_deref() {
-        for path in args {
-            let bytes = std::fs::read(&path).expect("the file is read");
-            assert_eq!(&bytes[..4], b"caff", "{path} is not a CAF file");
-            std::fs::write(&path, strip(&bytes)).expect("the file is written");
+    match args.next().as_deref() {
+        Some("strip") => {
+            for path in args {
+                let bytes = std::fs::read(&path).expect("the file is read");
+                assert_eq!(&bytes[..4], b"caff", "{path} is not a CAF file");
+                std::fs::write(&path, strip(&bytes)).expect("the file is written");
+            }
+            return;
         }
-        return;
+        Some("bundle") => {
+            let dir = args.next().unwrap_or_else(|| "packaging/sounds".to_owned());
+            std::fs::create_dir_all(&dir).expect("the directory is made");
+            let mut manifest_lines = Vec::new();
+            for which in Sound::BUNDLED {
+                let stem = which.file().expect("bundled");
+                let samples = sound(which, FILE_RATE);
+                let wav_bytes = wav(&samples, FILE_RATE);
+                let hash: String = Sha256::digest(&wav_bytes).iter().map(|b| format!("{b:02x}")).collect();
+                manifest_lines.push(format!("{hash}  {stem}.wav"));
+                let caf_path = std::path::Path::new(&dir).join(format!("{stem}.caf"));
+                std::fs::write(&caf_path, caf_ima4(&samples, FILE_RATE)).expect("caf written");
+                println!("{}", caf_path.display());
+            }
+            manifest_lines.sort();
+            let manifest_path = std::path::Path::new(&dir).join("SHA256SUMS");
+            std::fs::write(&manifest_path, manifest_lines.join("\n") + "\n").expect("manifest written");
+            println!("{}", manifest_path.display());
+            return;
+        }
+        Some("preview") => {
+            let dir = args.next().unwrap_or_else(|| "sounds-preview".to_owned());
+            std::fs::create_dir_all(&dir).expect("the directory is made");
+            let rate = 48_000;
+            for (name, which) in [
+                ("ringback", Sound::Ringback),
+                ("soft_ring", Sound::SoftRing),
+                ("classic_ring", Sound::ClassicRing),
+                ("ripple", Sound::Ripple),
+                ("call_accept", Sound::CallAccept),
+                ("call_decline", Sound::CallDecline),
+                ("pebble", Sound::Pebble),
+                ("chime", Sound::Chime),
+                ("marimba", Sound::Marimba),
+                ("bell", Sound::Bell),
+            ] {
+                let path = std::path::Path::new(&dir).join(format!("{name}.wav"));
+                std::fs::write(&path, wav(&sound(which, rate), rate)).expect("wav written");
+                println!("{}", path.display());
+            }
+            for (name, which) in [
+                ("cue_joined", Cue::Joined),
+                ("cue_left", Cue::Left),
+                ("cue_muted", Cue::Muted),
+                ("cue_unmuted", Cue::Unmuted),
+                ("cue_deafened", Cue::Deafened),
+                ("cue_undeafened", Cue::Undeafened),
+                ("cue_share_started", Cue::ShareStarted),
+                ("cue_share_stopped", Cue::ShareStopped),
+                ("cue_video_started", Cue::VideoStarted),
+                ("cue_video_stopped", Cue::VideoStopped),
+                ("cue_viewer_joined", Cue::ViewerJoined),
+                ("cue_viewer_left", Cue::ViewerLeft),
+                ("cue_ptt_on", Cue::PttOn),
+                ("cue_ptt_off", Cue::PttOff),
+            ] {
+                let path = std::path::Path::new(&dir).join(format!("{name}.wav"));
+                std::fs::write(&path, wav(&cue(which, rate), rate)).expect("wav written");
+                println!("{}", path.display());
+            }
+            return;
+        }
+        _ => {}
     }
     let dir = std::env::args().nth(1).unwrap_or_else(|| "sounds".to_owned());
     std::fs::create_dir_all(&dir).expect("the directory is made");

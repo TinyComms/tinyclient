@@ -1807,6 +1807,20 @@ pub enum Cue {
     Disconnected,
     /// Someone started sharing their screen in this call (S7, with joins and leaves).
     ShareStarted,
+    /// Someone stopped sharing their screen in this call.
+    ShareStopped,
+    /// Someone turned their camera on in this call.
+    VideoStarted,
+    /// Someone turned their camera off in this call.
+    VideoStopped,
+    /// Someone started watching our screen share.
+    ViewerJoined,
+    /// Someone stopped watching our screen share.
+    ViewerLeft,
+    /// Push-to-talk key pressed (mic opened).
+    PttOn,
+    /// Push-to-talk key released (mic closed).
+    PttOff,
     /// Server-side recording started while joined to a video chat (#463).
     RecordingStarted,
     /// "Play test sound": the join cue, whatever the switches say.

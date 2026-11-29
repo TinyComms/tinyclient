@@ -367,11 +367,18 @@ impl Controls {
         let tuning = self.tuning();
         let wanted = match cue {
             Cue::Test => true,
-            Cue::Joined | Cue::Left | Cue::ShareStarted => tuning.joins && !self.deafened.load(Ordering::Relaxed),
+            Cue::Joined
+            | Cue::Left
+            | Cue::ShareStarted
+            | Cue::ShareStopped
+            | Cue::VideoStarted
+            | Cue::VideoStopped
+            | Cue::ViewerJoined
+            | Cue::ViewerLeft => tuning.joins && !self.deafened.load(Ordering::Relaxed),
             Cue::RecordingStarted => !self.deafened.load(Ordering::Relaxed),
             // Our own room changed: as a join, but heard while deafened, since it is ours.
             Cue::Moved => tuning.joins,
-            Cue::Muted | Cue::Unmuted | Cue::Deafened | Cue::Undeafened => tuning.mine,
+            Cue::Muted | Cue::Unmuted | Cue::Deafened | Cue::Undeafened | Cue::PttOn | Cue::PttOff => tuning.mine,
             Cue::Lost | Cue::Back | Cue::Disconnected => tuning.connection,
         };
         if wanted {
@@ -427,7 +434,19 @@ impl Controls {
 
     /// A push-to-talk key went down or up.
     pub fn talk(&self, held: bool, priority: bool) {
-        lock(&self.keys).press(held, priority, std::time::Instant::now());
+        let transitioned = {
+            let mut keys = lock(&self.keys);
+            let before = keys.talk || keys.priority;
+            keys.press(held, priority, std::time::Instant::now());
+            let after = keys.talk || keys.priority;
+            (before, after)
+        };
+        if transitioned.0 != transitioned.1
+            && !self.muted.load(Ordering::Relaxed)
+            && (priority || matches!(self.input(), InputMode::PushToTalk { .. }))
+        {
+            self.cue(if transitioned.1 { Cue::PttOn } else { Cue::PttOff });
+        }
     }
 
     pub fn keys(&self) -> crate::talk::Keys {

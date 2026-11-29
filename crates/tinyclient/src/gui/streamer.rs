@@ -172,6 +172,96 @@ fn set_window_capture_exclusion(exclude: bool) {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn set_window_capture_exclusion(_exclude: bool) {}
 
+/// Excludes a single window with exact title `title` from OS screen capture so the sharer's own
+/// floating overlay is never captured into the shared video stream.
+pub fn exclude_window_by_title(title: &str) {
+    #[cfg(windows)]
+    {
+        const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn EnumThreadWindows(
+                dw_thread_id: u32,
+                lpfn: unsafe extern "system" fn(isize, isize) -> i32,
+                lparam: isize,
+            ) -> i32;
+            fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+            fn SetWindowDisplayAffinity(hwnd: isize, dw_affinity: u32) -> i32;
+        }
+        let target: Vec<u16> = title.encode_utf16().collect();
+        unsafe extern "system" fn apply_if_match(hwnd: isize, lparam: isize) -> i32 {
+            let target = &*(lparam as *const Vec<u16>);
+            let mut buf = [0u16; 128];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 && &buf[..len as usize] == target.as_slice() {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+            1
+        }
+        unsafe {
+            let tid = GetCurrentThreadId();
+            let _ = EnumThreadWindows(tid, apply_if_match, (&target as *const Vec<u16>) as isize);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void, CStr};
+        type Id = *mut c_void;
+        #[link(name = "objc")]
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> Id;
+            fn sel_registerName(name: *const c_char) -> Id;
+            fn objc_msgSend();
+        }
+        unsafe {
+            let send_id: extern "C" fn(Id, Id) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let send_usize: extern "C" fn(Id, Id) -> usize = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let at: extern "C" fn(Id, Id, usize) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let send_cstr: extern "C" fn(Id, Id) -> *const c_char = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let set_sharing: extern "C" fn(Id, Id, usize) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+            if ns_app_cls.is_null() {
+                return;
+            }
+            let app = send_id(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if app.is_null() {
+                return;
+            }
+            let windows = send_id(app, sel_registerName(c"windows".as_ptr()));
+            if windows.is_null() {
+                return;
+            }
+            let count = send_usize(windows, sel_registerName(c"count".as_ptr()));
+            let obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+            let title_sel = sel_registerName(c"title".as_ptr());
+            let utf8_sel = sel_registerName(c"UTF8String".as_ptr());
+            let set_sel = sel_registerName(c"setSharingType:".as_ptr());
+            for ix in 0..count {
+                let win = at(windows, obj_at, ix);
+                if win.is_null() {
+                    continue;
+                }
+                let ns_title = send_id(win, title_sel);
+                if ns_title.is_null() {
+                    continue;
+                }
+                let cstr = send_cstr(ns_title, utf8_sel);
+                if !cstr.is_null() && CStr::from_ptr(cstr).to_str().ok() == Some(title) {
+                    set_sharing(win, set_sel, 0);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = title;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
