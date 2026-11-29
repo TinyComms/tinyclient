@@ -78,6 +78,45 @@ fn set_in(base: &Path, account: &AccountKey, user_id: &str, key: &str, verified:
     protocol::private::write_atomic(&path, &text)
 }
 
+/// Every verification this account keeps (user id to key), for a device transfer to carry.
+pub fn all(account: &AccountKey) -> BTreeMap<String, String> {
+    read(&base(), account)
+}
+
+/// Takes in verifications another device of the person made (a device transfer): additive, one
+/// already here is never replaced, and anything that is not a user id and a hex key is dropped.
+/// Answers how many were added.
+pub fn merge(account: &AccountKey, incoming: &BTreeMap<String, String>) -> io::Result<usize> {
+    merge_in(&base(), account, incoming)
+}
+
+pub(crate) fn merge_in(base: &Path, account: &AccountKey, incoming: &BTreeMap<String, String>) -> io::Result<usize> {
+    let mut known = read(base, account);
+    let mut added = 0;
+    for (user_id, key) in incoming {
+        let key = key.trim().to_ascii_lowercase();
+        let user_ok = !user_id.is_empty() && user_id.len() <= 128 && user_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+        if !user_ok || key.is_empty() || key.len() > KEY || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if known.len() >= KEPT || known.contains_key(user_id) {
+            continue;
+        }
+        known.insert(user_id.clone(), key);
+        added += 1;
+    }
+    if added == 0 {
+        return Ok(0);
+    }
+    let path = verified_path(base, account);
+    if let Some(parent) = path.parent() {
+        protocol::private::dir(parent)?;
+    }
+    let text = serde_json::to_vec_pretty(&known).map_err(io::Error::other)?;
+    protocol::private::write_atomic(&path, &text)?;
+    Ok(added)
+}
+
 /// mediad's report with each member's trust filled in from what the user verified.
 pub fn trusted(account: &AccountKey, security: CallSecurity) -> CallSecurity {
     trusted_in(&base(), account, security)

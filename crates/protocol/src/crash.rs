@@ -19,7 +19,8 @@ pub const CRASH_LOG_LIMIT: u64 = 256 * 1024;
 /// signed or credential URL parameters (`token=`, `hm=`, `tempauth=`, `sig=`,
 /// `X-Amz-Signature=`, ...) and of JSON fields such as `"token"` and `"skypetoken"`. For Signal:
 /// the account password in a socket address (`password=`) and as Basic credentials, the key in
-/// a device-link address (`pub_key=`), and the key to the account's state (`"vault"`).
+/// a device-link address (`pub_key=`), and the key to the account's state (`"vault"`). For a
+/// device transfer: the `tiny-transfer-1.` code, and the `"passphrase"` and `"pin"` fields.
 pub fn redact(text: &str) -> String {
     let text = strip_userinfo(&strip_pem(text));
     let mut out = String::with_capacity(text.len());
@@ -44,7 +45,10 @@ pub fn redact(text: &str) -> String {
 const REDACTED: &str = "[redacted]";
 
 /// Prefixes that are the start of a credential: the whole word goes.
-const PREFIXED: [&str; 11] = ["xoxc-", "xoxd-", "xoxs-", "xoxp-", "xoxb-", "xoxe-", "xoxe.", "xoxa-", "xoxr-", "xapp-", "mfa."];
+/// `tiny-transfer-1.` is a device transfer code: it carries the session's out-of-band secret.
+const PREFIXED: [&str; 12] = [
+    "xoxc-", "xoxd-", "xoxs-", "xoxp-", "xoxb-", "xoxe-", "xoxe.", "xoxa-", "xoxr-", "xapp-", "mfa.", "tiny-transfer-1.",
+];
 /// Headers whose value is a credential: the name stays, the value (scheme included) goes.
 const HEADERS: [&str; 5] = ["authorization:", "proxy-authorization:", "x-skypetoken:", "authentication:", "x-ms-skypetoken:"];
 /// URL or form parameters whose value is a credential or a signature: the name stays.
@@ -54,7 +58,9 @@ const PARAMS: [&str; 19] = [
     "a=ice-pwd:", "a=fingerprint:", "signal.group/#", "signal.link/call/#key=",
 ];
 /// JSON fields whose string value is a credential.
-const FIELDS: [&str; 8] = ["token", "access_token", "refresh_token", "id_token", "skypetoken", "authorization", "password", "vault"];
+/// `passphrase` and `pin` are a transfer file's passphrase and a LAN pairing PIN.
+const FIELDS: [&str; 10] =
+    ["token", "access_token", "refresh_token", "id_token", "skypetoken", "authorization", "password", "vault", "passphrase", "pin"];
 
 fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
     text.len() >= prefix.len() && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
@@ -296,6 +302,21 @@ mod tests {
             "call https://signal.link/call/#key=[redacted] now"
         );
         assert_eq!(redact(r#"{"aci":"1b2c","vault":"00ff00ff"}"#), r#"{"aci":"1b2c","vault":"[redacted]"}"#);
+        // A device transfer code, its file's passphrase and a LAN pairing PIN.
+        assert_eq!(
+            redact("joining tiny-transfer-1.AQEAAAAAAAAAAAAAAAAAAAAAAAI-x_Yz0 over lan"),
+            "joining [redacted] over lan"
+        );
+        assert_eq!(
+            redact(r#"TransferJoin { code: Some("tiny-transfer-1.AQEC-_xyz"), pin: None }"#),
+            r#"TransferJoin { code: Some("[redacted]"), pin: None }"#
+        );
+        assert_eq!(redact("code=tiny-transfer-1.AQEC&x=1"), "code=[redacted]&x=1");
+        assert_eq!(
+            redact(r#"{"op":"transfer_import_file","passphrase":"correct horse","pin":"424242"}"#),
+            r#"{"op":"transfer_import_file","passphrase":"[redacted]","pin":"[redacted]"}"#
+        );
+        assert_eq!(redact("the tiny-transfer-1 protocol"), "the tiny-transfer-1 protocol");
         // Nothing ordinary is taken: versions, hosts, words ending like a key.
         for plain in [
             "chatd 0.4.0 on macos 15.1.2",

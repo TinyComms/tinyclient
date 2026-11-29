@@ -92,9 +92,23 @@ pub(in crate::gui::tiny) fn privacy(shell: &Shell, facts: &Facts, window: &mut W
         );
     }
     let mut now = card();
-    let kept = tiny_setup::right_now(setup);
-    let count = kept.len();
-    for (ix, (heading, option, _effect)) in kept.into_iter().enumerate() {
+    let mut rows: Vec<(String, String)> = tiny_setup::right_now(setup)
+        .into_iter()
+        .map(|(heading, option, _effect)| (heading, option))
+        .collect();
+    if let Some(handoff) = setup.device_handoff {
+        rows.push((
+            "Device sign-in handoff".to_owned(),
+            if handoff {
+                "Allowed"
+            } else {
+                "Off — sign in on each new device"
+            }
+            .to_owned(),
+        ));
+    }
+    let count = rows.len();
+    for (ix, (heading, option)) in rows.into_iter().enumerate() {
         now = now.child(line(&heading, Some(option), "", ix + 1 == count));
     }
     page = page.child(section("Right now").child(now));

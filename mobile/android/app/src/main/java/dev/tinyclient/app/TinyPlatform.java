@@ -45,6 +45,7 @@ public final class TinyPlatform {
     static void detach(TinyActivity a) {
         if (activity == a) {
             DeviceApproval.cancelAll();
+            QrScanActivity.cancelAll();
             activity = null;
         }
     }
@@ -210,6 +211,12 @@ public final class TinyPlatform {
 
     /** The Tiny sign-in's browser reached the callback with {@code url}. */
     static native void nativeRedirected(long auth, String url);
+
+    /**
+     * The transfer sheet's QR scanner: the text of the QR code in one camera frame's luma plane
+     * ({@code rowStride} bytes a row), or null (crates/tinyclient/src/mobile/android/qr.rs).
+     */
+    static native String nativeDecodeQr(byte[] luma, int width, int height, int rowStride);
 
     /**
      * A check of the platform from Rust, logged: {@code codec} encodes synthetic frames through

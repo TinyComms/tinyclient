@@ -22,6 +22,7 @@ pub mod hotkey;
 pub mod log_policy;
 pub mod media_host;
 pub mod private;
+pub mod qr_scan;
 mod info;
 pub mod ipc;
 pub mod launch;
@@ -39,6 +40,7 @@ pub mod story;
 pub mod streamer;
 pub mod telegram_call_emoji;
 mod tiny;
+mod transfer;
 pub mod web_sign_in;
 
 pub use call::*;
@@ -59,6 +61,7 @@ pub use signin::*;
 pub use story::*;
 pub use telegram_call_emoji::*;
 pub use tiny::*;
+pub use transfer::*;
 
 pub const CHAT_SOCK_NAME: &str = "chat.sock";
 
@@ -4533,6 +4536,68 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<AccountKey>,
     },
+
+    // Moving or adding a whole client to another device (`transfer`). Each answers `Transfer`
+    // unless it says otherwise; every state change also comes as `Change::Transfer`.
+    /// The old device offers: starts listening (LAN, and a relay mailbox on one of its Tiny
+    /// servers) and answers a code to show. `shell_prefs` is what the shell would send.
+    TransferOffer {
+        #[serde(default, skip_serializing_if = "PortableShellPrefs::is_empty")]
+        shell_prefs: PortableShellPrefs,
+    },
+    /// The new device asks: starts listening and answers a code to show.
+    TransferRequest,
+    /// Devices nearby with their transfer sheet open. Answers `TransferLanPeers`.
+    TransferLanPeers,
+    /// Joins the other device: by a scanned or pasted `code`, or by a `lan_peer_id` from
+    /// `TransferLanPeers` with the `pin` its screen shows. `shell_prefs` when this is the old
+    /// device.
+    TransferJoin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lan_peer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell_prefs: Option<PortableShellPrefs>,
+    },
+    /// The old device: the six digits the new device shows, the mode and what to send. chatd
+    /// checks the digits, asks the platform's device approval, then sends.
+    TransferApprove {
+        digits: String,
+        #[serde(default)]
+        mode: DeviceTransferMode,
+        #[serde(default)]
+        selection: DeviceTransferSelection,
+    },
+    /// The new device writes in what it staged. Answers `TransferApplied`.
+    TransferApply {
+        #[serde(default, skip_serializing_if = "DeviceTransferSettingsPolicy::is_apply")]
+        settings_policy: DeviceTransferSettingsPolicy,
+    },
+    TransferStatus,
+    /// Stops the transfer on this device and tells the other one.
+    TransferCancel,
+    /// Writes an encrypted transfer file (`TNYT1`) at `path`. The passphrase is at least 12
+    /// characters. Answers `Transfer` at `Done`.
+    TransferExportFile {
+        path: String,
+        passphrase: String,
+        #[serde(default)]
+        mode: DeviceTransferMode,
+        #[serde(default)]
+        selection: DeviceTransferSelection,
+        #[serde(default, skip_serializing_if = "PortableShellPrefs::is_empty")]
+        shell_prefs: PortableShellPrefs,
+    },
+    /// Reads an encrypted transfer file and writes it in. Answers `TransferApplied`.
+    TransferImportFile {
+        path: String,
+        passphrase: String,
+        #[serde(default, skip_serializing_if = "DeviceTransferSettingsPolicy::is_apply")]
+        settings_policy: DeviceTransferSettingsPolicy,
+    },
 }
 
 /// One thing that changed. The shell asks again for exactly that; the ephemeral kinds carry their
@@ -4659,6 +4724,8 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shares: Vec<LiveLocationShare>,
     },
+    /// Ephemeral. The device transfer on this device, whole.
+    Transfer(DeviceTransferState),
 }
 
 impl Change {
@@ -4671,6 +4738,7 @@ impl Change {
             | (Change::Playback { .. }, Change::Playback { .. })
             | (Change::Recording { .. }, Change::Recording { .. })
             | (Change::Settings, Change::Settings)
+            | (Change::Transfer(_), Change::Transfer(_))
             | (Change::Open { .. }, Change::Open { .. })
             | (Change::Meter { .. }, Change::Meter { .. }) => true,
             (Change::SignIn { network: a, .. }, Change::SignIn { network: b, .. }) => a == b,
@@ -4733,6 +4801,7 @@ impl Change {
                 | Change::InteractionFailed { .. }
                 | Change::Stories { .. }
                 | Change::LiveLocations { .. }
+                | Change::Transfer(_)
         )
     }
 }
@@ -5543,6 +5612,21 @@ pub enum Response {
     LiveLocations {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shares: Vec<LiveLocationShare>,
+    },
+    /// The device transfer on this device (`Request::Transfer*`).
+    Transfer(DeviceTransferState),
+    /// Answers `Request::TransferApply` and `Request::TransferImportFile`: the portable shell
+    /// preferences for the shell to apply, and what each account came to.
+    TransferApplied {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell_prefs: Option<PortableShellPrefs>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outcomes: Vec<DeviceTransferOutcome>,
+    },
+    /// Answers `Request::TransferLanPeers`.
+    TransferLanPeers {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peers: Vec<LanPeer>,
     },
 }
 

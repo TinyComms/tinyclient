@@ -20,6 +20,7 @@ pub mod sendtime;
 pub mod session;
 pub mod store;
 pub mod tls;
+pub mod transfer;
 pub mod unfurl;
 pub mod verified;
 

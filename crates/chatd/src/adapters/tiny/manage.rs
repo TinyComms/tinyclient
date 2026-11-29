@@ -653,6 +653,9 @@ fn setup_body(apply: &TinySetupApply) -> Result<Value, Response> {
             body.insert(field.into(), json!(true));
         }
     }
+    if let Some(on) = apply.device_handoff {
+        body.insert("device_handoff".into(), json!(on));
+    }
     Ok(Value::Object(body))
 }
 

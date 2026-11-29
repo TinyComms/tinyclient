@@ -4467,6 +4467,132 @@ pub fn prove_encrypted_reaction() -> Result<(), String> {
 pub fn prove_core_e2ee_security() -> Result<(), String> {
     fake::prove_core_e2ee_security()
 }
+// ---------------------------------------------------------------------------------------------
+// A whole-client device transfer (`crate::transfer`): the same pieces a device link uses, asked
+// for one at a time, with the transfer's own channel instead of the link relay.
+
+/// The owner approval a device link asks (same platform policy, including the Linux fallback).
+pub(crate) fn approve_owner(reason: &str, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    approval::verify(approval::service().as_ref(), reason, cancelled)
+}
+
+/// A fresh device for `user_id` on this install, before there is a session: its state (sealed
+/// under new keychain secrets) in the account's folder, its public key, and public key packages.
+/// Whatever another device of this folder kept is set aside first, as a new device's is.
+#[allow(clippy::type_complexity)]
+pub(crate) fn transfer_new_device(user_id: &str) -> Result<(Value, String, Vec<u8>, Vec<Vec<u8>>, Vec<u8>), String> {
+    let user = UserId::parse(user_id).map_err(|_| "This account's id is not a UUID.".to_owned())?;
+    let secrets = Secrets::generate()?;
+    let (state_key, _) = secrets.keys().ok_or("This device's keys are unreadable.")?;
+    let dir = dir_for(user_id);
+    private_dir(&dir).map_err(|err| format!("The encryption folder could not be made: {err}"))?;
+    start_over(&dir);
+    let mut engine = Engine::create(user, Box::new(FileStore::new(&dir)), state_key, STATE)
+        .map_err(|err| format!("This device could not be made: {err}"))?;
+    let packages = engine.key_packages(KEY_PACKAGES).map_err(|err| err.to_string())?;
+    let last_resort = engine.last_resort_key_package().map_err(|err| err.to_string())?;
+    engine.flush().map_err(|err| err.to_string())?;
+    let secrets = serde_json::to_value(&secrets).map_err(|err| err.to_string())?;
+    Ok((secrets, engine.device_id().to_string(), engine.signature_key(), packages, last_resort))
+}
+
+/// This device's cross-signature over another device of the person, and who signed.
+pub(crate) fn transfer_cross_sign(saved: &Saved, device_id: &str, signature_key: &[u8]) -> Result<(Vec<u8>, e2ee::link::ApproveSigner), String> {
+    let new_device = e2ee::DeviceId::parse(device_id).map_err(|_| super::UNREADABLE.to_owned())?;
+    let shared = device(saved);
+    let mut device = lock(&shared);
+    device.enrol_if_needed();
+    if !device.ready() {
+        return Err("This device has to be set up before it can approve another.".to_owned());
+    }
+    let engine = device.engine()?;
+    let signature = engine.cross_sign(new_device, signature_key).map_err(|err| format!("It couldn't be approved: {err}"))?;
+    let signer = e2ee::link::ApproveSigner { user: engine.user_id(), device: engine.device_id(), signature_key: engine.signature_key() };
+    // Added here, by the person: no "New device added" notice on this device.
+    device.notes.mine.insert(device_id.to_owned());
+    device.save_notes();
+    Ok((signature, signer))
+}
+
+/// The history this device opened (`scope`), its verified safety numbers and the public pins, as
+/// an archive in `path` under a fresh key.
+pub(crate) fn transfer_pack(
+    saved: &Saved,
+    scope: e2ee::link::Scope,
+    link_id: &[u8],
+    path: &Path,
+) -> Result<(e2ee::archive::ArchiveKey, e2ee::archive::Summary, Option<e2ee::identity::Trust>), String> {
+    let shared = device(saved);
+    let (dir, cache_key, verified, from_device, user, most, public_trust) = {
+        let mut device = lock(&shared);
+        device.enrol_if_needed();
+        let engine = device.engine.as_ref().ok_or("Encryption isn't set up on this device.")?;
+        let public_trust = engine.public_trust().map_err(|err| err.to_string())?;
+        let from_device = engine.device_id().to_string();
+        (
+            device.dir.clone(),
+            device.cache_key.clone().ok_or("Encryption isn't set up on this device.")?,
+            device.notes.verified.clone(),
+            from_device,
+            device.saved.user_id.clone(),
+            device.link_max,
+            public_trust,
+        )
+    };
+    let key = e2ee::archive::ArchiveKey::generate().map_err(|_| "No randomness is available.".to_owned())?;
+    let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let meta = e2ee::archive::Meta { v: e2ee::archive::VERSION, public_trust: Some(public_trust.clone()), user, from_device, created: created.to_string(), scope };
+    let (summary, _left_out) = linking::write_archive(path, &key, link_id, &dir, &cache_key, &verified, most, &meta)
+        .map_err(|err| format!("The history couldn't be packed: {err}"))?;
+    Ok((key, summary, Some(public_trust)))
+}
+
+/// Merges an archive from another device of the person into this account's cache, checked
+/// against the device that approved this one. Answers how many messages were added.
+pub(crate) fn transfer_merge(saved: &Saved, key: &e2ee::archive::ArchiveKey, link_id: &[u8], path: &Path, signer: &e2ee::link::ApproveSigner) -> Result<u64, String> {
+    let shared = device(saved);
+    lock(&shared).enrol_if_needed();
+    let members = super::messages::conversation_ids(saved).ok_or(super::UNREADABLE)?;
+    let mut device = lock(&shared);
+    let mut into = linking::Merging {
+        device: &mut device,
+        members,
+        from: String::new(),
+        touched: BTreeSet::new(),
+        expected_signer: Some(e2ee::DeviceRef { user: signer.user, device: signer.device, signature_key: signer.signature_key.clone() }),
+    };
+    let open = || std::fs::File::open(path).map_err(|err| e2ee::Error::Io(err.to_string()));
+    let (_, merged) = e2ee::archive::merge(key, link_id, &saved.user_id, open, &mut into)
+        .map_err(|_| "The history that came couldn't be checked, so none of it was taken in.".to_owned())?;
+    into.device.save_notes();
+    into.device.reload(&into.touched);
+    Ok(merged.added)
+}
+
+/// Revokes this install's own device on the server (a Move: the new device has its own).
+pub(crate) fn transfer_revoke_self(saved: &Saved) {
+    let shared = device(saved);
+    let mut device = lock(&shared);
+    let Some(id) = device.engine.as_ref().map(|engine| engine.device_id().to_string()) else {
+        return;
+    };
+    if let Err(why) = device.revoke(&id) {
+        tracing::info!("chatd: Tiny e2ee: this device was not revoked after a move: {why}");
+    }
+}
+
+/// Another device of the person just registered: check the person's devices now, so it joins
+/// the groups at once.
+pub(crate) fn transfer_sibling(saved: &Saved) {
+    let shared = device(saved);
+    {
+        let mut device = lock(&shared);
+        let me = device.saved.user_id.clone();
+        let _ = device.verify_user(&me);
+    }
+    linking::nudge(shared);
+}
+
 mod backup;
 mod linking;
 mod approval;

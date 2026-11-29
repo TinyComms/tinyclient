@@ -185,6 +185,7 @@ impl Dirty {
             | Change::Pins { .. }
             | Change::Occupants { .. }
             | Change::Searched { .. }
+            | Change::Transfer(_)
             | Change::SignIn { .. }
             | Change::Call { .. }
             | Change::CallRating { .. }

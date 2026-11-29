@@ -247,6 +247,15 @@ impl Shell {
         cx.notify();
     }
 
+    fn tiny_setup_toggle_device_handoff(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.tiny_state.setup;
+        if let Some(on) = state.form.device_handoff {
+            state.form.device_handoff = Some(!on);
+            state.touched();
+            cx.notify();
+        }
+    }
+
     /// "Change" on the Privacy page.
     pub(super) fn tiny_privacy_change(&mut self, cx: &mut Context<Self>) {
         self.tiny_state.setup.changing = true;
@@ -652,6 +661,43 @@ impl Shell {
                 );
             }
             body = body.child(touch);
+        }
+
+        if (!state.prompt || customizing) && setup.device_handoff.is_some()
+            && form.device_handoff.is_some()
+        {
+            let handoff = form.device_handoff.unwrap_or(true);
+            let transfer = section("Device transfer").gap(px(8.)).child(
+                div()
+                    .id(SharedString::from(format!("{prefix}-handoff")))
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.tiny_setup_toggle_device_handoff(cx)))
+                    .child(div().mt(px(2.)).child(check_box(
+                        SharedString::from(format!("{prefix}-handoff-box")),
+                        Some(handoff),
+                        true,
+                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(title("Allow device sign-in handoff"))
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .type_small()
+                                    .text_color(theme::text_soft())
+                                    .child("Let signed-in members transfer their session to a new device without signing in again."),
+                            ),
+                    ),
+            );
+            body = body.child(transfer);
         }
 
         // What the server said no to, and what can be done.

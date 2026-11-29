@@ -1515,6 +1515,7 @@ impl Demo {
             | Command::Wanted(_)
             | Command::WantedSpan { .. }
             | Command::TelegramCallSignal { .. }
+            | Command::TelegramAcceptLoginToken { .. }
             | Command::TelegramCallSpeaking { .. }
             | Command::GroupCallParticipantGain { .. }
             | Command::CallJoinVideo(_)

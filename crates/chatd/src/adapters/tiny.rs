@@ -321,6 +321,38 @@ pub fn accounts(session: &str) -> Result<Vec<Signed>, String> {
     Ok(found)
 }
 
+/// One saved server as a device transfer reads it. The token stays inside chatd.
+pub(crate) struct TransferRow {
+    pub origin: String,
+    pub user_id: String,
+    pub token: String,
+    pub display_name: String,
+    pub role: String,
+    /// This install has end-to-end encryption keys for the account.
+    pub e2ee: bool,
+}
+
+/// Every server the session holds, for a device transfer. Unreadable rows are left out.
+pub(crate) fn transfer_rows(session: &str) -> Vec<TransferRow> {
+    saved_rows(session)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|saved| TransferRow {
+            origin: saved.base_url.clone(),
+            user_id: saved.user_id.clone(),
+            token: saved.token.clone(),
+            display_name: saved.display_name.clone(),
+            role: saved.role.clone(),
+            e2ee: saved.e2ee.is_some(),
+        })
+        .collect()
+}
+
+/// The saved server with this origin and account, for the transfer's encryption steps.
+pub(crate) fn transfer_saved(session: &str, origin: &str, user_id: &str) -> Option<Saved> {
+    saved_rows(session).ok()?.into_iter().find(|saved| saved.base_url == origin && saved.user_id == user_id)
+}
+
 /// Exact server origins for locally saved accounts, without contacting any server or exposing tokens.
 fn local_origins(session: &str) -> Result<Vec<(AccountKey, String)>, String> {
     Ok(saved_rows(session)?.into_iter().map(|saved| (

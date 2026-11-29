@@ -2075,6 +2075,10 @@ pub enum Command {
     ConferenceRemove { conversation_id: String, people: Vec<String>, kick: bool, reply: Reply<()> },
     /// In-call signalling bytes from mediad for Telegram `phone.sendSignalingData` (base64).
     TelegramCallSignal { conversation_id: String, data: String },
+    /// A device transfer: another device's login token (`auth.exportLoginToken` there), accepted
+    /// on this account's own session (`auth.acceptLoginToken`), so the other device gets a
+    /// session of its own. Telegram only.
+    TelegramAcceptLoginToken { token: Vec<u8>, reply: Reply<()> },
     /// Local speaking state changed in a Telegram group call (`speakingInGroupCallAction`).
     TelegramCallSpeaking { conversation_id: String, speaking: bool },
     /// Raises or lowers our hand in the active group call.
@@ -2401,6 +2405,7 @@ impl Command {
                 drop(reply.send(Err(Refusal::Unsupported)))
             }
             Command::ChannelThreads { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
+            Command::TelegramAcceptLoginToken { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::GetDefaultDisappearing { reply } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::FolderSave { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::LoadTopics { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),

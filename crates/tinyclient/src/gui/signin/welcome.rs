@@ -4,7 +4,7 @@
 //! the name, and a quiet "Sign in"; the whole row is the target. Signal links as a companion
 //! device from your primary Signal app, and Google Messages pairs by QR code from an Android phone.
 
-use crate::gui::components::{brand_mark, network_icon};
+use crate::gui::components::{brand_mark, glyph, network_icon};
 use crate::gui::layout::NETWORK_ORDER;
 use crate::gui::phone::tokens::{self, PhoneType};
 use crate::gui::state::Shell;
@@ -155,7 +155,41 @@ impl Shell {
                                 .text_color(theme::text_soft())
                                 .child("Sign in to one network to start. Add the others whenever you like."),
                         )
-                        .child(div().mt(px(32.)).w_full().child(card))
+                        .child(
+                            div()
+                                .id("phone-transfer")
+                                .mt(px(24.))
+                                .w_full()
+                                .min_h(px(52.))
+                                .rounded(px(14.))
+                                .bg(theme::accent())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(10.))
+                                .cursor_pointer()
+                                .active(|style| style.opacity(0.85))
+                                .on_click(cx.listener(|this, _, _, cx| this.transfer_receive(cx)))
+                                .child(glyph("icons/arrow-right-left.svg", 20., theme::on_accent()))
+                                .child(
+                                    div()
+                                        .text_size(px(tokens::scaled(16.)))
+                                        .line_height(px(tokens::scaled(21.)))
+                                        .font_weight(theme::SEMIBOLD)
+                                        .text_color(theme::on_accent())
+                                        .child("Transfer from another device"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mt(px(8.))
+                                .w_full()
+                                .text_align(gpui::TextAlign::Center)
+                                .phone_preview()
+                                .text_color(theme::text_soft())
+                                .child("Scan the code on your PC or another phone, or sign in below."),
+                        )
+                        .child(div().mt(px(24.)).w_full().child(card))
                         .child(div().mt(px(20.)).w_full().flex().flex_col().gap(px(6.)).child(note("Your sign-ins stay on this phone."))),
                 ),
         )

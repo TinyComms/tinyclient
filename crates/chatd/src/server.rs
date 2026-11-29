@@ -187,6 +187,10 @@ pub struct Chat {
     this: OnceLock<Weak<Chat>>,
     /// Running inside an app (`start_in_process`): a `Shutdown` must not end the process.
     in_process: bool,
+    /// Moving or adding this whole client to another device (`crate::transfer`).
+    transfer: crate::transfer::Manager,
+    /// Itself, for the transfer's host (which is made before there is an `Arc<Chat>`).
+    transfer_chat: Arc<OnceLock<Weak<Chat>>>,
 }
 
 /// A refusal on its way out of a helper. Boxed, because a `Response` is large.
@@ -303,14 +307,22 @@ impl Chat {
 
     fn build(store: Store, in_process: bool) -> Chat {
         let hub = Arc::new(Hub::new(store));
+        let adapters: Adapters = Arc::default();
+        let transfer_chat: Arc<OnceLock<Weak<Chat>>> = Arc::default();
+        let host: Arc<dyn crate::transfer::Host> = Arc::new(TransferHost { hub: hub.clone(), adapters: adapters.clone(), chat: transfer_chat.clone() });
+        crate::transfer::apply::register_live_host(host.clone());
+        let told = hub.clone();
+        let transfer = crate::transfer::Manager::new(host, Arc::new(move |state: &protocol::DeviceTransferState| told.transfer_changed(state.clone())));
         let chat = Chat {
             blobs: Blobs::new(hub.clone(), support_dir().join("media")),
             hub,
-            adapters: Arc::default(),
+            adapters,
             held: Mutex::new(Vec::new()),
             searches: Arc::default(),
             this: OnceLock::new(),
             in_process,
+            transfer,
+            transfer_chat,
         };
         // A call that fails here (mediad died, a deadline passed) is still up on the network
         // until the adapter leaves: the other side would go on ringing, the channel go on
@@ -4162,6 +4174,35 @@ impl Chat {
         self.status()
     }
 
+    /// A device transfer moved this account to another device: it is forgotten here without
+    /// ending its session on the network (that session, or the token itself, now works on the
+    /// other device). A Tiny account's encrypted history here is erased with it.
+    fn forget_locally(&self, account: &AccountKey) {
+        let _ = lock(&self.adapters).remove(account);
+        let stored = match session::read(account.network) {
+            session::Stored::Found(session) => Some(session),
+            session::Stored::Absent => None,
+            session::Stored::Unreadable(why) => {
+                tracing::warn!("chatd: transfer: a moved account was not forgotten: the session could not be read ({why})");
+                return;
+            }
+        };
+        if account.network == Network::Tiny {
+            adapters::tiny::erase_history(&account.account);
+        }
+        match stored.and_then(|session| adapters::without(account.network, &session, &account.account)) {
+            Some(session) => {
+                if let Err(why) = session::save(account.network, &session) {
+                    tracing::warn!("chatd: transfer: {why}");
+                }
+            }
+            None => session::forget(account.network),
+        }
+        self.forget(account);
+        self.hub.set_link(account, Link::SignedOut, "");
+        self.hub.changed(Change::Status);
+    }
+
     /// Wipes local session, history, and adapter state after `DELETE /v1/me` succeeded on the
     /// server, without calling `DELETE /v1/session` or keeping history.
     fn forget_deleted_tiny(&self, account: AccountKey) -> Response {
@@ -7405,6 +7446,18 @@ impl Chat {
             Request::ResetSettings => self.reset_settings(),
             Request::Shutdown => self.shutdown(),
             Request::Storage => self.storage(),
+            request @ (Request::TransferOffer { .. }
+            | Request::TransferRequest
+            | Request::TransferLanPeers
+            | Request::TransferJoin { .. }
+            | Request::TransferApprove { .. }
+            | Request::TransferApply { .. }
+            | Request::TransferStatus
+            | Request::TransferCancel
+            | Request::TransferExportFile { .. }
+            | Request::TransferImportFile { .. }) => {
+                self.transfer.handle(request).unwrap_or_else(|| error(ErrorCode::Unsupported, "That transfer request is not known here."))
+            }
             Request::Clear => self.clear(),
             Request::Export { scope, destination, since, until, include_files } => {
                 self.export_cache(scope, destination, since, until, include_files)
@@ -8311,7 +8364,8 @@ impl ConnectionPermits {
         ConnectionPermit { permits: Arc::clone(self) }
     }
 
-    #[cfg(test)]
+    
+#[cfg(test)]
     fn try_acquire(self: &Arc<Self>) -> Option<ConnectionPermit> {
         let mut active = lock(&self.active);
         if *active >= self.limit {
@@ -8342,6 +8396,7 @@ impl Drop for ConnectionPermit {
 pub fn serve(listener: ChatListener, chat: Chat) -> io::Result<()> {
     let chat = Arc::new(chat);
     let _ = chat.this.set(Arc::downgrade(&chat));
+    let _ = chat.transfer_chat.set(Arc::downgrade(&chat));
     crate::notify::start(chat.hub.clone(), Arc::downgrade(&chat));
     chat.arm_queue();
     Chat::read_sessions(&chat, Network::ALL.to_vec(), true);
@@ -9136,6 +9191,257 @@ pub fn prove_edit_history() -> Result<(), String> {
         _ => Err("revisions was not answered".into()),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The device transfer's way into the rest of chatd.
+
+/// What `crate::transfer` needs of chatd: the store, the keychain's sessions, the adapters, the
+/// Tiny encryption devices, the owner approval. Nothing here hands a secret to the shell.
+pub(crate) struct TransferHost {
+    hub: Arc<Hub>,
+    adapters: Adapters,
+    chat: Arc<OnceLock<Weak<Chat>>>,
+}
+
+impl TransferHost {
+    fn chat(&self) -> Option<Arc<Chat>> {
+        self.chat.get().and_then(Weak::upgrade)
+    }
+
+    fn tiny_session(&self) -> Option<String> {
+        match session::read(Network::Tiny) {
+            session::Stored::Found(session) => Some(session),
+            _ => None,
+        }
+    }
+
+    fn saved(&self, account: &crate::transfer::TinyAccount) -> Result<adapters::tiny::Saved, String> {
+        self.tiny_session()
+            .and_then(|session| adapters::tiny::transfer_saved(&session, &account.origin, &account.user_id))
+            .ok_or_else(|| "That Tiny server is no longer signed in here.".to_owned())
+    }
+}
+
+impl crate::transfer::Host for TransferHost {
+    fn support_dir(&self) -> PathBuf {
+        support_dir()
+    }
+
+    fn device_label(&self) -> String {
+        let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
+        let host: String = host.chars().filter(|c| !c.is_control()).take(40).collect();
+        if host.is_empty() {
+            "tinyclient".to_owned()
+        } else {
+            format!("tinyclient on {host}")
+        }
+    }
+
+    fn os(&self) -> String {
+        match std::env::consts::OS {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            "linux" => "Linux",
+            "ios" => "iOS",
+            "android" => "Android",
+            other => other,
+        }
+        .to_owned()
+    }
+
+    fn mobile(&self) -> bool {
+        cfg!(any(target_os = "ios", target_os = "android"))
+    }
+
+    fn settings(&self) -> Vec<settings::Setting> {
+        self.hub.store().all_stored_settings().unwrap_or_default()
+    }
+
+    fn set_setting(&self, scope: &str, key: &str, value: &str) -> Result<(), String> {
+        if let Some(chat) = self.chat() {
+            // Through `Chat::set`, so whatever reads the setting takes it up now.
+            return match chat.set(scope.to_owned(), key.to_owned(), Some(value.to_owned())) {
+                Response::Error { detail, .. } => Err(detail),
+                _ => Ok(()),
+            };
+        }
+        if !settings::valid(scope, key, value) {
+            return Err(format!("{key} cannot be {value:?} here"));
+        }
+        self.hub.set_setting(scope, key, Some(value.to_owned())).map_err(|err| err.to_string())
+    }
+
+    fn starred(&self) -> Vec<Key> {
+        self.hub.store().starred_conversations().unwrap_or_default()
+    }
+
+    fn collapsed(&self) -> Vec<(Key, String)> {
+        self.hub.store().collapsed_groups().unwrap_or_default()
+    }
+
+    fn apply_curation(&self, starred: &[Key], collapsed: &[(Key, String)]) -> usize {
+        let changed = {
+            let mut store = self.hub.store();
+            store.set_starred_keys(starred).unwrap_or(0) + store.set_collapsed_groups(collapsed).unwrap_or(0)
+        };
+        if changed > 0 {
+            self.hub.changed(Change::Status);
+        }
+        changed
+    }
+
+    fn tiny_accounts(&self) -> Vec<crate::transfer::TinyAccount> {
+        let Some(session) = self.tiny_session() else {
+            return Vec::new();
+        };
+        adapters::tiny::transfer_rows(&session)
+            .into_iter()
+            .map(|row| crate::transfer::TinyAccount {
+                origin: row.origin,
+                user_id: row.user_id,
+                token: e2ee::transfer::SecretString::new(row.token),
+                display_name: row.display_name,
+                role: row.role,
+                e2ee: row.e2ee,
+            })
+            .collect()
+    }
+
+    fn network_accounts(&self) -> Vec<crate::transfer::NetworkAccount> {
+        let mut found = Vec::new();
+        for network in Network::ALL {
+            if network == Network::Tiny {
+                continue;
+            }
+            let session::Stored::Found(session) = session::read(network) else {
+                continue;
+            };
+            for signed in adapters::accounts(network, &session).unwrap_or_default() {
+                found.push(crate::transfer::NetworkAccount {
+                    account: AccountKey { network, account: signed.account },
+                    label: signed.name,
+                    session: e2ee::transfer::SecretString::new(signed.session),
+                });
+            }
+        }
+        found
+    }
+
+    fn adopt(&self, network: Network, session: &str) -> Result<Vec<AccountKey>, String> {
+        adopt(&self.hub, &self.adapters, network, session)
+    }
+
+    fn retire(&self, account: &AccountKey, how: crate::transfer::Retire) {
+        let Some(chat) = self.chat() else {
+            return;
+        };
+        match how {
+            crate::transfer::Retire::SignOut => {
+                let _ = chat.sign_out(account.clone(), true);
+            }
+            crate::transfer::Retire::ForgetLocally => chat.forget_locally(account),
+        }
+    }
+
+    fn approve(&self, reason: &str, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        adapters::tiny::e2ee::approve_owner(reason, cancelled)
+    }
+
+    fn tiny_new_device(&self, user_id: &str) -> Result<crate::transfer::NewTinyDevice, String> {
+        let (secrets, device_id, signature_key, key_packages, last_resort) = adapters::tiny::e2ee::transfer_new_device(user_id)?;
+        Ok(crate::transfer::NewTinyDevice { device_id, signature_key, secrets: Some(secrets), key_packages, last_resort })
+    }
+
+    fn tiny_cross_sign(&self, account: &crate::transfer::TinyAccount, device_id: &str, signature_key: &[u8]) -> Result<crate::transfer::CrossSigned, String> {
+        let saved = self.saved(account)?;
+        let (signature, signer) = adapters::tiny::e2ee::transfer_cross_sign(&saved, device_id, signature_key)?;
+        Ok(crate::transfer::CrossSigned { signature, signer })
+    }
+
+    fn tiny_pack_history(
+        &self,
+        account: &crate::transfer::TinyAccount,
+        scope: e2ee::link::Scope,
+        link_id: &[u8],
+        out: &std::path::Path,
+    ) -> Result<crate::transfer::PackedHistory, String> {
+        let saved = self.saved(account)?;
+        let (key, summary, public_trust) = adapters::tiny::e2ee::transfer_pack(&saved, scope, link_id, out)?;
+        Ok(crate::transfer::PackedHistory {
+            key: e2ee::Zeroizing::new(*key.as_bytes()),
+            bytes: summary.bytes,
+            sha256: summary.sha256,
+            chunks: summary.chunks,
+            public_trust,
+        })
+    }
+
+    fn tiny_merge_history(
+        &self,
+        saved: &str,
+        key: &[u8; 32],
+        link_id: &[u8],
+        archive: &std::path::Path,
+        signer: &e2ee::link::ApproveSigner,
+    ) -> Result<u64, String> {
+        let saved = adapters::tiny::parse(saved)?;
+        adapters::tiny::e2ee::transfer_merge(&saved, &e2ee::archive::ArchiveKey::from_bytes(*key), link_id, archive, signer)
+    }
+
+    fn tiny_retire_device(&self, account: &crate::transfer::TinyAccount) {
+        if let Ok(saved) = self.saved(account) {
+            adapters::tiny::e2ee::transfer_revoke_self(&saved);
+        }
+    }
+
+    fn tiny_new_sibling(&self, account: &crate::transfer::TinyAccount) {
+        if let Ok(saved) = self.saved(account) {
+            adapters::tiny::e2ee::transfer_sibling(&saved);
+        }
+    }
+
+    fn tiny_verified(&self, user_id: &str) -> std::collections::BTreeMap<String, String> {
+        crate::verified::all(&AccountKey { network: Network::Tiny, account: user_id.to_owned() })
+    }
+
+    fn tiny_merge_verified(&self, user_id: &str, verified: &std::collections::BTreeMap<String, String>) -> usize {
+        crate::verified::merge(&AccountKey { network: Network::Tiny, account: user_id.to_owned() }, verified).unwrap_or(0)
+    }
+
+    fn telegram_export_token(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(chat) = self.chat() else {
+            return Ok(None);
+        };
+        // The QR way of an ordinary sign-in: once the other device accepts its token, that
+        // sign-in finishes (or asks for the two-step password) on its own.
+        if let Response::Error { detail, .. } = chat.sign_in_step(Network::Telegram, None, None) {
+            return Err(detail);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Some(token) = adapters::telegram::signin::qr_token() {
+                return Ok(Some(token));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(None)
+    }
+
+    fn telegram_accept_token(&self, account: &AccountKey, token: &[u8]) -> Result<e2ee::transfer::TelegramHandoffOutcome, String> {
+        let (reply, answer) = channel();
+        let sent = lock(&self.adapters)
+            .get(account)
+            .map(|adapter| adapter.command(Command::TelegramAcceptLoginToken { token: token.to_vec(), reply }));
+        if sent.is_none() {
+            return Ok(e2ee::transfer::TelegramHandoffOutcome::Fallback);
+        }
+        Ok(match answer.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => e2ee::transfer::TelegramHandoffOutcome::Accepted,
+            _ => e2ee::transfer::TelegramHandoffOutcome::Fallback,
+        })
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

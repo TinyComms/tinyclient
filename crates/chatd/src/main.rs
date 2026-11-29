@@ -11,6 +11,15 @@ fn main() -> io::Result<()> {
         print!("{}", chatd::adapters::parity::markdown());
         return Ok(());
     }
+    // The lab's device-transfer driver: two scratch transfer sessions and a mock Tiny server.
+    if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("device-transfer") {
+        if let Err(err) = chatd::transfer::prove_device_transfer() {
+            eprintln!("device-transfer: {err}");
+            std::process::exit(1);
+        }
+        eprintln!("prove-device-transfer:0");
+        return Ok(());
+    }
     if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("tiny-reauth-history") {
         if let Err(err) = chatd::adapters::tiny::prove_reauthenticated_history() {
             eprintln!("tiny-reauth-history: {err}");

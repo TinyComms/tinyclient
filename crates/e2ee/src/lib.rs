@@ -16,6 +16,9 @@
 //! * [`link`]: linking a new device of a person from one they have (the code, the channel, the
 //!   messages), and [`archive`]: the history it is given, as a sealed stream. [`backup`]: the
 //!   same archive in a file, under a key from a passphrase (Argon2id).
+//! * [`transfer`]: moving or adding a whole client to another device (`tiny-transfer-1.` codes,
+//!   the ECDH + secret and SPAKE2 handshakes, the channel and its relay pieces, the wire
+//!   messages, bulk streams and the offline `TNYT1` file).
 //!
 //! # The calls, in the order a client makes them
 //!
@@ -65,6 +68,7 @@ pub mod repair;
 pub mod safety;
 mod sealed;
 pub mod store;
+pub mod transfer;
 mod wire;
 
 pub use engine::{Config, Engine, CIPHERSUITE};
@@ -109,6 +113,29 @@ pub mod parsers {
             }
             let _ = pending.accept(bytes);
         }
+    }
+
+    /// A pasted or scanned transfer code, a handshake answer, a PAKE share, channel and relay
+    /// messages opened with a channel from a fresh code, a LAN frame, a transfer file's header.
+    pub fn transfer(bytes: &[u8]) {
+        use crate::transfer as t;
+        let text = String::from_utf8_lossy(bytes);
+        let _ = t::TransferCode::parse(&text);
+        let _ = t::validate_relay_url(&text);
+        let _ = t::HandshakeInit::parse(bytes);
+        let _ = t::Tnyt1Header::parse(bytes);
+        let _ = t::read_frame(&mut &bytes[..]);
+        if let Ok(pake) = t::LanPake::start(t::TransferRole::New, [1u8; 16], "123456") {
+            let _ = pake.finish(bytes);
+        }
+        if let Ok(pending) = t::TransferPending::create(t::TransferRole::New, Vec::new(), None) {
+            if let Ok((_, mut old)) = t::join_transfer(pending.code()) {
+                let _ = old.receive(bytes);
+                let _ = old.receive_relay(bytes);
+            }
+        }
+        let key = crate::archive::ArchiveKey::from_bytes([7u8; 32]);
+        let _ = t::open_stream(&key, b"fuzz", bytes, std::io::sink(), 1 << 20);
     }
 
     /// A backup file's header.

@@ -101,6 +101,14 @@
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- The transfer sheet's QR scanner (QrScanActivity, started from Rust): Camera2 only. -->
+        <activity
+            android:name="dev.tinyclient.app.QrScanActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
         <!-- A call in progress: its notification, and the microphone, camera and screen share
              kept running in the background. -->
         <service

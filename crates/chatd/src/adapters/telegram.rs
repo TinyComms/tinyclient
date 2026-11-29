@@ -1818,6 +1818,12 @@ fn serve(account: &Arc<Account>, command: Command) {
         Command::TelegramCallSignal { conversation_id, data } => {
             call::send_signal(account, &conversation_id, &data);
         }
+        Command::TelegramAcceptLoginToken { token, reply } => {
+            // The other device's sign-in finishes on its own once this is accepted. The token
+            // is used once and never logged.
+            let accepted = account.ask(&tl::functions::auth::AcceptLoginToken { token });
+            let _ = reply.send(accepted.map(drop).map_err(refused));
+        }
         Command::TelegramCallSpeaking { speaking, .. } => {
             group_call::on_local_speaking(account, speaking);
         }

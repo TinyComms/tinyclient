@@ -10,6 +10,7 @@
 //! | H.264 | `AvcEncoder`, `AvcDecoder` (MediaCodec) |
 //! | Discord, Slack, Teams | `WebSession` + `WebSignInActivity` (WebView) |
 //! | a Tiny server | `AuthSession` (Custom Tab; chatd's loopback listener receives the redirect) |
+//! | the transfer sheet's QR scanner | `QrScanActivity` (Camera2 luma frames, decoded in Rust) |
 //!
 //! It also routes the call screen's hooks (`gui::call::phone::hooks`): Open Settings, the audio
 //! route menu and the camera flip. Threads and blocking follow docs/mobile-platform.md: every
@@ -22,6 +23,7 @@ mod location;
 #[cfg(feature = "demo")]
 mod loopback;
 mod natives;
+mod qr;
 mod selfie;
 mod selftest;
 mod web;
@@ -43,6 +45,7 @@ pub fn register() {
     protocol::web_sign_in::register(phone);
     protocol::device_approval::register(Arc::new(approval::AndroidApproval));
     protocol::location::register(Arc::new(location::AndroidLocation));
+    protocol::qr_scan::register(Arc::new(qr::AndroidQrScanner));
     hooks::route_system_settings(|_| open_settings());
     hooks::route_audio(routes, choose_route);
     hooks::route_flip(flip);

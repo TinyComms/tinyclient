@@ -584,6 +584,11 @@ impl Hub {
         }
     }
 
+    /// The device transfer on this device moved on. Ephemeral: only the newest state is kept.
+    pub fn transfer_changed(&self, state: protocol::DeviceTransferState) {
+        self.changed(Change::Transfer(state));
+    }
+
     /// Everything a shell holds may be stale (the cache was cleared): its next `Wait` answers
     /// `reset`, and it reads what is on screen again.
     pub fn reset(&self) {
