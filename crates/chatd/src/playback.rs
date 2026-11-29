@@ -92,6 +92,8 @@ struct Slot {
     output: Option<String>,
     /// A round video message: mediad decodes the picture too, and loops it.
     round: bool,
+    /// A full video or MP4 GIF: mediad decodes its video track, without voice auto-advance.
+    video: bool,
     looped: bool,
     /// The running mediad's stdin. Closing it is the pause.
     stdin: Option<Box<dyn Write + Send>>,
@@ -148,7 +150,22 @@ impl Player {
     /// The shell's request. Errors are words for the user.
     pub fn request(&self, hub: &Arc<Hub>, media: &Path, request: PlayRequest) -> Result<(), String> {
         match request {
-            PlayRequest::Start { account, file, path, conversation, message, title, at, rate, output, round, muted, looped } => {
+            PlayRequest::Start {
+                account,
+                file,
+                path,
+                conversation,
+                message,
+                title,
+                at,
+                rate,
+                output,
+                round,
+                video,
+                muted,
+                volume,
+                looped,
+            } => {
                 let path = PathBuf::from(path);
                 let preview = hub.recorder.shown().is_some_and(|recording| {
                     recording.conversation == conversation && recording.conversation.account() == account
@@ -158,11 +175,31 @@ impl Player {
                 if !inside(media, &path) && !preview {
                     return Err("That file is not in tinyclient's media cache.".to_owned());
                 }
-                self.start(hub, media.to_path_buf(), Start { account, file, path, conversation, message, title, at, rate, output, round, muted, looped });
+                self.start(
+                    hub,
+                    media.to_path_buf(),
+                    Start {
+                        account,
+                        file,
+                        path,
+                        conversation,
+                        message,
+                        title,
+                        at,
+                        rate,
+                        output,
+                        round,
+                        video,
+                        muted,
+                        volume: volume.min(100),
+                        looped,
+                    },
+                );
             }
             PlayRequest::Pause => self.pause(hub),
             PlayRequest::Seek { at } => self.seek(hub, at),
             PlayRequest::Rate { rate } => self.rate(hub, rate),
+            PlayRequest::Volume { volume } => self.volume(hub, volume),
             PlayRequest::Next => self.step(hub, media, true),
             PlayRequest::Previous => self.step(hub, media, false),
             PlayRequest::Stop => self.stop(hub),
@@ -171,8 +208,9 @@ impl Player {
     }
 
     fn start(&self, hub: &Arc<Hub>, media_dir: PathBuf, start: Start) {
-        let has_next = adjacent_playable(hub, &start.conversation, &start.message, true).is_some();
-        let has_previous = adjacent_playable(hub, &start.conversation, &start.message, false).is_some();
+        let auto_chain = !start.video || start.round;
+        let has_next = auto_chain && adjacent_playable(hub, &start.conversation, &start.message, true).is_some();
+        let has_previous = auto_chain && adjacent_playable(hub, &start.conversation, &start.message, false).is_some();
         let started_conv = start.conversation.clone();
         let started_msg = start.message.clone();
         let mut slot = lock(&self.slot);
@@ -189,6 +227,7 @@ impl Player {
         });
         let duration = same.map_or(0, |shown| shown.duration);
         let rate = if RATES.contains(&start.rate) { start.rate } else { 100 };
+        let volume = if start.muted { 0 } else { start.volume.min(100) };
         slot.shown = Some(Playback {
             account: start.account,
             file: start.file,
@@ -202,13 +241,16 @@ impl Player {
             rate,
             has_next,
             has_previous,
-            muted: start.muted,
+            muted: start.muted || volume == 0,
+            video: start.video || start.round,
+            volume,
             picture: None,
         });
         slot.path = start.path;
         slot.media_dir = media_dir;
         slot.output = start.output;
         slot.round = start.round;
+        slot.video = start.video;
         slot.looped = start.looped;
         let ok = match self.spawn(hub, &slot, generation) {
             Ok(stdin) => {
@@ -265,7 +307,9 @@ impl Player {
                         output,
                         // Auto-advance plays the next note as sound only, as it did before round notes drew in their circle.
                         round: false,
+                        video: false,
                         muted: false,
+                        volume: 100,
                         looped: false,
                     },
                 );
@@ -301,6 +345,8 @@ impl Player {
             has_next,
             has_previous,
             muted: false,
+            video: false,
+            volume: 100,
             picture: None,
         });
         slot.waiting = Some(WaitingFile {
@@ -357,7 +403,9 @@ impl Player {
                             output: waiting.output,
                             // Auto-advance plays the next note as sound only, as it did before round notes drew in their circle.
                             round: false,
+                            video: false,
                             muted: false,
+                            volume: 100,
                             looped: false,
                         },
                     );
@@ -406,7 +454,9 @@ impl Player {
             rate: shown.rate,
             output: slot.output.clone(),
             round: slot.round,
+            video: slot.video,
             muted: shown.muted,
+            volume: shown.volume,
             looped: slot.looped,
         };
         write_frame(&mut stdin, &open)?;
@@ -432,10 +482,11 @@ impl Player {
                     return;
                 }
                 let paused = slot.stdin.is_none();
+                let auto_chain = !slot.video || slot.round;
                 let Some(shown) = &slot.shown else {
                     return;
                 };
-                if paused {
+                if paused || !auto_chain {
                     None
                 } else {
                     Some((
@@ -589,6 +640,23 @@ impl Player {
         self.tell(hub);
     }
 
+    fn volume(&self, hub: &Hub, volume: u8) {
+        let clamped = volume.min(100);
+        let mut slot = lock(&self.slot);
+        let Some(shown) = &mut slot.shown else {
+            return;
+        };
+        shown.volume = clamped;
+        shown.muted = clamped == 0;
+        if let Some(stdin) = &mut slot.stdin {
+            if write_frame(stdin, &PlayerRequest::Volume { volume: clamped }).is_err() {
+                slot.stdin = None;
+            }
+        }
+        drop(slot);
+        self.tell(hub);
+    }
+
     pub fn stop(&self, hub: &Hub) {
         let mut slot = lock(&self.slot);
         let had = slot.shown.take().is_some();
@@ -629,7 +697,9 @@ struct Start {
     rate: u16,
     output: Option<String>,
     round: bool,
+    video: bool,
     muted: bool,
+    volume: u8,
     looped: bool,
 }
 

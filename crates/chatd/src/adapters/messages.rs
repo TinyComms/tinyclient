@@ -817,7 +817,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                             break;
                         }
                     }
-                    Command::Wanted(ids) => {
+                    Command::Wanted(ids) | Command::WantedSpan { ids, .. } => {
                         let _ = router_bg_tx.send(BgWork::Wanted(ids));
                     }
                     Command::OpenHome => {
@@ -1736,10 +1736,12 @@ fn message(account: &Account, note: &bugle::Note, page: &[bugle::Note]) -> Messa
         } else if !piece.media_id.is_empty() {
             remember_held(account, &id, piece, &note.conversation, &note.id);
         }
-        let label = if piece.name.is_empty() {
-            "File".into()
-        } else {
+        let label = if !piece.name.is_empty() {
             piece.name.clone()
+        } else if piece.mime.starts_with("video/") {
+            "Video".into()
+        } else {
+            "File".into()
         };
         let described = if still { &[][..] } else { piece.inline.as_slice() };
         let (duration, waveform) = facts(&piece.mime, described);
@@ -2552,7 +2554,7 @@ fn serve(account: &Arc<Account>, command: Command) {
                 .map_err(Refusal::Refused);
             let _ = reply.send(answer);
         }
-        Command::Wanted(ids) => wanted(account, &ids),
+        Command::Wanted(ids) | Command::WantedSpan { ids, .. } => wanted(account, &ids),
         Command::Watch(watching) => pictures(account, &watching),
         Command::Typing { conversation_id, activity: _ } => {
             if bugle::shows_typing(carrier_of(account, &conversation_id)) {

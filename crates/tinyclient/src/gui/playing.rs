@@ -10,13 +10,27 @@ use super::components::{glyph, tip};
 use super::state::Shell;
 use super::theme::{self, Type};
 use crate::client::ask;
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, Div, RenderImage, SharedString, Window};
 use protocol::{AccountKey, Key, PlayRequest, PlayState, Playback, Request, Response, RATES};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How often a playing file's players are drawn again: a waveform bar of a short message
 /// passes in about this long.
 const TICK: Duration = Duration::from_millis(200);
+
+/// Decodes one video playback JPEG frame into a GPUI `RenderImage` (BGRA), off the main thread.
+fn decode_video_frame(path: &Path) -> Option<Arc<RenderImage>> {
+    let jpeg = std::fs::read(path).ok()?;
+    let mut pixels = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+        .ok()?
+        .into_rgba8();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+}
 
 /// What the user asked to play, and where it was posted.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +44,11 @@ pub struct Play {
     pub at: Option<u32>,
     /// A round video message. A voice message leaves these false.
     pub round: bool,
+    /// A video or MP4 GIF played in the viewer or story stage.
+    pub video: bool,
     pub muted: bool,
+    /// Playback volume percent (`0..=100`).
+    pub volume: u8,
     pub looped: bool,
 }
 
@@ -45,7 +63,14 @@ pub struct State {
     pub refused: Option<(String, String)>,
     /// Where the file last played is on disk, to play it again from the now-playing bar.
     path: Option<String>,
+    /// True when the active playback is a full-screen viewer/story video (controlled by its own bar).
+    viewer_video: bool,
     ticking: bool,
+    /// Live decoded video frame for the currently playing (or paused) video / round video.
+    video_key: Option<(AccountKey, String)>,
+    video_frame: Option<Arc<RenderImage>>,
+    video_newest: Option<(u64, String)>,
+    video_reading: Option<u64>,
 }
 
 pub fn now_ms() -> u64 {
@@ -88,12 +113,101 @@ impl State {
     pub fn of(&self, account: &AccountKey, file: &str) -> Option<&Playback> {
         self.playback.as_ref().filter(|playback| playback.is(account, file))
     }
+
+    /// The newest decoded video frame for `(account, file)`, kept across pause so the paused
+    /// frame stays crisp on screen until playback stops or switches files.
+    pub fn video_frame(&self, account: &AccountKey, file: &str) -> Option<Arc<RenderImage>> {
+        self.video_key
+            .as_ref()
+            .filter(|(a, f)| a == account && f == file)
+            .and_then(|_| self.video_frame.clone())
+    }
 }
 
 impl Shell {
+    fn clear_video_frame(&mut self, cx: &mut Context<Self>) {
+        self.playing_state.video_key = None;
+        self.playing_state.video_newest = None;
+        self.playing_state.video_reading = None;
+        if let Some(gone) = self.playing_state.video_frame.take() {
+            cx.drop_image(gone, None);
+        }
+    }
+
+    fn follow_video_frame(&mut self, playback: Option<&Playback>, cx: &mut Context<Self>) {
+        let Some(playback) = playback else {
+            self.clear_video_frame(cx);
+            return;
+        };
+        let key = (playback.account.clone(), playback.file.clone());
+        if self.playing_state.video_key.as_ref() != Some(&key) {
+            self.clear_video_frame(cx);
+            self.playing_state.video_key = Some(key.clone());
+        }
+        let Some(picture) = playback.picture.as_ref().filter(|p| !p.path.is_empty()) else {
+            return;
+        };
+        if self
+            .playing_state
+            .video_newest
+            .as_ref()
+            .is_some_and(|(gen, path)| picture.generation <= *gen && path == &picture.path)
+        {
+            return;
+        }
+        self.playing_state.video_newest = Some((picture.generation, picture.path.clone()));
+        if self.playing_state.video_reading.is_some() {
+            return;
+        }
+        self.read_next_video_frame(key, cx);
+    }
+
+    fn read_next_video_frame(&mut self, key: (AccountKey, String), cx: &mut Context<Self>) {
+        if self.playing_state.video_reading.is_some() || self.playing_state.video_key.as_ref() != Some(&key) {
+            return;
+        }
+        let Some((generation, path)) = self.playing_state.video_newest.clone() else {
+            return;
+        };
+        self.playing_state.video_reading = Some(generation);
+        let read_path = std::path::PathBuf::from(&path);
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move { decode_video_frame(&read_path) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.playing_state.video_reading = None;
+                let still_same = shell.playing_state.video_key.as_ref() == Some(&key);
+                if let Some(image) = decoded {
+                    if still_same {
+                        if let Some(old) = shell.playing_state.video_frame.replace(image) {
+                            cx.drop_image(old, None);
+                        }
+                        shell.conversation_redraw(cx);
+                        cx.notify();
+                    } else {
+                        cx.drop_image(image, None);
+                    }
+                }
+                if still_same
+                    && shell
+                        .playing_state
+                        .video_newest
+                        .as_ref()
+                        .is_some_and(|(newest, newest_path)| *newest != generation || newest_path != &path)
+                {
+                    shell.read_next_video_frame(key, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// `Change::Playback`. A file that plays starts the clock the players are drawn by.
     pub(super) fn playback_changed(&mut self, playback: Option<Playback>, cx: &mut Context<Self>) {
         let playing = playback.as_ref().is_some_and(|playback| playback.state == PlayState::Playing);
+        self.follow_video_frame(playback.as_ref(), cx);
         self.playing_state.playback = playback;
         self.conversation_redraw(cx);
         cx.notify();
@@ -146,6 +260,16 @@ impl Shell {
             _ => 0,
         });
         let duration = self.playing_state.of(&play.account, &play.file).map_or(0, |shown| shown.duration);
+        let volume = if play.muted { 0 } else { play.volume.min(100) };
+        let same_key = self
+            .playing_state
+            .video_key
+            .as_ref()
+            .is_some_and(|(a, f)| a == &play.account && f == &play.file);
+        if !same_key {
+            self.clear_video_frame(cx);
+            self.playing_state.video_key = Some((play.account.clone(), play.file.clone()));
+        }
         self.playing_state.playback = Some(Playback {
             account: play.account.clone(),
             file: play.file.clone(),
@@ -159,11 +283,14 @@ impl Shell {
             rate,
             has_next: false,
             has_previous: false,
-            muted: play.muted,
+            muted: play.muted || volume == 0,
+            video: play.video || play.round,
+            volume,
             picture: None,
         });
         self.playing_state.refused = None;
         self.playing_state.path = Some(play.path.clone());
+        self.playing_state.viewer_video = play.video && !play.round;
         let request = PlayRequest::Start {
             account: play.account,
             file: play.file,
@@ -175,7 +302,9 @@ impl Shell {
             rate,
             output: self.chosen_output(),
             round: play.round,
+            video: play.video,
             muted: play.muted,
+            volume,
             looped: play.looped,
         };
         self.play_ask(request, Some(file), cx);
@@ -235,9 +364,23 @@ impl Shell {
         self.play_ask(PlayRequest::Next, None, cx);
     }
 
+    /// Sets playback volume (`0..=100`, where `0` mutes) live on the active player.
+    pub(super) fn play_volume(&mut self, volume: u8, cx: &mut Context<Self>) {
+        let clamped = volume.min(100);
+        if let Some(shown) = &mut self.playing_state.playback {
+            shown.volume = clamped;
+            shown.muted = clamped == 0;
+        }
+        self.play_ask(PlayRequest::Volume { volume: clamped }, None, cx);
+        self.conversation_redraw(cx);
+        cx.notify();
+    }
+
     /// The now-playing bar's ✕: stops, and the bar goes.
     pub(super) fn play_stop(&mut self, cx: &mut Context<Self>) {
+        self.clear_video_frame(cx);
         self.playing_state.playback = None;
+        self.playing_state.viewer_video = false;
         self.play_ask(PlayRequest::Stop, None, cx);
         self.conversation_redraw(cx);
         cx.notify();
@@ -246,6 +389,9 @@ impl Shell {
     /// Above the call dock, in every sidebar mode: what is playing, or paused, with previous/next,
     /// play and pause, the time, and a ✕. A click on the words goes back to the conversation.
     pub(super) fn now_playing(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.playing_state.viewer_video {
+            return None;
+        }
         let shown = self.playing_state.playback.as_ref()?;
         let failed = match &shown.state {
             PlayState::Ended => return None,
@@ -421,7 +567,9 @@ impl Shell {
                 title: shown.title,
                 at: None,
                 round: false,
-                muted: false,
+                video: shown.video,
+                muted: shown.muted,
+                volume: shown.volume,
                 looped: false,
             },
             cx,

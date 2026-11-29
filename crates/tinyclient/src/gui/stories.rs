@@ -7,9 +7,10 @@
 
 use super::components::{button, glyph, icon_button, modal_layer, ButtonKind};
 use super::input::TextInput;
+use super::playing;
 use super::state::Shell;
 use super::theme::{self, Type};
-use gpui::{div, img, prelude::*, px, AnyElement, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Task, Window};
+use gpui::{div, img, prelude::*, px, AnyElement, Context, Div, Entity, FocusHandle, Focusable, ImageSource, KeyDownEvent, MouseButton, Task, Window};
 use protocol::{AccountKey, Key, PeerStoryRing, Request, Response, Story, StoryMediaKind};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -51,6 +52,8 @@ pub(super) struct Viewer {
     pub focus: FocusHandle,
     pub hovered: Rc<Cell<bool>>,
     pub reply_focused: Rc<Cell<bool>>,
+    /// File id of the video story currently started in `mediad --play`.
+    pub playing_video: Option<String>,
 }
 
 impl Viewer {
@@ -239,6 +242,7 @@ impl Shell {
             focus,
             hovered: Rc::new(Cell::new(false)),
             reply_focused: Rc::new(Cell::new(false)),
+            playing_video: None,
         });
         cx.notify();
 
@@ -310,7 +314,62 @@ impl Shell {
         .detach();
     }
 
+    fn stop_story_video(&mut self, cx: &mut Context<Self>) {
+        let Some((account, file_id)) = self
+            .story_state
+            .viewer
+            .as_mut()
+            .and_then(|v| v.playing_video.take().map(|f| (v.account.clone(), f)))
+        else {
+            return;
+        };
+        if self.playing_state.of(&account, &file_id).is_some() {
+            self.play_stop(cx);
+        }
+    }
+
+    fn maybe_start_story_video(&mut self, cx: &mut Context<Self>) {
+        let candidate = self.story_state.viewer.as_ref().and_then(|v| {
+            let story = v.current()?;
+            if story.media_kind != StoryMediaKind::Video {
+                return None;
+            }
+            let file = story.media.as_ref()?;
+            if v.playing_video.as_deref() == Some(file.id.as_str()) {
+                return None;
+            }
+            let path = self
+                .media_path(&Key::new(&v.account, ""), Some(file))
+                .or_else(|| file.path.as_ref().filter(|p| !p.is_empty()).map(PathBuf::from))?;
+            Some((v.account.clone(), v.peer.clone(), v.author_name.clone(), story.id.clone(), file.id.clone(), path))
+        });
+        let Some((account, peer, author, story_id, file_id, path)) = candidate else {
+            return;
+        };
+        if let Some(viewer) = self.story_state.viewer.as_mut() {
+            viewer.playing_video = Some(file_id.clone());
+        }
+        self.play(
+            playing::Play {
+                account,
+                file: file_id,
+                path: path.display().to_string(),
+                conversation: peer,
+                message: story_id,
+                title: author,
+                at: Some(0),
+                round: false,
+                video: true,
+                muted: false,
+                volume: 100,
+                looped: false,
+            },
+            cx,
+        );
+    }
+
     pub(in crate::gui) fn close_story_viewer(&mut self, cx: &mut Context<Self>) {
+        self.stop_story_video(cx);
         self.story_state.viewer = None;
         cx.notify();
     }
@@ -332,17 +391,21 @@ impl Shell {
     }
 
     fn fetch_current_story_media(&mut self, cx: &mut Context<Self>) {
-        let want = self.story_state.viewer.as_ref().and_then(|v| {
-            let story = v.current()?;
-            let file = story.media.as_ref().or(story.thumb.as_ref())?;
-            Some((v.account.clone(), file.clone()))
-        });
-        if let Some((account, file)) = want {
-            let key = Key::new(&account, "");
-            if self.media_missing(&key, &file) {
-                self.want_media(vec![(key, file.id)], cx);
+        let mut asks = Vec::new();
+        if let Some(v) = self.story_state.viewer.as_ref() {
+            if let Some(story) = v.current() {
+                let key = Key::new(&v.account, "");
+                for file in [story.thumb.as_ref(), story.media.as_ref()].into_iter().flatten() {
+                    if self.media_missing(&key, file) {
+                        asks.push((key.clone(), file.id.clone()));
+                    }
+                }
             }
         }
+        if !asks.is_empty() {
+            self.want_media(asks, cx);
+        }
+        self.maybe_start_story_video(cx);
     }
 
     fn arm_story_timer(&mut self, cx: &mut Context<Self>) {
@@ -359,6 +422,16 @@ impl Shell {
                 cx.background_executor().timer(tick).await;
                 let keep_going = this
                     .update(cx, |shell, cx| {
+                        let Some(viewer) = shell.story_state.viewer.as_mut() else {
+                            return false;
+                        };
+                        // Start video playback as soon as the video story's MP4 lands on disk.
+                        let needs_video = viewer
+                            .current()
+                            .is_some_and(|s| s.media_kind == StoryMediaKind::Video && s.media.as_ref().is_some_and(|f| viewer.playing_video.as_deref() != Some(f.id.as_str())));
+                        if needs_video {
+                            shell.maybe_start_story_video(cx);
+                        }
                         let Some(viewer) = shell.story_state.viewer.as_mut() else {
                             return false;
                         };
@@ -387,6 +460,7 @@ impl Shell {
     }
 
     fn story_next(&mut self, cx: &mut Context<Self>) {
+        self.stop_story_video(cx);
         let mut should_mark = None;
         let advanced = if let Some(viewer) = self.story_state.viewer.as_mut() {
             let moved = viewer.next();
@@ -417,6 +491,7 @@ impl Shell {
     }
 
     fn story_prev(&mut self, cx: &mut Context<Self>) {
+        self.stop_story_video(cx);
         let mut should_mark = None;
         if let Some(viewer) = self.story_state.viewer.as_mut() {
             if viewer.prev() {
@@ -561,9 +636,17 @@ impl Shell {
             parts.join(" · ")
         });
 
-        // Resolve story media image path on disk if fetched.
+        // Resolve live decoded video frame for video stories, or poster/photo path on disk.
+        let live_video = cur
+            .filter(|s| s.media_kind == StoryMediaKind::Video)
+            .and_then(|s| s.media.as_ref())
+            .and_then(|f| self.playing_state.video_frame(&viewer.account, &f.id));
         let media_path: Option<PathBuf> = cur.and_then(|s| {
-            let file = s.media.as_ref().or(s.thumb.as_ref())?;
+            let file = if s.media_kind == StoryMediaKind::Video {
+                s.thumb.as_ref()?
+            } else {
+                s.media.as_ref().or(s.thumb.as_ref())?
+            };
             self.media_path(&Key::new(&viewer.account, ""), Some(file))
                 .or_else(|| file.path.as_ref().filter(|p| !p.is_empty()).map(PathBuf::from))
         });
@@ -601,7 +684,14 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center();
-            if let Some(path) = media_path {
+            if let Some(frame) = live_video {
+                stage = stage.child(
+                    img(ImageSource::Render(frame))
+                        .max_w_full()
+                        .max_h(px(440.))
+                        .object_fit(gpui::ObjectFit::Contain),
+                );
+            } else if let Some(path) = media_path {
                 stage = stage.child(
                     img(path)
                         .max_w_full()

@@ -134,38 +134,44 @@ impl Clock {
 
 pub fn run() -> io::Result<()> {
     let told = requests();
-    let (path, at, rate, output, round, muted, looped) = match told.recv() {
-        Ok(Some(PlayerRequest::Open { path, at, rate, output, round, muted, looped })) => (path, at, rate, output, round, muted, looped),
+    let (path, at, rate, output, round, video, mut muted, volume, looped) = match told.recv() {
+        Ok(Some(PlayerRequest::Open { path, at, rate, output, round, video, muted, volume, looped })) => {
+            (path, at, rate, output, round, video, muted, volume.min(100), looped)
+        }
         Ok(Some(other)) => {
             tracing::warn!("mediad: {other:?} before Open");
             fail("Playing could not start.")
         }
         _ => return Ok(()),
     };
+    let mut gain = if muted { 0.0f32 } else { f32::from(volume) / 100.0 };
     let file = Path::new(&path);
     let opened = Source::open(file);
-    // `NO_AUDIO` is a video container with no audio track. Anything else, including a track
-    // this build cannot decode, still fails before the picture is opened.
+    let decode_video = round || video;
+    // `NO_AUDIO` is a video container with no audio track. For general videos (`video == true`),
+    // an unsupported audio codec (e.g. AC-3 or AMR) still lets the picture play silently rather
+    // than blocking playback completely; round notes keep the stricter check.
     let no_audio = opened.as_ref().is_err_and(|detail| detail == crate::decode::NO_AUDIO);
-    let mut reel = if round && (opened.is_ok() || no_audio) {
+    let mut reel = if decode_video && (opened.is_ok() || no_audio || video) {
         Some(Reel::open(file).unwrap_or_else(|detail| fail(detail)))
     } else {
         None
     };
     let mut sound = match opened {
         Ok(source) => Sound::File(source),
-        Err(_) if no_audio => match reel.as_ref() {
+        Err(_) if no_audio || video => match reel.as_ref() {
             Some(picture) => Sound::Silent { duration: picture.duration(), cursor: 0 },
             None => fail(crate::decode::NO_AUDIO.to_owned()),
         },
         Err(detail) => fail(detail),
     };
-    let duration = sound.duration();
+    let duration = sound.duration().max(reel.as_ref().map_or(0, Reel::duration));
     let mut speaker = Speaker::open(output.as_deref()).unwrap_or_else(|err| {
         tracing::warn!("mediad: speaker: {err:?}");
         fail("The speaker could not be opened.")
     });
-    let mut stretch = Stretch::new(rate_of(rate));
+    let mut current_rate = rate_of(rate);
+    let mut stretch = Stretch::new(current_rate);
     let mut clock = Clock { from: 0, read: 0 };
     if at > 0 && (duration == 0 || at < duration) {
         clock.from = sound.seek(at).unwrap_or_else(|detail| fail(detail));
@@ -174,6 +180,11 @@ pub fn run() -> io::Result<()> {
         }
     }
     send(&PlayerEvent::Playing { at: clock.from, duration, rate: stretch.rate() });
+    if let Some(reel) = &mut reel {
+        if let Some(frame) = reel.catch_up(clock.from).unwrap_or_else(|detail| fail(detail)) {
+            send(&frame);
+        }
+    }
 
     let ahead = (AHEAD.as_secs_f64() * f64::from(RATE)) as usize;
     let (mut piece, mut made) = (Vec::new(), Vec::new());
@@ -184,14 +195,18 @@ pub fn run() -> io::Result<()> {
         match told.recv_timeout(wait) {
             Ok(Some(PlayerRequest::Seek { at })) => {
                 speaker.clear();
-                let rate = stretch.rate();
-                stretch.reset(rate);
+                stretch.reset(current_rate);
                 clock = Clock { from: sound.seek(at).unwrap_or_else(|detail| fail(detail)), read: 0 };
                 if let Some(reel) = &mut reel {
                     reel.seek(clock.from).unwrap_or_else(|detail| fail(detail));
                 }
                 ended = false;
-                send(&PlayerEvent::Playing { at: clock.from, duration, rate });
+                send(&PlayerEvent::Playing { at: clock.from, duration, rate: current_rate });
+                if let Some(reel) = &mut reel {
+                    if let Some(frame) = reel.catch_up(clock.from).unwrap_or_else(|detail| fail(detail)) {
+                        send(&frame);
+                    }
+                }
                 continue;
             }
             Ok(Some(PlayerRequest::Rate { rate })) => {
@@ -199,13 +214,25 @@ pub fn run() -> io::Result<()> {
                 speaker.clear();
                 // What was held is fed again at the new speed, so nothing is skipped; what the
                 // speaker dropped is read again from `at`.
-                stretch.reset(rate_of(rate));
+                current_rate = rate_of(rate);
+                stretch.reset(current_rate);
                 clock = Clock { from: sound.seek(at).unwrap_or_else(|detail| fail(detail)), read: 0 };
                 if let Some(reel) = &mut reel {
                     reel.seek(clock.from).unwrap_or_else(|detail| fail(detail));
                 }
                 ended = false;
-                send(&PlayerEvent::Playing { at: clock.from, duration, rate: stretch.rate() });
+                send(&PlayerEvent::Playing { at: clock.from, duration, rate: current_rate });
+                if let Some(reel) = &mut reel {
+                    if let Some(frame) = reel.catch_up(clock.from).unwrap_or_else(|detail| fail(detail)) {
+                        send(&frame);
+                    }
+                }
+                continue;
+            }
+            Ok(Some(PlayerRequest::Volume { volume })) => {
+                let clamped = volume.min(100);
+                muted = clamped == 0;
+                gain = f32::from(clamped) / 100.0;
                 continue;
             }
             Ok(Some(PlayerRequest::Open { .. })) => tracing::warn!("mediad: a second Open is ignored"),
@@ -218,18 +245,27 @@ pub fn run() -> io::Result<()> {
         if speaker.broken() {
             fail("The speaker stopped.");
         }
+        if let Some(reel) = &mut reel {
+            if let Some(frame) = reel.catch_up(clock.heard(&stretch, &speaker)).unwrap_or_else(|detail| fail(detail)) {
+                send(&frame);
+            }
+        }
         if ended {
             if speaker.queued() == 0 {
                 if looped {
                     speaker.clear();
-                    let rate = stretch.rate();
-                    stretch.reset(rate);
+                    stretch.reset(current_rate);
                     clock = Clock { from: sound.seek(0).unwrap_or_else(|detail| fail(detail)), read: 0 };
                     if let Some(reel) = &mut reel {
                         reel.seek(0).unwrap_or_else(|detail| fail(detail));
                     }
                     ended = false;
-                    send(&PlayerEvent::Playing { at: 0, duration, rate });
+                    send(&PlayerEvent::Playing { at: 0, duration, rate: current_rate });
+                    if let Some(reel) = &mut reel {
+                        if let Some(frame) = reel.catch_up(0).unwrap_or_else(|detail| fail(detail)) {
+                            send(&frame);
+                        }
+                    }
                     continue;
                 }
                 send(&PlayerEvent::Ended { duration: duration.max(clock.heard(&stretch, &speaker)) });
@@ -245,17 +281,23 @@ pub fn run() -> io::Result<()> {
         clock.read += (piece.len() / CHANNELS) as u64;
         made.clear();
         stretch.push(&piece, &mut made);
-        if muted {
+        if muted || gain == 0.0 {
             made.fill(0.);
-        }
-        if let Some(reel) = &mut reel {
-            if let Some(frame) = reel.catch_up(clock.heard(&stretch, &speaker)).unwrap_or_else(|detail| fail(detail)) {
-                send(&frame);
+        } else if (gain - 1.0).abs() > f32::EPSILON {
+            for sample in &mut made {
+                *sample *= gain;
             }
         }
         if !more {
             // The stretcher's last windows: what it holds is played through at normal speed.
-            let left = stretch.reset(100);
+            let mut left = stretch.reset(100);
+            if muted || gain == 0.0 {
+                left.fill(0.);
+            } else if (gain - 1.0).abs() > f32::EPSILON {
+                for sample in &mut left {
+                    *sample *= gain;
+                }
+            }
             made.extend_from_slice(&left);
             ended = true;
         }

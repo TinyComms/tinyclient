@@ -13,7 +13,7 @@ mod header;
 mod icons;
 pub(in crate::gui) mod images;
 pub(in crate::gui) mod links;
-mod media;
+pub(super) mod media;
 mod pages;
 mod player;
 pub(super) mod rich;

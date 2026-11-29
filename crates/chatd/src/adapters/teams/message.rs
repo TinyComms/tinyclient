@@ -1050,8 +1050,18 @@ impl Teams {
             // The cache fetches Graph's content address. The sharing address stays the link.
             media.push((file.clone(), super::graph_content(&self.graph, url)));
             let shown = matches!(kind, MediaKind::Image | MediaKind::Video);
+            let shared_mime = if kind == MediaKind::Video {
+                match named.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
+                    Some("webm") => "video/webm",
+                    Some("mov") => "video/quicktime",
+                    _ => "video/mp4",
+                }
+            } else {
+                ""
+            };
             message.attachments.push(Attachment {
                 thumb: (kind == MediaKind::Image).then(|| file.clone()),
+                mime: shared_mime.to_owned(),
                 ..Attachment::new(named, file)
             });
             // A picture or a video is the row. A document keeps its name as a link, so it can

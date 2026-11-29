@@ -57,6 +57,10 @@ impl Drop for Player {
 
 impl Player {
     fn open(name: &str, path: &str, at: u32, rate: u16) -> Player {
+        Self::open_with(name, path, at, rate, false, false, 100, false)
+    }
+
+    fn open_with(name: &str, path: &str, at: u32, rate: u16, video: bool, muted: bool, volume: u8, looped: bool) -> Player {
         let sink = std::env::temp_dir().join(format!("tinyclient-play-{}-{name}.pcm", std::process::id()));
         let dir = std::env::temp_dir().join(format!("tinyclient-play-{}-{name}", std::process::id()));
         let mut child = Command::new(env!("CARGO_BIN_EXE_mediad"))
@@ -70,7 +74,17 @@ impl Player {
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         let mut player = Player { child, out, sink, dir };
-        player.ask(&PlayerRequest::Open { path: path.to_owned(), at, rate, output: None, round: false, muted: false, looped: false });
+        player.ask(&PlayerRequest::Open {
+            path: path.to_owned(),
+            at,
+            rate,
+            output: None,
+            round: false,
+            video,
+            muted,
+            volume,
+            looped,
+        });
         player
     }
 
@@ -170,4 +184,183 @@ fn a_file_that_is_gone_or_not_audio_fails_in_words() {
         assert_eq!(player.child.wait().unwrap().code(), Some(2));
         let _ = std::fs::remove_file(&player.sink);
     }
+}
+
+fn ebml_vint_size(len: usize) -> Vec<u8> {
+    if len < 0x7F {
+        vec![0x80 | (len as u8)]
+    } else if len < 0x3FFF {
+        let v = (len as u16) | 0x4000;
+        v.to_be_bytes().to_vec()
+    } else {
+        let v = (len as u32) | 0x1000_0000;
+        v.to_be_bytes().to_vec()
+    }
+}
+
+fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(id.len() + 4 + payload.len());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&ebml_vint_size(payload.len()));
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Encodes a real multi-frame VP8 WebM video (no audio track) so `mediad --play` video tests run
+/// deterministically on every platform without downloading external codecs.
+fn write_vp8_webm(path: &Path, width: u32, height: u32, frame_count: usize, step_ms: u16) {
+    let cfg = vp8_encoder::EncoderConfig::new(width, height, 20, 400_000);
+    let mut enc = vp8_encoder::Encoder::new(cfg).expect("vp8 encoder");
+    let (w, h) = (width as usize, height as usize);
+    let mut frames = Vec::with_capacity(frame_count);
+    for idx in 0..frame_count {
+        let luma = (60 + (idx * 15) % 160) as u8;
+        let mut i420 = vec![luma; w * h];
+        i420.resize(w * h + (w / 2) * (h / 2) * 2, 128);
+        let pic = vp8_decoder::Picture::from_i420(&i420, width, height).unwrap();
+        let pkt = enc.encode(&pic, idx % 6 == 0).expect("vp8 encode").expect("vp8 packet");
+        frames.push((idx as u16 * step_ms, idx % 6 == 0, pkt.data));
+    }
+
+    let mut header = Vec::new();
+    header.extend_from_slice(&ebml_elem(&[0x42, 0x82], b"webm"));
+    header.extend_from_slice(&ebml_elem(&[0x42, 0x87], &[2]));
+    header.extend_from_slice(&ebml_elem(&[0x42, 0x85], &[2]));
+    let ebml = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &header);
+
+    let duration_ms = (frame_count as f64) * f64::from(step_ms);
+    let mut info = Vec::new();
+    info.extend_from_slice(&ebml_elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()));
+    info.extend_from_slice(&ebml_elem(&[0x44, 0x89], &duration_ms.to_be_bytes()));
+    let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info);
+
+    let mut video = Vec::new();
+    video.extend_from_slice(&ebml_elem(&[0xB0], &(width as u16).to_be_bytes()));
+    video.extend_from_slice(&ebml_elem(&[0xBA], &(height as u16).to_be_bytes()));
+    let mut track = Vec::new();
+    track.extend_from_slice(&ebml_elem(&[0xD7], &[1]));
+    track.extend_from_slice(&ebml_elem(&[0x73, 0xC5], &[1]));
+    track.extend_from_slice(&ebml_elem(&[0x83], &[1]));
+    track.extend_from_slice(&ebml_elem(&[0x86], b"V_VP8"));
+    track.extend_from_slice(&ebml_elem(&[0xE0], &video));
+    let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &ebml_elem(&[0xAE], &track));
+
+    let mut cluster = Vec::new();
+    cluster.extend_from_slice(&ebml_elem(&[0xE7], &[0]));
+    for (ts, key, data) in frames {
+        let mut block = Vec::with_capacity(4 + data.len());
+        block.push(0x81); // track 1
+        block.extend_from_slice(&(ts as i16).to_be_bytes());
+        block.push(if key { 0x80 } else { 0x00 });
+        block.extend_from_slice(&data);
+        cluster.extend_from_slice(&ebml_elem(&[0xA3], &block));
+    }
+    let cluster = ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster);
+
+    let mut seg = Vec::new();
+    seg.extend_from_slice(&info);
+    seg.extend_from_slice(&tracks);
+    seg.extend_from_slice(&cluster);
+    let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg);
+
+    let mut webm = Vec::with_capacity(ebml.len() + segment.len());
+    webm.extend_from_slice(&ebml);
+    webm.extend_from_slice(&segment);
+    std::fs::write(path, webm).unwrap();
+}
+
+#[test]
+fn a_vp8_webm_video_decodes_frames_seeks_backwards_and_ends() {
+    let webm = std::env::temp_dir().join(format!("tinyclient-play-{}-clip.webm", std::process::id()));
+    write_vp8_webm(&webm, 64, 48, 12, 50); // 600 ms
+    let mut player = Player::open_with("vp8-video", &webm.display().to_string(), 0, 100, true, false, 100, false);
+
+    let PlayerEvent::Playing { at: 0, duration, rate: 100 } = player.next() else {
+        panic!("video did not start playing");
+    };
+    assert!((550..=650).contains(&duration), "unexpected video duration {duration} ms");
+
+    // Wait for at least two decoded JPEG frames before seeking backwards to 0.
+    let mut frames_before_seek = 0usize;
+    let mut last_gen = 0u64;
+    while frames_before_seek < 2 {
+        match player.next() {
+            PlayerEvent::Frame { path, width, height, generation } => {
+                assert_eq!((width, height), (64, 48));
+                assert!(generation > last_gen);
+                let bytes = std::fs::read(&path).expect("frame JPEG on disk");
+                assert!(bytes.starts_with(&[0xFF, 0xD8]), "frame must be a valid JPEG");
+                last_gen = generation;
+                frames_before_seek += 1;
+            }
+            other => panic!("unexpected event while decoding video frames: {other:?}"),
+        }
+    }
+
+    // Live volume change + backward seek on a cueless WebM must keep emitting new frames and end cleanly.
+    player.ask(&PlayerRequest::Volume { volume: 40 });
+    player.ask(&PlayerRequest::Seek { at: 0 });
+    let mut saw_seek_playing = false;
+    let mut frames_after_seek = 0usize;
+    loop {
+        match player.next() {
+            PlayerEvent::Playing { at: 0, .. } => saw_seek_playing = true,
+            PlayerEvent::Frame { generation, .. } => {
+                assert!(generation > last_gen);
+                last_gen = generation;
+                if saw_seek_playing {
+                    frames_after_seek += 1;
+                }
+            }
+            PlayerEvent::Ended { .. } => break,
+            other => panic!("unexpected event after seek: {other:?}"),
+        }
+    }
+    assert!(saw_seek_playing, "backward seek should report Playing at 0");
+    assert!(frames_after_seek >= 2, "backward seek must keep decoding frames, got {frames_after_seek}");
+    player.exits_cleanly();
+    let _ = std::fs::remove_file(&webm);
+}
+
+#[test]
+fn a_looping_video_continues_emitting_frames_after_wrap_and_keeps_rate() {
+    let webm = std::env::temp_dir().join(format!("tinyclient-play-{}-loop.webm", std::process::id()));
+    write_vp8_webm(&webm, 64, 48, 8, 50); // 400 ms, 200 ms at 2x
+    let mut player = Player::open_with("vp8-loop", &webm.display().to_string(), 0, 200, true, true, 0, true);
+
+    let PlayerEvent::Playing { at: 0, rate: 200, .. } = player.next() else {
+        panic!("looping video did not start");
+    };
+    let mut loops = 0usize;
+    let mut frames_after_loop = 0usize;
+    loop {
+        match player.next() {
+            PlayerEvent::Playing { at: 0, rate, .. } => {
+                assert_eq!(rate, 200, "looping must preserve playback rate");
+                loops += 1;
+            }
+            PlayerEvent::Frame { width: 64, height: 48, .. } => {
+                if loops >= 1 {
+                    frames_after_loop += 1;
+                    if frames_after_loop >= 2 {
+                        break;
+                    }
+                }
+            }
+            other => panic!("unexpected event while looping video: {other:?}"),
+        }
+    }
+    assert!(loops >= 1);
+    assert!(frames_after_loop >= 2);
+    drop(player.child.stdin.take());
+    // Drain any in-flight Frame before Stopped.
+    loop {
+        match player.next() {
+            PlayerEvent::Stopped { .. } => break,
+            PlayerEvent::Frame { .. } | PlayerEvent::Playing { .. } => {}
+            other => panic!("unexpected event while stopping looping video: {other:?}"),
+        }
+    }
+    player.exits_cleanly();
+    let _ = std::fs::remove_file(&webm);
 }

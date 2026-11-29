@@ -185,7 +185,9 @@ impl Pane {
             title,
             at,
             round: false,
+            video: false,
             muted: false,
+            volume: 100,
             looped: false,
         })
     }
@@ -204,7 +206,9 @@ impl Pane {
         if let Some(mut play) = play {
             if round {
                 play.round = true;
+                play.video = true;
                 play.muted = false;
+                play.volume = 100;
                 play.looped = true;
             }
             // A landing is told through the shell, which is busy telling it: asked once it is done.
@@ -771,6 +775,8 @@ mod tests {
             has_next: false,
             has_previous: false,
             muted: false,
+            video: false,
+            volume: 100,
             picture: None,
         }
     }
