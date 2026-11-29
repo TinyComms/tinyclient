@@ -976,9 +976,11 @@ impl Slack {
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
             .collect();
-        // The mutes and the sidebar's "unreads only" are in the same prefs, read once here.
+        // Read prefs once here for mutes, notification overrides, and highlight words.
+        // Do not apply Slack's workspace-wide `sidebar_behavior` (`hide_read_channels*`) to
+        // channel sections: tinyclient has its own workspace All / Unread toggle, and marking
+        // sections unread-only hides every read channel even when All is selected.
         let prefs = self.prefs()?;
-        let unread_only = matches!(prefs["sidebar_behavior"].as_str(), Some("hide_read_channels" | "hide_read_channels_unless_starred"));
         let default = |kind: &str| sections.iter().find(|section| section.kind == kind).map(|section| section.id.clone());
         self.ctx.set_note("group:channel", &default("channels").unwrap_or_default());
         self.ctx.set_note("group:directs", DIRECTS);
@@ -1076,7 +1078,7 @@ impl Slack {
             .collect();
         let have: HashSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         let starred: Vec<String> = starred_channels(&sections).into_iter().filter(|id| have.contains(id.as_str())).collect();
-        self.publish_trees(&sections, &rows, unread_only)?;
+        self.publish_trees(&sections, &rows)?;
         drop(rows);
         for id in starred {
             self.ctx.starred(&id, true)?;
@@ -1100,7 +1102,7 @@ impl Slack {
 
     /// One Space's groups and the rows filed under it. A Grid org writes one tree per workspace,
     /// so a channel Slack shares across workspaces is stored once.
-    fn publish_trees(&self, sections: &[Section], rows: &[ConversationRow], unread_only: bool) -> Result<(), Failure> {
+    fn publish_trees(&self, sections: &[Section], rows: &[ConversationRow]) -> Result<(), Failure> {
         let spaces: Vec<String> = if self.is_enterprise() {
             self.grid_spaces().into_iter().map(|(id, _)| id).collect()
         } else {
@@ -1118,7 +1120,6 @@ impl Slack {
                 .enumerate()
                 .filter(|(_, section)| used(&section.id))
                 .map(|(position, section)| Group {
-                    unread_only,
                     emoji: section.emoji.clone(),
                     sort: section.sort.clone(),
                     ..Group::new(&section.id, &section.name, position as i32)
@@ -1171,11 +1172,16 @@ impl Slack {
                     continue;
                 };
                 let mentions = entry["mention_count"].as_u64().unwrap_or(0) as u32;
+                let latest = entry["latest"]
+                    .as_str()
+                    .filter(|ts| !ts.is_empty())
+                    .or_else(|| entry["updated"].as_str().filter(|ts| !ts.is_empty()))
+                    .unwrap_or("");
                 let counted = Counted {
                     unread: mentions.max(u32::from(entry["has_unreads"] == true)),
                     mentions,
                     last_read: entry["last_read"].as_str().map(str::to_owned),
-                    latest: seconds(entry["latest"].as_str().unwrap_or("")),
+                    latest: seconds(latest),
                 };
                 self.count(id, &counted)?;
                 if mentions > 0 || (counted.unread > 0 && kind != "channels") {
@@ -1196,7 +1202,7 @@ impl Slack {
         Ok(())
     }
 
-    /// The user's prefs: the mutes, and how the sidebar shows read channels. Null when Slack
+    /// The user's prefs (mutes, notification overrides, highlight words). Null when Slack
     /// would not say: they are a refinement, and the sidebar is not held up for them.
     fn prefs(&self) -> Result<Value, Failure> {
         match self.api("users.prefs.get", &[]) {
@@ -1210,10 +1216,6 @@ impl Slack {
 
     /// The channels the user muted in Slack. Unverified for this kind of session:
     /// `users.prefs.get` and its `muted_channels` list are the documented user-token forms.
-    ///
-    /// Unverified: `sidebar_behavior` ("hide_read_channels") as the pref behind Slack's "show
-    /// unreads only"; no per-section setting was found in any client, so it applies to every
-    /// channel section, and is read when the sidebar is.
     fn mutes(&self) -> Result<(), Failure> {
         let prefs = self.prefs()?;
         self.apply_mutes(&prefs)

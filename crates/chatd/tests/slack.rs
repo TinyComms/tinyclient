@@ -140,6 +140,8 @@ struct Fake {
     usergroups: Mutex<Option<Vec<Value>>>,
     /// Optional override for `users.channelSections.list`.
     sections_override: Mutex<Option<Value>>,
+    /// Optional override for `users.prefs.get`.
+    prefs_override: Mutex<Option<Value>>,
     /// Optional extra users for `users.info` / `edge:users/info`.
     extra_users: Mutex<Vec<Value>>,
     /// Fields merged onto the signed-in user (`U0ME` / `U0ME2`) for `users.info`.
@@ -240,6 +242,7 @@ impl Fake {
             added_emoji: Mutex::default(),
             usergroups: Mutex::default(),
             sections_override: Mutex::default(),
+            prefs_override: Mutex::default(),
             extra_users: Mutex::default(),
             self_user: Mutex::default(),
             extra_conversations: Mutex::default(),
@@ -827,6 +830,13 @@ impl Fake {
                     }
                 }
                 Some(base)
+            }
+            "users.prefs.get" => {
+                if let Some(over) = self.prefs_override.lock().unwrap().clone() {
+                    Some(over)
+                } else {
+                    self.fixture(token, "users.prefs.get")
+                }
             }
             "users.channelSections.list" => {
                 if let Some(over) = self.sections_override.lock().unwrap().clone() {
@@ -7937,4 +7947,39 @@ fn slack_clip_transcript_vtt_and_transcoded_video() {
         world.fake.file("/files-pri/T01ALPHA-F0VID1/original.mov").is_none(),
         "must not fetch original mov when transcoded mp4 exists"
     );
+}
+
+#[test]
+fn slack_hide_read_channels_pref_keeps_channel_sections_visible_and_unknown_updated_not_quiet() {
+    let world = World::start_with(|fake| {
+        *fake.prefs_override.lock().unwrap() = Some(json!({
+            "ok": true,
+            "prefs": {
+                "muted_channels": "C0RND",
+                "sidebar_behavior": "hide_read_channels"
+            }
+        }));
+        fake.extra_conversations.lock().unwrap().push(json!({
+            "id": "C0NEW",
+            "name": "brand-new",
+            "is_channel": true,
+            "is_private": false,
+            "is_member": true
+        }));
+    });
+    world.ready();
+    let space = alpha("T01ALPHA");
+    let (groups, rows) = world.until("the Slack tree to load with all sections and channels", || {
+        let (groups, rows) = world.tree(&space)?;
+        rows.iter().any(|row| row.key.id == "C0NEW").then_some((groups, rows))
+    });
+    assert!(
+        groups.iter().all(|group| !group.unread_only),
+        "Slack workspace-wide sidebar_behavior must not mark sections unread_only: {groups:?}"
+    );
+    assert!(rows.iter().any(|row| row.key.id == "C0GEN" && row.title == "#general"));
+    assert!(rows.iter().any(|row| row.key.id == "C0DEP" && row.title == "#deploys"));
+    let brand_new = rows.iter().find(|row| row.key.id == "C0NEW").expect("#brand-new present in tree");
+    assert_eq!(brand_new.updated, 0);
+    assert!(!brand_new.quiet, "a channel with unknown updated=0 must not be marked quiet");
 }

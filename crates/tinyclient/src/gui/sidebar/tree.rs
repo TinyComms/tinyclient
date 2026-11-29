@@ -2,8 +2,9 @@
 //! a Slack workspace's sections, a team's channels. Rebuilt on collapse and on change. The
 //! network's settings are kept here (`design/polish/02-discord-slack.md` §4–5): opt-in and
 //! "hide muted channels", muted categories collapsed, only followed threads with news, Slack's
-//! "unread only" sections, its quiet channels folded, its apps in their own group. Collapsed Discord categories summarize hidden activity on the header; Slack
-//! sections retain attention exceptions.
+//! All/Unread filter (`rules.unread`), its quiet channels folded, its apps in their own group.
+//! Collapsed Discord categories summarize hidden activity on the header; Slack sections retain
+//! attention exceptions.
 
 use protocol::{Badge, Conversation, ConversationKind, Group, GroupKind, Key, Network, Occupant, Special};
 use std::collections::{HashMap, HashSet};
@@ -216,9 +217,6 @@ pub fn flatten(space: &Key, groups: &[Group], conversations: &[Rc<Conversation>]
             } else {
                 // A to Z without the `#`, muted last (Slack's own order).
                 members.sort_by_cached_key(|c| (c.muted, c.kind.is_direct(), c.title.trim_start_matches('#').to_lowercase()));
-            }
-            if group.unread_only {
-                members.retain(|c| needs_me(c, open) || c.starred);
             }
         }
         if rules.unread {
@@ -528,8 +526,38 @@ mod tests {
         news.unread = 1;
         let all = [read, news, channel("zeta", Some("chan"), Channel), muted, quiet, channel("beta", Some("chan"), Channel), mara, dev, me, github, thread];
         let rules = Rules { network: Some(Network::Slack), ..Rules::default() };
-        let got = rows_with(&[unread_only, group("chan", 1, false), directs], all.into_iter().map(slack).collect(), None, &rules);
-        assert_eq!(got, ["vstarred", "news", "vchan", "beta", "zeta", "alpha", "1 quiet channel", "vdms", "me", "dev", "mara", ">apps*"]);
+        // In All mode, every section shows its read channels even if `group.unread_only` was set.
+        let got = rows_with(&[unread_only.clone(), group("chan", 1, false), directs.clone()], all.clone().into_iter().map(slack).collect(), None, &rules);
+        assert_eq!(got, ["vstarred", "news", "read", "vchan", "beta", "zeta", "alpha", "1 quiet channel", "vdms", "me", "dev", "mara", ">apps*"]);
+        // Switching to Unread mode filters read channels out while keeping unread ones.
+        let unread_rules = Rules { network: Some(Network::Slack), unread: true, ..Rules::default() };
+        let got_unread = rows_with(&[unread_only, group("chan", 1, false), directs], all.into_iter().map(slack).collect(), None, &unread_rules);
+        assert_eq!(got_unread, ["vstarred", "news", ">apps*"]);
+    }
+
+    #[test]
+    fn slack_all_mode_shows_channels_even_when_section_marked_unread_only() {
+        use ConversationKind::{Channel, Direct};
+        let slack = |mut c: Conversation| {
+            c.key.network = Network::Slack;
+            c
+        };
+        let mut channels_group = group("channels", 0, false);
+        channels_group.unread_only = true;
+        let mut directs = group("directs", 1, false);
+        directs.kind = GroupKind::Directs;
+        let all = [
+            channel("general", Some("channels"), Channel),
+            channel("random", Some("channels"), Channel),
+            channel("dm-karlis", Some("directs"), Direct),
+        ];
+        let all_rules = Rules { network: Some(Network::Slack), ..Rules::default() };
+        let got = rows_with(&[channels_group.clone(), directs.clone()], all.clone().into_iter().map(slack).collect(), None, &all_rules);
+        assert_eq!(got, ["vchannels", "general", "random", "vdirects", "dm-karlis"]);
+
+        let unread_rules = Rules { network: Some(Network::Slack), unread: true, ..Rules::default() };
+        let got_unread = rows_with(&[channels_group, directs], all.into_iter().map(slack).collect(), None, &unread_rules);
+        assert!(got_unread.is_empty());
     }
 
     #[test]
