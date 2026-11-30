@@ -1326,6 +1326,12 @@ fn reading_while_settings_change_never_stalls_chatd() {
     // orders, a MarkRead and a Set at the same moment waited on each other for ever.
     let chatd = Daemon::start(|store| incoming(store, "#platform", Network::Slack, "C01", "a", "deploy is green"));
     let (done, finished) = std::sync::mpsc::channel();
+    // The bound covers the whole run, not each thread. A per-thread timeout starts only when that
+    // thread is scheduled, so on a runner where the full suite shares one machine the last thread
+    // was already past 30 seconds before it began and the test failed three times at 30.1 seconds
+    // (CI on 6c832c9d, one job instead of the eight shards it had before). A deadlock still ends
+    // this at the bound; slow work does not.
+    let deadline = Instant::now() + Duration::from_secs(150);
     let ask = |socket: PathBuf, request: Request| -> Response {
         let mut stream = ChatStream::connect(&socket).unwrap();
         write_frame(&mut stream, &request).unwrap();
@@ -1348,7 +1354,8 @@ fn reading_while_settings_change_never_stalls_chatd() {
         });
     }
     for _ in 0..8 {
-        finished.recv_timeout(Duration::from_secs(30)).expect("chatd stalled with a read and a setting in flight");
+        let left = deadline.saturating_duration_since(Instant::now());
+        finished.recv_timeout(left).expect("chatd stalled with a read and a setting in flight");
     }
     assert!(matches!(chatd.ask(Request::Settings), Response::Settings { .. }));
 }
