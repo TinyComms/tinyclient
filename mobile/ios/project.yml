@@ -20,6 +20,9 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    DEVELOPMENT_TEAM: B75G95PDVV
+    MARKETING_VERSION: "0.2.89"
+    CURRENT_PROJECT_VERSION: "1"
     # Xcode 15+ sandboxes Run Script phases by default; the first build phase that calls cargo
     # gets an opaque "Sandbox: bash deny file-write" instead of a cargo error. This project
     # links a prebuilt xcframework instead of running cargo, but the setting is cheap insurance
@@ -33,10 +36,13 @@ targets:
     sources:
       - path: Sources
       - path: ShareSupport
+      - path: Assets.xcassets
+      - path: PrivacyInfo.xcprivacy
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.tinyclient.app
         PRODUCT_NAME: Tiny
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         # The plist is hand-written (see Info.plist) so its scene manifest and encryption
         # placeholder stay reviewable; nothing is generated from project.yml.

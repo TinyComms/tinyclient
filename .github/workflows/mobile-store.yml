@@ -1,0 +1,301 @@
+name: Mobile Store Release
+
+# Manual store build & upload workflow for Android (Google Play) and iOS (App Store Connect / TestFlight).
+# Never runs on a schedule or automatically on push — always triggered explicitly via workflow_dispatch.
+# Never passes --submit on iOS upload; TestFlight / App Store submission stays an explicit human step.
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Platform(s) to build and upload"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - android
+          - ios
+      version_code:
+        description: "Numeric build number (Android versionCode / iOS CFBundleVersion, strictly increasing)"
+        required: true
+        default: "2"
+        type: string
+      play_track:
+        description: "Google Play track"
+        required: false
+        default: "internal"
+        type: choice
+        options:
+          - internal
+          - alpha
+          - beta
+          - production
+      play_status:
+        description: "Google Play release status"
+        required: false
+        default: "completed"
+        type: choice
+        options:
+          - completed
+          - draft
+      upload_store:
+        description: "Upload signed artifact to Google Play / TestFlight (false = build & sign artifact only)"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: mobile-store-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NDK_VERSION: "4.1.2"
+  NDK_VERSION: "30.0.16248370"
+  GRADLE_VERSION: "9.6.0"
+
+jobs:
+  android-store:
+    name: Android signed AAB + Play upload
+    if: inputs.platform == 'both' || inputs.platform == 'android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve version
+        id: ver
+        run: |
+          ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Building Android versionName=$ver versionCode=${{ inputs.version_code }}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-store-rust
+          shared-key: mobile-android-store
+          cache-all-crates: true
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: NDK r30
+        run: |
+          sdkmanager --install "ndk;$NDK_VERSION" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: cargo-ndk
+        run: |
+          if command -v cargo-ndk >/dev/null 2>&1; then exit 0; fi
+          archive="cargo-ndk-x86_64-unknown-linux-gnu-v${CARGO_NDK_VERSION}.tgz"
+          curl -fsSL -o "/tmp/${archive}" \
+            "https://github.com/bbqsrc/cargo-ndk/releases/download/v${CARGO_NDK_VERSION}/${archive}"
+          rm -rf /tmp/cargo-ndk-extract
+          mkdir -p /tmp/cargo-ndk-extract "${CARGO_HOME:-$HOME/.cargo}/bin"
+          tar -xzf "/tmp/${archive}" -C /tmp/cargo-ndk-extract
+          src=$(echo /tmp/cargo-ndk-extract/cargo-ndk-*)
+          install -m 755 "$src/cargo-ndk" "$src/cargo-ndk-env" "$src/cargo-ndk-runner" "$src/cargo-ndk-test" \
+            "${CARGO_HOME:-$HOME/.cargo}/bin/"
+
+      - name: Build Rust arm64-v8a release library
+        env:
+          TINYCLIENT_TELEGRAM_API_ID: ${{ secrets.TINYCLIENT_TELEGRAM_API_ID }}
+          TINYCLIENT_TELEGRAM_API_HASH: ${{ secrets.TINYCLIENT_TELEGRAM_API_HASH }}
+        run: |
+          cargo ndk -t arm64-v8a --platform 29 \
+            -o mobile/android/app/src/main/jniLibs \
+            rustc --release -p tinyclient --lib --features mobile --crate-type cdylib
+
+      - name: Verify 16 KB ELF alignment
+        run: |
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          so=mobile/android/app/src/main/jniLibs/arm64-v8a/libtinyclient.so
+          "$readelf" -lW "$so" | awk '/LOAD/ { print $NF }' | tee /tmp/align.txt
+          if grep -qv '^0x4000$' /tmp/align.txt; then
+            echo "::error::$so has a PT_LOAD segment that is not 16 KB aligned"
+            exit 1
+          fi
+
+      - name: Bundle CBDT Noto Color Emoji
+        run: |
+          mkdir -p mobile/android/app/src/main/assets/fonts
+          curl -fsSL -o mobile/android/app/src/main/assets/fonts/NotoColorEmoji.ttf \
+            https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.051/fonts/NotoColorEmoji.ttf
+          echo "72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b  mobile/android/app/src/main/assets/fonts/NotoColorEmoji.ttf" | sha256sum -c -
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Build signed release AAB
+        working-directory: mobile/android
+        env:
+          TINY_VERSION_CODE: ${{ inputs.version_code }}
+          TINY_VERSION_NAME: ${{ steps.ver.outputs.version }}
+          TINY_PLAY_KEYSTORE_B64: ${{ secrets.TINY_PLAY_KEYSTORE_B64 }}
+          TINY_KEYSTORE_PASSWORD: ${{ secrets.TINY_PLAY_KEYSTORE_PASSWORD }}
+          TINY_KEY_ALIAS: ${{ secrets.TINY_PLAY_KEY_ALIAS }}
+          TINY_KEY_PASSWORD: ${{ secrets.TINY_PLAY_KEY_PASSWORD }}
+        run: |
+          ks=$(mktemp /tmp/tiny-upload-XXXXXX.p12)
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$TINY_PLAY_KEYSTORE_B64" | base64 -d > "$ks"
+          export TINY_KEYSTORE_FILE="$ks"
+          gradle :app:bundleRelease --console=plain
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: tinyclient-android-release-${{ steps.ver.outputs.version }}-b${{ inputs.version_code }}
+          path: mobile/android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+
+      - name: Upload signed AAB to Google Play
+        if: inputs.upload_store == true
+        env:
+          TINY_PLAY_API_JSON_B64: ${{ secrets.TINY_PLAY_API_JSON_B64 }}
+        run: |
+          cred=$(mktemp /tmp/play-api-XXXXXX.json)
+          trap 'rm -f "$cred"' EXIT
+          printf '%s' "$TINY_PLAY_API_JSON_B64" | base64 -d > "$cred"
+          python3 scripts/mobile/upload-play.py \
+            --package dev.tinyclient.app \
+            --aab mobile/android/app/build/outputs/bundle/release/app-release.aab \
+            --track "${{ inputs.play_track }}" \
+            --status "${{ inputs.play_status }}" \
+            --release-name "${{ steps.ver.outputs.version }} (${{ inputs.version_code }})" \
+            --credentials "$cred"
+
+  ios-store:
+    name: iOS signed IPA + TestFlight upload
+    if: inputs.platform == 'both' || inputs.platform == 'ios'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve version
+        id: ver
+        run: |
+          ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Building iOS MARKETING_VERSION=$ver CURRENT_PROJECT_VERSION=${{ inputs.version_code }}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-store-rust
+          shared-key: mobile-ios-store
+          cache-all-crates: true
+
+      - name: Build Rust iOS device xcframework
+        env:
+          TINYCLIENT_TELEGRAM_API_ID: ${{ secrets.TINYCLIENT_TELEGRAM_API_ID }}
+          TINYCLIENT_TELEGRAM_API_HASH: ${{ secrets.TINYCLIENT_TELEGRAM_API_HASH }}
+        run: |
+          chmod +x scripts/mobile/build-ios.sh
+          scripts/mobile/build-ios.sh --device-only
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: mobile/ios
+        run: xcodegen generate
+
+      - name: Install Distribution certificate and ASC API key
+        env:
+          IOS_DIST_CERT_P12_B64: ${{ secrets.IOS_DIST_CERT_P12_B64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PW=$(openssl rand -base64 24)
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+
+          P12_PATH="$RUNNER_TEMP/dist.p12"
+          printf '%s' "$IOS_DIST_CERT_P12_B64" | base64 -d > "$P12_PATH"
+          security import "$P12_PATH" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          rm -f "$P12_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -s "$KEYCHAIN_PATH"
+
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_PRIVATE_KEY_B64" | base64 -d > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Archive & Export signed IPA
+        working-directory: mobile/ios
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcodebuild \
+            -project Tiny.xcodeproj \
+            -scheme Tiny \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Tiny.xcarchive \
+            MARKETING_VERSION="${{ steps.ver.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ inputs.version_code }}" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            archive
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath build/Tiny.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist ExportOptions.plist \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: tinyclient-ios-release-${{ steps.ver.outputs.version }}-b${{ inputs.version_code }}
+          path: mobile/ios/build/export/*.ipa
+          if-no-files-found: error
+
+      - name: Upload IPA to App Store Connect (TestFlight only, never --submit)
+        if: inputs.upload_store == true
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          ipa=$(ls mobile/ios/build/export/*.ipa | head -n 1)
+          xcrun altool --upload-app \
+            -f "$ipa" \
+            -t ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Clean up signing key
+        if: always()
+        run: |
+          rm -f "$ASC_KEY_PATH" "$RUNNER_TEMP/app-signing.keychain-db"

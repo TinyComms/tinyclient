@@ -21,7 +21,13 @@ android {
         targetSdk = 36
         // CI sets TINY_VERSION_CODE to a number that only goes up; a local build keeps 1.
         versionCode = System.getenv("TINY_VERSION_CODE")?.toIntOrNull() ?: 1
-        versionName = "0.2.15"
+        versionName = System.getenv("TINY_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: run {
+            val cargoToml = rootProject.file("../../Cargo.toml")
+            val match = if (cargoToml.exists()) {
+                Regex("""(?m)^\s*version\s*=\s*"([^"]+)"""").find(cargoToml.readText())
+            } else null
+            match?.groupValues?.get(1) ?: "0.2.89"
+        }
         // The library is built by scripts/mobile/build-android.ps1 into src/main/jniLibs.
         // arm64-v8a is mandatory for Play; x86_64 is for the emulator.
         ndk {
