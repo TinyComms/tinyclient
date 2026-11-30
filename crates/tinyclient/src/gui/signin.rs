@@ -27,7 +27,7 @@ pub(in crate::gui) mod qr;
 mod shot;
 pub(super) mod welcome;
 
-use super::components::{button, button_disabled, fade_in, field, glyph, network_icon, scrim, ButtonKind};
+use super::components::{button, button_disabled, fade_in, field, glyph, modal_close_button, network_icon, scrim, ButtonKind};
 use super::input::{InputEvent, InputKey, TextInput};
 use super::phone;
 use super::phone::tokens::PhoneType;
@@ -59,8 +59,8 @@ const FIELD: f32 = 40.;
 const BOX: (f32, f32) = (48., 56.);
 /// How long to wait before asking chatd again when it did not answer.
 const RETRY: Duration = Duration::from_secs(2);
-/// Above the popovers and menus of the shell, which use 1 to 3.
-const PRIORITY: usize = 8;
+/// Above everything else in the window, including menus, modals, and the transfer sheet.
+const PRIORITY: usize = super::components::place::Layer::SignIn as usize;
 
 /// Valid Signal device-linking URI that the primary Signal app can open directly on the same
 /// phone or tablet (`sgnl://linkdevice?uuid=...&pub_key=...`).
@@ -1151,6 +1151,7 @@ impl Sheet {
             .children(back)
             .child(network_icon(self.network, 28.))
             .child(div().flex_1().min_w_0().type_title().child(title))
+            .child(modal_close_button("signin-close-x", cx.listener(|this, _, _, cx| this.close(false, cx))))
     }
 
     fn cancel(&self, label: &'static str, cx: &Context<Sheet>) -> Stateful<Div> {

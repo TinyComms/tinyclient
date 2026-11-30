@@ -151,6 +151,7 @@ fn menu_row(
         .children(shortcut.filter(|_| !crate::gui::phone::active()).map(|keys| {
             div()
                 .flex_none()
+                .whitespace_nowrap()
                 .type_small()
                 .text_color(if enabled { theme::text_faint() } else { theme::text_disabled() })
                 .when(enabled, |s| s.group_hover("menu-item", |style| style.text_color(theme::text_soft())))
@@ -279,18 +280,45 @@ pub fn menu_separator() -> Div {
 pub fn menu_label(label: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
+        .min_w_0()
         .h(px(theme::MENU_LABEL))
         .px(px(8.))
         .flex()
         .items_center()
         .type_micro()
         .text_color(theme::text_faint())
-        .child(label.into())
+        .child(div().min_w_0().truncate().child(label.into()))
 }
 
 /// What dims the window behind a modal. It takes every click; the caller closes on one.
 pub fn scrim() -> Div {
     div().absolute().top_0().left_0().size_full().bg(theme::scrim()).occlude()
+}
+
+/// Standard top-right close (`×`) icon button for modal panels and sheets.
+pub fn modal_close_button(
+    id: impl Into<ElementId>,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label("Close")
+        .flex_none()
+        .size(px(28.))
+        .rounded(px(theme::R_CONTROL))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .tab_index(0)
+        .hover(|style| style.bg(theme::hover()))
+        .active(|style| style.bg(theme::pressed()))
+        .focus_visible(|style| style.shadow(theme::focus_ring()))
+        .tooltip(tip("Close", Some("Esc")))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_close)
+        .child(glyph("icons/x.svg", 14., theme::text_soft()))
 }
 
 /// A modal panel: up to 440 wide (clamped to its container), title, then the caller's body and a [`modal_buttons`] row.
@@ -304,6 +332,40 @@ pub fn modal(title: impl Into<SharedString>) -> Div {
         .flex()
         .flex_col()
         .child(div().id("dialog-title").role(gpui::Role::Heading).aria_label(title.clone()).type_title().child(title))
+}
+
+/// A modal panel with a top-right `×` close button alongside its title.
+pub fn modal_with_close(
+    title: impl Into<SharedString>,
+    close_id: impl Into<ElementId>,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let title = title.into();
+    floating(theme::R_MODAL)
+        .w(px(440.))
+        .max_w_full()
+        .p(px(20.))
+        .shadow(theme::shadow_modal())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .id("dialog-title")
+                        .role(gpui::Role::Heading)
+                        .aria_label(title.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .type_title()
+                        .child(title),
+                )
+                .child(modal_close_button(close_id, on_close)),
+        )
 }
 
 /// Mounts a modal panel at [`Layer::Modal`] above every pane, toast, and window button, with

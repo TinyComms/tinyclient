@@ -167,6 +167,15 @@ impl CallPopout {
             shell.call_state.popout = None;
             cx.notify();
         });
+        crate::gui::activate_main_window(cx);
+        window.remove_window();
+    }
+
+    fn close_only(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.shell.update(cx, |shell, cx| {
+            shell.call_state.popout = None;
+            cx.notify();
+        });
         window.remove_window();
     }
 }
@@ -328,72 +337,114 @@ impl Render for CallPopout {
         let share_on = data.share_on;
         let muted = data.muted;
 
-        let top_bar = show_chrome.then(|| {
+        let close_btn = div()
+            .id("call-popout-close")
+            .role(gpui::Role::Button)
+            .aria_label("Close mini player")
+            .flex_none()
+            .size(px(26.))
+            .rounded(px(6.))
+            .bg(theme::overlay())
+            .opacity(if show_chrome { 1. } else { 0.78 })
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| s.shadow(theme::focus_ring()))
+            .hover(|s| s.opacity(1.).bg(theme::danger_soft()))
+            .tooltip(tip("Close mini player", None))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| this.close_only(window, cx)))
+            .child(glyph("icons/x.svg", 13., theme::text()));
+
+        let title_badge = show_chrome.then(|| {
             div()
-                .absolute()
-                .top(px(8.))
-                .left(px(8.))
-                .right(px(8.))
+                .min_w_0()
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(theme::overlay())
                 .flex()
                 .items_center()
-                .justify_between()
                 .gap(px(6.))
+                .children(data.live_badge.then(|| {
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(theme::danger())
+                        .text_color(theme::on_accent())
+                        .type_micro()
+                        .font_weight(FontWeight::BOLD)
+                        .child("LIVE")
+                }))
                 .child(
                     div()
                         .min_w_0()
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .bg(theme::overlay())
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .children(data.live_badge.then(|| {
-                            div()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(theme::danger())
-                                .text_color(theme::on_accent())
-                                .type_micro()
-                                .font_weight(FontWeight::BOLD)
-                                .child("LIVE")
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .type_micro()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text())
-                                .child(data.title.clone()),
-                        ),
+                        .truncate()
+                        .type_micro()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(data.title.clone()),
                 )
+        });
+
+        let back_btn = show_chrome.then(|| {
+            div()
+                .id("call-popout-back")
+                .role(gpui::Role::Button)
+                .aria_label("Back to window")
+                .flex_none()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .bg(theme::overlay())
+                .text_color(theme::text())
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.shadow(theme::focus_ring()))
+                .hover(|s| s.bg(theme::pressed()))
+                .type_micro()
+                .font_weight(FontWeight::MEDIUM)
+                .tooltip(tip("Back to window", Some("⇧⌘O")))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| this.close_back(window, cx)))
+                .child(glyph("icons/picture-in-picture-2.svg", 13., theme::text()))
+                .when(show_back_label, |btn| btn.child("Back to window"))
+        });
+
+        let top_bar = div()
+            .absolute()
+            .top(px(8.))
+            .left(px(8.))
+            .right(px(8.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(div().min_w_0().flex().items_center().children(title_badge))
+            .child(div().flex_none().flex().items_center().gap(px(4.)).children(back_btn).child(close_btn));
+
+        let resize_grip = show_chrome.then(|| {
+            div()
+                .absolute()
+                .bottom(px(3.))
+                .right(px(3.))
+                .size(px(10.))
+                .flex()
+                .items_end()
+                .justify_end()
                 .child(
                     div()
-                        .id("call-popout-back")
-                        .role(gpui::Role::Button)
-                        .aria_label("Back to window")
-                        .flex_none()
-                        .h(px(26.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .bg(theme::overlay())
-                        .text_color(theme::text())
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .cursor_pointer()
-                        .tab_index(0)
-                        .focus_visible(|s| s.shadow(theme::focus_ring()))
-                        .hover(|s| s.bg(theme::pressed()))
-                        .type_micro()
-                        .font_weight(FontWeight::MEDIUM)
-                        .tooltip(tip("Back to window", Some("⇧⌘O")))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, window, cx| this.close_back(window, cx)))
-                        .child(glyph("icons/picture-in-picture-2.svg", 13., theme::text()))
-                        .when(show_back_label, |btn| btn.child("Back to window")),
+                        .w(px(6.))
+                        .h(px(6.))
+                        .border_r_2()
+                        .border_b_2()
+                        .border_color(theme::text_faint()),
                 )
         });
 
@@ -512,8 +563,10 @@ impl Render for CallPopout {
             })
             .child(body)
             .children(pip)
-            .children(top_bar)
+            .child(top_bar)
             .children(controls)
+            .children(resize_grip)
+            .children(crate::gui::chrome::borderless_resize_edges(window))
             .into_any_element()
     }
 }

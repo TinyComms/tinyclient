@@ -39,6 +39,13 @@ pub const GAP: f32 = 6.;
 /// A picker shrinks to this before it gives up its side.
 pub const PICKER_MIN: f32 = 240.;
 
+/// Overlays opened as a submenu share this much horizontal overlap with their parent item so
+/// moving the pointer sideways never hits empty space between the menu and submenu.
+pub const SUBMENU_OVERLAP: f32 = 2.;
+/// Menu containers have 4 pt padding above their first row, so shifting the submenu top up by
+/// 4 pt keeps the submenu's first row aligned with the parent item that opened it.
+pub const SUBMENU_PAD: f32 = 4.;
+
 /// Where an overlay wants to be, relative to what opened it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
@@ -50,8 +57,11 @@ pub enum Place {
     /// A picker over the composer: 6 above, right-aligned to the trigger; else below; else it
     /// shrinks to at least 240 on the roomier side and scrolls.
     Above(Bounds<Pixels>),
-    /// A submenu or a rail popover: beside the anchor, tops aligned; flips to the other side.
+    /// A rail popover or floating card: beside the anchor with a gap, tops aligned; flips to the
+    /// other side.
     Beside(Bounds<Pixels>),
+    /// A nested submenu: overlaps the parent row slightly with its first item aligned to the row.
+    Submenu(Bounds<Pixels>),
     /// Centered across the window, its top at `top`: the switcher at 72.
     Top(f32),
     /// Centered, 40 above the window's center: a modal.
@@ -65,13 +75,25 @@ pub enum Layer {
     Float = 1,
     /// The sidebar floating over a narrow window, with its scrim.
     Sidebar = 2,
-    Toast = 3,
-    Switcher = 4,
+    /// Full-window media/text viewers.
+    Viewer = 3,
+    /// Window caption buttons (must sit above full-window viewers).
+    Chrome = 4,
+    Toast = 5,
+    Switcher = 6,
     /// Popovers, pickers, the profile card.
-    Popover = 5,
-    Menu = 6,
+    Popover = 7,
+    Menu = 8,
+    /// Nested submenus above their parent menu.
+    Submenu = 9,
     /// The modal's scrim and the modal.
-    Modal = 7,
+    Modal = 10,
+    /// Menus/pickers opened from inside a modal.
+    ModalMenu = 11,
+    /// Full-client blocking flows such as device transfer.
+    Sheet = 12,
+    /// Account sign-in flow (above transfer so a follow-up sign-in opens on top).
+    SignIn = 13,
 }
 
 /// A rectangle in points.
@@ -167,6 +189,12 @@ pub fn fit(place: Place, size: (f32, f32), window: (f32, f32)) -> Frame {
             let a = rect(anchor);
             let x = first_fit(&[a.x + a.w + GAP, a.x - GAP - w], w, wide, &fits_x);
             let y = first_fit(&[a.y, a.y + a.h - h], h, tall, &fits_y);
+            (x, y)
+        }
+        Place::Submenu(anchor) => {
+            let a = rect(anchor);
+            let x = first_fit(&[a.x + a.w - SUBMENU_OVERLAP, a.x - w + SUBMENU_OVERLAP], w, wide, &fits_x);
+            let y = first_fit(&[a.y - SUBMENU_PAD, a.y + a.h + SUBMENU_PAD - h], h, tall, &fits_y);
             (x, y)
         }
         Place::Top(top) => (shift((wide - w) / 2., w, wide), shift(top, h, tall)),
@@ -396,5 +424,29 @@ mod tests {
         // A rail button near the bottom: tops aligned would leave; bottoms align instead.
         let low = fit(Place::Beside(anchor(16., 660., 40., 40.)), (240., 300.), WINDOW);
         assert_eq!(low.y, 700. - 300.);
+    }
+
+    #[test]
+    fn submenus_overlap_parent_align_first_item_and_stack_above_menus() {
+        let item = anchor(300., 100., 220., 28.);
+        let sub = fit(Place::Submenu(item), (200., 120.), WINDOW);
+        assert_eq!((sub.x, sub.y), (300. + 220. - SUBMENU_OVERLAP, 100. - SUBMENU_PAD));
+        let flipped = fit(Place::Submenu(anchor(920., 100., 200., 28.)), (200., 120.), WINDOW);
+        assert_eq!(flipped.x, 920. - 200. + SUBMENU_OVERLAP);
+        let low = fit(Place::Submenu(anchor(300., 680., 220., 28.)), (200., 120.), WINDOW);
+        assert!(low.y >= MARGIN && low.y + low.h <= WINDOW.1 - MARGIN);
+
+        assert!(Layer::SignIn > Layer::Sheet);
+        assert!(Layer::Sheet > Layer::ModalMenu);
+        assert!(Layer::ModalMenu > Layer::Modal);
+        assert!(Layer::Modal > Layer::Submenu);
+        assert!(Layer::Submenu > Layer::Menu);
+        assert!(Layer::Menu > Layer::Popover);
+        assert!(Layer::Popover > Layer::Switcher);
+        assert!(Layer::Switcher > Layer::Toast);
+        assert!(Layer::Toast > Layer::Chrome);
+        assert!(Layer::Chrome > Layer::Viewer);
+        assert!(Layer::Viewer > Layer::Sidebar);
+        assert!(Layer::Sidebar > Layer::Float);
     }
 }

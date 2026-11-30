@@ -11,7 +11,7 @@
 //!
 //! What is typed (digits, a PIN, a passphrase) lives only in its field and is cleared once sent.
 
-use super::components::{button, button_disabled, fade_in, field, glyph, scrim, segment, segmented, ButtonKind};
+use super::components::{button, button_disabled, fade_in, field, glyph, modal_close_button, scrim, segment, segmented, ButtonKind};
 use super::input::{InputEvent, InputKey, TextInput};
 use super::phone;
 use super::phone::tokens::{self, PhoneType};
@@ -32,9 +32,9 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// Under the sign-in sheet (8), so a checklist's "Sign in" opens over it; above the shell's
-/// popovers and menus (1 to 3).
-const PRIORITY: usize = 7;
+/// Under the sign-in sheet (`Layer::SignIn`), so a checklist's "Sign in" opens over it;
+/// above every modal, menu, and popover of the shell.
+const PRIORITY: usize = super::components::place::Layer::Sheet as usize;
 const RETRY: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_secs(1);
 /// Nearby devices are asked for every this many ticks while a code is up.
@@ -1002,13 +1002,14 @@ impl Sheet {
         }
     }
 
-    fn header(&self, face: Face) -> Div {
+    fn header(&self, face: Face, cx: &Context<Sheet>) -> Div {
         div()
             .flex()
             .items_center()
             .gap(px(12.))
             .child(glyph("icons/arrow-right-left.svg", 22., theme::text_soft()))
             .child(div().flex_1().min_w_0().type_title().when(phone::active(), |title| title.phone_title()).child(self.title(face)))
+            .child(modal_close_button("transfer-close-x", cx.listener(|this, _, _, cx| this.close(cx))))
     }
 
     fn primary(&self, id: &'static str, label: impl Into<SharedString>, enabled: bool, act: fn(&mut Sheet, &mut Context<Sheet>), cx: &Context<Sheet>) -> gpui::AnyElement {
@@ -1186,7 +1187,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::Code))
+            .child(self.header(Face::Code, cx))
             .child(self.code_block(cx))
             .child(self.join_block(window, cx))
             .children(self.problem().map(|line| line.mt(px(8.))))
@@ -1197,7 +1198,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::Starting))
+            .child(self.header(Face::Starting, cx))
             .child(div().mt(px(16.)).flex().justify_center().child(quiet_tile().child(div().text_center().child("Getting a code…"))))
             .children(self.problem().map(|line| line.mt(px(8.))))
             .child(footer().child(self.cancel("Cancel", cx)))
@@ -1233,7 +1234,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::Digits))
+            .child(self.header(Face::Digits, cx))
             .child(self.peer_line())
             .child(div().mt(px(16.)).whitespace_normal().text_color(theme::text_soft()).child("Type this code on your other device to approve the transfer:"))
             .child(
@@ -1270,7 +1271,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::Approve))
+            .child(self.header(Face::Approve, cx))
             .child(self.peer_line())
             .children(caution)
             .child(label("Code shown on the new device").mt(px(14.)))
@@ -1402,7 +1403,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::Approving))
+            .child(self.header(Face::Approving, cx))
             .child(self.peer_line())
             .child(
                 div()
@@ -1434,7 +1435,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::Progress))
+            .child(self.header(Face::Progress, cx))
             .child(div().mt(px(16.)).text_color(theme::text_soft()).child(words))
             .child(progress_bar(progress_ratio(done, total)).mt(px(12.)))
             .child(div().mt(px(6.)).type_small().text_color(theme::text_faint()).child(counter))
@@ -1493,7 +1494,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::Staged))
+            .child(self.header(Face::Staged, cx))
             .child(div().mt(px(12.)).whitespace_normal().text_color(theme::text_soft()).child(lead))
             .children(choices)
             .children(self.problem().map(|line| line.mt(px(8.))))
@@ -1548,7 +1549,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::Done))
+            .child(self.header(Face::Done, cx))
             .child(div().mt(px(12.)).whitespace_normal().text_color(theme::text_soft()).child(lead))
             .children(unconfirmed)
             .child(list)
@@ -1569,7 +1570,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::Over))
+            .child(self.header(Face::Over, cx))
             .child(div().mt(px(12.)).whitespace_normal().child(words))
             .children(unconfirmed)
             .child(footer().child(self.secondary("transfer-dismiss", "Dismiss", Sheet::close, cx)).child(self.primary("transfer-again", "Try again", true, Sheet::restart, cx)))
@@ -1611,7 +1612,7 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
-            .child(self.header(Face::File))
+            .child(self.header(Face::File, cx))
             .child(div().mt(px(12.)).child(tabs))
             .child(div().mt(px(10.)).whitespace_normal().text_color(theme::text_soft()).child(lead))
             .child(label("File").mt(px(14.)))

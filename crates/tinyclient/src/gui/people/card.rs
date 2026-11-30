@@ -9,7 +9,7 @@ use super::{existing_direct, in_call, only_draws, person_avatar, shown_presence,
 use crate::gui::components::place::{placed, Layer, Place};
 use crate::gui::components::{
     button, button_with_icon, fade_in, menu, menu_item, menu_item_danger, menu_item_more, menu_label, menu_separator,
-    modal_body, modal_buttons, modal_layer, network_icon, sensitive_cover, Avatar, ButtonKind, Shape as Plate,
+    modal_body, modal_buttons, modal_close_button, modal_layer, network_icon, sensitive_cover, Avatar, ButtonKind, Shape as Plate,
 };
 use crate::gui::input::{InputEvent, TextInput};
 use crate::gui::state::Shell;
@@ -1315,7 +1315,7 @@ impl Floating {
                 },
             )));
         }
-        Some(placed("person-apps", Place::Beside(anchor), Layer::Menu, window, list))
+        Some(placed("person-apps", Place::Submenu(anchor), Layer::Submenu, window, list))
     }
 
     fn person_menu(&self, person: &Person, seen: &Seen, alt: bool, with_profile: bool, cx: &mut Context<Self>) -> Div {
@@ -1390,7 +1390,15 @@ impl Floating {
             .occlude()
             .flex()
             .flex_col()
-            .child(div().type_title().child(title))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().type_title().child(title))
+                    .child(modal_close_button("confirm-close-x", cx.listener(|this, _, _, cx| this.close(cx)))),
+            )
             .child(modal_body(words))
             .child(
                 modal_buttons()
@@ -1423,7 +1431,15 @@ impl Floating {
             .occlude()
             .flex()
             .flex_col()
-            .child(div().type_title().child(title))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().type_title().child(title))
+                    .child(modal_close_button("confirm-close-x", cx.listener(|this, _, _, cx| this.close(cx)))),
+            )
             .child(modal_body(words));
         if can_silent {
             panel = panel.child(
@@ -1498,7 +1514,15 @@ impl Floating {
             .occlude()
             .flex()
             .flex_col()
-            .child(div().type_title().child(title))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().type_title().child(title))
+                    .child(modal_close_button("confirm-close-x", cx.listener(|this, _, _, cx| this.close(cx)))),
+            )
             .child(modal_body(words));
         if can_revoke {
             panel = panel.child(
@@ -1620,7 +1644,15 @@ impl Floating {
             .occlude()
             .flex()
             .flex_col()
-            .child(div().type_title().child(format!("Report {name} to {network}?")))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().type_title().child(format!("Report {name} to {network}?")))
+                    .child(modal_close_button("report-close-x", cx.listener(|this, _, _, cx| this.close(cx)))),
+            )
             .child(modal_body(format!("Choose a reason. If {network} does not accept reports from here, tinyclient will open it in {network}.")))
             .child(reasons)
             .child(block_row)
@@ -1701,7 +1733,15 @@ impl Floating {
             .occlude()
             .flex()
             .flex_col()
-            .child(div().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child("Friend nickname"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child("Friend nickname"))
+                    .child(modal_close_button("nick-close-x", cx.listener(|this, _, _, cx| this.close(cx)))),
+            )
             .child(
                 div()
                     .mt(px(4.))

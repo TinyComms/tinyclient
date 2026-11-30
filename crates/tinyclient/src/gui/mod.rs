@@ -347,10 +347,26 @@ pub(crate) fn prove_ui_wave2_polish() -> Result<(), &'static str> {
     if !settings::pages::menu_choice("NR") || settings::pages::choice_id("NR") != Some("NR") {
         return Err("Reaction notifications (NR) was not converted to a dropdown menu");
     }
-    if !(components::place::Layer::Modal as usize > components::place::Layer::Toast as usize
-        && components::place::Layer::Toast as usize > components::place::Layer::Float as usize)
     {
-        return Err("overlay z-order priorities were not strictly ordered");
+        use components::place::Layer;
+        let ordered = [
+            Layer::Float as usize,
+            Layer::Sidebar as usize,
+            Layer::Viewer as usize,
+            Layer::Chrome as usize,
+            Layer::Toast as usize,
+            Layer::Switcher as usize,
+            Layer::Popover as usize,
+            Layer::Menu as usize,
+            Layer::Submenu as usize,
+            Layer::Modal as usize,
+            Layer::ModalMenu as usize,
+            Layer::Sheet as usize,
+            Layer::SignIn as usize,
+        ];
+        if ordered.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("overlay z-order priorities were not strictly ordered");
+        }
     }
     Ok(())
 }
@@ -833,6 +849,22 @@ pub(crate) fn prove_cross_messenger_video_playback() -> Result<(), String> {
 
 use gpui::{point, prelude::*, px, size, App, Bounds, Context, Div, KeyBinding, MenuItem, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions};
 use state::Shell;
+
+#[derive(Default)]
+struct MainWindowHost {
+    window: Option<gpui::WindowHandle<Shell>>,
+}
+
+impl gpui::Global for MainWindowHost {}
+
+/// Brings the main shell window forward so sheets triggered from Settings or pop-out windows do
+/// not stay hidden behind them.
+pub(in crate::gui) fn activate_main_window(cx: &mut App) {
+    cx.activate(true);
+    if let Some(window) = cx.default_global::<MainWindowHost>().window {
+        let _ = window.update(cx, |_, window, _| window.activate());
+    }
+}
 
 /// The windows' Wayland app id and X11 class: a desktop matches them to `dev.tinyclient.app.desktop`
 /// (packaging/linux) for the dock icon and name. The same id as the macOS bundle's.
@@ -1797,6 +1829,7 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                     return;
                 }
             };
+            cx.default_global::<MainWindowHost>().window = Some(window);
             // The HWND can die while GPUI's loop keeps spinning on "Invalid window handle"
             // and never drains timers. Watch from a plain OS thread so a hung UI still exits.
             watch_for_vanished_window();
@@ -2022,6 +2055,52 @@ pub fn prove_sound_suite_and_share_hud() -> Result<(), String> {
     let left = viewer_activity_diff(&[p_alex.clone(), p_maya], &[p_alex]);
     if left != Some(("Maya stopped watching".into(), false)) {
         return Err(format!("unexpected leave diff: {left:?}"));
+    }
+    Ok(())
+}
+
+/// Proof helper for `TINYCLIENT_PROVE=menus-subwindows-and-mini-players` / `--prove-menus-and-windows`.
+pub fn prove_menus_subwindows_and_mini_players() -> Result<(), String> {
+    use components::place::{anchor, fit, Layer, Place, MARGIN, SUBMENU_OVERLAP, SUBMENU_PAD};
+
+    let ordered = [
+        Layer::Float as usize,
+        Layer::Sidebar as usize,
+        Layer::Viewer as usize,
+        Layer::Chrome as usize,
+        Layer::Toast as usize,
+        Layer::Switcher as usize,
+        Layer::Popover as usize,
+        Layer::Menu as usize,
+        Layer::Submenu as usize,
+        Layer::Modal as usize,
+        Layer::ModalMenu as usize,
+        Layer::Sheet as usize,
+        Layer::SignIn as usize,
+    ];
+    if ordered.windows(2).any(|w| w[0] >= w[1]) {
+        return Err("layer stack ordering is not strictly ascending".into());
+    }
+
+    let window = (1120., 720.);
+    let row = anchor(300., 120., 220., 28.);
+    let sub = fit(Place::Submenu(row), (200., 120.), window);
+    if (sub.x - (300. + 220. - SUBMENU_OVERLAP)).abs() > 0.1 || (sub.y - (120. - SUBMENU_PAD)).abs() > 0.1 {
+        return Err(format!("unexpected submenu frame: {sub:?}"));
+    }
+    let near_right = fit(Place::Submenu(anchor(960., 120., 200., 28.)), (200., 120.), window);
+    if near_right.x + near_right.w > window.0 - MARGIN + 0.1 {
+        return Err(format!("submenu clipped past right edge: {near_right:?}"));
+    }
+
+    if settings::MIN_SIZE.0 > settings::SIZE.0 || settings::MIN_SIZE.1 > settings::SIZE.1 || settings::MIN_SIZE.0 < 600. {
+        return Err(format!("invalid settings window size bounds: min={:?} default={:?}", settings::MIN_SIZE, settings::SIZE));
+    }
+    if call::share_hud::COMPACT_SIZE.0 < 200. {
+        return Err(format!("compact share HUD too narrow for close button: {:?}", call::share_hud::COMPACT_SIZE));
+    }
+    if call::popout::MIN_SIZE.0 > call::popout::DEFAULT_SIZE.0 || call::popout::MIN_SIZE.1 > call::popout::DEFAULT_SIZE.1 {
+        return Err(format!("invalid call popout bounds: min={:?} default={:?}", call::popout::MIN_SIZE, call::popout::DEFAULT_SIZE));
     }
     Ok(())
 }

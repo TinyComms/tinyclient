@@ -9,7 +9,7 @@ use super::tokens;
 use super::Pane;
 use crate::gui::anim::{self, Play};
 use crate::gui::components::place::{placed, Layer, Place};
-use crate::gui::components::{menu, menu_item, menu_separator, tip, Avatar};
+use crate::gui::components::{menu, menu_item, menu_separator, tip, Avatar, NO_GLYPH};
 use crate::gui::chrome;
 use crate::gui::layout::{drags_window, TOP_BAR};
 use crate::gui::playing;
@@ -1294,7 +1294,7 @@ impl Pane {
             .child(stage)
             .child(footer)
             .children(self.viewer_more_menu(fit, window, cx));
-        Some(deferred(anchored().position(point(px(0.), px(0.))).child(layer)).priority(2).into_any_element())
+        Some(deferred(anchored().position(point(px(0.), px(0.))).child(layer)).priority(Layer::Viewer as usize).into_any_element())
     }
 
     fn viewer_more_menu(&self, fit: f32, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1319,7 +1319,7 @@ impl Pane {
                     this.zoom(None, cx);
                 },
             )))
-            .child(menu_item("viewer-menu-actual", None, "Actual size (1:1)", Some("⌘1")).on_click(cx.listener(
+            .child(menu_item("viewer-menu-actual", Some(NO_GLYPH), "Actual size (1:1)", Some("⌘1")).on_click(cx.listener(
                 |this, _, _, cx| {
                     if let Some(v) = this.viewer.as_mut() {
                         v.menu = false;
@@ -1759,7 +1759,7 @@ impl Pane {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(bar)
             .child(body);
-        Some(deferred(anchored().position(point(px(0.), px(0.))).child(panel)).priority(2).into_any_element())
+        Some(deferred(anchored().position(point(px(0.), px(0.))).child(panel)).priority(Layer::Viewer as usize).into_any_element())
     }
 }
 

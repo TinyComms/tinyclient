@@ -135,7 +135,7 @@ impl Shell {
                 out.push(placed("tiny-person-menu", Place::Pointer(*at), Layer::Menu, window, fade_in("tiny-person-fade", 120, menu)));
                 if let (Some(sub), Some(bounds)) = (self.tiny_state.sub, self.tiny_state.sub_anchor.get()) {
                     let menu = self.tiny_person_sub(page, user_id, sub, cx);
-                    out.push(placed("tiny-person-sub", Place::Beside(bounds), Layer::Menu, window, menu));
+                    out.push(placed("tiny-person-sub", Place::Submenu(bounds), Layer::Submenu, window, menu));
                 }
             }
             Float::Channel { room_id, at } => {

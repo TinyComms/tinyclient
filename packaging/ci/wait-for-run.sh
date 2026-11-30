@@ -25,6 +25,19 @@ newest() {
         --json databaseId --jq '.[0].databaseId // empty'
 }
 
+wait_completed() {
+    url=$(gh run view "$1" --json url --jq .url)
+    echo "wait-for-run.sh: waiting for $workflow run $1 ($url)"
+    # The job's timeout bounds this wait, and a minute between looks keeps two waiting jobs well
+    # inside the token's hourly API allowance. A watch that drops out early (a network error) is
+    # resumed, and the conclusion is read back from the finished run rather than taken from gh's
+    # exit status.
+    until [ "$(gh run view "$1" --json status --jq .status)" = completed ]; do
+        gh run watch "$1" --interval 60 >/dev/null || sleep 60
+    done
+    conclusion=$(gh run view "$1" --json conclusion --jq .conclusion)
+}
+
 run=
 attempt=1
 while :; do
@@ -36,10 +49,25 @@ while :; do
     sleep 20
 done
 
+if [ -n "$run" ]; then
+    wait_completed "$run"
+    if [ "$conclusion" = success ]; then
+        echo "wait-for-run.sh: $workflow run $run succeeded"
+        echo "run=$run" >> "$out"
+        exit 0
+    elif [ "$conclusion" = skipped ]; then
+        echo "wait-for-run.sh: $workflow push run $run was skipped ($url); falling back"
+        run=
+    else
+        echo "wait-for-run.sh: $workflow run $run ended $conclusion; $url" >&2
+        exit 1
+    fi
+fi
+
 if [ -z "$run" ] && [ "$dispatch" = --dispatch ]; then
     # A minute of slack for the clock difference between this runner and GitHub.
     since=$(date -u -d "@$(($(date +%s) - 60))" +%Y-%m-%dT%H:%M:%SZ)
-    echo "wait-for-run.sh: no $workflow run on main for $sha; starting one on $GITHUB_REF_NAME"
+    echo "wait-for-run.sh: no usable $workflow run on main for $sha; starting one on $GITHUB_REF_NAME"
     gh workflow run "$workflow" --ref "$GITHUB_REF_NAME"
     for attempt in 1 2 3 4 5 6 7 8 9 10; do
         sleep 10
@@ -52,27 +80,16 @@ if [ -z "$run" ] && [ "$dispatch" = --dispatch ]; then
         echo "wait-for-run.sh: the $workflow run started on $GITHUB_REF_NAME never appeared" >&2
         exit 1
     fi
-fi
-
-if [ -z "$run" ]; then
-    echo "wait-for-run.sh: no $workflow run on main for $sha; the release builds everything itself"
-    echo "run=" >> "$out"
+    wait_completed "$run"
+    if [ "$conclusion" != success ]; then
+        echo "wait-for-run.sh: $workflow run $run ended $conclusion; $url" >&2
+        exit 1
+    fi
+    echo "wait-for-run.sh: $workflow run $run succeeded"
+    echo "run=$run" >> "$out"
     exit 0
 fi
 
-url=$(gh run view "$run" --json url --jq .url)
-echo "wait-for-run.sh: waiting for $workflow run $run ($url)"
-# The job's timeout bounds this wait, and a minute between looks keeps two waiting jobs well
-# inside the token's hourly API allowance. A watch that drops out early (a network error) is
-# resumed, and the conclusion is read back from the finished run rather than taken from gh's
-# exit status.
-until [ "$(gh run view "$run" --json status --jq .status)" = completed ]; do
-    gh run watch "$run" --interval 60 >/dev/null || sleep 60
-done
-conclusion=$(gh run view "$run" --json conclusion --jq .conclusion)
-if [ "$conclusion" != success ]; then
-    echo "wait-for-run.sh: $workflow run $run ended $conclusion; $url" >&2
-    exit 1
-fi
-echo "wait-for-run.sh: $workflow run $run succeeded"
-echo "run=$run" >> "$out"
+echo "wait-for-run.sh: no $workflow run on main for $sha; the release builds everything itself"
+echo "run=" >> "$out"
+exit 0

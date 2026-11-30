@@ -2814,7 +2814,7 @@ impl Shell {
             if let Some(org_id) = account.as_ref().map(|a| a.account.clone()) {
                 let browse_url = format!("https://app.slack.com/client/{org_id}");
                 menu = menu.child(
-                    super::components::menu_item("slack-browse-workspaces", None, "Browse workspaces", None).on_click(
+                    super::components::menu_item("slack-browse-workspaces", Some("icons/external-link.svg"), "Browse workspaces", None).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.sidebar_state.slack_menu = false;
                             cx.open_url(&browse_url);

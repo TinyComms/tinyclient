@@ -25,8 +25,8 @@ const CLOSE_RED: u32 = 0xc42b1c;
 const ROUND: f32 = 24.;
 const ROUND_GAP: f32 = 8.;
 const ROUND_MARGIN: f32 = 12.;
-/// Above the image viewer's layer.
-const PRIORITY: usize = 3;
+/// Above full-window viewers so window caption buttons always remain clickable.
+const PRIORITY: usize = super::components::place::Layer::Chrome as usize;
 /// Between the buttons and whatever the strip draws to their left.
 const CLEAR: f32 = 8.;
 /// How far in from a Linux window's edge a press resizes it.
@@ -230,15 +230,7 @@ fn linux_button(face: Stateful<Div>, button: Button, icon: &'static str) -> Stat
         .child(glyph(icon, 14., theme::text()))
 }
 
-/// Where a Linux window that draws its own decorations resizes: a band along each edge it
-/// does not share with the screen or a tiled neighbour. Elsewhere the platform resizes.
-pub fn edges(window: &Window) -> Option<Div> {
-    if style(window) != Style::Linux || !window.is_resizable() || window.is_maximized() {
-        return None;
-    }
-    let Decorations::Client { tiling } = window.window_decorations() else {
-        return None;
-    };
+fn resize_bands(thickness: f32, allow_top: bool, allow_bottom: bool, allow_left: bool, allow_right: bool) -> Div {
     let band = |edge: ResizeEdge| {
         let cursor = match edge {
             ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
@@ -254,18 +246,16 @@ pub fn edges(window: &Window) -> Option<Div> {
                 cx.stop_propagation();
                 window.start_window_resize(edge);
             });
-        let (top, bottom, left, right) = (tiling.top, tiling.bottom, tiling.left, tiling.right);
-        let band = match edge {
-            ResizeEdge::Top => (!top).then(|| band.top_0().left_0().w_full().h(px(EDGE))),
-            ResizeEdge::Bottom => (!bottom).then(|| band.bottom_0().left_0().w_full().h(px(EDGE))),
-            ResizeEdge::Left => (!left).then(|| band.top_0().left_0().h_full().w(px(EDGE))),
-            ResizeEdge::Right => (!right).then(|| band.top_0().right_0().h_full().w(px(EDGE))),
-            ResizeEdge::TopLeft => (!top && !left).then(|| band.top_0().left_0().size(px(2. * EDGE))),
-            ResizeEdge::TopRight => (!top && !right).then(|| band.top_0().right_0().size(px(2. * EDGE))),
-            ResizeEdge::BottomLeft => (!bottom && !left).then(|| band.bottom_0().left_0().size(px(2. * EDGE))),
-            ResizeEdge::BottomRight => (!bottom && !right).then(|| band.bottom_0().right_0().size(px(2. * EDGE))),
-        };
-        band
+        match edge {
+            ResizeEdge::Top => allow_top.then(|| band.top_0().left_0().w_full().h(px(thickness))),
+            ResizeEdge::Bottom => allow_bottom.then(|| band.bottom_0().left_0().w_full().h(px(thickness))),
+            ResizeEdge::Left => allow_left.then(|| band.top_0().left_0().h_full().w(px(thickness))),
+            ResizeEdge::Right => allow_right.then(|| band.top_0().right_0().h_full().w(px(thickness))),
+            ResizeEdge::TopLeft => (allow_top && allow_left).then(|| band.top_0().left_0().size(px(2. * thickness))),
+            ResizeEdge::TopRight => (allow_top && allow_right).then(|| band.top_0().right_0().size(px(2. * thickness))),
+            ResizeEdge::BottomLeft => (allow_bottom && allow_left).then(|| band.bottom_0().left_0().size(px(2. * thickness))),
+            ResizeEdge::BottomRight => (allow_bottom && allow_right).then(|| band.bottom_0().right_0().size(px(2. * thickness))),
+        }
     };
     // The corners last, so they take the press where two bands meet.
     let all = [
@@ -278,5 +268,26 @@ pub fn edges(window: &Window) -> Option<Div> {
         ResizeEdge::BottomLeft,
         ResizeEdge::BottomRight,
     ];
-    Some(div().absolute().size_full().top_0().left_0().children(all.into_iter().filter_map(band)))
+    div().absolute().size_full().top_0().left_0().children(all.into_iter().filter_map(band))
+}
+
+/// Where a Linux window that draws its own decorations resizes: a band along each edge it
+/// does not share with the screen or a tiled neighbour. Elsewhere the platform resizes.
+pub fn edges(window: &Window) -> Option<Div> {
+    if style(window) != Style::Linux || !window.is_resizable() || window.is_maximized() {
+        return None;
+    }
+    let Decorations::Client { tiling } = window.window_decorations() else {
+        return None;
+    };
+    Some(resize_bands(EDGE, !tiling.top, !tiling.bottom, !tiling.left, !tiling.right))
+}
+
+/// Edge and corner resize handles for borderless floating windows (`titlebar: None`, such as
+/// the mini call player and share HUD) across Windows, macOS, and Linux.
+pub fn borderless_resize_edges(window: &Window) -> Option<Div> {
+    if !window.is_resizable() || window.is_maximized() {
+        return None;
+    }
+    Some(resize_bands(4., true, true, true, true))
 }

@@ -3138,11 +3138,13 @@ impl Shell {
         });
 
         let call_key = call.conversation.clone();
+        let is_watching_peer = main_is_peer && peer_id.is_some_and(|id| watching(call, id));
 
         // Collapsed compact bar for the in-chat video pane.
         if !compact && self.call_state.picture_collapsed {
             let call_key_open = call_key.clone();
             let call_cam = call.clone();
+            let stop_share_collapsed = matches!(main_slot, Slot::SelfShare);
             let bar = div()
                 .id("call-picture-collapsed-bar")
                 .w_full()
@@ -3275,6 +3277,32 @@ impl Shell {
                                 cx.stop_propagation();
                                 this.call_state.picture_collapsed = false;
                                 cx.notify();
+                            })),
+                        )
+                        .child(
+                            picture_icon_btn(
+                                "call-picture-collapsed-close",
+                                "icons/x.svg",
+                                theme::selected(),
+                                theme::text(),
+                                if is_watching_peer {
+                                    "Stop watching"
+                                } else if stop_share_collapsed {
+                                    "Stop sharing"
+                                } else {
+                                    "Turn camera off"
+                                },
+                                None,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if is_watching_peer {
+                                    this.call_stop_watch_user(cx);
+                                } else if stop_share_collapsed {
+                                    this.tiny_stop_share(cx);
+                                } else {
+                                    this.call_ask(Request::Media(protocol::MediaRequest::Camera { on: false }), cx);
+                                }
                             })),
                         ),
                 );
@@ -3479,6 +3507,37 @@ impl Shell {
             }))
         });
 
+        let stop_self_share = matches!(main_slot, Slot::SelfShare);
+        let close_btn = picture_icon_btn(
+            if compact { "call-picture-close-compact" } else { "call-picture-close" },
+            "icons/x.svg",
+            theme::overlay(),
+            theme::text(),
+            if is_watching_peer {
+                "Stop watching"
+            } else if !compact {
+                "Hide mini player"
+            } else if stop_self_share {
+                "Stop sharing"
+            } else {
+                "Turn camera off"
+            },
+            None,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            if is_watching_peer {
+                this.call_stop_watch_user(cx);
+            } else if !compact {
+                this.call_state.picture_collapsed = true;
+                cx.notify();
+            } else if stop_self_share {
+                this.tiny_stop_share(cx);
+            } else {
+                this.call_ask(Request::Media(protocol::MediaRequest::Camera { on: false }), cx);
+            }
+        }));
+
         let floating_controls = (!compact).then(|| {
             let call_cam = call.clone();
             let call_cam_right = call.clone();
@@ -3657,7 +3716,7 @@ impl Shell {
                     .right(px(8.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .children(full_btn)
                     .child(
                         picture_icon_btn(
@@ -3674,7 +3733,8 @@ impl Shell {
                         })),
                     )
                     .children(collapse_btn)
-                    .children(action_btn),
+                    .children(action_btn)
+                    .child(close_btn),
             )
             .children(floating_controls)
             .children(pip);

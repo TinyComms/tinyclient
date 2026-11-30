@@ -382,7 +382,7 @@ impl SettingsWindow {
         });
     }
 
-    pub(super) fn tiny_everywhere_modal(&self, account: &AccountStatus, cx: &mut Context<Self>) -> Div {
+    pub(super) fn tiny_everywhere_modal(&self, account: &AccountStatus, cx: &mut Context<Self>) -> gpui::AnyElement {
         let key = account.key.clone();
         // The account is named by its host.
         let host = if account.name.is_empty() { "this Tiny server".to_owned() } else { account.name.clone() };
@@ -398,7 +398,7 @@ impl SettingsWindow {
         )
     }
 
-    pub(super) fn tiny_delete_account_modal(&self, account: &AccountStatus, cx: &mut Context<Self>) -> Div {
+    pub(super) fn tiny_delete_account_modal(&self, account: &AccountStatus, cx: &mut Context<Self>) -> gpui::AnyElement {
         let key = account.key.clone();
         let host = if account.name.is_empty() { "this Tiny server".to_owned() } else { account.name.clone() };
         super::modal_panel(

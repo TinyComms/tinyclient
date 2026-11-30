@@ -1027,7 +1027,7 @@ impl Shell {
                 )
                 .child(items);
             let at = bounds_cell.get().unwrap_or_else(|| anchor(24., 220., 300., 34.));
-            wrap = wrap.child(placed(SharedString::from(format!("{id}-menu")), Place::Below(at), Layer::Modal, window, dropdown));
+            wrap = wrap.child(placed(SharedString::from(format!("{id}-menu")), Place::Below(at), Layer::ModalMenu, window, dropdown));
         }
         wrap
     }
