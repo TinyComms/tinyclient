@@ -402,6 +402,77 @@ def place_note(
         buf[i0:i1] += note[: i1 - i0] * gain
 
 
+def room_reverb(samples: np.ndarray, sr: int, wet: float = 0.24, decay_gain: float = 0.62) -> np.ndarray:
+    """Compact damped Schroeder room reverb (4 comb + 2 allpass) for lush studio ring tail."""
+    if wet <= 0.0 or len(samples) == 0:
+        return samples.copy()
+    scale = sr / 48_000.0
+    comb_lens = [max(16, int(round(n * scale))) for n in (1116, 1188, 1277, 1356)]
+    ap_lens = [max(8, int(round(n * scale))) for n in (225, 341)]
+    damp = 0.34
+    n = len(samples)
+
+    # Parallel low-pass damped comb filters
+    comb_sum = np.zeros(n, dtype=np.float64)
+    for d in comb_lens:
+        buf = np.zeros(d, dtype=np.float64)
+        out = np.zeros(n, dtype=np.float64)
+        lp = 0.0
+        idx = 0
+        for i in range(n):
+            y = buf[idx]
+            lp = y * (1.0 - damp) + lp * damp
+            buf[idx] = samples[i] + lp * decay_gain
+            out[i] = y
+            idx += 1
+            if idx == d:
+                idx = 0
+        comb_sum += out
+    diffused = comb_sum * 0.25
+
+    # Series allpass diffusers
+    for d in ap_lens:
+        buf = np.zeros(d, dtype=np.float64)
+        out = np.zeros(n, dtype=np.float64)
+        idx = 0
+        for i in range(n):
+            delayed = buf[idx]
+            v = diffused[i] + delayed * 0.5
+            buf[idx] = v
+            out[i] = delayed - 0.5 * v
+            idx += 1
+            if idx == d:
+                idx = 0
+        diffused = out
+
+    return samples * (1.0 - wet) + diffused * wet
+
+
+def compose_ring_loop(
+    sr: int,
+    length_s: float,
+    notes: list[tuple[str, float, float, float, float, float | None]],
+    palettes: dict[str, tuple[np.ndarray, float]],
+    reverb_wet: float = 0.24,
+    reverb_decay: float = 0.60,
+    drive: float = 1.15,
+) -> np.ndarray:
+    """Renders a complete, rhythmically resolved studio ringtone loop from Lyria one-shots.
+
+    Every note resolves well before `length_s` so the acoustic + room-reverb tail decays
+    naturally to near-silence before the loop wraps back to Beat 1 with zero mid-note cutoffs.
+    """
+    buf = compose_clip(sr, length_s, notes, palettes)
+    buf = room_reverb(buf, sr, wet=reverb_wet, decay_gain=reverb_decay)
+    pk = float(np.max(np.abs(buf))) + 1e-9
+    buf = np.tanh((buf / pk) * drive) / math.tanh(drive)
+    # Graceful cosine breath over final 260ms so tail reaches true zero with zero cutoff artifact
+    tail = min(len(buf) // 4, int(0.260 * sr))
+    if tail > 1:
+        buf[-tail:] *= 0.5 + 0.5 * np.cos(np.pi * np.linspace(0.0, 1.0, tail))
+    return buf
+
+
 def compose_clip(
     sr: int,
     length_s: float,
@@ -492,22 +563,27 @@ def main() -> None:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if args.key_file:
         api_key = Path(args.key_file).read_text(encoding="utf-8").strip()
-    if not api_key:
-        raise SystemExit("GEMINI_API_KEY is required (set env var or pass --key-file).")
 
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1beta"))
     raw_dir = Path(args.raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print("=== Step 1: Fetching / generating Google Lyria 3 studio tracks ===")
+    palette_tracks = {k: v for k, v in LYRIA_TRACKS.items() if k.startswith("palette_")}
+    needs_api = args.force or any(not (raw_dir / f"{name}.mp3").exists() for name in palette_tracks)
+    client = None
+    if needs_api:
+        if not api_key:
+            raise SystemExit("GEMINI_API_KEY is required to fetch missing Lyria tracks (set env var or pass --key-file).")
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1beta"))
+
+    print("=== Step 1: Loading / generating Google Lyria 3 studio instrument palettes ===")
     work_sr = 44_100
     tracks: dict[str, np.ndarray] = {}
-    for name, prompt in LYRIA_TRACKS.items():
+    for name, prompt in palette_tracks.items():
         mono, sr = fetch_lyria_track(client, args.model, name, prompt, raw_dir, force=args.force)
         tracks[name] = resample_audio(mono, sr, work_sr)
 
@@ -520,27 +596,135 @@ def main() -> None:
         "wood": ("palette_wood", 350.0, 1800.0),
     }
     palettes: dict[str, tuple[np.ndarray, float]] = {}
+    ring_palettes: dict[str, tuple[np.ndarray, float]] = {}
     for inst, (track_name, fmin, fmax) in palette_ranges.items():
-        oneshot, f0 = extract_clean_oneshot(tracks[track_name], work_sr, fmin, fmax)
+        oneshot, f0 = extract_clean_oneshot(tracks[track_name], work_sr, fmin, fmax, max_dur_s=0.60)
         palettes[inst] = (oneshot, f0)
-        print(f"  [oneshot] {inst:8s}: f0={f0:7.1f} Hz, dur={len(oneshot)/work_sr:.3f}s")
+        long_shot, long_f0 = extract_clean_oneshot(tracks[track_name], work_sr, fmin, fmax, max_dur_s=1.35)
+        ring_palettes[inst] = (long_shot, long_f0)
+        print(
+            f"  [oneshot] {inst:8s}: f0={f0:7.1f} Hz, short={len(oneshot)/work_sr:.3f}s, "
+            f"ring={len(long_shot)/work_sr:.3f}s"
+        )
 
     print("\n=== Step 3: Mastering all rings, notifications, and in-call cues ===")
-    # 1. Dedicated Lyria 3 musical rings (full authentic phrases!)
-    rings: list[tuple[str, float, float]] = [
-        ("ringback", 3.2, -10.5),
-        ("soft_ring", 4.0, -10.5),
-        ("classic_ring", 4.0, -10.5),
-        ("ripple", 4.0, -10.5),
-    ]
+    # 1. Complete, phrase-resolved, seamlessly looping musical rings from real Lyria studio hits.
+    # Each ring is locked to an exact bar grid and resolves cleanly with natural acoustic decay
+    # well before the loop boundary so single-play previews AND continuous repeats sound seamless.
+    ring_recipes: dict[
+        str,
+        tuple[float, float, float, float, list[tuple[str, float, float, float, float, float | None]]],
+    ] = {
+        # Outgoing calling tone (3.20s = 4 beats @ 75 BPM): calm, warm, low-mid Dmaj9 pulse + long breath
+        "ringback": (
+            3.20,
+            0.28,
+            0.62,
+            1.15,
+            [
+                # Gentle warm pulsing cadence (clearly calmer & lower than incoming rings)
+                ("epiano", 0.00, D5, 1.00, 0.88, 0.40),
+                ("marimba", 0.00, D5, 0.65, 0.42, 0.24),
+                ("epiano", 0.34, FS5, 0.95, 0.78, 0.38),
+                ("epiano", 0.68, A5, 1.10, 0.84, 0.44),
+                ("marimba", 0.68, D5, 0.80, 0.32, 0.30),
+                # Soft settling resolve on D5 + A5, leaving ~1.5s of calm breath before next ring
+                ("epiano", 1.24, E5, 0.75, 0.58, 0.28),
+                ("epiano", 1.52, D5, 1.25, 0.82, 0.48),
+                ("epiano", 1.54, A5, 1.20, 0.50, 0.46),
+                ("kalimba", 1.54, FS5, 0.85, 0.22, 0.30),
+            ],
+        ),
+        # Default incoming ringtone (4.00s = 2 bars @ 120 BPM): warm, joyful Cmaj9 call & response
+        "soft_ring": (
+            4.00,
+            0.26,
+            0.60,
+            1.15,
+            [
+                # Bar 1 (call): warm rising C5 -> E5 -> G5 -> B5 -> D6 lift
+                ("epiano", 0.00, C5, 0.95, 0.84, 0.38),
+                ("kalimba", 0.00, C5, 0.68, 0.44, 0.26),
+                ("epiano", 0.24, E5, 0.90, 0.82, 0.36),
+                ("kalimba", 0.48, G5, 0.90, 0.84, 0.34),
+                ("epiano", 0.48, G5, 0.90, 0.54, 0.36),
+                ("epiano", 0.72, B5, 0.95, 0.84, 0.38),
+                ("celesta", 0.96, D6, 1.00, 0.62, 0.38),
+                ("epiano", 0.96, G5, 0.95, 0.46, 0.38),
+                # Bar 2 (response & cozy tonic resolve): B5 -> G5 -> E5 -> warm C5/G5/C6 home chord
+                ("kalimba", 1.56, B5, 0.72, 0.70, 0.26),
+                ("epiano", 1.80, G5, 0.85, 0.80, 0.34),
+                ("epiano", 2.04, E5, 0.85, 0.76, 0.34),
+                ("epiano", 2.28, C5, 1.30, 0.88, 0.48),
+                ("epiano", 2.28, G5, 1.30, 0.74, 0.48),
+                ("kalimba", 2.28, E5, 1.05, 0.42, 0.36),
+                ("celesta", 2.30, C6, 1.10, 0.36, 0.40),
+            ],
+        ),
+        # Refined modern acoustic chime phone ring (4.00s = 2 bars @ 120 BPM): crisp twin-burst bell
+        "classic_ring": (
+            4.00,
+            0.22,
+            0.56,
+            1.18,
+            [
+                # Burst 1 (0.00s - 0.85s): unmistakable double-chime harmonic trill
+                ("celesta", 0.00, A5, 0.48, 0.86, 0.17),
+                ("epiano", 0.00, D5, 0.65, 0.55, 0.24),
+                ("celesta", 0.14, D6, 0.50, 0.94, 0.18),
+                ("celesta", 0.28, A5, 0.48, 0.82, 0.17),
+                ("celesta", 0.42, D6, 0.78, 0.96, 0.28),
+                ("epiano", 0.42, FS5, 0.78, 0.52, 0.30),
+                # Short breath (0.85s - 1.30s)
+                # Burst 2 (1.30s - 2.35s): twin chime resolving cleanly to D6 + A5 + D5
+                ("celesta", 1.30, A5, 0.48, 0.86, 0.17),
+                ("epiano", 1.30, D5, 0.65, 0.55, 0.24),
+                ("celesta", 1.44, D6, 0.50, 0.94, 0.18),
+                ("celesta", 1.58, A5, 0.48, 0.82, 0.17),
+                ("celesta", 1.72, D6, 1.20, 1.00, 0.42),
+                ("epiano", 1.72, A5, 1.20, 0.62, 0.44),
+                ("epiano", 1.74, D5, 1.15, 0.45, 0.42),
+            ],
+        ),
+        # Flowing liquid kalimba + glass celesta ringtone (4.00s = 2 bars @ 120 BPM, Fmaj9)
+        "ripple": (
+            4.00,
+            0.28,
+            0.62,
+            1.12,
+            [
+                # Wave 1: gentle water-droplet cascade A5 -> C6 -> G5 -> F5 -> E5
+                ("kalimba", 0.00, A5, 0.85, 0.84, 0.32),
+                ("celesta", 0.22, C6, 0.85, 0.66, 0.32),
+                ("kalimba", 0.44, G5, 0.85, 0.82, 0.32),
+                ("epiano", 0.44, G5, 0.85, 0.38, 0.34),
+                ("kalimba", 0.66, F5, 0.90, 0.80, 0.34),
+                ("marimba", 0.66, F5, 0.70, 0.34, 0.26),
+                ("kalimba", 0.88, E5, 0.85, 0.68, 0.32),
+                # Wave 2: higher shimmering echo settling softly onto F5 + A5 + C6
+                ("kalimba", 1.48, C6, 0.82, 0.82, 0.30),
+                ("celesta", 1.70, E6, 0.85, 0.60, 0.30),
+                ("kalimba", 1.92, A5, 0.90, 0.84, 0.34),
+                ("epiano", 1.92, A5, 0.90, 0.42, 0.36),
+                ("kalimba", 2.14, G5, 0.85, 0.72, 0.32),
+                ("epiano", 2.38, F5, 1.25, 0.88, 0.46),
+                ("kalimba", 2.38, A5, 1.20, 0.62, 0.42),
+                ("celesta", 2.40, C6, 1.20, 0.48, 0.42),
+            ],
+        ),
+    }
     outputs: dict[str, tuple[np.ndarray, float, float, float | None, float]] = {}
-    for name, dur_s, peak_db in rings:
-        phrase = extract_best_ring_phrase(tracks[name], work_sr, dur_s)
-        # Gentle analog bus glue so rings sit at consistent warm studio loudness (~-23 to -25 dB RMS)
-        pk = float(np.max(np.abs(phrase))) + 1e-9
-        drive = 2.2 if name == "ringback" else 1.25
-        phrase = np.tanh((phrase / pk) * drive) / math.tanh(drive)
-        outputs[name] = (phrase, dur_s, peak_db, None, 0.16)
+    for name, (dur_s, wet, decay_g, drive, recipe) in ring_recipes.items():
+        phrase = compose_ring_loop(
+            work_sr,
+            dur_s,
+            recipe,
+            ring_palettes,
+            reverb_wet=wet,
+            reverb_decay=decay_g,
+            drive=drive,
+        )
+        outputs[name] = (phrase, dur_s, -10.5, None, 0.08)
 
     # 2. Notification & Call-Lifecycle sounds (RMS balanced at -32 dBFS, peak <= -14.5 dBFS)
     # Format: (inst, start_s, freq, dur_s, gain, decay_tau)

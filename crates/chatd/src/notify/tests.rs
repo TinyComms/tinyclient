@@ -781,3 +781,13 @@ fn streamer_mode_silences_notifications_and_calls_while_sharing_or_on() {
     assert!(decide_reaction(&values, &dm(), true, &sharing).is_some());
     assert!(decide_ring_in(&values, &dm().key, &sharing, true).is_some());
 }
+
+#[test]
+fn built_in_rings_loop_seamlessly_while_custom_sounds_keep_their_gap() {
+    for word in ["soft_ring", "classic_ring", "ripple", "ringback"] {
+        assert_eq!(repeat_gap(word, RING_GAP), 0, "{word} should repeat seamlessly");
+        assert_eq!(repeat_gap(word, RINGBACK_GAP), 0, "{word} should repeat seamlessly");
+    }
+    assert_eq!(repeat_gap("custom:0123456789abcdef", RING_GAP), RING_GAP);
+    assert_eq!(repeat_gap("custom:0123456789abcdef", RINGBACK_GAP), RINGBACK_GAP);
+}

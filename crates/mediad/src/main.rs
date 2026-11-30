@@ -19,6 +19,16 @@ fn main() -> ExitCode {
         println!("mediad {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    // The lab's clean-ring-loops driver. A build without this opens the audio engine below.
+    if env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("clean-ring-loops") {
+        if let Err(err) = mediad::cue::prove_clean_ring_loops() {
+            eprintln!("clean-ring-loops: {err}");
+            return ExitCode::from(1);
+        }
+        // What the driver looks for: any mediad exits 0 once its input closes.
+        eprintln!("clean-ring-loops: proved");
+        return ExitCode::SUCCESS;
+    }
     // The lab's short-hole driver. A build without this opens the audio engine below and stays up.
     if env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("short-hole") {
         if let Err(err) = mediad::jitter::prove_short_hole() {

@@ -1019,6 +1019,45 @@ pub fn caf_ima4(samples: &[f32], rate: u32) -> Vec<u8> {
 /// The rate the bundled files are rendered at: nothing in them is above 6 kHz.
 pub const FILE_RATE: u32 = 22_050;
 
+/// Lab proof helper (`TINYCLIENT_PROVE=clean-ring-loops`): checks that every built-in ring
+/// sound (`SoftRing`, `ClassicRing`, `Ripple`, `Ringback`) resolves cleanly to near-silence
+/// before its loop boundary (no mid-phrase cutoff) and has no seam click across gapless repeats.
+pub fn prove_clean_ring_loops() -> Result<(), String> {
+    for which in [Sound::SoftRing, Sound::ClassicRing, Sound::Ripple, Sound::Ringback] {
+        let samples = sound(which, FILE_RATE);
+        let (length, target_db) = which.shape();
+        let seconds = samples.len() as f64 / f64::from(FILE_RATE);
+        if (seconds - length).abs() >= 0.001 {
+            return Err(format!("{which:?} lasts {seconds:.4}s, expected {length:.4}s"));
+        }
+        let peak = samples.iter().fold(0f64, |m, &s| m.max(f64::from(s).abs()));
+        if peak <= 0.1 {
+            return Err(format!("{which:?} is unexpectedly quiet (peak {peak:.4})"));
+        }
+        let peak_db = 20. * peak.log10();
+        if (peak_db - target_db).abs() >= 0.15 {
+            return Err(format!("{which:?} peaks at {peak_db:.2} dBFS, expected {target_db:.2}"));
+        }
+        let tail = (FILE_RATE as usize) / 4; // final 250 ms
+        let tail_rms = (samples[samples.len() - tail..]
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / tail as f64)
+            .sqrt();
+        if tail_rms >= peak * 0.05 {
+            return Err(format!(
+                "{which:?} cuts off mid-phrase (final 250ms RMS {tail_rms:.4} vs peak {peak:.4})"
+            ));
+        }
+        let step = (f64::from(samples[0]) - f64::from(*samples.last().unwrap())).abs();
+        if step >= 1e-3 {
+            return Err(format!("{which:?} clicks at the loop seam (step {step:.6})"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,5 +1322,10 @@ mod tests {
             total += caf.len();
         }
         assert!(total < 120 * 1024, "total CAF size {total} bytes exceeds 120 KB");
+    }
+
+    #[test]
+    fn every_ring_resolves_cleanly_before_its_loop_boundary() {
+        prove_clean_ring_loops().unwrap();
     }
 }
