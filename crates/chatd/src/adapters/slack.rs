@@ -224,6 +224,7 @@ fn reason(fault: Fault) -> String {
             "already_pinned" => "This message is already pinned.",
             "no_pin" => "This message is not pinned.",
             "not_pinnable" => "This message cannot be pinned.",
+            "invalid_arguments" => "Slack did not accept that request.",
             "cannot_parse" => "Slack could not understand that reminder time.",
             "time_in_past" => "That reminder time has already passed.",
             "cannot_add_bot" => "Slack cannot set reminders for bots.",
@@ -4498,6 +4499,7 @@ mod tests {
             "This workspace does not let you post here."
         );
         assert_eq!(reason(Fault::Limited(7)), "Slack is rate limiting you. Try again in 7 s.");
+        assert_eq!(reason(Fault::Slack("invalid_arguments".into())), "Slack did not accept that request.");
         assert_eq!(reason(Fault::Slack("fatal_error".into())), "Slack refused (fatal_error).");
         let sso = reason(Fault::Slack("sso_required".into()));
         assert_eq!(sso, "Slack refused (sso_required).");

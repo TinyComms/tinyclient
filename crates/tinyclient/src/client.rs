@@ -324,6 +324,7 @@ fn action_phrase(action: &str) -> &str {
     match action {
         "send" => "send that",
         "inbox" => "refresh the list",
+        "activity" => "load activity",
         "tiny" => "do that on this server",
         "load" => "open that conversation",
         "people" => "load people",

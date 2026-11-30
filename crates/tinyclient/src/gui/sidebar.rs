@@ -1475,9 +1475,9 @@ impl Shell {
                                     }
                                 }
                             }
-                            Ok(Response::Error { detail, .. }) => errors.push(detail),
+                            Ok(Response::Error { code, detail }) => errors.push(crate::client::refusal_words("activity", code, &detail)),
                             Ok(_) => {}
-                            Err(err) => errors.push(err.to_string()),
+                            Err(err) => errors.push(crate::client::trouble_words("activity", &err)),
                         }
                     }
                     merged.sort_by_key(|item| std::cmp::Reverse(item.time));
