@@ -353,7 +353,7 @@ const IN_INBOX: &str = "(NOT c.hidden AND c.special != 'request'
 const IS_UNREAD: &str = "(((c.unread > 0 AND NOT c.bot AND NOT c.archived) OR c.mentions > 0) AND NOT c.muted)";
 const IS_MENTION: &str = "(c.mentions > 0)";
 const IS_APP: &str = "(c.bot AND c.unread > 0)";
-const IS_ACTIVITY: &str = "(NOT c.muted AND (c.mentions > 0 OR (c.kind = 'thread' AND c.followed AND c.unread > 0) OR EXISTS (SELECT 1 FROM message m WHERE m.network = c.network AND m.account = c.account AND m.conversation = c.id AND m.reacted_mine = 1)))";
+const IS_ACTIVITY: &str = "(NOT c.muted AND (c.mentions > 0 OR (c.kind = 'thread' AND c.followed AND c.unread > 0) OR c.unread_reactions > 0))";
 
 const PERSON: &str = "
     SELECT p.network, p.account, p.id, p.name, p.handle, p.bot, p.relation, p.status, p.link,
@@ -6295,6 +6295,33 @@ mod tests {
         store.set_counts(&key, 0, 0, Some("9"), 30).unwrap();
         let row = store.conversation(&key).unwrap().unwrap();
         assert_eq!((row.unread, row.last_read.as_deref()), (0, Some("9")));
+    }
+
+    #[test]
+    fn the_activity_count_wants_an_unread_reaction_not_one_seen_long_ago() {
+        let (mut store, key) = store();
+        let account = key.account();
+        let direct = ConversationRow::new("dm", ConversationKind::Direct, "Mara");
+        store.upsert_conversation(&account, &direct).unwrap();
+        let dm = Key::new(&account, "dm");
+
+        // My own message, with a reaction on it that I have long since seen.
+        let mut mine = Message::plain("1", "me", "see you at six", crate::hub::now(), true);
+        mine.reactions.push(Reaction { emoji: "👍".into(), file: None, count: 1, mine: false, who: Vec::new(), ..Reaction::default() });
+        store.ingest(&dm, &mine, true).unwrap();
+        let activity = |store: &Store| store.inbox_counts(None, &[]).unwrap().activity;
+        assert_eq!(activity(&store), 0, "a reaction nobody has to read is not activity");
+
+        // The network says one is new, and the count follows it both ways.
+        store.set_unread_reactions(&dm, 1).unwrap();
+        assert_eq!(activity(&store), 1);
+        store.set_unread_reactions(&dm, 0).unwrap();
+        assert_eq!(activity(&store), 0);
+
+        // A muted conversation counts for nothing.
+        store.set_unread_reactions(&dm, 1).unwrap();
+        store.set_muted(&dm, true).unwrap();
+        assert_eq!(activity(&store), 0);
     }
 
     #[test]
