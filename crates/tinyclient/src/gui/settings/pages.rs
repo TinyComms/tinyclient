@@ -2558,6 +2558,7 @@ impl SettingsWindow {
                     .text_color(theme::text_soft())
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::hover()))
+                    .tooltip(crate::gui::components::tip("Leave with no key", Some("Delete")))
                     .child("None")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();

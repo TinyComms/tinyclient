@@ -1062,16 +1062,12 @@ impl Keymap {
         None
     }
 
-    /// Leaves `id` with no key at all. A command that never had one has nothing to remove.
+    /// Leaves `id` with no key at all.
     pub fn unbind(&mut self, id: &str) -> Result<(), BindError> {
-        let spec = find(id)
+        find(id)
             .filter(|spec| on_this_os(spec))
             .ok_or(BindError::Unknown)?;
-        if default_keys(spec).is_empty() {
-            self.overrides.remove(id);
-        } else {
-            self.overrides.insert(id.to_owned(), String::new());
-        }
+        self.overrides.insert(id.to_owned(), String::new());
         Ok(())
     }
 
@@ -1418,6 +1414,22 @@ mod tests {
         assert!(map.rebind("quick-switcher", &stock).is_ok());
         assert!(!map.is_unbound("quick-switcher"));
         assert!(map.unbind("no-such-command").is_err());
+    }
+
+    #[test]
+    fn every_command_can_be_left_with_no_key_and_comes_back() {
+        for spec in CATALOG.iter().filter(|spec| on_this_os(spec)) {
+            let mut map = Keymap::stock();
+            let stock = map.chord(spec.id);
+            map.unbind(spec.id).unwrap();
+            assert!(map.is_unbound(spec.id), "{}", spec.id);
+            assert!(map.keys(spec.id).is_empty(), "{}", spec.id);
+            let back = Keymap::parse(&map.render());
+            assert!(back.is_unbound(spec.id), "{}", spec.id);
+            map.reset_one(spec.id);
+            assert!(!map.is_unbound(spec.id), "{}", spec.id);
+            assert_eq!(map.chord(spec.id), stock, "{}", spec.id);
+        }
     }
 
     #[test]
