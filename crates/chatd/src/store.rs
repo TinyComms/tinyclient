@@ -4834,7 +4834,13 @@ impl Store {
                   WHERE pending = 1 AND sent < ?1
                     AND coalesce(json_extract(body, '$.waiting'), 0) = 0",
             )?
-            .query_map(params![before], |row| Ok((key_at(row)?, row.get(3)?, row.get(4)?)))?
+            .query_map(params![before], |row| {
+                let Some(key) = known_key_at(row)? else {
+                    return Ok(None);
+                };
+                Ok(Some((key, row.get(3)?, row.get(4)?)))
+            })?
+            .filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()?;
         let mut touched = Vec::new();
         for (conversation, id, client_id) in stuck {
@@ -4866,7 +4872,13 @@ impl Store {
                 "SELECT network, account, conversation, id FROM message
                   WHERE pending = 1 AND sent < ?1 AND json_extract(body, '$.waiting') = 1",
             )?
-            .query_map(params![before], |row| Ok((key_at(row)?, row.get(3)?)))?
+            .query_map(params![before], |row| {
+                let Some(key) = known_key_at(row)? else {
+                    return Ok(None);
+                };
+                Ok(Some((key, row.get(3)?)))
+            })?
+            .filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()?;
         let mut touched = Vec::new();
         for (conversation, id) in stuck {
@@ -6387,6 +6399,34 @@ mod tests {
         store.db.execute("INSERT INTO space (network, account, id, name) VALUES ('newchat', 'a', 's', 'Server')", []).unwrap();
         assert!(store.spaces(None).unwrap().is_empty());
         assert!(store.folders(None).unwrap().is_empty());
+
+        // A send a newer build left pending or queued for that network must not stop the sweeps
+        // marking this build's own stuck sends failed. The unknown one stays pending for next time.
+        let mut stuck = said("m-stuck", "dropped", NOW - 120);
+        stuck.outgoing = true;
+        stuck.state = SendState::Pending;
+        stuck.client_id = Some("m-stuck".into());
+        store.ingest(&key, &stuck, true).unwrap();
+        let mut queued = said("m-queued", "waiting", NOW - 120);
+        queued.outgoing = true;
+        queued.state = SendState::Pending;
+        queued.waiting = true;
+        store.ingest(&key, &queued, true).unwrap();
+        for (id, body) in [("n-stuck", "{}"), ("n-queued", "{\"waiting\":1}")] {
+            store
+                .db
+                .execute(
+                    "INSERT INTO message (network, account, conversation, id, sent, text, pending, body) VALUES ('newchat', 'a', 'c', ?1, ?2, '', 1, ?3)",
+                    params![id, NOW - 120, body],
+                )
+                .unwrap();
+        }
+        assert_eq!(store.fail_pending_excluding(NOW - 60, "no answer", |_, _| false).unwrap(), vec![key.clone()]);
+        assert_eq!(store.fail_queued(NOW - 60, "no answer").unwrap(), vec![key.clone()]);
+        assert!(matches!(store.message(&key, "m-stuck").unwrap().unwrap().state, SendState::Failed { .. }));
+        assert!(matches!(store.message(&key, "m-queued").unwrap().unwrap().state, SendState::Failed { .. }));
+        let left: i64 = store.db.query_row("SELECT COUNT(*) FROM message WHERE network = 'newchat' AND pending = 1", [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 2);
     }
 
     #[test]
