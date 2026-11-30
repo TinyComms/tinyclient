@@ -13,7 +13,7 @@
 //! each frame over as a JPEG. A click pauses, the ring is how far along it is, and the speed is
 //! the voice player's. Muted autoplay follows "Play GIFs and animated stickers".
 
-use super::draw::{badge, play_disc};
+use super::draw::{badge, play_badge, play_disc};
 use super::images::Picture;
 use super::media::{self, Shape};
 use super::player;
@@ -53,7 +53,8 @@ impl Pane {
     /// "Loading…" while the file is fetched), a circle for a round video message, and a click
     /// that plays it. A round note plays in the circle. Every other video opens in the system player.
     ///
-    /// `playing`: the picture under it is an animated image that is moving now, so no play disc.
+    /// `playing`: the picture under it is an animated image that is moving now, so its badge has no
+    /// play mark. A GIF never gets the disc over its middle.
     pub(super) fn moving(&mut self, message: &Message, attachment: &Attachment, tile: Stateful<Div>, playing: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         if attachment.round {
             // The dot stays on a round note that plays in its circle.
@@ -65,8 +66,8 @@ impl Pane {
         let mut tile = match shape {
             Shape::Gif => {
                 let words = if fetching { "Loading…" } else { "GIF" };
-                let tile = if playing { tile } else { tile.child(play_disc()) };
-                tile.child(badge(words.to_owned()).left(px(6.)))
+                let label = if playing { badge(words.to_owned()) } else { play_badge(words.to_owned()) };
+                tile.child(label.left(px(6.)))
             }
             _ => {
                 let words = (attachment.duration > 0).then(|| media::duration_label(attachment.duration));

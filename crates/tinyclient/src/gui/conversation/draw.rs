@@ -551,6 +551,16 @@ fn in_box(which: Icon, words: Option<&'static str>) -> Div {
 
 /// The label over a still that says what a click will do.
 pub(super) fn badge(words: String) -> Div {
+    badge_chip().child(words)
+}
+
+/// The same label with a play mark in front of it, for a GIF that is not moving: it says a click
+/// plays it without a disc over the middle of the picture.
+pub(super) fn play_badge(words: String) -> Div {
+    badge_chip().gap(px(4.)).child(icon(Icon::Play, 10., theme::on_media())).child(words)
+}
+
+fn badge_chip() -> Div {
     div()
         .absolute()
         .bottom(px(6.))
@@ -563,7 +573,6 @@ pub(super) fn badge(words: String) -> Div {
         .type_micro()
         .font_weight(theme::SEMIBOLD)
         .text_color(theme::on_media())
-        .child(words)
 }
 
 pub(super) fn play_disc() -> Div {
@@ -3116,7 +3125,7 @@ impl Pane {
                 // is Never, the network sent a still, or there was no room) shows that a click
                 // plays it: the viewer does.
                 let tile = match (shape == MediaShape::Gif || moves, frames) {
-                    (true, false) => tile.child(play_disc()).child(badge("GIF".to_owned()).left(px(6.))),
+                    (true, false) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
                     (true, true) if anim::badged(Play::Inline) => tile.child(badge("GIF".to_owned()).left(px(6.))),
                     _ => tile,
                 };
