@@ -150,6 +150,11 @@ pub fn flatten(space: &Key, groups: &[Group], conversations: &[Rc<Conversation>]
         if needs_me(c, open) || c.starred {
             return true;
         }
+        // An archived channel is read-only history; it comes back from the network's own channel
+        // browser, not the sidebar.
+        if c.archived {
+            return false;
+        }
         if c.opted_out && !rules.opted_out_shown {
             opted_hidden += 1;
             return false;
@@ -558,6 +563,22 @@ mod tests {
         let unread_rules = Rules { network: Some(Network::Slack), unread: true, ..Rules::default() };
         let got_unread = rows_with(&[channels_group, directs], all.into_iter().map(slack).collect(), None, &unread_rules);
         assert!(got_unread.is_empty());
+    }
+
+    #[test]
+    fn an_archived_channel_leaves_the_sidebar_unless_it_is_open_or_starred() {
+        use ConversationKind::Channel;
+        let archived = |id: &str| {
+            let mut row = channel(id, Some("chan"), Channel);
+            row.archived = true;
+            row
+        };
+        let mut starred = archived("starred");
+        starred.starred = true;
+        let all = || vec![channel("live", Some("chan"), Channel), archived("old"), starred.clone(), archived("open")];
+        let groups = [group("chan", 0, false)];
+        assert_eq!(rows(&groups, all(), None), ["vchan", "live", "starred"]);
+        assert_eq!(rows(&groups, all(), Some("open")), ["vchan", "live", "starred", "open"]);
     }
 
     #[test]
