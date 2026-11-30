@@ -859,9 +859,6 @@ impl Slack {
             let Some(mapped) = self.map_activity_item(entry) else {
                 continue;
             };
-            if kind.is_some_and(|want| mapped.kind != want) {
-                continue;
-            }
             items.push(mapped);
         }
         self.fill_activity_text(&mut items);
