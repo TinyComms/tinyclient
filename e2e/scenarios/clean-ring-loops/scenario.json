@@ -1,0 +1,12 @@
+{
+  "id": "clean-ring-loops",
+  "title": "Call ring and ringback sounds resolve cleanly and loop seamlessly without cutting off mid-phrase",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build embeds the same mediad ring assets proved by this desktop run.",
+    "ios": "The phone proof build embeds the same mediad ring assets proved by this desktop run."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

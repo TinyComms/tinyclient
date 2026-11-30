@@ -928,11 +928,21 @@ fn play(word: &str, volume: u32, repeat: Option<u64>, limit: u64) -> Option<Medi
 /// How long an incoming ring sounds before it gives up by itself: past the network's own
 /// 60 s no-answer deadline, so the two never disagree.
 const RING_FOR: u64 = 65;
-/// The silence between one ring and the next.
+/// The silence between one custom ring and the next.
 const RING_GAP: u64 = 1_500;
-/// A ring back runs under the same deadline, with a longer breath between rings.
+/// A ring back runs under the same deadline, with a longer breath between custom rings.
 const RINGBACK_FOR: u64 = 62;
 const RINGBACK_GAP: u64 = 2_000;
+
+/// Built-in ring sounds are complete bar-aligned phrases that carry their own natural decay
+/// and breathing room before the loop boundary, so they repeat seamlessly with zero extra gap.
+/// Custom user files keep the explicit `custom_gap`.
+fn repeat_gap(word: &str, custom_gap: u64) -> u64 {
+    match word {
+        "soft_ring" | "classic_ring" | "ripple" | "ringback" => 0,
+        _ => custom_gap,
+    }
+}
 
 /// The word a ring back plays, if it should play at all (S14, S1 and S4).
 /// Uses the dedicated outgoing calling sound (`ringback`) unless the user chose a custom file
@@ -1124,7 +1134,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
                         if !already {
                             stop_back(&mut back);
                             if let Some(child) =
-                                play(&word, volume, Some(RINGBACK_GAP), RINGBACK_FOR)
+                                play(&word, volume, Some(repeat_gap(&word, RINGBACK_GAP)), RINGBACK_FOR)
                             {
                                 tracing::info!("chatd: ringing back with {word}");
                                 back = Some((word, child));
@@ -1144,7 +1154,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
                     Some("") => stop(&mut ring),
                     Some(word) => {
                         stop(&mut ring);
-                        ring = play(word, volume, Some(RING_GAP), RING_FOR);
+                        ring = play(word, volume, Some(repeat_gap(word, RING_GAP)), RING_FOR);
                         if ring.is_some() {
                             tracing::info!("chatd: ringing with {word}");
                         }
@@ -1167,7 +1177,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
                 let network = conversation.network.label();
                 if let Some(word) = notes.phone_ring(&conversation, &from, verdict, &place, network) {
                     stop(&mut ring);
-                    ring = play(&word, volume, Some(RING_GAP), RING_FOR);
+                    ring = play(&word, volume, Some(repeat_gap(&word, RING_GAP)), RING_FOR);
                     if ring.is_some() {
                         tracing::info!("chatd: ringing with {word}");
                     }

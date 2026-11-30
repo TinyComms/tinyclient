@@ -135,7 +135,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     loop {
         speaker.push(&pcm);
         if let Some(silence) = &silence {
-            speaker.push(silence);
+            if !silence.is_empty() {
+                speaker.push(silence);
+            }
         }
         speaker.finish();
         if silence.is_none() {
@@ -265,6 +267,8 @@ mod tests {
         let parsed = options(&args(&["pebble", "70", "AirPods Pro", "--repeat", "1800"])).expect("speaker");
         assert_eq!((parsed.gap, parsed.output.as_deref()), (Some(1800), Some("AirPods Pro")));
         assert_eq!(options(&args(&["pebble", "70"])).expect("none").gap, None);
+        // Zero-gap repeat stays looping seamlessly for bar-aligned built-in rings.
+        assert_eq!(options(&args(&["soft_ring", "70", "--repeat", "0", "--for", "65"])).expect("seamless").gap, Some(0));
         assert!(options(&args(&["pebble", "70", "--repeat"])).is_err());
         assert!(options(&args(&["pebble", "70", "--nope", "1"])).is_err());
         // A pathological gap cannot hold the process forever.
