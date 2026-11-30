@@ -82,6 +82,7 @@ jobs:
           prefix-key: v2-store-rust
           shared-key: mobile-android-store
           cache-all-crates: true
+          cache-on-failure: true
 
       - uses: android-actions/setup-android@v3
         with:
@@ -194,6 +195,56 @@ jobs:
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "Building iOS MARKETING_VERSION=$ver CURRENT_PROJECT_VERSION=${{ inputs.version_code }}"
 
+      - name: Install Distribution certificate, ASC API key, and provisioning profiles
+        env:
+          IOS_DIST_CERT_P12_B64: ${{ secrets.IOS_DIST_CERT_P12_B64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PW=$(openssl rand -base64 24)
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+
+          WWDR_PATH="$RUNNER_TEMP/AppleWWDRCAG3.cer"
+          curl -fsSL -o "$WWDR_PATH" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+          security import "$WWDR_PATH" -k "$KEYCHAIN_PATH" -A -t cert
+          rm -f "$WWDR_PATH"
+
+          P12_PATH="$RUNNER_TEMP/dist.p12"
+          printf '%s' "$IOS_DIST_CERT_P12_B64" | tr -d '\r\n' | base64 -d > "$P12_PATH"
+          security import "$P12_PATH" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          rm -f "$P12_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -s "$KEYCHAIN_PATH"
+
+          IDENTITIES=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")
+          printf '%s\n' "$IDENTITIES"
+          if ! printf '%s\n' "$IDENTITIES" | grep -q "Apple Distribution"; then
+            echo "::error::No valid 'Apple Distribution' codesigning identity found in $KEYCHAIN_PATH"
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_PRIVATE_KEY_B64" | tr -d '\r\n' | base64 -d | tr -d '\r' > "$KEY_PATH"
+          if [ -n "$(tail -c 1 "$KEY_PATH")" ]; then
+            printf '\n' >> "$KEY_PATH"
+          fi
+          chmod 600 "$KEY_PATH"
+          export ASC_KEY_PATH="$KEY_PATH"
+          echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+          python3 scripts/mobile/ios-fetch-profiles.py \
+            --key-path "$ASC_KEY_PATH" \
+            --key-id "$ASC_KEY_ID" \
+            --issuer-id "$ASC_ISSUER_ID" \
+            --install-profiles
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
@@ -203,6 +254,7 @@ jobs:
           prefix-key: v2-store-rust
           shared-key: mobile-ios-store
           cache-all-crates: true
+          cache-on-failure: true
 
       - name: Build Rust iOS device xcframework
         env:
@@ -219,38 +271,20 @@ jobs:
         working-directory: mobile/ios
         run: xcodegen generate
 
-      - name: Install Distribution certificate and ASC API key
-        env:
-          IOS_DIST_CERT_P12_B64: ${{ secrets.IOS_DIST_CERT_P12_B64 }}
-          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
-        run: |
-          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          KEYCHAIN_PW=$(openssl rand -base64 24)
-          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
-
-          P12_PATH="$RUNNER_TEMP/dist.p12"
-          printf '%s' "$IOS_DIST_CERT_P12_B64" | base64 -d > "$P12_PATH"
-          security import "$P12_PATH" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          rm -f "$P12_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
-          security default-keychain -s "$KEYCHAIN_PATH"
-
-          mkdir -p "$HOME/.appstoreconnect/private_keys"
-          KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
-          printf '%s' "$ASC_PRIVATE_KEY_B64" | base64 -d > "$KEY_PATH"
-          chmod 600 "$KEY_PATH"
-          echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
-
-      - name: Archive & Export signed IPA
-        working-directory: mobile/ios
+      - name: Configure manual App Store signing
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          python3 scripts/mobile/ios-fetch-profiles.py \
+            --key-path "$ASC_KEY_PATH" \
+            --key-id "$ASC_KEY_ID" \
+            --issuer-id "$ASC_ISSUER_ID" \
+            --xcodeproj mobile/ios/Tiny.xcodeproj/project.pbxproj \
+            --export-options-out mobile/ios/build/ExportOptions.plist
+
+      - name: Archive & Export signed IPA
+        working-directory: mobile/ios
         run: |
           xcodebuild \
             -project Tiny.xcodeproj \
@@ -260,21 +294,13 @@ jobs:
             -archivePath build/Tiny.xcarchive \
             MARKETING_VERSION="${{ steps.ver.outputs.version }}" \
             CURRENT_PROJECT_VERSION="${{ inputs.version_code }}" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$ASC_KEY_PATH" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
             archive
 
           xcodebuild \
             -exportArchive \
             -archivePath build/Tiny.xcarchive \
             -exportPath build/export \
-            -exportOptionsPlist ExportOptions.plist \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$ASC_KEY_PATH" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+            -exportOptionsPlist build/ExportOptions.plist
 
       - uses: actions/upload-artifact@v6
         with:
@@ -288,6 +314,7 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
+          export API_PRIVATE_KEYS_DIR="$HOME/.appstoreconnect/private_keys"
           ipa=$(ls mobile/ios/build/export/*.ipa | head -n 1)
           xcrun altool --upload-app \
             -f "$ipa" \
@@ -298,4 +325,4 @@ jobs:
       - name: Clean up signing key
         if: always()
         run: |
-          rm -f "$ASC_KEY_PATH" "$RUNNER_TEMP/app-signing.keychain-db"
+          rm -f "${ASC_KEY_PATH:-}" "$RUNNER_TEMP/app-signing.keychain-db"
