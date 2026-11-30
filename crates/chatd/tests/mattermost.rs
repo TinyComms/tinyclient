@@ -443,7 +443,7 @@ fn answer(world: &World, input: SignInInput) -> SignInStep {
 #[test]
 fn signing_in_takes_an_address_then_a_login_and_the_session_is_all_that_is_kept() {
     let world = World::signed_out();
-    let begun = world.ask(Request::SignInBegin { network: Network::Mattermost });
+    let begun = world.ask(Request::SignInBegin { network: Network::Mattermost, account: None, server: None });
     assert!(matches!(begun, Response::SignIn { step: SignInStep::Server { problem: None }, .. }), "{begun:?}");
 
     // Something that is not Mattermost, then something that is not an address.
@@ -482,7 +482,7 @@ fn signing_in_takes_an_address_then_a_login_and_the_session_is_all_that_is_kept(
 #[test]
 fn a_plain_http_address_on_the_open_internet_is_refused_and_a_dead_one_is_unreachable() {
     let world = World::signed_out();
-    world.ask(Request::SignInBegin { network: Network::Mattermost });
+    world.ask(Request::SignInBegin { network: Network::Mattermost, account: None, server: None });
     let open = answer(&world, SignInInput::Server { url: "http://chat.example.com".into() });
     assert!(matches!(open, SignInStep::Server { problem: Some(SignInProblem::UrlInvalid) }), "{open:?}");
     let dead = answer(&world, SignInInput::Server { url: "http://127.0.0.1:9".into() });
