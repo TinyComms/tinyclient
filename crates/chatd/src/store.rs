@@ -690,6 +690,21 @@ fn from_word<T: DeserializeOwned>(word: String) -> rusqlite::Result<T> {
         .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
 }
 
+/// A network this build does not know, from a row a newer build stored. The row is left out of
+/// what is read, and logged once per name, so it cannot take the other networks down with it.
+fn known_network(word: String) -> Option<Network> {
+    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let known = from_word::<Network>(word.clone()).ok();
+    if known.is_none() {
+        let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !logged.contains(&word) {
+            tracing::warn!("chatd: the store holds rows of a network this build does not know ({word}); they are left out");
+            logged.push(word);
+        }
+    }
+    known
+}
+
 fn broken(err: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(err))
 }
@@ -759,6 +774,14 @@ fn key_at(row: &Row) -> rusqlite::Result<Key> {
         account: row.get(1)?,
         id: row.get(2)?,
     })
+}
+
+/// `key_at` for a read that spans networks: None for a row of a network this build does not know.
+fn known_key_at(row: &Row) -> rusqlite::Result<Option<Key>> {
+    let Some(network) = known_network(row.get(0)?) else {
+        return Ok(None);
+    };
+    Ok(Some(Key { network, account: row.get(1)?, id: row.get(2)? }))
 }
 
 fn conversation_from(row: &Row) -> rusqlite::Result<Conversation> {
@@ -1414,13 +1437,16 @@ impl Store {
         )?;
         let rows = query.query_map(params![limit], |row| {
             let bytes: i64 = row.get(4)?;
-            Ok(protocol::ChatCache {
-                conversation: Key { network: from_word(row.get(0)?)?, account: row.get(1)?, id: row.get(2)? },
+            let Some(network) = known_network(row.get(0)?) else {
+                return Ok(None);
+            };
+            Ok(Some(protocol::ChatCache {
+                conversation: Key { network, account: row.get(1)?, id: row.get(2)? },
                 title: row.get(3)?,
                 bytes: bytes.max(0) as u64,
-            })
+            }))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// Every stored setting, the version row included.
@@ -1515,19 +1541,19 @@ impl Store {
              ORDER BY a.network, a.name, a.id"
         ))?;
         let rows = query.query_map([], |row| {
-            Ok(AccountRow {
-                key: AccountKey {
-                    network: from_word(row.get(0)?)?,
-                    account: row.get(1)?,
-                },
+            let Some(network) = known_network(row.get(0)?) else {
+                return Ok(None);
+            };
+            Ok(Some(AccountRow {
+                key: AccountKey { network, account: row.get(1)? },
                 name: row.get(2)?,
                 me: row.get(3)?,
                 attention: row.get(4)?,
                 unread: row.get(5)?,
                 avatar: file_at(row, 6)?,
-            })
+            }))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// Forgets everything stored for an account, for sign-out. The files themselves are the media
@@ -1604,8 +1630,11 @@ impl Store {
         ))?;
         let rows = query.query_map(params![network.map(|network| word(&network))], |row| {
             let rights_bits: u32 = row.get(20)?;
-            Ok(Space {
-                key: key_at(row)?,
+            let Some(key) = known_key_at(row)? else {
+                return Ok(None);
+            };
+            Ok(Some(Space {
+                key,
                 name: row.get(3)?,
                 position: row.get(4)?,
                 attention: row.get(5)?,
@@ -1621,9 +1650,9 @@ impl Store {
                 can_manage_webhooks: row.get(21)?,
                 can_manage_guild: row.get(22)?,
                 can_manage_expressions: row.get(23)?,
-            })
+            }))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// One Space's groups and conversations, all of them. What is no longer in it goes; unread
@@ -2757,16 +2786,20 @@ impl Store {
                   ORDER BY f.network, f.account, f.position, f.id"
             ))?
             .query_map(params![network.map(|network| word(&network))], |row| {
-                Ok(Folder {
-                    key: key_at(row)?,
+                let Some(key) = known_key_at(row)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Folder {
+                    key,
                     name: row.get(3)?,
                     position: row.get(4)?,
                     color: row.get(5)?,
                     spaces: from_id_list(&row.get::<_, String>(6)?),
                     unread: row.get(7)?,
                     mentions: row.get(8)?,
-                })
+                }))
             })?
+            .filter_map(Result::transpose)
             .collect()
     }
 
@@ -3361,10 +3394,13 @@ impl Store {
               WHERE r.due <= ?1 ORDER BY r.due LIMIT ?2",
         )?;
         let rows = query.query_map(params![now, DUE_SWEEP as i64], |row| {
-            let account = AccountKey { network: from_word(row.get(0)?)?, account: row.get(1)? };
-            Ok((Key::new(&account, row.get::<_, String>(2)?), row.get(3)?, row.get(4)?))
+            let Some(network) = known_network(row.get(0)?) else {
+                return Ok(None);
+            };
+            let account = AccountKey { network, account: row.get(1)? };
+            Ok(Some((Key::new(&account, row.get::<_, String>(2)?), row.get(3)?, row.get(4)?)))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// When the next reminder still waiting is due, if one is.
@@ -3656,15 +3692,14 @@ impl Store {
         let rows = stmt.query_map(
             params![network, space_id, space_network, space_account, folder_id, folder_network, folder_account],
             |row| {
-                let key = Key {
-                    network: from_word(row.get(0)?)?,
-                    account: row.get(1)?,
-                    id: row.get(2)?,
+                let Some(network) = known_network(row.get(0)?) else {
+                    return Ok(None);
                 };
-                Ok((key, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)? == "request"))
+                let key = Key { network, account: row.get(1)?, id: row.get(2)? };
+                Ok(Some((key, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)? == "request")))
             },
         )?;
-        let rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<_> = rows.filter_map(Result::transpose).collect::<rusqlite::Result<_>>()?;
         drop(stmt);
         // The statement has to finish before cursor checks read message times.
         Ok(rows
@@ -5260,17 +5295,17 @@ impl Store {
               ORDER BY used LIMIT ?3",
         )?;
         let rows = query.query_map(params![network, id, limit], |row| {
-            Ok(OnDisk {
-                account: AccountKey {
-                    network: from_word(row.get(0)?)?,
-                    account: row.get(1)?,
-                },
+            let Some(network) = known_network(row.get(0)?) else {
+                return Ok(None);
+            };
+            Ok(Some(OnDisk {
+                account: AccountKey { network, account: row.get(1)? },
                 id: row.get(2)?,
                 path: row.get(3)?,
                 bytes: row.get::<_, i64>(4)? as u64,
-            })
+            }))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// The file was deleted from disk. The row stays so it can be fetched again.
@@ -6331,6 +6366,27 @@ mod tests {
         let counts = store.inbox_counts(None, &[]).unwrap();
         assert_eq!((counts.all, counts.unread, counts.mentions), (3, 2, 1));
         assert_eq!(store.inbox(Some(Network::Slack), InboxFilter::All, 0, 10, &[]).unwrap().1, 0);
+    }
+
+    #[test]
+    fn a_row_of_a_network_this_build_does_not_know_leaves_the_others_readable() {
+        let (mut store, key) = store();
+        store.set_account(&key.account(), "me", "42").unwrap();
+        // What a newer build left behind: an account and its media of a network added since.
+        store.db.execute("INSERT INTO account (network, id, name, me) VALUES ('newchat', 'a', 'Elsewhere', 'x')", []).unwrap();
+        store
+            .db
+            .execute("INSERT INTO media (network, account, id, kind, path, bytes, used) VALUES ('newchat', 'a', 'f', 'image', '/tmp/f', 5, 1)", [])
+            .unwrap();
+        let accounts = store.accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].key, key.account());
+        assert!(store.media_on_disk(None, 10).unwrap().is_empty());
+        assert!(store.chat_cache(10).unwrap().is_empty());
+        assert!(store.due_reminders(i64::MAX).unwrap().is_empty());
+        store.db.execute("INSERT INTO space (network, account, id, name) VALUES ('newchat', 'a', 's', 'Server')", []).unwrap();
+        assert!(store.spaces(None).unwrap().is_empty());
+        assert!(store.folders(None).unwrap().is_empty());
     }
 
     #[test]
