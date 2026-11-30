@@ -4390,6 +4390,15 @@ impl Shell {
         self.conversation_state.body_bounds.get().map(|b| f32::from(b.top()))
     }
 
+    /// The line under "Select a conversation" when nothing is open (`polish/01` §5): every network
+    /// the window offers, each by its own label, in the rail's order, so a network added later is
+    /// named here without another edit.
+    pub(super) fn empty_conversation_line() -> String {
+        let names: Vec<&str> = crate::gui::layout::NETWORK_ORDER.iter().map(|network| network.label()).collect();
+        let (last, rest) = names.split_last().expect("a window offers at least one network");
+        format!("{}, and {}, in one list.", rest.join(", "), last)
+    }
+
     pub(super) fn conversation(&self, snapshot: &Snapshot, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(open) = snapshot.open.as_ref() else {
             return div()
@@ -4400,7 +4409,7 @@ impl Shell {
                 .child(empty_state(
                     "icons/message-circle.svg",
                     "Select a conversation",
-                    "Telegram, Discord, Slack and Teams, in one list.",
+                    &Self::empty_conversation_line(),
                 ));
         };
         #[cfg(feature = "gui-shot")]
@@ -4727,6 +4736,24 @@ pub(crate) fn prove_return_to_bottom() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `polish/01` §5: with nothing open, the conversation region names every network the window
+    /// offers, each by `Network::label`, in `layout::NETWORK_ORDER`. The old line named four and
+    /// left Signal, Messages and Tiny server out.
+    #[test]
+    fn the_empty_conversation_names_every_network_in_rail_order() {
+        let line = empty_conversation_line();
+        let mut from = 0;
+        for network in crate::gui::layout::NETWORK_ORDER {
+            let name = network.label();
+            let at = line[from..].find(name).unwrap_or_else(|| panic!("{name} is missing from {line:?}"));
+            from += at + name.len();
+        }
+        assert!(line.ends_with('.'), "{line:?} does not end as a sentence");
+        // One comma between each of the names before the last, the Oxford comma before "and",
+        // and the comma before "in one list."
+        assert_eq!(line.matches(',').count(), crate::gui::layout::NETWORK_ORDER.len(), "a comma between the names, before and, and before the tail");
+    }
 
     #[test]
     fn the_pin_bar_counts_from_the_newest_pin_and_goes_round() {
