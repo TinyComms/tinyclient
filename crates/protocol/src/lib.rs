@@ -399,6 +399,10 @@ impl GroupKind {
     }
 }
 
+/// The id of a Slack workspace's Starred section. On Slack it is drawn as a section but a channel
+/// is in it because it is starred, so a move into or out of it stars or unstars.
+pub const STARS_SECTION: &str = "stars";
+
 /// A collapsible header inside a Space: a category, a sidebar section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {

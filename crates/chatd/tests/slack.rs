@@ -7323,6 +7323,38 @@ fn slack_sidebar_sections_mixed_types_paging_crud_live_events_and_paid_gating() 
     assert!(bulk.params["insert"].contains("S0CUSTOM1") && bulk.params["insert"].contains("C0GEN"));
     assert!(bulk.params["remove"].contains("S0CHAN"));
 
+    // Starred is a star on Slack, not a section to file in: into it is the move out of the
+    // section and `stars.add`, out of it is the move into a section and `stars.remove`.
+    let stars_before = world.fake.calls(ALPHA, "stars.add").len();
+    assert_eq!(
+        world.ask(Request::SectionMoveChannel {
+            space: space.clone(),
+            conversation: alpha("C0GEN"),
+            from_section: Some("S0CUSTOM1".into()),
+            to_section: protocol::STARS_SECTION.into(),
+        }),
+        Response::Ok
+    );
+    let bulk = world.fake.calls(ALPHA, "users.channelSections.channels.bulkUpdate").pop().unwrap();
+    assert_eq!(bulk.params["insert"], "[]");
+    assert!(bulk.params["remove"].contains("S0CUSTOM1") && bulk.params["remove"].contains("C0GEN"));
+    let stars = world.fake.calls(ALPHA, "stars.add");
+    assert_eq!(stars.len(), stars_before + 1);
+    assert_eq!(stars.last().unwrap().params["channel"], "C0GEN");
+    assert_eq!(
+        world.ask(Request::SectionMoveChannel {
+            space: space.clone(),
+            conversation: alpha("C0GEN"),
+            from_section: Some(protocol::STARS_SECTION.into()),
+            to_section: "S0CUSTOM1".into(),
+        }),
+        Response::Ok
+    );
+    let bulk = world.fake.calls(ALPHA, "users.channelSections.channels.bulkUpdate").pop().unwrap();
+    assert_eq!(bulk.params["remove"], "[]");
+    assert!(bulk.params["insert"].contains("S0CUSTOM1") && bulk.params["insert"].contains("C0GEN"));
+    assert_eq!(world.fake.calls(ALPHA, "stars.remove").pop().unwrap().params["channel"], "C0GEN");
+
     assert_eq!(
         world.ask(Request::SectionReorder {
             space: space.clone(),

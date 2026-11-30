@@ -13,6 +13,9 @@ use std::time::Instant;
 const WARMED: usize = 5;
 /// The one group every direct and group conversation of the workspace sits under.
 const DIRECTS: &str = "directs";
+/// The id the Starred section has here. On Slack it is a section only to draw: a channel is in it
+/// because it is starred (`stars.add`), so the section's own id is never sent in a move.
+const STARS: &str = protocol::STARS_SECTION;
 
 /// One conversation's unread state as `client.counts` gives it.
 #[derive(Clone)]
@@ -555,6 +558,15 @@ impl Slack {
         }
     }
 
+    /// The id a section has here: Slack's Starred section is `STARS`, whatever id Slack gave it.
+    fn section_alias(&self, id: &str) -> String {
+        if self.ctx.note("group:stars").as_deref() == Some(id) {
+            STARS.to_owned()
+        } else {
+            id.to_owned()
+        }
+    }
+
     /// Creates a custom sidebar section (`users.channelSections.create`, web-client call).
     /// On paid-plan refusals (`paid_only` / `paid_teams_only`), turns off `Capabilities::sidebar_sections`
     /// so the shell hides custom section controls on free workspaces.
@@ -699,23 +711,28 @@ impl Slack {
             return Err(Fault::Slack("invalid_arguments".to_owned()));
         }
         let from = from_section.map(str::trim).filter(|section| !section.is_empty() && *section != to);
-        let mut ids = vec![to];
-        if let Some(from) = from {
-            ids.push(from);
+        // Starred is not a section Slack files a channel in: moving into it stars the channel and
+        // moving out unstars it, beside the move out of or into the section on the other side.
+        fn sections_of(id: Option<&str>) -> Option<&str> {
+            id.filter(|id| *id != STARS && *id != DIRECTS)
         }
+        let (into, out_of) = (sections_of(Some(to)), sections_of(from));
+        let ids: Vec<&str> = into.into_iter().chain(out_of).collect();
         self.require_sections(&ids)?;
-        let insert = json!([{"channel_section_id": to, "channel_ids": [cid]}]).to_string();
-        let remove = from_section
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != to && *s != DIRECTS)
-            .map(|from| json!([{"channel_section_id": from, "channel_ids": [cid]}]).to_string());
-        let mut params = vec![("insert", insert.as_str())];
-        if let Some(ref rem) = remove {
-            params.push(("remove", rem.as_str()));
+        if into.is_some() || out_of.is_some() {
+            let entry = |id: &str| json!([{"channel_section_id": id, "channel_ids": [cid]}]).to_string();
+            let insert = into.map_or_else(|| "[]".to_owned(), entry);
+            let remove = out_of.map_or_else(|| "[]".to_owned(), entry);
+            let params = [("insert", insert.as_str()), ("remove", remove.as_str())];
+            if let Err(err) = self.api("users.channelSections.channels.bulkUpdate", &params) {
+                self.check_paid_section_error(&err);
+                return Err(err);
+            }
         }
-        if let Err(err) = self.api("users.channelSections.channels.bulkUpdate", &params) {
-            self.check_paid_section_error(&err);
-            return Err(err);
+        if to == STARS {
+            self.star(cid, true)?;
+        } else if from == Some(STARS) {
+            self.star(cid, false)?;
         }
         self.ctx
             .move_conversation_group(&self.ctx.account.account, cid, to)
@@ -738,6 +755,12 @@ impl Slack {
                 continue;
             }
             let name = item["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Section");
+            let (id, name) = if kind == "stars" {
+                self.ctx.set_note("group:stars", id);
+                (STARS, item["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Starred"))
+            } else {
+                (id, name)
+            };
             let group = Group {
                 emoji: section_emoji(item["emoji"].as_str()),
                 sort: item["sort"].as_str().or_else(|| item["channel_sort"].as_str()).unwrap_or("").to_ascii_lowercase(),
@@ -772,7 +795,8 @@ impl Slack {
             .or_else(|| event["sections"].as_array())
             .map_or(&[][..], Vec::as_slice);
         for entry in entries {
-            let sec_id = entry["channel_section_id"].as_str().unwrap_or("");
+            let sec_id = self.section_alias(entry["channel_section_id"].as_str().unwrap_or(""));
+            let sec_id = sec_id.as_str();
             for cid in entry["channel_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 if cid.is_empty() {
                     continue;
@@ -786,7 +810,8 @@ impl Slack {
                 }
             }
         }
-        if let Some(sec_id) = event["channel_section_id"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(sec_id) = event["channel_section_id"].as_str().filter(|s| !s.is_empty()).map(|s| self.section_alias(s)) {
+            let sec_id = sec_id.as_str();
             for cid in event["channel_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 if added {
                     self.ctx.move_conversation_group(&self.ctx.account.account, cid, sec_id)?;
@@ -933,8 +958,11 @@ impl Slack {
                     .or_else(|| listed["channel_sort"].as_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if kind == "stars" {
+                    self.ctx.set_note("group:stars", &sec_id);
+                }
                 Section {
-                    id: sec_id,
+                    id: if kind == "stars" { STARS.to_owned() } else { sec_id },
                     name: name.to_owned(),
                     kind: kind.to_owned(),
                     emoji: emoji_str,
