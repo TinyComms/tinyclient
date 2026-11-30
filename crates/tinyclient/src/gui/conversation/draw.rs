@@ -3126,7 +3126,7 @@ impl Pane {
                 // plays it: the viewer does.
                 let tile = match (shape == MediaShape::Gif || moves, frames) {
                     (true, false) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
-                    (true, true) if anim::badged(Play::Inline) => tile.child(badge("GIF".to_owned()).left(px(6.))),
+                    (true, true) if anim::badged(Play::Inline) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
                     _ => tile,
                 };
                 // A described picture says so, and says what on hover.
