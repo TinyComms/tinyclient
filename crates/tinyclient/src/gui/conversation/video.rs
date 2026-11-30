@@ -54,8 +54,9 @@ impl Pane {
     /// that plays it. A round note plays in the circle. Every other video opens in the system player.
     ///
     /// `playing`: the picture under it is an animated image that is decoded whole. It is moving unless
-    /// the setting holds it until hover (`anim::badged`), and only a moving one goes without the play
-    /// mark in its badge. A GIF never gets the disc over its middle.
+    /// the setting holds it until hover (`anim::badged`). A moving GIF wears no badge, like one drawn
+    /// as a plain picture; a held one wears the GIF badge with a play mark. A GIF never gets the disc
+    /// over its middle.
     pub(super) fn moving(&mut self, message: &Message, attachment: &Attachment, tile: Stateful<Div>, playing: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         if attachment.round {
             // The dot stays on a round note that plays in its circle.
@@ -66,9 +67,13 @@ impl Pane {
         let shape = media::shape(attachment);
         let mut tile = match shape {
             Shape::Gif => {
-                let words = if fetching { "Loading…" } else { "GIF" };
-                let label = if playing && !anim::badged(anim::Play::Inline) { badge(words.to_owned()) } else { play_badge(words.to_owned()) };
-                tile.child(label.left(px(6.)))
+                let held = !playing || anim::badged(anim::Play::Inline);
+                match (fetching, held) {
+                    (true, true) => tile.child(play_badge("Loading…".to_owned()).left(px(6.))),
+                    (true, false) => tile.child(badge("Loading…".to_owned()).left(px(6.))),
+                    (false, true) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
+                    (false, false) => tile,
+                }
             }
             _ => {
                 let words = (attachment.duration > 0).then(|| media::duration_label(attachment.duration));
