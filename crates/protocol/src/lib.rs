@@ -139,7 +139,7 @@ pub enum Network {
     Messages,
     /// A Tiny server the owner already runs. Optional, and separate from the others.
     Tiny,
-    /// A Mattermost server the owner signs in to with a personal access token.
+    /// A Mattermost server the owner signs in to with a user name and password.
     Mattermost,
 }
 
