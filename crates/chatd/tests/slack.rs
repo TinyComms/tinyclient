@@ -4452,6 +4452,22 @@ fn slack_activity_feed_lists_mentions_threads_reactions_and_marks_read() {
 }
 
 #[test]
+fn slack_activity_rows_stay_without_a_preview_when_messages_list_is_refused() {
+    let world = World::start();
+    world.ready();
+    world.fake.refusing.lock().unwrap().insert("messages.list".to_owned(), "ratelimited".to_owned());
+
+    let account = AccountKey { network: Network::Slack, account: "T01ALPHA".into() };
+    let Response::ActivityFeed { items, .. } = world.ask(Request::ActivityFeed { account, kind: None, cursor: None, limit: 20 }) else {
+        panic!("expected Response::ActivityFeed, a refused messages.list must not fail the feed");
+    };
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].kind, protocol::ActivityItemKind::Mention);
+    assert_eq!(items[0].message_id, "1760000900.000100");
+    assert!(items.iter().all(|item| item.text.is_empty()), "{items:?}");
+}
+
+#[test]
 fn slack_bookmarks_list_add_edit_remove_and_socket_invalidation() {
     let world = World::start();
     world.ready();
