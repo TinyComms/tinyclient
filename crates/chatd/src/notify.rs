@@ -74,10 +74,16 @@ pub struct Moment {
     /// What the window shows, and whether it has focus.
     pub watching: Watching,
     pub locked: bool,
+    /// The system's own Do Not Disturb holds notifications, on a system where we play the sound
+    /// ourselves: the banner is still posted for the system to hold, and nothing sounds.
+    pub os_quiet: bool,
     /// This conversation sounded within [`REPLACED_QUIET`].
     pub sounded_here: bool,
     /// Anything sounded within [`ANY_QUIET`].
     pub sounded_any: bool,
+    /// The level chosen for this conversation on the network itself, or else the account's
+    /// default there (`Hub::network_levels`), when the network told one.
+    pub network_level: Option<protocol::Notify>,
 }
 
 /// To post, and how.
@@ -151,7 +157,17 @@ pub fn decide(values: &Values, conversation: &Conversation, message: &Message, m
         return None;
     }
     let mention = message.mentions_me;
-    let level = level(values, key);
+    // "All new messages" or "Nothing" chosen on the network itself stands wherever this device
+    // has no choice of its own: for the conversation, for its account, or for everything.
+    // "Mentions" is what the levels here already mean by default. A thread follows its own rule
+    // (`followed_thread`), not its channel's.
+    let scopes = [settings::conversation_scope(key), settings::account_scope(&key.account()), GLOBAL.to_owned()];
+    let own = scopes.iter().any(|scope| values.stored(scope, settings::NOTIFY_ABOUT).is_some());
+    let level = match moment.network_level.filter(|_| !own && conversation.kind != ConversationKind::Thread) {
+        Some(protocol::Notify::All) => "all",
+        Some(protocol::Notify::Nothing) => "off",
+        _ => level(values, key),
+    };
     // Bots and the archive raise nothing but mentions anywhere (`Conversation::badge`).
     let quiet_row = conversation.bot || conversation.archived;
     let followed_thread =
@@ -191,6 +207,7 @@ pub fn decide(values: &Values, conversation: &Conversation, message: &Message, m
         || (moment.in_call && in_call != "sounds")
         // The window has focus on another conversation: a banner, no sound (design 06 §6).
         || moment.watching.focused
+        || moment.os_quiet
         || moment.sounded_here
         || moment.sounded_any;
     let sound = Some(sound_word(values, key, mention || urgent || keyword_hit)).filter(|word| !silent && word != "none");
@@ -244,6 +261,7 @@ pub fn decide_reaction(
     let silent = !values.on(settings::SOUNDS)
         || (moment.in_call && in_call != "sounds")
         || moment.watching.focused
+        || moment.os_quiet
         || moment.sounded_here
         || moment.sounded_any;
     let sound = Some(sound_word(values, key, false)).filter(|word| !silent && word != "none");
@@ -286,7 +304,7 @@ pub fn decide_ring_in(
     }
     let ring = values.word(GLOBAL, settings::RING_SOUND);
     let sound =
-        (calls == "ring" && values.on(settings::SOUNDS) && ring != "none").then(|| ring.to_owned());
+        (calls == "ring" && values.on(settings::SOUNDS) && ring != "none" && !moment.os_quiet).then(|| ring.to_owned());
     Some(Verdict {
         banner: !moment.watching.focused,
         sound,
@@ -898,8 +916,10 @@ fn moment(hub: &Hub, conversation: &Key, notes: &Notes, values: &Values, at: Ins
         obs_running,
         watching: (*hub.watching()).clone(),
         locked: notifier::screen_locked(),
+        os_quiet: !notifier::SYSTEM_PLAYS_SOUND && notifier::system_quiet(),
         sounded_here,
         sounded_any,
+        network_level: hub.network_level(conversation),
     }
 }
 

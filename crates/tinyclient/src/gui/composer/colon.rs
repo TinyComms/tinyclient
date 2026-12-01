@@ -82,6 +82,9 @@ pub fn draw(
         let selected = ix == list.selected;
         div()
             .id(("colon", ix))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(emoji::name_of(cell, customs))
+            .aria_selected(selected)
             .h(px(ROW))
             .px(px(8.))
             .rounded(px(theme::R_CONTROL))
@@ -110,6 +113,8 @@ pub fn draw(
                     .child(custom.pack.clone())
             }))
     }))
+    // Focus stays in the field, so the suggestion Up and Down move to is said from here.
+    .child(crate::gui::components::live_status("completion-status", list.cells.get(list.selected).map(|cell| emoji::name_of(cell, customs)).unwrap_or_default()))
 }
 
 #[cfg(test)]

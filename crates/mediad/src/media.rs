@@ -1441,7 +1441,7 @@ impl Loop {
         self.turns.tick(now);
         let input = self.capture();
         let output = self.play();
-        self.pictures.tick(&self.setup.dave, &self.setup.socket, &self.setup.report);
+        self.pictures.tick(&self.setup.opener, &self.setup.dave, &self.setup.socket, &self.setup.report);
         if self.ticks.is_multiple_of(5)
             && self.setup.controls.metering()
             && (input, output) != self.levels
@@ -1664,7 +1664,7 @@ pub fn run(mut setup: Setup) -> Audio {
         return setup.audio;
     };
     let devices = Devices::start(setup.microphone_unasked);
-    let pictures = discord_video::Drive::new_with_low(
+    let mut pictures = discord_video::Drive::new_with_low(
         setup.controls.clone(),
         setup.user_id.clone(),
         setup.videos.clone(),
@@ -1674,6 +1674,7 @@ pub fn run(mut setup: Setup) -> Audio {
         false,
         true,
     );
+    pictures.audio_ssrc = setup.ssrc;
     let mut state = Loop {
         setup,
         pictures,

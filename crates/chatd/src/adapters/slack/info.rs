@@ -329,6 +329,9 @@ impl Slack {
         let list = {
             let mut state = self.state();
             state.channel_notify.insert(channel.to_owned(), notify);
+            // Unmuting chooses nothing: "all" here would make every message of the channel notify.
+            let level = if notify == Notify::All { Notify::Mentions } else { notify };
+            self.ctx.network_levels([(channel.to_owned(), level)], false);
             if muted {
                 state.muted.insert(channel.to_owned());
             } else {
@@ -1707,12 +1710,14 @@ pub(super) fn builtin_slash_commands() -> Vec<SlashCommand> {
         ("/leave", "Leave this channel", ""),
         ("/join", "Join a channel", "#channel"),
         ("/archive", "Archive this channel", ""),
-        ("/mute", "Mute this channel", ""),
+        ("/rename", "Rename this channel", "[name]"),
+        ("/description", "Set the channel description", "[text]"),
+        ("/mute", "Mute or unmute this channel", ""),
         ("/status", "Set your status", "[:emoji:] [text]"),
-        ("/dnd", "Pause notifications", "[minutes | off]"),
+        ("/dnd", "Pause notifications", "[minutes | 2 hours | until 5pm | off]"),
         ("/away", "Set yourself away", ""),
         ("/active", "Set yourself active", ""),
-        ("/remind", "Set a reminder", "[text] [in N minutes]"),
+        ("/remind", "Set a reminder", "[@someone or #channel] [what] [when]"),
     ]
     .into_iter()
     .map(|(command, description, usage)| SlashCommand {

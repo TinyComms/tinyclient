@@ -126,8 +126,10 @@ fn public_export_contains_only_public_records_even_with_local_key_packages() {
     let users = root["users"].as_object().unwrap();
     for user in users.values() {
         let fields = user.as_object().unwrap();
-        assert_eq!(fields.len(), 2);
+        assert_eq!(fields.len(), 3);
         assert!(fields["pinned"].is_boolean());
+        // Device ids this client saw revoked: public, and they travel with the pins.
+        assert!(fields["revoked"].is_array());
         let devices = fields["devices"].as_object().unwrap();
         for key in devices.values() {
             use base64::Engine as _;

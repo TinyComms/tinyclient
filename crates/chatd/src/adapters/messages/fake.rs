@@ -1365,14 +1365,6 @@ impl Drive for Fake {
         record(&format!("delete {message}"));
         Ok(())
     }
-    fn edit_message(&self, conversation: &str, message: &str, text: &str) -> Result<(), String> {
-        self.unanswered()?;
-        if let Some(words) = self.refusal() {
-            return Err(words);
-        }
-        record(&format!("edit {conversation} {message} {text}"));
-        Ok(())
-    }
     fn star_message(&self, conversation: &str, message: &str, starred: bool) -> Result<(), String> {
         self.unanswered()?;
         if let Some(words) = self.refusal() {

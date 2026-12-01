@@ -442,6 +442,9 @@ impl Focusable for LogsWindow {
 
 impl Render for LogsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if super::lock::held() {
+            return div().size_full().child(super::layout::locked_window(window));
+        }
         let body = if self.visible.is_empty() {
             let words = if self.tail.seq() == 0 { "No lines yet. They appear here as they are written." } else { "No lines match the filter." };
             div().flex_1().flex().items_center().justify_center().type_ui().text_color(theme::text_faint()).child(words).into_any_element()

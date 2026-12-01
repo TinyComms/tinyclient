@@ -315,6 +315,7 @@ fn failure_words(row: &str, reachable: bool) -> &'static str {
         ("S12", false) => "Couldn't play: tinyclient's background service is not answering.",
         ("S12", true) => "Couldn't play the test sound. Try again.",
         ("V3", _) => "Couldn't start the test. Try again.",
+        ("D1", _) => "Couldn't export. Try again.",
         ("D3", _) => "Couldn't clear. Try again.",
         ("B3", _) => "Couldn't reset every setting. Try again.",
         ("G1", _) => "Couldn't change the sign-in entry. Try again.",
@@ -470,7 +471,7 @@ impl SettingsWindow {
                 )));
                 groups.push(
                     self.group(&["P4"], None, window, cx)
-                        .child(caption("Older messages are deleted here, never on the networks. Each conversation also keeps at most its newest 2,000.")),
+                        .child(caption("Older messages are deleted here, never on the networks. Each conversation also keeps at most its newest 2,000. Signal messages are kept until you clear them: Signal does not send them again.")),
                 );
                 groups.push(
                     self.group(&["PE", "P7"], Some("Calls"), window, cx).child(caption(
@@ -2372,9 +2373,14 @@ impl SettingsWindow {
                         until: None,
                         include_files: true,
                     };
-                    this.off_thread(cx, move || crate::client::ask(&req), move |_this, answer, cx| {
-                        if let Ok(Response::Exported { path, .. }) = answer {
-                            cx.open_with_system(std::path::Path::new(&path));
+                    this.off_thread(cx, move || crate::client::ask(&req), move |this, answer, cx| match answer {
+                        Ok(Response::Exported { path, .. }) => cx.open_with_system(std::path::Path::new(&path)),
+                        // A long export outlasts the wait for its answer and goes on in the
+                        // background: the folder it is filling is shown.
+                        Err(_) if dest.is_dir() => cx.open_with_system(&dest),
+                        _ => {
+                            this.failed = Some("D1");
+                            cx.notify();
                         }
                     });
                     cx.notify();

@@ -402,6 +402,21 @@ pub fn signal(home: &Home) -> Vec<Item> {
     out
 }
 
+/// The Messages home: the phone's Archive and its Spam & blocked folder as rows when they hold
+/// something, then the chats.
+pub fn messages(home: &Home) -> Vec<Item> {
+    let mut out = Vec::new();
+    if home.archive_total > 0 {
+        let names: Vec<&str> = home.archive.iter().take(3).map(|c| c.title.as_str()).collect();
+        out.push(Item::Action { act: Act::Archive, icon: "icons/inbox.svg", words: "Archive".into(), after: names.join(", "), dot: None });
+    }
+    if home.requests > 0 {
+        out.push(Item::Action { act: Act::Requests, icon: "icons/mail.svg", words: "Spam & blocked".into(), after: home.requests.to_string(), dot: None });
+    }
+    out.extend(signal(home));
+    out
+}
+
 // CONTRACT: `Space` says nothing of a team being archived, so the "Archived teams" fold of
 // `03` §5 is not drawn; archived teams list with the rest.
 /// The Teams home: Pinned, Chats (never collapsed, at least eight), the Meetings fold, then the
@@ -729,6 +744,14 @@ mod tests {
         };
         let got = shape(&teams(&home, &[], &|_: &Key| Vec::new(), None, 100), &[]);
         assert_eq!(got, ["<Calls>", "<Message requests>", "[Chats]", "ana"]);
+    }
+
+    #[test]
+    fn messages_shows_the_phones_archive_and_spam_folders_when_they_hold_something() {
+        let mut home = Home { chats: vec![chat("ana", 0)], ..Home::for_network(Network::Messages) };
+        assert_eq!(shape(&messages(&home), &[]), ["ana"]);
+        (home.archive_total, home.requests) = (1, 2);
+        assert_eq!(shape(&messages(&home), &[]), ["<Archive>", "<Spam & blocked>", "ana"]);
     }
 
     #[test]

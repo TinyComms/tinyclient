@@ -130,7 +130,9 @@ for the network, one account per server, and `TinyLocalServers` reads those orig
 - **Send**: the shell makes `client_id` (digits, at most 25, unique). `Send` stores a `Pending`
   message under that id and answers at once. The adapter ends it with `Context::sent`; the echo
   carrying the same `client_id` replaces the pending row. Pending for 60 s, or across a restart,
-  becomes `Failed`. Nothing is queued while offline: `Send` is refused with `Offline`.
+  becomes `Failed`. Text sent while the account is offline is stored and handed to the adapter
+  when the link returns, with what it carried (mentions, a poll, silent, the sending line);
+  a file, a voice note or a scheduled time is refused with `Offline`.
 - **Never automated**: a friend request is answered, a presence set, a message edited, deleted or
   reacted to only by the shell's own request. No adapter does any of it on its own.
 - **Links**: `SignedOut`, `Expired` (the network ended the session; cache and keychain item stay,
@@ -253,7 +255,7 @@ changing again replaces its entry, so the list is bounded (256) by how many thin
 | Data | Where |
 |---|---|
 | Sessions | Keychain, service `tinyclient`, one item per network. Slack workspaces and Tiny servers are several accounts inside that item (`adapters::accounts`). An item still stored under the old service name `tinychat` is moved across on read. Never in chat.sqlite. Signal's item holds the account id and the key to `signal/<account>.state`, where its ratchets, keys, contacts and groups live, each value sealed with that key (`adapters/signal/vault.rs`, built with the `signal` feature only). |
-| Accounts, Spaces (muted, hide muted), folders, groups (kind, muted, unread only), conversations (unread, mentions, muted, read marker, star, topic, thread parent and root, draft, filing, kind flags, preview parts, seen, when it last mentioned me), people and relationships (title, time zone, mark), messages (rich fields as JSON in `message.body`), media rows with their failure and size variants, adapter notes | `chat.sqlite`, schema version in `PRAGMA user_version` (now 4), page cache 1 MB. A version change drops and refills the cache: the 3 → 4 change does, once. |
+| Accounts, Spaces (muted, hide muted), folders, groups (kind, muted, unread only), conversations (unread, mentions, muted, read marker, star, topic, thread parent and root, draft, filing, kind flags, preview parts, seen, when it last mentioned me), people and relationships (title, time zone, mark), messages (rich fields as JSON in `message.body`), media rows with their failure and size variants, adapter notes | `chat.sqlite`, schema version in `PRAGMA user_version` (now 4), page cache 16 MB. A version change drops and refills the cache: the 3 → 4 change does, once. |
 | Media bytes | `media/<network>/<account>/` under the support directory, least recently used first. The cap defaults to 500 MB and is Settings' `cache_mb`: 250, 500, 1000 or 2000. |
 | Presence and activity, typing, voice occupants, what the shell watches, links and capabilities, the change list, the call, upload progress, previews asked, and five minutes of profiles, info panes and catalog pages (64 / 64 / 16 / 32 at most) | chatd memory, bounded, gone at restart. |
 | Files opened in another app under their own names | `open/` in the support directory: hard links into the cache, emptied when the shell starts. |

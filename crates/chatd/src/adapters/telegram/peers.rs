@@ -713,6 +713,8 @@ impl Directory {
             let before = self.map.get(&who);
             known.call_flags = before.and_then(|before| before.call_flags);
             known.voice_forbidden = before.and_then(|before| before.voice_forbidden);
+            // A private chat's protection is only on the full user, so it is carried over.
+            known.noforwards = before.is_some_and(|before| before.noforwards);
             if known.hash.is_none() {
                 known.hash = before.and_then(|before| before.hash);
                 // A user seen in passing may come without its picture.
@@ -790,6 +792,11 @@ impl Directory {
         }
         known.voice_forbidden = Some(forbidden);
         true
+    }
+
+    /// A private chat either side protected (`userFull.noforwards_*_enabled`).
+    pub fn set_noforwards(&mut self, who: Who, protected: bool) {
+        self.map.entry(who).or_default().noforwards = protected;
     }
 
     pub fn set_voice_banned(&mut self, who: Who, banned: bool) -> bool {

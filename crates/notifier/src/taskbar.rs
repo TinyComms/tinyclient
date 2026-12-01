@@ -38,8 +38,8 @@ mod windows {
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, EnumWindows, FlashWindowEx, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, GW_OWNER, HICON, ICONINFO, SW_RESTORE,
+        CreateIconIndirect, DestroyIcon, EnumWindows, FlashWindowEx, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+        FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, GW_OWNER, HICON, ICONINFO,
     };
 
     /// The overlay is drawn at 32 px and scaled by the taskbar; 16 is what it shows at 100 %.
@@ -75,15 +75,12 @@ mod windows {
     /// Brings the window to the front, restored if it was minimised. Windows lets it only when
     /// the process that the user clicked (chatd, for a notification) allowed it first
     /// ([`crate::allow_foreground`]).
+    ///
+    /// A window closed into the tray is hidden, and comes back the same way the tray icon's
+    /// click brings it: a clicked notification or a second launch must not act on a window
+    /// nobody can see.
     pub fn raise() {
-        let Some(window) = own_window() else { return };
-        // SAFETY: plain calls on our own window.
-        unsafe {
-            if IsIconic(window).as_bool() {
-                let _ = ShowWindow(window, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(window);
-        }
+        crate::tray::open();
     }
 
     /// Flashes the taskbar button until the window comes to the front.

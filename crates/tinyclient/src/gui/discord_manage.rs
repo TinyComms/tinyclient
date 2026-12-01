@@ -24,6 +24,7 @@ pub(super) enum Tab {
     Integrations,
     Emoji,
     Stickers,
+    Sounds,
 }
 
 pub struct Modal {
@@ -46,6 +47,9 @@ pub struct Modal {
     pub sticker_name: Entity<TextInput>,
     pub sticker_tags: Entity<TextInput>,
     pub sticker_desc: Entity<TextInput>,
+    pub sound_name: Entity<TextInput>,
+    /// Inline rename state for a soundboard sound.
+    pub renaming_sound: Option<(String, Entity<TextInput>)>,
     /// Inline rename states for emoji and stickers.
     pub renaming_emoji: Option<(String, Entity<TextInput>)>,
     pub renaming_sticker: Option<(String, Entity<TextInput>)>,
@@ -80,6 +84,7 @@ impl Shell {
         let sticker_name = cx.new(|cx| TextInput::new("Sticker name", cx));
         let sticker_tags = cx.new(|cx| TextInput::new("Related emoji (e.g. wave)", cx));
         let sticker_desc = cx.new(|cx| TextInput::new("Description (optional)", cx));
+        let sound_name = cx.new(|cx| TextInput::new("Sound name", cx));
         self.discord_admin.modal = Some(Modal {
             space: space.clone(),
             space_name: name,
@@ -97,13 +102,15 @@ impl Shell {
             sticker_name,
             sticker_tags,
             sticker_desc,
+            sound_name,
+            renaming_sound: None,
             renaming_emoji: None,
             renaming_sticker: None,
         });
         cx.notify();
         match tab {
             Tab::Integrations => self.reload_discord_integrations(space, cx),
-            Tab::Emoji | Tab::Stickers => self.reload_discord_expressions(space, cx),
+            Tab::Emoji | Tab::Stickers | Tab::Sounds => self.reload_discord_expressions(space, cx),
         }
     }
 
@@ -128,7 +135,7 @@ impl Shell {
         modal.error = None;
         let space = modal.space.clone();
         let needs_integrations = tab == Tab::Integrations && modal.integrations.is_none();
-        let needs_expressions = matches!(tab, Tab::Emoji | Tab::Stickers) && modal.expressions.is_none();
+        let needs_expressions = matches!(tab, Tab::Emoji | Tab::Stickers | Tab::Sounds) && modal.expressions.is_none();
         if needs_integrations || needs_expressions {
             modal.loading = true;
         }
@@ -565,6 +572,151 @@ impl Shell {
         .detach();
     }
 
+    /// Sends one change to the server's sounds, then reads the list again: the answer to a
+    /// change does not carry the sound.
+    fn change_discord_sound(&mut self, space: Key, change: protocol::SoundChange, done: &'static str, cx: &mut Context<Self>) {
+        let req = Request::ChangeSound { space: space.clone(), change };
+        cx.spawn(async move |shell, cx| {
+            let answer = cx.background_executor().spawn(async move { ask(&req) }).await;
+            let _ = shell.update(cx, |this, cx| match answer {
+                Ok(Response::Ok) => {
+                    if let Some(modal) = this.discord_admin.modal.as_mut().filter(|m| m.space == space) {
+                        modal.sound_name.update(cx, |input, cx| input.clear(cx));
+                    }
+                    this.toast(Some(("icons/check.svg", theme::text_soft())), done, cx);
+                    this.reload_discord_expressions(space, cx);
+                }
+                Ok(Response::Error { detail, .. }) => this.toast(None, detail, cx),
+                Ok(_) => this.toast(None, "Could not change the sound.", cx),
+                Err(err) => this.toast(None, err.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn pick_and_upload_sound(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.discord_admin.modal.as_ref() else {
+            return;
+        };
+        let space = modal.space.clone();
+        let name = modal.sound_name.read(cx).text().trim().to_owned();
+        if name.is_empty() {
+            self.toast(None, "Enter a name for the sound first.", cx);
+            return;
+        }
+        let asked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Upload sound (MP3 or Ogg, max 512 KB, about 5 seconds)".into()),
+        });
+        cx.spawn(async move |shell, cx| {
+            let Ok(Ok(Some(paths))) = asked.await else {
+                return;
+            };
+            let Some(first) = paths.into_iter().next() else {
+                return;
+            };
+            let change = protocol::SoundChange::Create { name, path: first.to_string_lossy().into_owned() };
+            let _ = shell.update(cx, |this, cx| this.change_discord_sound(space, change, "Sound uploaded", cx));
+        })
+        .detach();
+    }
+
+    fn sound_row(&self, space: &Key, sound: &protocol::SoundboardSound, renaming: Option<&(String, Entity<TextInput>)>, window: &Window, cx: &mut Context<Self>) -> Div {
+        let id = sound.id.clone();
+        let is_renaming = renaming.is_some_and(|(rid, _)| rid == &sound.id);
+        let (save_space, del_space) = (space.clone(), space.clone());
+        let (save_id, edit_id, del_id) = (id.clone(), id.clone(), id.clone());
+        let edit_name = sound.name.clone();
+        let label = if sound.emoji.is_empty() { sound.name.clone() } else { format!("{} {}", sound.emoji, sound.name) };
+        div()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(theme::R_CONTROL))
+            .bg(theme::raised())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().map(|col| match renaming.filter(|_| is_renaming) {
+                Some((_, input)) => {
+                    let focused = gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(window);
+                    col.child(super::components::field(focused).child(div().flex_1().min_w_0().child(input.clone())))
+                }
+                None => col.child(div().type_ui().text_color(theme::text()).truncate().child(label)),
+            }))
+            .when(is_renaming, |row| {
+                row.child(button(ElementId::Name(SharedString::from(format!("snd-save-{id}"))), ButtonKind::Primary, "Save").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        let Some((_, input)) = this.discord_admin.modal.as_mut().and_then(|modal| modal.renaming_sound.take()) else {
+                            return;
+                        };
+                        let name = input.read(cx).text().trim().to_owned();
+                        cx.notify();
+                        if !name.is_empty() {
+                            let change = protocol::SoundChange::Rename { sound_id: save_id.clone(), name };
+                            this.change_discord_sound(save_space.clone(), change, "Sound renamed", cx);
+                        }
+                    },
+                )))
+            })
+            .when(!is_renaming, |row| {
+                row.child(
+                    button(ElementId::Name(SharedString::from(format!("snd-rename-{id}"))), ButtonKind::Secondary, "Rename").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            let input = cx.new(|cx| {
+                                let mut field = TextInput::new("Sound name", cx);
+                                field.insert(&edit_name, cx);
+                                field
+                            });
+                            if let Some(modal) = this.discord_admin.modal.as_mut() {
+                                modal.renaming_sound = Some((edit_id.clone(), input));
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    button(ElementId::Name(SharedString::from(format!("snd-del-{id}"))), ButtonKind::Danger, "Delete").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            let change = protocol::SoundChange::Delete { sound_id: del_id.clone() };
+                            this.change_discord_sound(del_space.clone(), change, "Sound deleted", cx);
+                        },
+                    )),
+                )
+            })
+    }
+
+    fn render_sounds_tab(&self, modal: &Modal, space: &Key, window: &Window, cx: &mut Context<Self>) -> Div {
+        let Some(expr) = &modal.expressions else {
+            return div();
+        };
+        let mut content = div().flex().flex_col().gap(px(10.)).child(
+            div()
+                .type_small()
+                .text_color(theme::text_soft())
+                .child(format!("Sounds: {} · MP3 or Ogg, max 512 KB, about 5 seconds", expr.sounds.len())),
+        );
+        if expr.can_create {
+            let focused = gpui::Focusable::focus_handle(modal.sound_name.read(cx), cx).is_focused(window);
+            content = content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(super::components::field(focused).flex_1().min_w_0().child(div().flex_1().min_w_0().child(modal.sound_name.clone())))
+                    .child(button("sound-upload", ButtonKind::Primary, "Upload sound…").on_click(cx.listener(|this, _, _, cx| this.pick_and_upload_sound(cx)))),
+            );
+        }
+        if expr.sounds.is_empty() {
+            content = content.child(div().type_small().text_color(theme::text_faint()).child("No server sounds yet."));
+        }
+        for sound in &expr.sounds {
+            content = content.child(self.sound_row(space, sound, modal.renaming_sound.as_ref(), window, cx));
+        }
+        content
+    }
+
     fn webhook_row(&self, space: &Key, hook: &SpaceWebhook, renaming: Option<&(String, Entity<TextInput>)>, window: &Window, cx: &mut Context<Self>) -> Div {
         let id = hook.id.clone();
         let is_renaming = renaming.is_some_and(|(rid, _)| rid == &hook.id);
@@ -891,6 +1043,10 @@ impl Shell {
                 .child(
                     segment("admin-tab-stickers", "Stickers", st_active)
                         .on_click(cx.listener(|this, _, _, cx| this.switch_admin_tab(Tab::Stickers, cx))),
+                )
+                .child(
+                    segment("admin-tab-sounds", "Sounds", modal.tab == Tab::Sounds)
+                        .on_click(cx.listener(|this, _, _, cx| this.switch_admin_tab(Tab::Sounds, cx))),
                 );
         }
 
@@ -910,6 +1066,7 @@ impl Shell {
                 Tab::Integrations => self.render_integrations_tab(modal, &space, &channels, window, cx),
                 Tab::Emoji => self.render_emoji_tab(modal, &space, window, cx),
                 Tab::Stickers => self.render_stickers_tab(modal, &space, window, cx),
+                Tab::Sounds => self.render_sounds_tab(modal, &space, window, cx),
             }
         };
 

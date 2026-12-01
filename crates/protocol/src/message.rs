@@ -1597,6 +1597,10 @@ pub struct Message {
     /// A forwarded or shared story attached to this message (Telegram `MessageMedia::Story`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub story: Option<Box<crate::SharedStory>>,
+    /// The sender or the chat forbids taking this message out of the chat (Telegram protected
+    /// content): it is not copied, saved, shared or forwarded.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub protected: bool,
 }
 
 /// How a direct or group call ended, or that it is live.
@@ -1725,6 +1729,7 @@ impl Message {
             media_unread: false,
             keyboard: None,
             story: None,
+            protected: false,
         }
     }
 

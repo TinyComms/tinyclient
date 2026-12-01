@@ -80,7 +80,24 @@ fn fetch(endpoint: &str) -> Option<Summary> {
     let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
     #[cfg(target_os = "android")]
     let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::Rustls).build();
+    // The proxy chosen in Settings, as chatd applies it to its own requests.
+    let proxy = crate::update::proxy();
+    let proxy = match proxy.mode {
+        protocol::settings::ProxyMode::System => ureq::Proxy::try_from_env(),
+        protocol::settings::ProxyMode::None => None,
+        // One that is not filled in, or that this build cannot speak, refuses: never direct.
+        // When a username is configured without a stored password here, fall back to env proxy
+        // rather than sending unauthenticated `user@host:port`.
+        protocol::settings::ProxyMode::Custom => {
+            if proxy.user.as_deref().is_some_and(|u| !u.is_empty()) {
+                ureq::Proxy::try_from_env()
+            } else {
+                proxy.custom_url(None).ok().flatten().and_then(|url| ureq::Proxy::new(&url).ok()).or_else(|| ureq::Proxy::new("http://127.0.0.1:1").ok())
+            }
+        }
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(proxy)
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(8)))
         .max_redirects(0)

@@ -19,6 +19,20 @@ struct Ids {
     ours: HashMap<u32, String>,
 }
 
+/// Whether the desktop holds notifications now: KDE's server says so as `Inhibited`, and
+/// GNOME's Do Not Disturb is its `show-banners` setting turned off.
+pub fn quiet() -> bool {
+    let inhibited = Connection::session()
+        .and_then(|bus| Proxy::new(&bus, NAME, PATH, NAME))
+        .and_then(|proxy| proxy.get_property::<bool>("Inhibited"))
+        .unwrap_or(false);
+    inhibited
+        || std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.notifications", "show-banners"])
+            .output()
+            .is_ok_and(|out| out.stdout.starts_with(b"false"))
+}
+
 pub struct Bus {
     proxy: Option<Proxy<'static>>,
     app: App,

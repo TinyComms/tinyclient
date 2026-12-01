@@ -609,6 +609,19 @@ impl InfoPane {
         self.subject = None;
     }
 
+    /// Takes a bookmark off the channel's bar, then reads the channel's details again.
+    pub(in crate::gui) fn remove_bookmark(&mut self, conversation: Key, bookmark_id: String, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        super::ask_later(cx, Request::BookmarkRemove { conversation, bookmark_id }, move |answer, cx| {
+            let _ = this.update(cx, |pane, cx| match answer {
+                Ok(Response::Error { detail, .. }) => {
+                    pane.shell_do(cx, |shell, cx| shell.toast(Some(("icons/circle-alert.svg", theme::danger())), format!("Can't remove the bookmark: {detail}"), cx));
+                }
+                _ => pane.retry(cx),
+            });
+        });
+    }
+
     fn retry(&mut self, cx: &mut Context<Self>) {
         match self.subject.clone() {
             Some(Subject::Person { key, space }) => {
@@ -739,6 +752,7 @@ impl InfoPane {
             close_direct: super::scene_can_close_direct(&self.scene, &person.key),
             can_block: self.scene.blocks_accounts.contains(&person.key.account()),
             can_friend_nickname: self.scene.accounts.iter().any(|own| own.key == person.key.account() && own.can.friend_nickname),
+            moderate: None,
         }
     }
 
@@ -2213,11 +2227,16 @@ impl InfoPane {
     }
 
     pub(in crate::gui) fn update_chat_settings(&mut self, conversation: Key, settings: protocol::ChatSettings, cx: &mut Context<Self>) {
+        self.manage_now(Request::UpdateChatSettings { conversation, settings }, cx);
+    }
+
+    /// Sends a group-management request that asks no confirmation, and shows a refusal.
+    pub(in crate::gui) fn manage_now(&mut self, request: Request, cx: &mut Context<Self>) {
         if only_draws() {
             return;
         }
         let shell = self.shell.clone();
-        super::ask_later(cx, Request::UpdateChatSettings { conversation, settings }, move |answer, cx| {
+        super::ask_later(cx, request, move |answer, cx| {
             if let Ok(Response::Error { detail, .. }) = answer {
                 let _ = shell.update(cx, |shell, cx| {
                     shell.toast(Some(("icons/circle-alert.svg", theme::danger())), detail, cx);
@@ -2384,6 +2403,15 @@ impl Shell {
     /// Asks once, then leaves: the same confirm Details' "…" asks, from a row's sheet.
     pub(in crate::gui) fn confirm_leave(&mut self, conversation: Conversation, cx: &mut Context<Self>) {
         self.open_float(Float::Leave { conversation, silent: false }, gpui::Point::default(), cx);
+    }
+
+    /// Archives or unarchives from a row's menu. Where archiving reaches every member, it asks first.
+    pub(in crate::gui) fn archive_row(&mut self, conversation: Conversation, archived: bool, cx: &mut Context<Self>) {
+        if archived && facts::archives_for_everyone(&conversation) {
+            self.open_float(Float::Archive(conversation), gpui::Point::default(), cx);
+        } else {
+            self.file_conversation(conversation.key, None, Some(archived), None, None, cx);
+        }
     }
 
     /// A row's notifications, from its menu: everything, or nothing. The row changes when the

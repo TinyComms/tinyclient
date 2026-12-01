@@ -1,4 +1,10 @@
-//! Pure-Rust `tde2e`-compatible end-to-end encryption layer for Telegram encrypted group conferences (`#450`).
+//! Frame sealing for conference calls between two copies of this app (`#450`).
+//!
+//! This is NOT Telegram's conference encryption and does not interoperate with Telegram's own
+//! apps: the blocks are this app's own format and carry the epoch seed in the open, so the
+//! server that relays them can derive the frame keys. A call is therefore reported as encrypted
+//! to the server only ([`CallSecurity::telegram_conference_verified`]), never as end-to-end.
+//! The description below is of the format, not of a security guarantee against the server.
 //!
 //! # Design & fail-closed guarantees
 //!
@@ -12,9 +18,6 @@
 //!   integrity tag (`mac`).
 //! - **Sub-chain 1 (epoch / key broadcast chain)**: commits to the verified sub-chain 0 state hash
 //!   and distributes per-epoch key material.
-//! - **Verification emoji**: computed deterministically from the verified sub-chain 0 tip hash
-//!   (`SHA-256(last_state_block)`) over Telegram's canonical 333-emoji table. Every membership
-//!   change produces a new state block and immediately updates all four emoji across all clients.
 //! - **Per-frame AEAD encryption**: every audio and video frame is encrypted with AES-256-GCM
 //!   using keys derived from `(state_hash, epoch, epoch_seed, sender_id)` and an authenticated
 //!   30-byte header (`magic || version || kind || epoch || sender_id || counter`).
@@ -342,12 +345,6 @@ impl ConferenceE2ee {
         self.is_verified().then_some(self.state_hash)
     }
 
-    /// Returns the four verification emoji when verified, or `None` when pending or blocked.
-    pub fn emojis(&self) -> Option<[&'static str; 4]> {
-        self.state_hash()
-            .map(|h| protocol::telegram_call_emoji::telegram_conference_emojis(&h))
-    }
-
     /// Fails the session closed permanently: clears keys so plaintext can never be sent or played.
     fn fail_closed(&mut self) {
         self.blocked = true;
@@ -623,7 +620,7 @@ impl ConferenceE2ee {
         }
         if !self.is_verified() {
             return CallSecurity {
-                mode: SecurityMode::Pending,
+                mode: SecurityMode::Transport,
                 required: true,
                 ..CallSecurity::default()
             };
@@ -670,8 +667,8 @@ mod tests {
         let mut e2ee_a = ConferenceE2ee::new(alice.user_id, alice.public_key);
         let mut e2ee_b = ConferenceE2ee::new(bob.user_id, bob.public_key);
 
-        // Before genesis: pending, refuses to encrypt plaintext.
-        assert_eq!(e2ee_a.security().mode, SecurityMode::Pending);
+        // Before genesis: reported as Transport (never claims end-to-end), still refuses to encrypt.
+        assert_eq!(e2ee_a.security().mode, SecurityMode::Transport);
         assert!(e2ee_a.encrypt_frame(FRAME_KIND_AUDIO, b"secret").is_err());
 
         // Block 0: Alice + Bob.
@@ -690,11 +687,12 @@ mod tests {
         e2ee_a.apply_block_bytes(SUB_CHAIN_STATE, &b0_raw).expect("alice b0");
         e2ee_b.apply_block_bytes(SUB_CHAIN_STATE, &b0_raw).expect("bob b0");
 
-        let emojis_ep1_a = e2ee_a.emojis().expect("verified emojis");
-        let emojis_ep1_b = e2ee_b.emojis().expect("verified emojis");
+        let emojis_ep1_a = e2ee_a.state_hash().expect("verified emojis");
+        let emojis_ep1_b = e2ee_b.state_hash().expect("verified emojis");
         assert_eq!(emojis_ep1_a, emojis_ep1_b);
-        assert_eq!(e2ee_a.security().mode, SecurityMode::EndToEnd);
-        assert_eq!(e2ee_a.security().emojis, emojis_ep1_a);
+        // Never reported as end-to-end: the chain is not a key exchange the server cannot follow.
+        assert_eq!(e2ee_a.security().mode, SecurityMode::Transport);
+        assert!(e2ee_a.security().emojis.is_empty());
 
         // Per-frame encryption/decryption round-trip between Alice and Bob.
         let sealed = e2ee_a.encrypt_frame(FRAME_KIND_AUDIO, b"hello-conference").expect("encrypt");
@@ -726,8 +724,8 @@ mod tests {
         e2ee_a.apply_block_bytes(SUB_CHAIN_STATE, &b1_raw).expect("alice b1");
         e2ee_b.apply_block_bytes(SUB_CHAIN_STATE, &b1_raw).expect("bob b1");
 
-        let emojis_ep2_a = e2ee_a.emojis().expect("ep2 emojis");
-        let emojis_ep2_b = e2ee_b.emojis().expect("ep2 emojis");
+        let emojis_ep2_a = e2ee_a.state_hash().expect("ep2 emojis");
+        let emojis_ep2_b = e2ee_b.state_hash().expect("ep2 emojis");
         assert_eq!(emojis_ep2_a, emojis_ep2_b);
         assert_ne!(emojis_ep1_a, emojis_ep2_a, "emoji must update on membership change");
         assert_eq!(e2ee_a.epoch(), 2);
@@ -747,7 +745,7 @@ mod tests {
         );
         let b2_raw = b2.encode();
         e2ee_a.apply_block_bytes(SUB_CHAIN_STATE, &b2_raw).expect("alice b2");
-        let emojis_ep3_a = e2ee_a.emojis().expect("ep3 emojis");
+        let emojis_ep3_a = e2ee_a.state_hash().expect("ep3 emojis");
         assert_ne!(emojis_ep2_a, emojis_ep3_a, "emoji must update when participant leaves");
     }
 

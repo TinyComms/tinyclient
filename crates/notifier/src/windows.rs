@@ -17,6 +17,7 @@ use windows::core::{Interface, HSTRING, IInspectable};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::{IPropertyValue, TypedEventHandler};
 use windows::UI::Notifications::{NotificationSetting, ToastActivatedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
 use windows::Win32::System::RemoteDesktop::{
@@ -100,6 +101,39 @@ pub fn locked() -> bool {
         WTSFreeMemory(buffer.0.cast());
         locked
     }
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryWnfStateData(
+        name: *const u64,
+        type_id: *const std::ffi::c_void,
+        scope: *const std::ffi::c_void,
+        stamp: *mut u32,
+        buffer: *mut std::ffi::c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+
+/// The shell's state for "Do not disturb" (Focus assist before Windows 11): 0 off, 1 priority
+/// only, 2 alarms only. Windows documents no call for it; this is the state its own settings
+/// page follows, and a build of Windows without it answers with an error, read as "off".
+const QUIET_HOURS_PROFILE: u64 = 0x0D83_063E_A3BF_1C75;
+
+/// Whether Windows holds notifications now: Do not disturb, a presentation, or a full-screen
+/// game.
+pub fn quiet() -> bool {
+    let (mut stamp, mut profile, mut size) = (0u32, 0u32, 4u32);
+    // SAFETY: every pointer is to a local that outlives the call, and `size` is the buffer's.
+    let status = unsafe {
+        NtQueryWnfStateData(&QUIET_HOURS_PROFILE, std::ptr::null(), std::ptr::null(), &mut stamp, (&mut profile as *mut u32).cast(), &mut size)
+    };
+    if status >= 0 && matches!(profile, 1 | 2) {
+        return true;
+    }
+    // SAFETY: a plain query with no arguments.
+    let state = unsafe { SHQueryUserNotificationState() };
+    state.is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE || state == QUNS_QUIET_TIME)
 }
 
 pub struct Toasts {

@@ -1751,7 +1751,7 @@ fn alphanumeric_senders_are_read_only_short_codes_stay_replyable_and_emergency_i
 }
 
 #[test]
-fn rcs_messages_can_be_edited_inside_window_and_incoming_edits_are_marked() {
+fn incoming_rcs_edits_are_marked_and_no_edit_is_sent_from_this_computer() {
     let world = World::linked();
     world.connected();
 
@@ -1760,7 +1760,7 @@ fn rcs_messages_can_be_edited_inside_window_and_incoming_edits_are_marked() {
         .iter()
         .find(|status| status.key == account())
         .expect("Messages account");
-    assert_eq!(mine.can.edit_window, 15 * 60);
+    assert!(!mine.can.edit && mine.can.edit_window == 0, "no edit control is offered");
 
     // Switch Grace to RCS.
     world.steer("rcs grace");
@@ -1784,7 +1784,7 @@ fn rcs_messages_can_be_edited_inside_window_and_incoming_edits_are_marked() {
     assert_eq!(updated.text, "Fixed text");
     assert!(updated.edited);
 
-    // Outgoing RCS message inside window can be edited.
+    // An edit of an own RCS message is refused, and nothing is asked of the phone.
     let sent = world.send(GRACE, "edit-1", "Original text");
     world.heard(&format!("send {GRACE} Original text"));
     world.until("sent settled", || {
@@ -1801,51 +1801,35 @@ fn rcs_messages_can_be_edited_inside_window_and_incoming_edits_are_marked() {
         suppress_embeds: false,
         keep_attachments: None,
     }) {
-        Response::Ok => {}
-        other => panic!("expected Edit Ok, got {other:?}"),
+        Response::Error { detail, .. } => assert!(detail.contains("on your phone"), "{detail}"),
+        other => panic!("expected the edit to be refused, got {other:?}"),
     }
-    let edited = world.until("own edited message", || {
-        world
-            .messages(GRACE)
-            .into_iter()
-            .find(|m| m.id == sent.id && m.edited && m.text == "Edited text")
-    });
-    assert!(edited.edited);
-    assert!(world.calls().iter().any(|c| c.starts_with(&format!("edit {GRACE} ")) && c.ends_with(" Edited text")));
+    let kept = world.messages(GRACE).into_iter().find(|m| m.id == sent.id).expect("the sent message");
+    assert!(!kept.edited && kept.text == "Original text");
+    assert!(world.calls().iter().all(|c| !c.starts_with("edit ")));
+}
 
-    // Outgoing RCS message outside the 15-minute window is refused.
-    world.steer("old-mine grace m-too-old 1800 Way too old");
-    let old = world.arrived(GRACE, "Way too old");
-    match world.ask(Request::Edit {
-        conversation: key(GRACE),
-        message_id: old.id.clone(),
-        text: "Cannot edit".into(),
-        spans: Vec::new(),
-        suppress_embeds: false,
-        keep_attachments: None,
-    }) {
-        Response::Error { detail, .. } => assert!(detail.contains("no longer be edited"), "{detail}"),
-        other => panic!("expected stale edit refusal, got {other:?}"),
-    }
+#[test]
+fn deleting_a_chat_is_the_confirmed_delete_and_closing_one_asks_nothing() {
+    let world = World::linked();
+    world.connected();
+    let (accounts, _) = world.status();
+    let mine = accounts.iter().find(|status| status.key == account()).expect("Messages account");
+    assert!(!mine.can.close_direct && mine.can.clear_history);
 
-    // SMS chat refuses edits.
-    world.steer("sms grace");
-    world.until("SMS topic", || {
-        world
-            .conversation(GRACE)
-            .filter(|row| row.topic == "Text message")
-    });
-    match world.ask(Request::Edit {
-        conversation: key(GRACE),
-        message_id: sent.id.clone(),
-        text: "SMS edit".into(),
-        spans: Vec::new(),
-        suppress_embeds: false,
-        keep_attachments: None,
-    }) {
-        Response::Error { detail, .. } => assert!(detail.contains("RCS"), "{detail}"),
-        other => panic!("expected SMS edit refusal, got {other:?}"),
-    }
+    assert!(matches!(world.ask(Request::CloseDirect { conversation: key(GRACE) }), Response::Error { .. }));
+    assert!(matches!(
+        world.ask(Request::ClearHistory { conversation: key(GRACE), delete_chat: false, revoke: false }),
+        Response::Error { .. }
+    ));
+    assert!(world.calls().iter().all(|c| !c.starts_with("delete-chat ")));
+    assert!(world.conversation(GRACE).is_some());
+
+    assert_eq!(
+        world.ask(Request::ClearHistory { conversation: key(GRACE), delete_chat: true, revoke: false }),
+        Response::Ok
+    );
+    world.heard(&format!("delete-chat {GRACE}"));
 }
 
 #[test]
@@ -2503,7 +2487,8 @@ fn scheduled_send_waits_until_clock_reaches_time_supports_cancel_and_reports_mis
     });
     match missed.state {
         SendState::Failed { reason } => {
-            assert_eq!(reason, "Not sent: this computer was off at 09:00");
+            // The time is read on this computer's clock, so its digits depend on the time zone.
+            assert!(reason.starts_with("Not sent: this computer was off at "), "{reason}");
         }
         other => panic!("expected Failed, got {other:?}"),
     }

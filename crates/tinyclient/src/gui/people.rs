@@ -33,7 +33,7 @@ mod hub;
 mod info;
 pub(in crate::gui) use info::profile::facts::{
     mask, mask_email, rough_last_seen,
-    can_archive, can_clear_history, can_close_direct, can_edit_folders, can_pin_on_network, huddle_link, network_pin_label,
+    archive_label, can_archive, can_clear_history, can_close_direct, can_edit_folders, can_pin_on_network, huddle_link, network_pin_label,
     slack_workspace_url, SLACK_WORKSPACE_LINKS,
 };
 mod list;
@@ -732,6 +732,39 @@ impl Shell {
             }
             let words = refused.map(|why| format!("{}: {why}", relate_failed(action, &name)));
             let _ = this.update(cx, |shell, cx| shell.people_note(words, cx));
+        });
+    }
+
+    /// Opens the report sheet for one message, on a network that takes such reports itself.
+    pub(in crate::gui) fn open_message_report(&mut self, conversation: Key, message_id: String, cx: &mut Context<Self>) {
+        self.people_state.attach(cx);
+        let floating = self.floating_entity(cx);
+        let float = Float::Report {
+            target: protocol::ReportTarget::Message { conversation, message_id },
+            name: "this message".to_owned(),
+            link: String::new(),
+            reason: protocol::ReportReason::Spam,
+            block: false,
+        };
+        floating.update(cx, |floating, cx| floating.open(float, Point::default(), cx));
+        cx.notify();
+    }
+
+    /// Times out, kicks or bans a member of a Space, once the confirm is answered.
+    pub(in crate::gui) fn moderate_member(&mut self, space: Key, person: &Person, act: info::profile::facts::Act, cx: &mut Context<Self>) {
+        let Some(action) = act.moderation(crate::view::now()).filter(|_| !only_draws()) else {
+            return;
+        };
+        let name = person.name.clone();
+        let request = Request::Moderate { space, person: person.key.clone(), action, reason: String::new() };
+        let this = cx.weak_entity();
+        ask_later(cx, request, move |answer, cx| {
+            let (icon, words) = match answer {
+                Ok(Response::Error { detail, .. }) => (("icons/circle-alert.svg", theme::danger()), detail),
+                Ok(_) => (("icons/check.svg", theme::text_soft()), format!("Done: {name}.")),
+                Err(err) => (("icons/circle-alert.svg", theme::danger()), crate::client::trouble_words("people", &err)),
+            };
+            let _ = this.update(cx, |shell, cx| shell.toast(Some(icon), words, cx));
         });
     }
 

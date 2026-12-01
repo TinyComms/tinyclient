@@ -1,0 +1,12 @@
+{
+  "id": "audit-signal-history-kept",
+  "title": "Retention removes old cached messages but keeps Signal history, which exists only on this computer",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build bypasses chatd, which is where retention runs.",
+    "ios": "The lab's phone demo build bypasses chatd, which is where retention runs."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 120
+}

@@ -60,6 +60,7 @@ fn record_call_flags(account: &Account, who: Who, user: &tl::types::UserFull) {
     let mut dir = account.dir();
     let call_changed = dir.set_call_flags(who, flags);
     let voice_changed = dir.set_voice_forbidden(who, user.voice_messages_forbidden);
+    dir.set_noforwards(who, user.noforwards_my_enabled || user.noforwards_peer_enabled);
     drop(dir);
     if call_changed || voice_changed {
         sync::refresh_row(account, who);
@@ -1721,6 +1722,9 @@ fn tl_privacy_key(key: protocol::PrivacyKey) -> tl::enums::InputPrivacyKey {
         protocol::PrivacyKey::PhoneNumber => tl::enums::InputPrivacyKey::PhoneNumber,
         protocol::PrivacyKey::ProfilePhoto => tl::enums::InputPrivacyKey::ProfilePhoto,
         protocol::PrivacyKey::ChatInvite => tl::enums::InputPrivacyKey::ChatInvite,
+        protocol::PrivacyKey::Forwards => tl::enums::InputPrivacyKey::Forwards,
+        protocol::PrivacyKey::About => tl::enums::InputPrivacyKey::About,
+        protocol::PrivacyKey::Birthday => tl::enums::InputPrivacyKey::Birthday,
     }
 }
 
@@ -2488,13 +2492,22 @@ pub(super) fn active_sessions(account: &Account) -> Result<Vec<protocol::ActiveS
             location,
             last_active: i64::from(a.date_active),
             current: a.current,
+            unconfirmed: a.unconfirmed,
         });
     }
     Ok(out)
 }
 
-/// Terminate another active session (`account.resetAuthorization`). Never ends the current session (`hash == 0`).
+/// The `session_id` that ends every session but this one (`auth.resetAuthorizations`).
+pub(super) const ALL_OTHER_SESSIONS: &str = "all";
+
+/// Terminate another active session (`account.resetAuthorization`), or all the others at once.
+/// Never ends the current session (`hash == 0`).
 pub(super) fn end_session(account: &Account, session_id: &str) -> Result<(), Fault> {
+    if session_id.trim() == ALL_OTHER_SESSIONS {
+        account.ask(&tl::functions::auth::ResetAuthorizations {})?;
+        return Ok(());
+    }
     let hash: i64 = session_id.trim().parse().map_err(|_| invalid("HASH_INVALID"))?;
     if hash == 0 {
         return Err(invalid("CURRENT_SESSION_FORBIDDEN"));

@@ -184,11 +184,17 @@ pub fn packetize(frame: &[u8], max_payload: usize) -> Vec<Piece> {
     out
 }
 
+/// The most bytes one picture may arrive in, for every codec's assembler. A sender that never
+/// closes a picture is dropped at this size, like a lost packet, instead of filling memory.
+pub const MAX_UNIT_BYTES: usize = 8 << 20;
+
 /// Rebuilds access units from packets of one SSRC, in sequence order.
 #[derive(Debug, Default)]
 pub struct Assembler {
     timestamp: Option<u32>,
     next: Option<u16>,
+    /// Bytes taken for the picture being built.
+    held: usize,
     nals: Vec<Vec<u8>>,
     fu: Vec<u8>,
     fu_open: bool,
@@ -217,6 +223,7 @@ impl Assembler {
         }
         self.timestamp = Some(timestamp);
         self.next = Some(sequence.wrapping_add(1));
+        self.held = if other_time || gap { 0 } else { self.held } + payload.len();
         if self.broken && !starts_key(payload) {
             return None;
         }
@@ -226,7 +233,7 @@ impl Assembler {
             self.fu.clear();
             self.fu_open = false;
         }
-        if !self.absorb(payload) {
+        if self.held > MAX_UNIT_BYTES || !self.absorb(payload) {
             self.broken = true;
             self.nals.clear();
             self.fu.clear();
@@ -238,6 +245,7 @@ impl Assembler {
             self.nals.clear();
             self.fu_open = false;
             self.timestamp = None;
+            self.held = 0;
             return Some(frame);
         }
         None
@@ -310,6 +318,18 @@ fn starts_key(payload: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_that_never_closes_is_dropped_at_the_cap() {
+        let mut assembler = Assembler::default();
+        // A fragmented keyframe slice: one start, then middles with no end and no marker.
+        assert!(assembler.push(0, 7, false, &[FU_A | 0x60, 0x80 | 5, 0]).is_none());
+        let middle = [&[FU_A | 0x60, 5][..], &[0u8; 1000]].concat();
+        for sequence in 1..=(MAX_UNIT_BYTES / 1000 + 2) {
+            assert!(assembler.push(sequence as u16, 7, false, &middle).is_none());
+        }
+        assert!(assembler.broken && assembler.fu.is_empty() && assembler.nals.is_empty());
+    }
 
     fn round_trip(frame: &[u8], max_payload: usize) -> Vec<u8> {
         let pieces = packetize(frame, max_payload);

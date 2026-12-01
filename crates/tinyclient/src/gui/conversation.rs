@@ -2722,7 +2722,9 @@ impl Pane {
     fn selected_text(&self) -> Option<String> {
         let selection = self.selection.as_ref()?;
         let head = selection.head?;
-        let message = self.find(&selection.message)?;
+        // Every copy of a message's words reads them here or in `message_text`: a protected
+        // message gives none.
+        let message = self.find(&selection.message).filter(|message| !message.protected)?;
         let blocks = rich::blocks(&message.text, &message.spans);
         let text = rich::plain(&blocks, selection.anchor, head);
         (!text.is_empty()).then_some(text)
@@ -2735,8 +2737,13 @@ impl Pane {
     }
 
     /// A whole message's text as it would be typed: what "Copy text" copies.
+    /// The file rides a protected message, so it is not copied or saved out of the chat.
+    pub(super) fn protected_file(&self, file_id: &str) -> bool {
+        self.window.messages.iter().any(|message| message.protected && message.attachments.iter().any(|a| a.file.id == file_id))
+    }
+
     pub fn message_text(&self, message_id: &str) -> Option<String> {
-        let message = self.find(message_id)?;
+        let message = self.find(message_id).filter(|message| !message.protected)?;
         let blocks = rich::blocks(&message.text, &message.spans);
         Some(rich::plain(&blocks, (0, 0), (blocks.len(), usize::MAX)))
     }

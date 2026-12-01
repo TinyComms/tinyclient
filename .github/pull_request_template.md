@@ -27,7 +27,9 @@
 
 <!-- feature and fix: the scenario that drives the real app and shows the change. It is in this diff.
      The lab records it on every platform above, once on the base (it fails) and once on this branch
-     (it passes), and posts the `e2e-proof` status. Do not paste your own screenshots in its place. -->
+     (it passes), and posts the `e2e-proof` status. Do not paste your own screenshots in its place.
+     It needs a `drive.<platform>` file for each platform it lists, and it starts the app: a driver
+     that sets TINYCLIENT_PROVE, reads --capabilities or runs `cargo test` is refused. -->
 
 Scenario: e2e/scenarios/<id>
 

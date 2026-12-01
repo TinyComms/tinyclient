@@ -232,8 +232,8 @@ struct Quiet {
     raw_flags: u32,
     /// Raw per-channel override `flags`, kept so toggling one bit preserves all others.
     channel_flags: HashMap<String, u32>,
-    /// The server's notification level (0 all, 1 mentions, 2 nothing), and the channels and
-    /// categories that set their own.
+    /// The server's notification level (0 all, 1 mentions, 2 nothing, 3 the server's own
+    /// default), and the channels and categories that set their own.
     level: u8,
     levels: HashMap<String, u8>,
     /// Categories collapsed in Discord (`channel_overrides[].collapsed == true`).
@@ -294,7 +294,8 @@ impl Default for Quiet {
             hide_muted: false,
             opt_in: false,
             opted_in: HashSet::new(),
-            level: 0,
+            // Nothing chosen: the server's own default stands.
+            level: 3,
             levels: HashMap::new(),
             raw_flags: 0,
             channel_flags: HashMap::new(),
@@ -1762,8 +1763,8 @@ impl Discord {
             messages.push(message);
         }
         let full = messages.len() >= PAGE;
-        if matches!(stretch, Stretch::Newest) && full {
-            self.close_gap(channel, &messages)?;
+        if matches!(stretch, Stretch::Newest) {
+            self.ctx.newest_page(channel, &messages, full)?;
         }
         files.register(&self.ctx)?;
         self.ctx.history(channel, &messages)?;
@@ -1792,22 +1793,6 @@ impl Discord {
             let sent = self.ctx.stored_message(channel, id)?.is_some_and(|message| message.state == SendState::Sent);
             if sent && (oldest..=newest).contains(&number(id)) {
                 self.ctx.deleted(channel, id)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The newest page does not reach what is stored: everything between was never fetched.
-    /// Stored messages older than the page go, so the cache has no silent hole and scrolling up
-    /// asks Discord again.
-    fn close_gap(&self, channel: &str, page: &[Message]) -> rusqlite::Result<()> {
-        let Some(oldest) = page.iter().map(|message| number(&message.id)).min() else {
-            return Ok(());
-        };
-        for _ in 0..crate::store::KEEP_MESSAGES {
-            match self.ctx.newest(channel)? {
-                Some(stored) if number(&stored) < oldest => self.ctx.deleted(channel, &stored)?,
-                _ => break,
             }
         }
         Ok(())
@@ -4389,6 +4374,7 @@ impl Discord {
             Command::DeleteEmoji { space_id, emoji_id, reply } => {
                 answer(reply, self.delete_emoji(&space_id, &emoji_id))
             }
+            Command::ChangeSound { space_id, change, reply } => answer(reply, self.change_sound(&space_id, change)),
             Command::CreateSticker { space_id, name, tags, description, path, reply } => {
                 answer(reply, self.create_sticker(&space_id, &name, &tags, &description, &path))
             }
