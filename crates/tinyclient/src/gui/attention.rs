@@ -26,6 +26,15 @@ pub(super) fn note_window(window: gpui::AnyWindowHandle) {
     WINDOW.with(|slot| slot.set(Some(window)));
 }
 
+/// The window in front of the person: shown if it was closed into the tray, restored if it was
+/// minimised. For whatever asks for the window by name: a clicked notification, a link or a
+/// quick action a second launch handed over, the Show Window command.
+pub(in crate::gui) fn come_forward(cx: &mut gpui::App) {
+    #[cfg(any(windows, target_os = "macos"))]
+    notifier::taskbar::raise();
+    cx.activate(true);
+}
+
 /// `--open=<key as JSON>`: chatd started the window for a clicked notification.
 pub fn read_launch() {
     let asked = std::env::args().find_map(|arg| arg.strip_prefix("--open=").map(str::to_owned));
@@ -58,9 +67,7 @@ impl Shell {
 
     /// A notification was clicked: forward, on its conversation.
     pub(super) fn open_from_notification(&mut self, conversation: &Key, cx: &mut Context<Self>) {
-        #[cfg(any(windows, target_os = "macos"))]
-        notifier::taskbar::raise();
-        cx.activate(true);
+        come_forward(cx);
         self.select(conversation.clone(), "", cx);
         cx.notify();
     }

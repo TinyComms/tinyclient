@@ -78,6 +78,7 @@ pub const ROWS: &[Row] = &[
     row("M4", Messages, "", "Convert emoticons to emoji", &[], &["smiley", "emoji", "emoticon", ":)"]),
     row("M5", Messages, "", "Play GIFs and animated stickers", &["Automatically", "On hover", "Never"], &["gif", "animated", "autoplay", "sticker", "motion", "animation"]),
     row("M6", Messages, "", "Check spelling", &[], &["spell", "spelling", "spellcheck", "dictionary", "underline"]),
+    row("M10", Messages, "", "Show Mattermost people as", &["Full names", "Usernames"], &["mattermost", "username", "user name", "full name", "display name", "names", "profile", "nickname", "handle"]),
     row("M7", Messages, "", "Show a preview for links I send", &[], &["link", "links", "preview", "previews", "card", "embed", "url", "tiny"]),
     row(
         "M8",
@@ -231,6 +232,8 @@ pub fn absent(id: &str) -> bool {
         "PF" => crate::gui::app::prefs::trusted_links().is_empty(),
         // The passphrase is the Linux fallback. Other systems use the device prompt.
         "LP" => !cfg!(target_os = "linux"),
+        // Only Windows and macOS can keep a window out of other apps' captures.
+        "PS2" => !cfg!(any(windows, target_os = "macos")),
         _ => false,
     }
 }
@@ -414,6 +417,7 @@ mod tests {
         assert!(search("keywords").iter().any(|row| row.id == "NK"));
         assert_eq!(not_yet("reactions"), None);
         assert!(search("spell").iter().any(|row| row.id == "M6"), "spell finds Check spelling");
+        assert!(search("username").iter().any(|row| row.id == "M10"), "username finds Show Mattermost people as");
         assert_eq!(not_yet("spell"), None);
         // Sounds of your own are built now: the words reach the row that adds one.
         assert_eq!(not_yet("custom sound"), None);

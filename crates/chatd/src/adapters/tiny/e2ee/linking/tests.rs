@@ -37,6 +37,8 @@ struct Fake {
     rewrite: Mutex<Option<Rewrite>>,
     /// Flips a byte of the archive it serves.
     bent_archive: bool,
+    /// The approver is not a device of the account: its cross-signature is refused.
+    refuses_signer: bool,
 }
 
 impl Relay for Fake {
@@ -145,6 +147,9 @@ impl Relay for Fake {
         signature_key: &[u8],
         cross_signature: &[u8],
     ) -> Result<(), Failed> {
+        if self.refuses_signer {
+            return Err(Failed::Words("That device cannot approve this one.".to_owned()));
+        }
         lock(&self.registered).push((
             device_id.to_owned(),
             signature_key.to_vec(),
@@ -694,6 +699,26 @@ fn an_archive_changed_on_the_server_is_not_taken_in() {
         lock(&relay.registered).is_empty(),
         "invalid history must be refused before registering the new device"
     );
+}
+
+#[test]
+fn nothing_is_kept_from_an_approver_the_server_does_not_know() {
+    let fake = Fake {
+        refuses_signer: true,
+        members: ["c1".to_owned()].into(),
+        ..Fake::default()
+    };
+    let run = link_through(
+        Arc::new(fake),
+        &[("c1", "m1", opened("x", 1))],
+        Scope::All,
+        |_, _| {},
+    );
+    assert!(run.new_result.is_err());
+    let mut new = lock(&run.new);
+    assert!(new.cache("c1").is_none_or(|cache| cache.rows.is_empty()), "no history");
+    assert!(new.notes.verified.is_empty(), "no verified marks");
+    assert!(!new.dir.join(ARCHIVE_FILE).exists());
 }
 
 #[test]

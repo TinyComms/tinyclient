@@ -1266,6 +1266,13 @@ fn system_open(url: &str) -> Result<(), String> {
     }
 }
 
+/// A file on disk, opened by the system's app for it. The shell takes the path as one string,
+/// so nothing in a file's name is read as a command.
+#[cfg(windows)]
+pub(in crate::gui) fn open_path(path: &std::path::Path) -> Result<(), String> {
+    system_open(&path.to_string_lossy())
+}
+
 /// ShellExecuteW, not `cmd /C start`: cmd splits a link at its `&`
 /// (`msteams:/l/channel/…?groupId=…&tenantId=…`) and runs the rest as a command.
 #[cfg(windows)]

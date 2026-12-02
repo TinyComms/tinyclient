@@ -560,9 +560,17 @@ fn conversation_label(conversation: &Conversation) -> String {
         1 => label.push_str(", 1 unread message"),
         count => label.push_str(&format!(", {count} unread messages")),
     }
+    match conversation.mentions {
+        0 => {}
+        1 => label.push_str(", 1 mention"),
+        count => label.push_str(&format!(", {count} mentions")),
+    }
     if conversation.muted {
         label.push_str(", muted");
     }
+    // The Inbox mixes networks, and the row says which only with an icon.
+    label.push_str(", ");
+    label.push_str(conversation.key.network.label());
     label
 }
 
@@ -572,9 +580,10 @@ fn a_muted_conversation_still_announces_its_unread_count() {
     let mut room = Conversation::new(key, ConversationKind::Group, "Fernhill");
     room.muted = true;
     room.unread = 2;
-    assert_eq!(conversation_label(&room), "Fernhill, 2 unread messages, muted");
+    assert_eq!(conversation_label(&room), "Fernhill, 2 unread messages, muted, Telegram");
     room.unread = 1;
-    assert_eq!(conversation_label(&room), "Fernhill, 1 unread message, muted");
+    room.mentions = 1;
+    assert_eq!(conversation_label(&room), "Fernhill, 1 unread message, 1 mention, muted, Telegram");
 }
 
 /// The lab's telegram-mute-bell driver (`03` §4): a muted Telegram row draws the bell-off beside

@@ -630,6 +630,11 @@ pub struct Pane {
     /// Ephemeral messages ("Only visible to you") for the currently open conversation; kept in
     /// memory only and cleared on conversation switch or dismissal.
     ephemeral: Vec<Rc<Message>>,
+    /// Distinct per-pane watch source in `people::Hub` so thread panes and popout windows never
+    /// clobber each other's reactor watches.
+    reactor_source: std::borrow::Cow<'static, str>,
+    /// Last deduplicated reactor list pushed to `people::Hub`, so unchanged renders never trigger IPC.
+    watched_reactors: Vec<Key>,
     #[cfg(feature = "gui-shot")]
     script: shot::Script,
 }
@@ -638,6 +643,15 @@ impl Pane {
     /// `thread`: the pane under a message, which reads down from its root and has no
     /// conversation's own staging. A desktop draws it `DENSE`; a phone, as its conversations.
     fn new(metrics: Metrics, thread: bool, shell: WeakEntity<Shell>, cx: &mut Context<Self>) -> Pane {
+        static NEXT_REACTOR_SOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let reactor_source = std::borrow::Cow::Owned(format!(
+            "reactors:{}",
+            NEXT_REACTOR_SOURCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        cx.on_release(|this: &mut Pane, cx| {
+            this.clear_reactors(cx);
+        })
+        .detach();
         // A thread reads down from its root; a conversation up from its newest message.
         let alignment = if thread { ListAlignment::Top } else { ListAlignment::Bottom };
         Pane {
@@ -770,6 +784,8 @@ impl Pane {
             unread_jumps_for: None,
             unread_mention_ids: Vec::new(),
             unread_reaction_ids: Vec::new(),
+            reactor_source,
+            watched_reactors: Vec::new(),
             #[cfg(feature = "gui-shot")]
             script: if thread { shot::Script::default() } else { shot::Script::from_env() },
         }
@@ -1238,6 +1254,7 @@ impl Pane {
         self.uploads.clear();
         self.pending_at.clear();
         self.relay(true, ListOffset::default());
+        self.watch_reactors(cx);
         if gated {
             self.gated_open = Some((landing, back, around));
         } else {
@@ -1550,6 +1567,7 @@ impl Pane {
         }
         let pin_on_load = pinned || mine || (purpose == Purpose::Open && !self.is_thread());
         self.relay(pin_on_load, top);
+        self.watch_reactors(cx);
         match &purpose {
             Purpose::Jump(id) => self.reveal(id, cx),
             Purpose::Bottom => self.snap_to_end(),
@@ -1614,6 +1632,7 @@ impl Pane {
         let keep = self.window.messages.len().saturating_sub(1);
         self.window.trim(keep);
         self.relay(true, top);
+        self.watch_reactors(cx);
         self.snap_to_end();
         cx.notify();
     }
@@ -2722,7 +2741,9 @@ impl Pane {
     fn selected_text(&self) -> Option<String> {
         let selection = self.selection.as_ref()?;
         let head = selection.head?;
-        let message = self.find(&selection.message)?;
+        // Every copy of a message's words reads them here or in `message_text`: a protected
+        // message gives none.
+        let message = self.find(&selection.message).filter(|message| !message.protected)?;
         let blocks = rich::blocks(&message.text, &message.spans);
         let text = rich::plain(&blocks, selection.anchor, head);
         (!text.is_empty()).then_some(text)
@@ -2735,8 +2756,13 @@ impl Pane {
     }
 
     /// A whole message's text as it would be typed: what "Copy text" copies.
+    /// The file rides a protected message, so it is not copied or saved out of the chat.
+    pub(super) fn protected_file(&self, file_id: &str) -> bool {
+        self.window.messages.iter().any(|message| message.protected && message.attachments.iter().any(|a| a.file.id == file_id))
+    }
+
     pub fn message_text(&self, message_id: &str) -> Option<String> {
-        let message = self.find(message_id)?;
+        let message = self.find(message_id).filter(|message| !message.protected)?;
         let blocks = rich::blocks(&message.text, &message.spans);
         Some(rich::plain(&blocks, (0, 0), (blocks.len(), usize::MAX)))
     }
@@ -4390,6 +4416,15 @@ impl Shell {
         self.conversation_state.body_bounds.get().map(|b| f32::from(b.top()))
     }
 
+    /// The line under "Select a conversation" when nothing is open (`polish/01` §5): every network
+    /// the window offers, each by its own label, in the rail's order, so a network added later is
+    /// named here without another edit.
+    pub(super) fn empty_conversation_line() -> String {
+        let names: Vec<&str> = crate::gui::layout::NETWORK_ORDER.iter().map(|network| network.label()).collect();
+        let (last, rest) = names.split_last().expect("a window offers at least one network");
+        format!("{}, and {}, in one list.", rest.join(", "), last)
+    }
+
     pub(super) fn conversation(&self, snapshot: &Snapshot, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(open) = snapshot.open.as_ref() else {
             return div()
@@ -4400,7 +4435,7 @@ impl Shell {
                 .child(empty_state(
                     "icons/message-circle.svg",
                     "Select a conversation",
-                    "Telegram, Discord, Slack and Teams, in one list.",
+                    &Self::empty_conversation_line(),
                 ));
         };
         #[cfg(feature = "gui-shot")]
@@ -4727,6 +4762,24 @@ pub(crate) fn prove_return_to_bottom() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `polish/01` §5: with nothing open, the conversation region names every network the window
+    /// offers, each by `Network::label`, in `layout::NETWORK_ORDER`. The old line named four and
+    /// left Signal, Messages and Tiny server out.
+    #[test]
+    fn the_empty_conversation_names_every_network_in_rail_order() {
+        let line = Shell::empty_conversation_line();
+        let mut from = 0;
+        for network in crate::gui::layout::NETWORK_ORDER {
+            let name = network.label();
+            let at = line[from..].find(name).unwrap_or_else(|| panic!("{name} is missing from {line:?}"));
+            from += at + name.len();
+        }
+        assert!(line.ends_with('.'), "{line:?} does not end as a sentence");
+        // One comma between each of the names before the last, the Oxford comma before "and",
+        // and the comma before "in one list."
+        assert_eq!(line.matches(',').count(), crate::gui::layout::NETWORK_ORDER.len(), "a comma between the names, before and, and before the tail");
+    }
 
     #[test]
     fn the_pin_bar_counts_from_the_newest_pin_and_goes_round() {

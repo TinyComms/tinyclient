@@ -161,11 +161,13 @@ impl Shell {
             Some(room) => self.tiny_channel(&page, room, cx),
             None => self.tiny_home(&page, cx),
         };
+        let passkey_banner = super::settings::passkeys::migration_banner(self, &page, cx);
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(bar)
+            .children(passkey_banner)
             .child(
                 div()
                     .flex_1()

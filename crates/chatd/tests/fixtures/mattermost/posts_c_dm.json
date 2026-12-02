@@ -1,0 +1,40 @@
+{
+  "order": [
+    "d2",
+    "d1"
+  ],
+  "posts": {
+    "d1": {
+      "id": "d1",
+      "create_at": 1760000000100,
+      "update_at": 1760000000100,
+      "edit_at": 0,
+      "delete_at": 0,
+      "user_id": "u_robin",
+      "channel_id": "c_dm",
+      "root_id": "",
+      "message": "are you bringing the tripod?",
+      "type": "",
+      "pending_post_id": "",
+      "metadata": {
+        "reactions": null
+      }
+    },
+    "d2": {
+      "id": "d2",
+      "create_at": 1760000000200,
+      "update_at": 1760000000200,
+      "edit_at": 0,
+      "delete_at": 0,
+      "user_id": "u_me",
+      "channel_id": "c_dm",
+      "root_id": "",
+      "message": "yes",
+      "type": "",
+      "pending_post_id": "",
+      "metadata": {
+        "reactions": null
+      }
+    }
+  }
+}

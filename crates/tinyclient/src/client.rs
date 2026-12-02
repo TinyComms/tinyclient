@@ -324,6 +324,7 @@ fn action_phrase(action: &str) -> &str {
     match action {
         "send" => "send that",
         "inbox" => "refresh the list",
+        "activity" => "load activity",
         "tiny" => "do that on this server",
         "load" => "open that conversation",
         "people" => "load people",
@@ -357,6 +358,55 @@ fn code_name(code: ErrorCode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Requests chatd serves that no screen sends yet. A feature is not done until it is off
+    /// this list: a new `Request` nothing here builds fails the test below, so the half that
+    /// the user reaches cannot be forgotten. Only ever remove names.
+    const NOT_SENT_YET: &[&str] = &[
+        "ReorderPinned", "JumpToDate", "TopicCreate", "TopicUpdate", "TopicDelete", "Moderate", "Unban", "ReportReasons",
+        "ChatInvites", "CreateInvite", "RevokeInvite", "JoinRequests", "SetDefaultReaction", "DeleteParticipantHistory",
+        "ReportSpamMessages", "ConferenceCreate", "ConferenceRemove", "GroupCallSaveDefaultJoinAs", "BookmarkAdd",
+        "BookmarkEdit", "AccountFiles", "DeleteFile", "InviteMember", "AddCustomEmoji", "UserGroups", "UserGroupCreate",
+        "UserGroupUpdate", "UserGroupMembers", "SectionCreate", "SectionRename", "SectionDelete", "SectionReorder",
+        // chatd sends this one to itself when a voice message starts playing.
+        "MarkPlayed",
+    ];
+
+    fn sources(dir: &std::path::Path, into: &mut String) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, into);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                // Up to the file's tests: a request only a test builds is not sent.
+                into.push_str(text.split("\nmod tests").next().unwrap_or_default());
+            }
+        }
+    }
+
+    #[test]
+    fn every_request_is_sent_from_somewhere_or_listed_as_not_yet() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let protocol = std::fs::read_to_string(root.join("../protocol/src/lib.rs")).unwrap().replace("\r\n", "\n");
+        let body = protocol.split("pub enum Request {").nth(1).expect("the Request enum");
+        let body = body.split("\n}\n").next().unwrap();
+        let variants: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("    "))
+            .filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
+            .map(|line| line.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap())
+            .collect();
+        assert!(variants.len() > 400, "the Request enum was not read: {}", variants.len());
+        let mut code = String::new();
+        sources(&root.join("src"), &mut code);
+        let sent = |variant: &str| {
+            let name = format!("Request::{variant}");
+            code.match_indices(&name).any(|(at, _)| !code[at + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()))
+        };
+        let forgotten: Vec<&str> = variants.into_iter().filter(|variant| !sent(variant) && !NOT_SENT_YET.contains(variant)).collect();
+        assert!(forgotten.is_empty(), "chatd serves these, and nothing in the shell sends them: {forgotten:?}");
+    }
 
     #[test]
     fn a_waiting_request_does_not_block_other_async_requests() {

@@ -7,7 +7,7 @@ use protocol::{CallOffer, ConversationKind, Network};
 const MISSING: &str = "\u{2013}";
 
 /// Column order is the one the product table uses. [`Network::ALL`] is a different order.
-const ORDER: [Network; 7] = [
+const ORDER: [Network; 8] = [
     Network::Discord,
     Network::Slack,
     Network::Telegram,
@@ -15,6 +15,7 @@ const ORDER: [Network; 7] = [
     Network::Signal,
     Network::Messages,
     Network::Tiny,
+    Network::Mattermost,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,7 @@ fn ceiling(network: Network) -> protocol::Capabilities {
         Network::Signal => super::signal::capability_ceiling(),
         Network::Messages => super::messages::capability_ceiling(),
         Network::Tiny => super::tiny::capability_ceiling(),
+        Network::Mattermost => super::mattermost::capability_ceiling(),
     }
 }
 
@@ -72,7 +74,9 @@ fn offer(network: Network, kind: Audio) -> CallOffer {
         // Slack has no stage. Every conversation it does place can hold a huddle.
         (Network::Slack, Stage) => CallOffer::Absent,
         (Network::Slack, _) => super::slack::call_support().into(),
-        (Network::Telegram, Direct) => super::telegram::direct_call_ceiling().into(),
+        // A Telegram 1:1 call carries sound only between two copies of this app, never with
+        // Telegram's own apps, so the table does not count it, whatever the button offers.
+        (Network::Telegram, Direct) => CallOffer::Missing,
         (Network::Telegram, Group | Room) => super::telegram::group_call_ceiling().into(),
         (Network::Telegram, Stage) => CallOffer::Absent,
         (Network::Teams, Direct | Group) => super::teams::chat_call(false, false).into(),
@@ -89,6 +93,8 @@ fn offer(network: Network, kind: Audio) -> CallOffer {
         (Network::Tiny, Group) => super::tiny::group_offer(),
         (Network::Tiny, Room) => super::tiny::room_call().into(),
         (Network::Tiny, Stage) => CallOffer::Absent,
+        // Mattermost's calls are a server plugin, which tinyclient does not speak.
+        (Network::Mattermost, _) => CallOffer::Absent,
     }
 }
 
@@ -119,6 +125,11 @@ fn quote(network: Network) -> Mark {
 
 /// Camera and screen share follow the pictures predicate and whatever call this network already places.
 fn pictures(network: Network) -> Mark {
+    // Telegram: 1:1 pictures have the limit above, and a video chat's incoming pictures are
+    // not received yet.
+    if network == Network::Telegram {
+        return Mark::Missing;
+    }
     let placed = [Audio::Direct, Audio::Group, Audio::Room].map(|kind| offer(network, kind));
     if protocol::call_pictures(network) && placed.iter().any(|offer| *offer == CallOffer::Native) {
         Mark::Native

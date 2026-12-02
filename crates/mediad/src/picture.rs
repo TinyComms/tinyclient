@@ -677,6 +677,22 @@ fn picture_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// Removes the pictures an earlier mediad left in `dir` when it was killed or crashed: files of
+/// another process that nothing has written for `quiet`. A mediad that is running writes its
+/// pictures many times a second, so a file that old belongs to no call.
+fn sweep_stale(dir: &std::path::Path, own: u32, quiet: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("tinyclient-call-")).filter(|rest| rest.ends_with(".jpg")) else { continue };
+        let theirs = rest.split('-').next().and_then(|pid| pid.parse::<u32>().ok()).is_some_and(|pid| pid != own);
+        let old = entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= quiet));
+        if theirs && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// One picture on disk for the window, and the file before it gone. Decrypted video: only we may
 /// read it, and a name someone else made first is not followed.
 fn write_jpeg(rgb: &[u8], width: u32, height: u32, generation: u64) -> io::Result<PathBuf> {
@@ -685,6 +701,8 @@ fn write_jpeg(rgb: &[u8], width: u32, height: u32, generation: u64) -> io::Resul
     // Their files must never collide: replacing either image deletes its previous file.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| sweep_stale(&picture_dir(), std::process::id(), std::time::Duration::from_secs(600)));
     let path = picture_dir().join(format!("tinyclient-call-{}-{generation}-{unique}.jpg", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let mut options = OpenOptions::new();
@@ -794,6 +812,22 @@ impl Drop for Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_an_earlier_process_left_are_swept_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("tinyclient-sweep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["tinyclient-call-7-1-0.jpg", "tinyclient-call-8-1-0.jpg", "tinyclient-call-x.jpg", "holiday.jpg"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        sweep_stale(&dir, 8, std::time::Duration::from_secs(3600));
+        assert!(dir.join("tinyclient-call-7-1-0.jpg").exists(), "a picture still being written stays");
+        sweep_stale(&dir, 8, std::time::Duration::ZERO);
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["holiday.jpg", "tinyclient-call-8-1-0.jpg", "tinyclient-call-x.jpg"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_picture_fits_inside_the_cap_and_stays_even() {

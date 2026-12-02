@@ -254,8 +254,16 @@ impl Shell {
                         }
                     }
                 }
-                Network::Signal | Network::Messages => read.chats = whole(network, None, Shelf::Main)?.0,
-                Network::Slack | Network::Tiny => {}
+                Network::Signal => read.chats = whole(network, None, Shelf::Main)?.0,
+                Network::Messages => {
+                    read.chats = whole(network, None, Shelf::Main)?.0;
+                    let archive = Request::Home { network, account: None, folder: None, shelf: Shelf::Archive, offset: 0, limit: 3 };
+                    (read.archive, read.archive_total) = conversations(&archive)?;
+                    let requests = Request::Home { network, account: None, folder: None, shelf: Shelf::Requests, offset: 0, limit: 1 };
+                    read.requests = conversations(&requests)?.1;
+                }
+                // Their chats are a workspace's tree, read as a tree.
+                Network::Slack | Network::Tiny | Network::Mattermost => {}
             }
             Ok(read)
         };
@@ -555,7 +563,8 @@ impl Shell {
                     .collect()
             }
             (Mode::Network(Network::Telegram), None) => home::telegram(&state.home),
-            (Mode::Network(Network::Signal | Network::Messages), None) => home::signal(&state.home),
+            (Mode::Network(Network::Signal), None) => home::signal(&state.home),
+            (Mode::Network(Network::Messages), None) => home::messages(&state.home),
             (Mode::Network(Network::Teams), None) => {
                 let channels = |team: &Key| -> Vec<Rc<Conversation>> {
                     self.trees.get(team).map(|tree| tree.conversations.iter().filter(|c| c.kind != ConversationKind::Thread).cloned().collect()).unwrap_or_default()

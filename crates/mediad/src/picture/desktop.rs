@@ -1598,14 +1598,23 @@ fn download(path: &Path) -> Result<(), &'static str> {
 /// default, so its shortcut (`ureq::get`) refused every `https` URL with "no TLS backend is
 /// configured" (#967). Everything else is what the shortcut's own agent has: five redirects,
 /// 30 seconds to connect, the same headers.
+///
+/// The proxy is the one chosen in Settings, which chatd hands over in `TINYCLIENT_PROXY` when it
+/// starts a call: `none`, a proxy's address, or nothing for the system's (the environment).
 fn fetch_url(url: &str) -> Result<ureq::Response, ureq::Error> {
+    fetch_url_via(url, std::env::var(protocol::settings::PROXY_ENV).ok().as_deref())
+}
+
+fn fetch_url_via(url: &str, proxy: Option<&str>) -> Result<ureq::Response, ureq::Error> {
     let tls = native_tls::TlsConnector::new().map_err(std::io::Error::other)?;
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .tls_connector(Arc::new(tls))
-        .build()
-        .get(url)
-        .call()
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).tls_connector(Arc::new(tls));
+    let agent = match proxy {
+        None => agent.try_proxy_from_env(true),
+        Some("none") => agent,
+        // An address that does not parse is an error here, so nothing is asked directly.
+        Some(address) => agent.proxy(ureq::Proxy::new(address)?),
+    };
+    agent.build().get(url).call()
 }
 
 /// What the lab's run of the download proves (`TINYCLIENT_PROVE=openh264-download`): that
@@ -1888,6 +1897,20 @@ mod tests {
         assert!(matches!(arrived.recv_timeout(Duration::from_secs(10)), Ok(Ok(()))), "the request never reached the listener: {err}");
         let said = err.to_string();
         assert!(!said.contains("no TLS backend is configured"), "{said}");
+    }
+
+    #[test]
+    fn the_download_goes_through_the_chosen_proxy_and_never_around_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener on this machine");
+        let port = listener.local_addr().expect("the listener is bound").port();
+        let (taken, arrived) = channel::<std::io::Result<()>>();
+        std::thread::spawn(move || {
+            let _ = taken.send(listener.accept().map(|(stream, _)| drop(stream)));
+        });
+        // The address asked for is one nothing answers at, so only the proxy can be reached.
+        assert!(fetch_url_via("https://192.0.2.1/", Some(&format!("http://127.0.0.1:{port}"))).is_err());
+        assert!(matches!(arrived.recv_timeout(Duration::from_secs(10)), Ok(Ok(()))), "the proxy was never asked");
+        assert!(fetch_url_via("https://192.0.2.1/", Some("not a proxy")).is_err());
     }
 
     /// The lab's run of the download (`TINYCLIENT_PROVE=openh264-download`) is proved by a

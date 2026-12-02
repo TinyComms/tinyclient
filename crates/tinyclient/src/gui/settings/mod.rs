@@ -360,6 +360,19 @@ fn open_now(section: Section, cx: &mut App) {
     }
 }
 
+/// ⌘W on the Settings window: what its close button does, then the window goes.
+pub(in crate::gui) fn close_window(handle: gpui::AnyWindowHandle, cx: &mut App) -> bool {
+    let Some(window) = handle.downcast::<SettingsWindow>() else {
+        return false;
+    };
+    let _ = window.update(cx, |settings, window, cx| {
+        settings.stop_test(cx);
+        settings.stop_recording(cx);
+        window.remove_window();
+    });
+    true
+}
+
 pub struct SettingsWindow {
     pub(super) shell: WeakEntity<Shell>,
     pub(super) section: Section,
@@ -471,6 +484,9 @@ pub struct SettingsWindow {
     pub(super) profile_name: Entity<TextInput>,
     pub(super) profile_about: Entity<TextInput>,
     pub(super) profile_pronouns: Entity<TextInput>,
+    /// The about text and pronouns the network holds, once loaded into the two fields above.
+    /// `None` until then: an empty field is then left alone instead of wiping what is there.
+    pub(super) profile_was: Option<(String, String)>,
     /// Accent colour as hex (`5865F2`). Empty leaves the current colour.
     pub(super) profile_accent: Entity<TextInput>,
     /// Per-server profile, sent only for the signed-in account when a server is chosen.
@@ -636,6 +652,7 @@ impl SettingsWindow {
             profile_name,
             profile_about,
             profile_pronouns,
+            profile_was: None,
             profile_accent,
             profile_space: None,
             profile_server_about,
@@ -1344,6 +1361,11 @@ pub(super) fn modal_layer(panel: Div, cx: &mut Context<SettingsWindow>) -> gpui:
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Its own window is covered with the main one. A phone's Settings is drawn inside the
+        // main window, which the lock already replaces.
+        if !self.phone && super::lock::held() {
+            return div().size_full().child(super::layout::locked_window(window));
+        }
         if self.phone {
             return self.phone_render(window, cx);
         }
@@ -1383,6 +1405,7 @@ impl Render for SettingsWindow {
             .text_color(theme::text())
             .key_context("Settings")
             .track_focus(&self.focus)
+            .on_mouse_move(|_, _, _| super::lock::touch())
             .on_action(cx.listener(|this, _: &Find, window, cx| {
                 let handle = this.search.focus_handle(cx);
                 window.focus(&handle, cx);

@@ -343,7 +343,6 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                 .into_any_element(),
             NotifyControl::Segmented => notify_segments(pane, row, false, cx).into_any_element(),
             NotifyControl::LocalSegmented => notify_segments(pane, row, true, cx).into_any_element(),
-            NotifyControl::Held(words) => div().type_small().text_color(theme::text_soft()).child(words).into_any_element(),
         })
         .mt(px(12.)),
     );
@@ -462,7 +461,37 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                     .on_click(cx.listener(move |pane, _, _, cx| pane.pick_picture(key.clone(), cx))),
             );
         }
-        if facts::can_manage_settings(row) {
+        if facts::can_manage_settings(row) && network == Network::Signal {
+            // What a Signal group admin sets: the invite link, and who may add, edit and send.
+            use protocol::{ChatSettings, InviteLink, SendRules};
+            let link = |link| ChatSettings { invite_link: Some(link), ..ChatSettings::default() };
+            let send = |all| ChatSettings {
+                default_send_rules: Some(SendRules { send_messages: all, ..SendRules::default() }),
+                ..ChatSettings::default()
+            };
+            let choices = [
+                ("Link off", link(InviteLink::Off)),
+                ("Link on", link(InviteLink::On)),
+                ("Link with approval", link(InviteLink::Approval)),
+                ("Reset link", link(InviteLink::Reset)),
+                ("Only admins add members", ChatSettings { add_members_admins_only: Some(true), ..ChatSettings::default() }),
+                ("Everyone adds members", ChatSettings { add_members_admins_only: Some(false), ..ChatSettings::default() }),
+                ("Only admins edit group", ChatSettings { edit_info_admins_only: Some(true), ..ChatSettings::default() }),
+                ("Everyone edits group", ChatSettings { edit_info_admins_only: Some(false), ..ChatSettings::default() }),
+                ("Only admins send", send(false)),
+                ("Everyone sends", send(true)),
+            ];
+            for (ix, (label, settings)) in choices.into_iter().enumerate() {
+                let key = row.key.clone();
+                manage_bar = manage_bar.child(
+                    button(("details-signal-setting", ix), ButtonKind::Secondary, label)
+                        .h(px(26.))
+                        .px(px(8.))
+                        .type_small()
+                        .on_click(cx.listener(move |pane, _, _, cx| pane.update_chat_settings(key.clone(), settings.clone(), cx))),
+                );
+            }
+        } else if facts::can_manage_settings(row) {
             let protect = row.key.clone();
             let allow = row.key.clone();
             let approve = row.key.clone();
@@ -532,7 +561,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
             );
         }
         top = top.child(manage_bar);
-        if facts::can_manage_settings(row) {
+        if facts::can_manage_settings(row) && network != Network::Signal {
             let key = row.key.clone();
             let speeds = [(0u32, "Off"), (10, "10s"), (30, "30s"), (60, "1m"), (300, "5m"), (900, "15m"), (3_600, "1h")];
             let mut chips = div().flex().flex_wrap().gap(px(4.));
@@ -814,6 +843,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                     let is_self = !me_id.is_empty() && person.key.id == me_id;
                     let can_remove = facts::can_remove_members(row) && !is_self;
                     let can_transfer = can_remove && row.key.network == Network::Discord && person.title != "Owner";
+                    let signal = row.key.network == Network::Signal;
                     let remove_conv = row.key.clone();
                     let remove_id = person.key.id.clone();
                     let remove_name = person.name.clone();
@@ -873,7 +903,49 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                                         })),
                                 )
                             })
-                            .when(mods.promote && person.title != "Owner", |item| {
+                            // Signal has one admin role and no title, so both ways are one click,
+                            // and a person asking to join is let in or turned away.
+                            .when(signal && mods.promote && !is_self && (person.status.is_empty() || person.status == "Admin"), |item| {
+                                let admin = person.status == "Admin";
+                                let conv = row.key.clone();
+                                let id = person.key.id.clone();
+                                item.child(
+                                    button(("details-member-role", ix), ButtonKind::Ghost, if admin { "Remove admin" } else { "Make admin" })
+                                        .h(px(22.))
+                                        .px(px(6.))
+                                        .type_small()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(move |pane, _, _, cx| {
+                                            let rights = protocol::AdminRights { add_admins: !admin, ..protocol::AdminRights::default() };
+                                            pane.manage_now(Request::SetAdmin { conversation: conv.clone(), person: id.clone(), rights }, cx);
+                                        })),
+                                )
+                            })
+                            .when(signal && can_remove && person.status == "Requested to join", |item| {
+                                let mut item = item;
+                                for (approved, label) in [(true, "Approve"), (false, "Deny")] {
+                                    let conv = row.key.clone();
+                                    let id = person.key.id.clone();
+                                    item = item.child(
+                                        button((if approved { "details-member-approve" } else { "details-member-deny" }, ix), ButtonKind::Ghost, label)
+                                            .h(px(22.))
+                                            .px(px(6.))
+                                            .type_small()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |pane, _, _, cx| {
+                                                let request = Request::HandleJoinRequest {
+                                                    conversation: conv.clone(),
+                                                    user_id: Some(id.clone()),
+                                                    approved,
+                                                    link: None,
+                                                };
+                                                pane.manage_now(request, cx);
+                                            })),
+                                    );
+                                }
+                                item
+                            })
+                            .when(!signal && mods.promote && person.title != "Owner", |item| {
                                 let conv = row.key.clone();
                                 let id = person.key.id.clone();
                                 let name = person.name.clone();
@@ -972,7 +1044,19 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                         .hover(|s| s.bg(theme::hover()))
                         .on_click(move |_, _, cx| cx.open_url(&url))
                 })
-                .child(label);
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(label)
+                .child({
+                    let (conversation, id) = (row.key.clone(), bm.id.clone());
+                    icon_button(("details-bookmark-remove", ix), "icons/x.svg", false)
+                        .tooltip(tip("Remove bookmark", None))
+                        .on_click(cx.listener(move |pane, _, _, cx| {
+                            cx.stop_propagation();
+                            pane.remove_bookmark(conversation.clone(), id.clone(), cx);
+                        }))
+                });
             chips = chips.child(chip);
         }
         body = body.child(draw::rule().mt(px(16.))).child(

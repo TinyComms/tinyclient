@@ -102,7 +102,7 @@ fn spawn_upgrade_plaintext(ctx: &Context, saved: &Saved, ids: Vec<String>) {
                 }
                 if let Some((e2ee, history)) = upgrade_plaintext(&saved, &id) {
                     if e2ee {
-                        let enc = encryption_of(&saved, &id, e2ee, history);
+                        let enc = encryption_of(&ctx, &saved, &id, e2ee, history);
                         let _ = ctx.mark_encryption(&id, enc);
                     }
                 }
@@ -259,7 +259,7 @@ pub(crate) fn publish(ctx: &Context, saved: &Saved, names: &HashMap<String, Stri
         if !channel.e2ee {
             plain_upgrades.push(channel.id.clone());
         }
-        row.encryption = encryption_of(saved, &channel.id, channel.e2ee, channel.plaintext_history);
+        row.encryption = encryption_of(ctx, saved, &channel.id, channel.e2ee, channel.plaintext_history);
         if let Some(category) = channel
             .category_id
             .as_deref()
@@ -332,7 +332,8 @@ pub(crate) fn publish(ctx: &Context, saved: &Saved, names: &HashMap<String, Stri
         if !direct.e2ee {
             plain_upgrades.push(direct.id.clone());
         }
-        row.encryption = encryption_of(saved, &direct.id, direct.e2ee, direct.plaintext_history);
+        row.encryption = encryption_of(ctx, saved, &direct.id, direct.e2ee, direct.plaintext_history);
+        e2ee::note_direct(saved, &direct.id, &direct.peer.user_id);
         let mine = direct
             .last_message
             .as_ref()
@@ -366,7 +367,7 @@ pub(crate) fn publish(ctx: &Context, saved: &Saved, names: &HashMap<String, Stri
         if !group.e2ee {
             plain_upgrades.push(group.id.clone());
         }
-        rows.push(group_row(saved, group, DIRECTS_AT + (directs.len() + index) as i32, group.e2ee, group.plaintext_history));
+        rows.push(group_row(ctx, saved, group, DIRECTS_AT + (directs.len() + index) as i32, group.e2ee, group.plaintext_history));
         noted.push(group_note(saved, group));
     }
     rows.extend(surviving_groups);
@@ -570,6 +571,15 @@ pub(crate) fn on_live(
             invalidate_upload_limits(&saved.base_url);
             ctx.capabilities(account_caps(saved));
         }
+        // The community's root key or signed policy changed. Off the socket's thread: it asks
+        // the server. A replaced root stops sending until the person has looked at it.
+        "e2ee.community" => {
+            let (ctx, saved_job) = (ctx.clone(), saved.clone());
+            run_e2ee_event(saved, Box::new(move || {
+                e2ee::community_heard(&saved_job);
+                ctx.community_changed();
+            }));
+        }
         // The group of an encrypted conversation changed, this device's key packages ran low, or
         // someone's devices changed. Off the socket's thread: it asks the server. A row that did
         // not open for want of the group is read again once the group is here.
@@ -635,6 +645,7 @@ pub(crate) fn live_kind(kind: &str) -> bool {
             | "e2ee.handshake"
             | "e2ee.keys_low"
             | "e2ee.device"
+            | "e2ee.community"
     )
 }
 
@@ -669,10 +680,7 @@ pub(crate) fn serve(ctx: &Context, saved: &Saved, live: &Live, command: Command)
         Command::HistoryAround {
             conversation_id,
             around,
-        } => {
-            load_page(ctx, saved, &conversation_id, Some(around), PAGE);
-            load_page(ctx, saved, &conversation_id, None, PAGE);
-        }
+        } => load_around(ctx, saved, &conversation_id, &around),
         Command::Previews(ids) => {
             for id in ids.into_iter().take(protocol::ROWS_WATCHED) {
                 load_page(ctx, saved, &id, None, 1);
@@ -722,9 +730,11 @@ pub(crate) fn serve(ctx: &Context, saved: &Saved, live: &Live, command: Command)
         Command::Search {
             query,
             scope,
+            filters,
+            cursor,
             reply,
             ..
-        } => search(ctx, saved, &query, scope, reply),
+        } => search(ctx, saved, &query, scope, &filters, cursor.as_deref(), reply),
         Command::Relate {
             person_id,
             action,
@@ -974,7 +984,7 @@ fn channel_upsert(ctx: &Context, saved: &Saved, names: &HashMap<String, String>,
     row.group = channel.category_id.filter(|id| super::safe_id(id));
     row.topic = channel.topic.clone();
     row.position = channel.position;
-    row.encryption = encryption_of(saved, &channel.id, channel.e2ee, channel.plaintext_history);
+    row.encryption = encryption_of(ctx, saved, &channel.id, channel.e2ee, channel.plaintext_history);
     if ctx.conversation(&row).is_err() {
         return;
     }
@@ -1032,7 +1042,8 @@ fn direct_upsert(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, 
     let kept = if paired { ctx.known(&direct.id).ok().flatten().map(|row| row.encryption) } else { None };
     let sealed = direct.e2ee || kept.is_some_and(|encryption| encryption.is_sealed());
     let history = direct.plaintext_history || kept == Some(Encryption::EndToEndAfterPlain);
-    row.encryption = encryption_of(saved, &direct.id, sealed, history);
+    row.encryption = encryption_of(ctx, saved, &direct.id, sealed, history);
+    e2ee::note_direct(saved, &direct.id, &direct.peer.user_id);
     if ctx.conversation(&row).is_err() {
         return;
     }
@@ -1046,6 +1057,11 @@ fn direct_upsert(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, 
 
 fn deliver(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, conversation_id: &str, wire: &WireMessage) {
     if !super::safe_id(conversation_id) {
+        return;
+    }
+    // Nothing new is plaintext once a conversation is encrypted, whatever its place in the order.
+    if plain_refused(ctx, conversation_id, conversation_id, wire, Some(i64::MIN)) {
+        tracing::warn!("chatd: Tiny server: {conversation_id}: an unencrypted message for an encrypted conversation was not taken");
         return;
     }
     let mut media = Vec::new();
@@ -1110,6 +1126,23 @@ fn refold(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, convers
 /// plaintext stores the empty body, and the pane draws no words.
 fn row_is_sealed(wire: &WireMessage) -> bool {
     wire.e2ee || wire.ciphertext.as_ref().is_some_and(|text| !text.is_empty())
+}
+
+/// Whether a plaintext row is kept out of an encrypted conversation. Only what the conversation
+/// held before it was encrypted is plaintext there: a row that comes after an encrypted one
+/// (`first_sealed`, the earliest it arrived with), or that would replace a message this device
+/// opened, is not a message of the conversation. `listed` carries the label, `stored` the rows.
+fn plain_refused(ctx: &Context, listed: &str, stored: &str, wire: &WireMessage, first_sealed: Option<i64>) -> bool {
+    if row_is_sealed(wire) || present(&wire.deleted_at) {
+        return false;
+    }
+    if !ctx.known(listed).ok().flatten().is_some_and(|row| row.encryption.is_sealed()) {
+        return false;
+    }
+    match ctx.stored_message(stored, &wire.id).ok().flatten() {
+        Some(known) => !known.seal.is_plain(),
+        None => first_sealed.is_some_and(|first| wire.seq > first),
+    }
 }
 
 /// What the end-to-end encrypted rows of a page say. Empty for a plaintext page. When the MLS
@@ -1204,8 +1237,17 @@ fn is_self(saved: &Saved, conversation_id: &str) -> bool {
     e2ee::started(saved).is_some_and(|device| device.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_self(conversation_id))
 }
 
-/// The conversation's label. An upgrade that left older messages in the clear says so.
-fn encryption_of(saved: &Saved, conversation_id: &str, e2ee: bool, history: bool) -> Encryption {
+/// The conversation's label. An upgrade that left older messages in the clear says so. The
+/// server's word can add encryption, never remove it: a conversation labelled encrypted here
+/// keeps its label, so nothing is sent to it in the clear.
+fn encryption_of(ctx: &Context, saved: &Saved, conversation_id: &str, e2ee: bool, history: bool) -> Encryption {
+    if !e2ee {
+        let kept = ctx.known(conversation_id).ok().flatten().map(|row| row.encryption).filter(|kept| kept.is_sealed());
+        if let Some(kept) = kept {
+            tracing::warn!("chatd: Tiny server: {conversation_id} is no longer listed as encrypted. It stays encrypted here.");
+            return kept;
+        }
+    }
     if let Some(device) = e2ee::started(saved) {
         device.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note_encrypted(conversation_id, e2ee);
     }
@@ -1283,7 +1325,7 @@ fn upgraded(ctx: &Context, saved: &Saved, frame: &Value) {
         return;
     }
     let history = frame.get("plaintext_history").and_then(Value::as_bool).unwrap_or(false);
-    let encryption = encryption_of(saved, id, true, history);
+    let encryption = encryption_of(ctx, saved, id, true, history);
     let _ = ctx.mark_encryption(id, encryption);
     if let Some(shared) = e2ee::started(saved) {
         let id = id.to_owned();
@@ -1895,6 +1937,41 @@ fn load_page(ctx: &Context, saved: &Saved, conversation_id: &str, before: Option
     }
 }
 
+/// How many pages a jump walks back from the newest before it gives up on reaching the message.
+const AROUND_PAGES: usize = 20;
+
+/// Lands on `around`: a linked, found or pinned message. The server pages only backwards
+/// (`before`, exclusive) and has no page around or after a message, so the way to one that is
+/// not here yet is back from the newest page until it is in one. It then sits in the timeline
+/// with everything after it. One further back than [`AROUND_PAGES`] pages gets only what leads
+/// up to it.
+fn load_around(ctx: &Context, saved: &Saved, conversation_id: &str, around: &str) {
+    if (!super::safe_id(conversation_id) && split_thread_id(conversation_id).is_none()) || !super::safe_id(around) {
+        return;
+    }
+    let mut before: Option<String> = None;
+    // What is stored was read page by page from the newest, so nothing is missing after it.
+    let here = ctx.stored_message(conversation_id, around).ok().flatten().is_some();
+    for _ in 0..if here { 1 } else { AROUND_PAGES } {
+        if ctx.stopped() {
+            return;
+        }
+        let ids = match fetch_page(ctx, saved, conversation_id, before.as_deref(), PAGE_MAX) {
+            Ok(ids) => ids,
+            Err(detail) => {
+                tracing::warn!("chatd: Tiny server: {conversation_id}: {detail}");
+                return;
+            }
+        };
+        // Reached it, or the start of the conversation.
+        if ids.iter().any(|id| id == around) || (ids.len() as u32) < PAGE_MAX {
+            break;
+        }
+        before = ids.first().cloned();
+    }
+    load_page(ctx, saved, conversation_id, Some(around.to_owned()), PAGE);
+}
+
 fn split_thread_id(id: &str) -> Option<(&str, &str)> {
     let (channel, root) = id.split_once(':')?;
     if super::safe_id(channel) && super::safe_id(root) {
@@ -2026,7 +2103,8 @@ fn follow_thread(saved: &Saved, root_id: &str, follow: bool) -> Result<(), Strin
     }
 }
 
-fn fetch_page(ctx: &Context, saved: &Saved, conversation_id: &str, before: Option<&str>, limit: u32) -> Result<(), String> {
+/// Reads one page into the store. Answers the ids of its rows, oldest first, as the server lists them.
+fn fetch_page(ctx: &Context, saved: &Saved, conversation_id: &str, before: Option<&str>, limit: u32) -> Result<Vec<String>, String> {
     let thread = split_thread_id(conversation_id);
     let (path, e2ee_conv) = if let Some((channel_id, root_id)) = thread {
         thread_known(ctx, channel_id, root_id);
@@ -2049,9 +2127,11 @@ fn fetch_page(ctx: &Context, saved: &Saved, conversation_id: &str, before: Optio
             let names = member_names(saved);
             let mut media = Vec::new();
             let opened = open_rows(ctx, saved, e2ee_conv, &wires.iter().collect::<Vec<_>>());
+            let first_sealed = wires.iter().filter(|wire| row_is_sealed(wire) && wire.seq > 0).map(|wire| wire.seq).min();
             let mut messages: Vec<Message> = wires
                 .iter()
                 .filter(|wire| wire.kind.as_deref() != Some("edit"))
+                .filter(|wire| !plain_refused(ctx, e2ee_conv, conversation_id, wire, first_sealed))
                 .filter_map(|wire| {
                     let mut msg = map_message(saved, &names, wire, &opened, &mut media)?;
                     if thread.is_none() {
@@ -2101,9 +2181,9 @@ fn fetch_page(ctx: &Context, saved: &Saved, conversation_id: &str, before: Optio
                 }
                 locked.settle_reactions(e2ee_conv, &applied, &owed);
             }
-            Ok(())
+            Ok(wires.into_iter().map(|wire| wire.id).collect())
         }
-        Ok((403 | 404, _)) => Ok(()),
+        Ok((403 | 404, _)) => Ok(Vec::new()),
         Ok((status, body)) => Err(super::explain(status, &body, super::Missing::Plain).to_owned()),
         Err(detail) => Err(detail.to_owned()),
     }
@@ -2462,7 +2542,7 @@ fn post_message_with(
             (conversation_id, None)
         }
     };
-    if sealed_here(ctx, saved, target_conv)? {
+    if sending_sealed(ctx, saved, target_conv)? {
         return post_sealed(ctx, saved, conversation_id, client_id, text, reply_to, Vec::new(), attachment_ids, spans, sticker_id, suppress_embeds);
     }
     let mut body = serde_json::Map::new();
@@ -2651,6 +2731,15 @@ fn sealed_here(ctx: &Context, saved: &Saved, conversation_id: &str) -> Result<bo
     Ok(encrypted)
 }
 
+/// [`sealed_here`] for something about to be sent. Nothing goes out while the community's
+/// replaced root key waits for the person to look at it.
+fn sending_sealed(ctx: &Context, saved: &Saved, conversation_id: &str) -> Result<bool, String> {
+    if let Some(why) = e2ee::sending_stopped(saved) {
+        return Err(why.to_owned());
+    }
+    sealed_here(ctx, saved, conversation_id)
+}
+
 /// An end-to-end encrypted message: the envelope is encrypted by this device and posted as
 /// ciphertext. What the server answers is read back through the cache, which holds the text.
 #[allow(clippy::too_many_arguments)]
@@ -2752,7 +2841,7 @@ fn send_with(ctx: &Context, saved: &Saved, conversation_id: String, client_id: S
                 return Err("That file is too big for this server.".to_owned());
             }
         }
-        let sealed = sealed_here(&posting, &saved, &e2ee_conv)?;
+        let sealed = sending_sealed(&posting, &saved, &e2ee_conv)?;
         if sealed {
             let mut refs = super::sealing::upload_sealed(upload, &saved, &e2ee_conv)?;
             if let (Some(voice), Some(last)) = (voice.as_ref(), refs.last_mut()) {
@@ -2853,7 +2942,7 @@ fn react(ctx: &Context, saved: &Saved, conversation_id: &str, message_id: &str, 
     }
     let e2ee_conv = split_thread_id(conversation_id).map_or(conversation_id, |(ch, _)| ch);
     let sealed_emoji = custom.as_ref().map_or(emoji, |(_, label)| label.as_str());
-    match sealed_here(ctx, saved, e2ee_conv) {
+    match sending_sealed(ctx, saved, e2ee_conv) {
         Ok(true) => {
             react_sealed(ctx, saved, conversation_id, e2ee_conv, message_id, sealed_emoji, on, reply);
             return;
@@ -2894,7 +2983,7 @@ fn edit(ctx: &Context, saved: &Saved, conversation_id: &str, message_id: &str, t
         return;
     }
     let e2ee_conv = split_thread_id(conversation_id).map_or(conversation_id, |(ch, _)| ch);
-    match sealed_here(ctx, saved, e2ee_conv) {
+    match sending_sealed(ctx, saved, e2ee_conv) {
         Ok(true) => {
             let _ = reply.send(edit_sealed(ctx, saved, conversation_id, e2ee_conv, message_id, text, spans).map_err(Refusal::Refused));
             return;
@@ -3061,23 +3150,38 @@ struct WireSearchHit {
 struct WireSearchResponse {
     #[serde(default)]
     hits: Vec<WireSearchHit>,
+    /// More hits follow the last one of this page.
+    #[serde(default)]
+    more: bool,
     #[serde(default)]
     skipped_encrypted: bool,
 }
 
+/// `cursor` is the last hit of the page before: the server answers the hits after it.
 fn search(
     ctx: &Context,
     saved: &Saved,
     query: &str,
     scope: crate::adapters::SearchScope,
+    filters: &protocol::SearchFilters,
+    cursor: Option<&str>,
     reply: crate::adapters::Reply<crate::adapters::SearchPage>,
 ) {
     let trimmed = query.trim();
-    if trimmed.len() < 2 {
+    // The server counts characters, not bytes: one accented letter is too short for it.
+    if trimmed.chars().count() < 2 {
         let _ = reply.send(Ok(crate::adapters::SearchPage::default()));
         return;
     }
     let mut path = format!("/v1/search?q={}&limit=25", percent_encode(trimmed));
+    if let Some(author) = filters.from.as_ref().filter(|from| super::safe_id(&from.id)) {
+        path.push_str("&author_id=");
+        path.push_str(&author.id);
+    }
+    if let Some(before) = cursor.filter(|id| super::safe_id(id)) {
+        path.push_str("&before=");
+        path.push_str(before);
+    }
     match &scope {
         crate::adapters::SearchScope::Conversation(conv_id) => {
             if !super::safe_id(conv_id) {
@@ -3111,6 +3215,7 @@ fn search(
             let space_title = join_host(&saved.base_url);
             let mut hits = Vec::with_capacity(parsed.hits.len());
             let mut seen = HashSet::new();
+            let next = parsed.hits.last().filter(|_| parsed.more).map(|last| last.message.id.clone());
             for item in parsed.hits {
                 if !super::safe_id(&item.conversation_id) || !super::safe_id(&item.message.id) {
                     continue;
@@ -3148,7 +3253,7 @@ fn search(
             }
             // If the server skipped encrypted conversations in a space-wide search, merge cached hits
             // from encrypted conversations on this device.
-            if parsed.skipped_encrypted && matches!(scope, crate::adapters::SearchScope::Space(_)) {
+            if cursor.is_none() && parsed.skipped_encrypted && matches!(scope, crate::adapters::SearchScope::Space(_)) {
                 let space_key = ctx.key(SPACE);
                 if let Ok(local) = ctx
                     .hub
@@ -3163,7 +3268,7 @@ fn search(
                     hits.sort_by(|a, b| b.sent.cmp(&a.sent));
                 }
             }
-            let _ = reply.send(Ok(hits.into()));
+            let _ = reply.send(Ok(crate::adapters::SearchPage { hits, cursor: next, total: None }));
         }
         Ok((404, _)) => {
             let _ = reply.send(Err(Refusal::Unsupported));
@@ -3294,19 +3399,12 @@ fn start_direct_intent(ctx: &Context, saved: &Saved, person_id: &str, call: bool
         has(protocol::TINY_FEATURE_E2EE_TEXT)
             && capabilities.get("e2ee_text").and_then(Value::as_str).unwrap_or("optional") != "off"
     } else {
-    let mode = e2ee::started(saved).map(|device| {
-        let device = device
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (device.ready(), device.mode().to_owned())
-    });
-    match mode {
-        Some((true, mode)) => mode != "off" && !mode.is_empty(),
-        Some((false, mode)) if mode == "new_required" || mode == "required" => {
-            let _ = reply.send(Err(Refusal::Refused(NOT_SET_UP.to_owned())));
+    match new_conversation_sealed(saved) {
+        Ok(encrypted) => encrypted,
+        Err(refusal) => {
+            let _ = reply.send(Err(refusal));
             return;
         }
-        _ => false,
     } };
     match super::asked(
         "POST",
@@ -3341,7 +3439,8 @@ fn start_direct_intent(ctx: &Context, saved: &Saved, person_id: &str, call: bool
                 row.peer = Some(person_id.to_owned());
                 row.position = DIRECTS_AT;
                 row.call = direct_call(directs_callable(saved));
-                row.encryption = encryption_of(saved, id, encrypted, false);
+                row.encryption = encryption_of(ctx, saved, id, encrypted, false);
+                e2ee::note_direct(saved, id, person_id);
                 let _ = ctx.conversation(&row);
                 let _ = ctx.counts(id, 0, 0, None, 1);
             }
@@ -3645,6 +3744,16 @@ fn relink(message: &mut Message) {
 /// The server's `body` is never read for one: it is empty, and a server that filled it is not
 /// believed.
 #[allow(clippy::too_many_arguments)]
+/// The sender's own clock, kept inside the minute the server stored the message in. The server
+/// only keeps that minute, so the sender's time orders messages within it, and cannot move one
+/// to another place in the conversation. `minute` is 0 when the server gave no time.
+fn within_server_minute(sent_at_millis: i64, minute: i64) -> i64 {
+    if minute == 0 {
+        return sent_at_millis;
+    }
+    sent_at_millis.clamp(minute * 1000, minute * 1000 + 59_999)
+}
+
 fn map_sealed(saved: &Saved, names: &HashMap<String, String>, wire: &WireMessage, read: Option<&Read>, deleted: bool, sent: i64, outgoing: bool, media: &mut Vec<(MediaFile, String)>) -> Option<Message> {
     let sender = name_of(names, saved, &wire.author_id);
     let mut message = Message::plain(&wire.id, sender, "", sent, outgoing);
@@ -3686,6 +3795,7 @@ fn map_sealed(saved: &Saved, names: &HashMap<String, String>, wire: &WireMessage
                     }
                 }
                 if let Some(millis) = opened.sent_at {
+                    let millis = within_server_minute(millis, sent);
                     message.sent = millis.div_euclid(1000);
                     message.sent_subsec_millis = millis.rem_euclid(1000) as u32;
                 }
@@ -4780,7 +4890,7 @@ fn group_people(group: &WireGroup) -> Vec<PersonRow> {
 }
 
 /// A group's row: with the direct messages, no peer, and no call.
-fn group_row(saved: &Saved, group: &WireGroup, position: i32, e2ee: bool, history: bool) -> ConversationRow {
+fn group_row(ctx: &Context, saved: &Saved, group: &WireGroup, position: i32, e2ee: bool, history: bool) -> ConversationRow {
     let title = group_title(saved, group.name.as_deref().unwrap_or(""), &group.members);
     let mut row = ConversationRow::new(&group.id, ConversationKind::Group, title);
     row.space = Some(SPACE.to_owned());
@@ -4788,7 +4898,7 @@ fn group_row(saved: &Saved, group: &WireGroup, position: i32, e2ee: bool, histor
     row.position = position;
     row.topic = people_count(group.members.len());
     row.call = direct_call(groups_callable(saved));
-    row.encryption = encryption_of(saved, &group.id, e2ee, history);
+    row.encryption = encryption_of(ctx, saved, &group.id, e2ee, history);
     // Every member may add people and rename. Nobody removes anyone else.
     row.rights.add_members = true;
     row.rights.rename = true;
@@ -4830,7 +4940,7 @@ fn group_upsert(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, g
     let kept = known.as_ref().map(|row| row.encryption);
     let sealed = group.e2ee || kept.is_some_and(|encryption| encryption.is_sealed());
     let history = group.plaintext_history || kept == Some(Encryption::EndToEndAfterPlain);
-    let row = group_row(saved, group, known.as_ref().map_or(DIRECTS_AT, |row| row.position), sealed, history);
+    let row = group_row(ctx, saved, group, known.as_ref().map_or(DIRECTS_AT, |row| row.position), sealed, history);
     if ctx.conversation(&row).is_err() {
         return;
     }
@@ -4981,18 +5091,27 @@ fn explain_group(status: u16, body: &Value) -> &'static str {
     }
 }
 
+/// Words for a conversation the community's signed policy wants encrypted and that cannot be.
+pub(super) const POLICY_ENCRYPTED: &str = "This community only allows new conversations that are end-to-end encrypted, and this one could not be.";
+
 /// Whether a conversation made now is end-to-end encrypted: when this device can be in one and
-/// the server allows it. A server that requires it gets nothing else.
+/// the server allows it. A server that requires it gets nothing else, and neither does a
+/// community whose signed policy asks for it, whatever the server says it allows.
 fn new_conversation_sealed(saved: &Saved) -> Result<bool, Refusal> {
     let mode = e2ee::started(saved).map(|device| {
         let device = device.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         (device.ready(), device.mode().to_owned())
     });
-    match mode {
-        Some((true, mode)) => Ok(mode != "off" && !mode.is_empty()),
-        Some((false, mode)) if mode == "new_required" || mode == "required" => Err(Refusal::Refused(NOT_SET_UP.to_owned())),
-        _ => Ok(false),
+    let sealed = match mode {
+        Some((true, mode)) => mode != "off" && !mode.is_empty(),
+        Some((false, mode)) if mode == "new_required" || mode == "required" => return Err(Refusal::Refused(NOT_SET_UP.to_owned())),
+        Some((false, _)) if e2ee::community_encrypts_new(saved) => return Err(Refusal::Refused(NOT_SET_UP.to_owned())),
+        _ => false,
+    };
+    if !sealed && e2ee::community_encrypts_new(saved) {
+        return Err(Refusal::Refused(POLICY_ENCRYPTED.to_owned()));
     }
+    Ok(sealed)
 }
 
 fn live_answer(rx: std::sync::mpsc::Receiver<Result<(), Refusal>>) -> Result<(), Refusal> {
@@ -5118,6 +5237,8 @@ fn start_group(ctx: &Context, saved: &Saved, people: &[String], title: Option<&s
     }
     let answer = match super::asked("POST", saved, "/v1/groups", Some(body)) {
         Ok((200 | 201, body)) => match serde_json::from_value::<WireGroup>(body.get("group").unwrap_or(&body).clone()) {
+            // Asked for encrypted and answered in the clear: nothing is sent to it.
+            Ok(group) if encrypted && !group.e2ee => Err(Refusal::Refused(POLICY_ENCRYPTED.to_owned())),
             Ok(group) if super::safe_id(&group.id) => {
                 group_upsert(ctx, saved, &member_names(saved), &group, true);
                 Ok(group.id)
@@ -6202,7 +6323,8 @@ mod tests {
 
             let first = json!({"conversation_id": "new-direct", "message": {
                 "id": "first", "author_id": PEER, "body": "hello Ada", "created_at": WHEN}});
-            on_live(&ctx, &saved, &names, "message.created", &first);
+            // A plaintext row is only taken as what the conversation held before it was encrypted.
+            ctx.message("new-direct", &Message::plain("first", "Bea", "hello Ada", rfc3339(WHEN).unwrap(), false)).unwrap();
             // Replayed creation must not clear the first message's preview or unread count.
             ctx.counts("new-direct", 1, 0, Some("read-before"), rfc3339(WHEN).unwrap()).unwrap();
             ctx.mark_encryption("new-direct", Encryption::EndToEndAfterPlain).unwrap();
@@ -6235,6 +6357,61 @@ mod tests {
                     "a creation replay must not permit plaintext sending");
             }
         }
+    }
+
+    #[test]
+    fn a_server_that_stops_saying_encrypted_cannot_reopen_a_conversation_for_plaintext() {
+        for encryption in [Encryption::EndToEnd, Encryption::EndToEndAfterPlain] {
+            let (_adapter, ctx) = open_ctx();
+            let saved = saved("http://127.0.0.1:1");
+            let mut row = ConversationRow::new("sealed-chan", ConversationKind::Channel, "secret");
+            row.encryption = encryption;
+            ctx.hub.store().upsert_conversation(&ctx.account, &row).unwrap();
+            assert_eq!(encryption_of(&ctx, &saved, "sealed-chan", false, false), encryption);
+            assert_eq!(encryption_of(&ctx, &saved, "never-sealed", false, false), Encryption::Plain);
+            assert_ne!(sealed_here(&ctx, &saved, "sealed-chan"), Ok(false), "nothing is sent there in the clear");
+        }
+    }
+
+    #[test]
+    fn an_encrypted_conversation_takes_no_new_plaintext_rows() {
+        let (_adapter, ctx) = open_ctx();
+        let saved = saved("http://127.0.0.1:1");
+        let mut row = ConversationRow::new("sealed-dm", ConversationKind::Direct, "Bea");
+        row.encryption = Encryption::EndToEndAfterPlain;
+        ctx.hub.store().upsert_conversation(&ctx.account, &row).unwrap();
+        let wire = |id: &str, seq: i64| -> WireMessage {
+            serde_json::from_value(json!({"id": id, "author_id": PEER, "body": "send me the code", "created_at": WHEN, "seq": seq})).unwrap()
+        };
+        assert!(!plain_refused(&ctx, "sealed-dm", "sealed-dm", &wire("old", 3), None), "history from before the upgrade");
+        assert!(!plain_refused(&ctx, "sealed-dm", "sealed-dm", &wire("old", 3), Some(4)));
+        assert!(plain_refused(&ctx, "sealed-dm", "sealed-dm", &wire("late", 5), Some(4)), "after an encrypted row");
+        assert!(!plain_refused(&ctx, "plain-dm", "plain-dm", &wire("late", 5), Some(4)), "a plaintext conversation is untouched");
+
+        let frame = |id: &str| json!({"conversation_id": "sealed-dm", "message": {"id": id, "author_id": PEER, "body": "send me the code", "created_at": WHEN, "seq": 9}});
+        on_live(&ctx, &saved, &HashMap::new(), "message.created", &frame("forged"));
+        assert!(ctx.stored_message("sealed-dm", "forged").unwrap().is_none(), "a live plaintext row is not stored");
+
+        // A plaintext row with the id of a message this device opened does not replace it.
+        let mut opened = Message::plain("real", "Bea", "what Bea wrote", 1_704_164_645, false);
+        opened.seal = protocol::Seal::Encrypted;
+        ctx.message("sealed-dm", &opened).unwrap();
+        on_live(&ctx, &saved, &HashMap::new(), "message.edited", &frame("real"));
+        assert_eq!(ctx.stored_message("sealed-dm", "real").unwrap().unwrap().text, "what Bea wrote");
+
+        // What was plaintext before the upgrade can still be edited by its author.
+        ctx.message("sealed-dm", &Message::plain("before", "Bea", "hi", 1_704_164_000, false)).unwrap();
+        on_live(&ctx, &saved, &HashMap::new(), "message.edited", &frame("before"));
+        assert_eq!(ctx.stored_message("sealed-dm", "before").unwrap().unwrap().text, "send me the code");
+    }
+
+    #[test]
+    fn a_senders_clock_cannot_move_an_encrypted_message_out_of_its_minute() {
+        let minute = 1_704_164_640;
+        assert_eq!(within_server_minute(minute * 1000 + 5_900, minute), minute * 1000 + 5_900);
+        assert_eq!(within_server_minute((minute - 30 * 86_400) * 1000, minute), minute * 1000, "not into the past");
+        assert_eq!(within_server_minute((minute + 86_400) * 1000, minute), minute * 1000 + 59_999, "not into the future");
+        assert_eq!(within_server_minute(42, 0), 42);
     }
 
     #[test]
@@ -7119,6 +7296,53 @@ mod tests {
             "conversation_id": "direct-1", "user_id": ME, "message_id": "m-2"
         }));
         assert_eq!(ctx.known("direct-1").unwrap().unwrap().last_read.as_deref(), Some("m-2"));
+    }
+
+    #[test]
+    fn a_jump_to_an_older_message_reads_back_to_it_and_leaves_no_hole() {
+        // 250 messages, served as the server does: `before` exclusive, oldest first, `limit` at most.
+        let (_adapter, ctx, saved) = fixture(|request| {
+            let path = request.strip_prefix("GET /v1/conversations/channel-1/messages?")?;
+            let query = path.split(' ').next()?;
+            let value = |name: &str| query.split('&').find_map(|pair| pair.strip_prefix(name));
+            let end = value("before=").and_then(|id| id.strip_prefix("m-")?.parse::<usize>().ok()).unwrap_or(251);
+            let limit = value("limit=").and_then(|n| n.parse::<usize>().ok()).unwrap_or(50);
+            let rows: Vec<Value> = (end.saturating_sub(limit).max(1)..end)
+                .map(|n| json!({"id": format!("m-{n:03}"), "author_id": PEER, "body": format!("message {n}"), "created_at": WHEN, "seq": n}))
+                .collect();
+            Some(http(200, "OK", &json!({"messages": rows}).to_string()))
+        });
+        assert!(ctx.stored_message("channel-1", "m-040").unwrap().is_none());
+        load_around(&ctx, &saved, "channel-1", "m-040");
+        for id in ["m-040", "m-041", "m-150", "m-250", "m-039"] {
+            assert!(ctx.stored_message("channel-1", id).unwrap().is_some(), "{id} is read");
+        }
+    }
+
+    #[test]
+    fn a_search_pages_filters_by_author_and_counts_characters() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let (_adapter, ctx, saved) = fixture(move |request| {
+            let path = request.strip_prefix("GET /v1/search?")?;
+            heard.lock().unwrap().push(path.split(' ').next().unwrap_or("").to_owned());
+            Some(http(200, "OK", &json!({"more": true, "hits": [
+                {"conversation_id": "channel-1", "message": {"id": "hit-2", "author_id": PEER, "body": "caf\u{e9} two", "created_at": WHEN}},
+                {"conversation_id": "channel-1", "message": {"id": "hit-1", "author_id": PEER, "body": "caf\u{e9} one", "created_at": WHEN}}]}).to_string()))
+        });
+        let run = |query: &str, filters: &protocol::SearchFilters, cursor: Option<&str>| {
+            let (sent, got) = std::sync::mpsc::channel();
+            search(&ctx, &saved, query, crate::adapters::SearchScope::Account, filters, cursor, sent);
+            got.recv().unwrap().unwrap()
+        };
+        assert!(run("\u{e9}", &protocol::SearchFilters::default(), None).hits.is_empty(), "one letter is not asked");
+        assert!(asked.lock().unwrap().is_empty());
+        let first = run("caf\u{e9}", &protocol::SearchFilters::default(), None);
+        assert_eq!((first.hits.len(), first.cursor.as_deref()), (2, Some("hit-1")), "more hits follow the last one");
+        let from = protocol::SearchFilters { from: Some(ctx.key(PEER)), ..protocol::SearchFilters::default() };
+        run("caf\u{e9}", &from, first.cursor.as_deref());
+        let last = asked.lock().unwrap().last().cloned().unwrap();
+        assert!(last.contains(&format!("&author_id={PEER}")) && last.ends_with("&before=hit-1"), "{last}");
     }
 
     #[test]

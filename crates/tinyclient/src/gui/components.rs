@@ -339,6 +339,7 @@ fn list_row_in(
 /// it is the group's spacing. No count, no rule, no fill. The caller appends a chevron or a dot
 /// into its right slot when the section folds.
 pub fn section_header(label: impl Into<SharedString>, first: bool) -> Div {
+    let label = label.into();
     let height = if first { theme::SECTION_FIRST } else { theme::SECTION };
     div()
         .flex_none()
@@ -351,7 +352,24 @@ pub fn section_header(label: impl Into<SharedString>, first: bool) -> Div {
         .gap(px(4.))
         .type_micro()
         .text_color(theme::text_faint())
-        .child(div().min_w_0().truncate().child(label.into()))
+        .child(spoken(gpui::Role::Heading, label.clone()).min_w_0().truncate().child(label))
+}
+
+/// Words a screen reader can reach. Plain text is not in the accessibility tree: only an
+/// element with an id and a role is, named by its label. The words are the id, which keeps two
+/// lines under one parent apart. The caller adds the words as the child, styled as before.
+pub fn spoken(role: gpui::Role, words: impl Into<SharedString>) -> Stateful<Div> {
+    let words = words.into();
+    div().id(words.clone()).role(role).aria_label(words)
+}
+
+#[test]
+fn headings_banners_and_empty_states_are_in_the_accessibility_tree() {
+    use gpui::Element;
+    let heading = spoken(gpui::Role::Heading, "Direct messages");
+    let mut node = gpui::accesskit::Node::new(heading.a11y_role().unwrap());
+    heading.write_a11y_info(&mut node);
+    assert_eq!((node.role(), node.label()), (gpui::Role::Heading, Some("Direct messages")));
 }
 
 /// A collapsible [`section_header`]: the 12 chevron right of the label shows while collapsed (and
@@ -568,7 +586,8 @@ pub fn field_error() -> Div {
 
 #[allow(dead_code)]
 pub fn field_error_line(words: impl Into<SharedString>) -> Div {
-    div().mt(px(4.)).type_small().text_color(theme::danger()).child(words.into())
+    let words = words.into();
+    div().mt(px(4.)).type_small().text_color(theme::danger()).child(spoken(gpui::Role::Alert, words.clone()).child(words))
 }
 
 /// A keycap such as `⌘K`. A phone has no keyboard to press it on: there it is nothing.
@@ -713,6 +732,7 @@ pub enum BannerRank {
 /// [`banner_action`] for the one thing the user can do about it; give it a tooltip with the full
 /// words where they may not fit (`.id(..).tooltip(tip(words, None))`).
 pub fn banner(tone: Tone, words: impl Into<SharedString>) -> Div {
+    let words = words.into();
     let (icon, color) = match tone {
         Tone::Info => ("icons/info.svg", theme::text_soft()),
         Tone::Warning => ("icons/refresh-cw.svg", theme::text_soft()),
@@ -735,7 +755,8 @@ pub fn banner(tone: Tone, words: impl Into<SharedString>) -> Div {
         .type_ui()
         .text_color(theme::text())
         .child(glyph(icon, 16., color))
-        .child(div().flex_1().min_w_0().truncate().child(words.into()))
+        // Said when it appears: a banner is the only word that a connection or an account broke.
+        .child(spoken(gpui::Role::Status, words.clone()).aria_live(gpui::accesskit::Live::Polite).flex_1().min_w_0().truncate().child(words))
 }
 
 pub fn banner_action(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -779,7 +800,7 @@ fn empty_state_body(icon: impl IntoElement, title: &str, detail: &str) -> Div {
         .items_center()
         .child(icon)
         .child(
-            div()
+            spoken(gpui::Role::Heading, title.to_owned())
                 .mt(px(12.))
                 .w_full()
                 .max_w(px(320.))
@@ -790,7 +811,7 @@ fn empty_state_body(icon: impl IntoElement, title: &str, detail: &str) -> Div {
         )
         .when(!detail.is_empty(), |body| {
             body.child(
-                div()
+                spoken(gpui::Role::Label, detail.to_owned())
                     .mt(px(4.))
                     .w_full()
                     .max_w(px(320.))
@@ -826,7 +847,8 @@ fn centered_high(content: Div) -> Div {
 
 /// The title inside a pane's 52 pt strip: 16/600, one line. See [`title_strip`].
 pub fn pane_title(title: impl Into<SharedString>) -> Div {
-    div().flex_1().min_w_0().truncate().type_title().text_color(theme::text()).child(title.into())
+    let title = title.into();
+    div().flex_1().min_w_0().truncate().type_title().text_color(theme::text()).child(spoken(gpui::Role::Heading, title.clone()).min_w_0().truncate().child(title))
 }
 
 // Links, in words. A connected network says nothing; these are for the abnormal states.

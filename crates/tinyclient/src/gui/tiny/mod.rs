@@ -771,12 +771,20 @@ impl Shell {
         }
         let first = state.community.is_none();
         let callable = community.allowed("community.calls.join") && !community.rooms.is_empty();
+        let passkeys_active = community
+            .server
+            .as_ref()
+            .is_some_and(|server| matches!(server.sign_in_methods.as_str(), "any" | "passkey"));
+        let check_passkeys = passkeys_active && state.passkeys.list.is_none() && !state.passkeys.older;
         state.community = Some(community);
         if callable {
             self.tiny_warm(cx);
         }
         if first {
             self.tiny_settings_loaded(cx);
+        }
+        if check_passkeys {
+            self.tiny_passkeys_read(cx);
         }
         self.tiny_settings_refreshed(cx);
         self.tiny_setup_page_loaded(first, cx);

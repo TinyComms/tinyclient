@@ -10,6 +10,10 @@
 //!
 //! Therefore this module implements both Telegram voice modes in pure Rust:
 //!
+//! The 1:1 path below is this app's own framing, not `tgcalls`: it carries a call only when the
+//! other side is this app too. A call an official Telegram app answers is ended with words
+//! saying so ([`NOT_THIS_APP`]) rather than shown as connected and silent.
+//!
 //! 1. **1:1 voice calls (`#469`, [`run_direct`])**:
 //!    - Encrypts and authenticates every frame and signaling message with Telegram's MTProto 2.0
 //!      call key derivation (`msg_key = SHA-256(key[88+x..88+x+32] || plaintext)[8..24]`,
@@ -66,6 +70,7 @@ use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::channel::ChannelId;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::Ssrc;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 const TICK: Duration = Duration::from_millis(20);
@@ -296,6 +301,10 @@ fn is_h264_keyframe(data: &[u8]) -> bool {
 }
 
 const ENGINE: &str = "The call engine could not start. Try again.";
+/// How long a 1:1 call waits for the other side to answer in this app's own format.
+/// Shorter than chatd's own wait for a connecting engine, so this explanation is the one shown.
+const PEER_PROOF_TIMEOUT: Duration = Duration::from_secs(10);
+const NOT_THIS_APP: &str = "This call could not carry sound. Telegram calls here only work when the other person also uses this app: Telegram's own apps use a call format it does not speak yet.";
 const NO_AUDIO_PATH: &str = "Couldn't reach Telegram's voice path. A VPN or firewall may be blocking it.";
 
 /// Derives MTProto 2.0 `(aes_key, aes_iv)` from a 256-byte DH shared key, 16-byte `msg_key`,
@@ -559,16 +568,19 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
         "codecs": ["H264"],
         "tracks": ["camera", "screencast"],
     });
-    let sealed_hello = seal_mtproto(&key, join.outgoing, hello.to_string().as_bytes());
-    out::send(&MediaResponse::TelegramSignal {
-        data: base64::engine::general_purpose::STANDARD.encode(&sealed_hello),
-    });
-
-    // Send initial encrypted UDP probe if we have a reflector/peer endpoint.
-    if let Some(addr) = remote_addr {
-        let ping = pack_direct_frame(&key, join.outgoing, peer_tag.as_deref(), DIRECT_KIND_PING, 0, 0, &[]);
-        let _ = socket.send_to(&ping, addr);
-    }
+    // The hello and an encrypted UDP probe, sent again each second until the other side is heard
+    // from: its engine may start after ours, and the first ones are then lost.
+    let knock = |remote_addr: Option<SocketAddr>| {
+        let sealed_hello = seal_mtproto(&key, join.outgoing, hello.to_string().as_bytes());
+        out::send(&MediaResponse::TelegramSignal {
+            data: base64::engine::general_purpose::STANDARD.encode(&sealed_hello),
+        });
+        if let Some(addr) = remote_addr {
+            let ping = pack_direct_frame(&key, join.outgoing, peer_tag.as_deref(), DIRECT_KIND_PING, 0, 0, &[]);
+            let _ = socket.send_to(&ping, addr);
+        }
+    };
+    knock(remote_addr);
 
     let microphone_unasked = matches!(microphone(), Some(Microphone::Unasked));
     let (input, output) = controls.take_chosen();
@@ -584,7 +596,15 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
     };
     let mut devices = Devices::start(microphone_unasked);
 
-    out::send(&MediaResponse::Connected { ssrc: 0, dave_version: 0 });
+    // The call is connected once the other side proves it speaks this format: a signal or a
+    // packet that opens with the call's key. An official app never sends one.
+    // A test's stand-in audio device comes with no second engine to answer, so there the call
+    // connects at once, as `fake_loopback` does for a group.
+    let mut peer_proven = crate::out::var_os("TINYCLIENT_MEDIAD_AUDIO").is_some();
+    if peer_proven {
+        out::send(&MediaResponse::Connected { ssrc: 0, dave_version: 0 });
+    }
+    let started = Instant::now();
 
     let mut gate = Gate::default();
     let mut processor = Processor::new();
@@ -615,6 +635,10 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
         for sig in controls.take_tg_signals() {
             if let Some(plain) = open_mtproto(&key, expect_from_caller, &sig) {
                 if let Ok(val) = serde_json::from_slice::<Value>(&plain) {
+                    if !peer_proven {
+                        peer_proven = true;
+                        out::send(&MediaResponse::Connected { ssrc: 0, dave_version: 0 });
+                    }
                     tracing::debug!(kind = ?val.get("type"), "mediad: telegram signaling received");
                     if let Some(peer_state) = parse_peer_signal(&val) {
                         if !peer_state.camera {
@@ -645,6 +669,10 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
                     {
                         if remote_addr.is_none() {
                             remote_addr = Some(src);
+                        }
+                        if !peer_proven {
+                            peer_proven = true;
+                            out::send(&MediaResponse::Connected { ssrc: 0, dave_version: 0 });
                         }
                         match kind {
                             DIRECT_KIND_OPUS if !payload.is_empty() => {
@@ -718,6 +746,14 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
             continue;
         }
         tick_at = next_tick(tick_at, now);
+        if !peer_proven {
+            if started.elapsed() > PEER_PROOF_TIMEOUT {
+                out::fail(CallFailure::Lost, NOT_THIS_APP);
+            }
+            if ticks % SECOND == 0 {
+                knock(remote_addr);
+            }
+        }
         ticks += 1;
 
         if ticks % SECOND == 0 {
@@ -1201,6 +1237,44 @@ pub fn build_video_constraints_json(
     .to_string()
 }
 
+/// Moves what `mid` sends onto `ssrc`. str0m picks an SSRC of its own for the offer, while
+/// Telegram routes a stream, and names who it is from, by the one sent in the join.
+fn send_as(rtc: &mut Rtc, mid: Mid, ssrc: u32) -> Result<(), String> {
+    let mut direct = rtc.direct_api();
+    let stream = direct.stream_tx_by_mid(mid, None).ok_or("the offer has no stream to send on")?;
+    // A stream with a resend SSRC must be given a new one with it. It is never announced.
+    let rtx = stream.rtx().map(|_| Ssrc::from(rand::thread_rng().gen_range(0x8000_0000..=u32::MAX)));
+    direct.reset_stream_tx(mid, None, Ssrc::from(ssrc), rtx);
+    match direct.stream_tx_by_mid(mid, None) {
+        Some(stream) if *stream.ssrc() == ssrc => Ok(()),
+        _ => Err("the stream could not be sent under the announced SSRC".to_owned()),
+    }
+}
+
+/// Gives every SSRC in `wanted` a receive slot of its own and frees the slots of those gone.
+/// Answers the SSRCs to stop expecting and the `(ssrc, slot)` pairs to start expecting. With
+/// more SSRCs than slots the rest wait for one to free.
+fn assign_slots(slots: &mut [Option<u32>], wanted: &[u32]) -> (Vec<u32>, Vec<(u32, usize)>) {
+    let mut gone = Vec::new();
+    for slot in slots.iter_mut() {
+        if slot.is_some_and(|ssrc| !wanted.contains(&ssrc)) {
+            gone.extend(slot.take());
+        }
+    }
+    let mut new = Vec::new();
+    for &ssrc in wanted {
+        if slots.contains(&Some(ssrc)) {
+            continue;
+        }
+        let Some(free) = slots.iter().position(Option::is_none) else {
+            break;
+        };
+        slots[free] = Some(ssrc);
+        new.push((ssrc, free));
+    }
+    (gone, new)
+}
+
 /// An outgoing Telegram group voice/video chat offer, awaiting `updateGroupCallConnection`.
 pub struct GroupOffer {
     rtc: Rtc,
@@ -1210,6 +1284,7 @@ pub struct GroupOffer {
     offer_sdp: String,
     params_json: String,
     ssrc: u32,
+    video_ssrc: u32,
     mic_mid: Mid,
     recv_mids: Vec<Mid>,
     cam_mid: Mid,
@@ -1287,6 +1362,7 @@ impl GroupOffer {
             offer_sdp,
             params_json,
             ssrc,
+            video_ssrc,
             mic_mid,
             recv_mids,
             cam_mid,
@@ -1310,6 +1386,8 @@ impl GroupOffer {
         let (answer_sdp, fake_loopback) = telegram_json_to_sdp_answer(&self.offer_sdp, params_json)?;
         let answer = SdpAnswer::from_sdp_string(&answer_sdp).map_err(|e| format!("sdp parse: {e:?}"))?;
         self.rtc.sdp_api().accept_answer(self.pending, answer).map_err(|e| format!("accept_answer: {e:?}"))?;
+        send_as(&mut self.rtc, self.mic_mid, self.ssrc)?;
+        send_as(&mut self.rtc, self.cam_mid, self.video_ssrc)?;
         Ok(GroupLink {
             rtc: self.rtc,
             udp: self.udp,
@@ -1406,6 +1484,7 @@ impl PresentationOffer {
         let (answer_sdp, fake_loopback) = telegram_json_to_sdp_answer(&self.offer_sdp, params_json)?;
         let answer = SdpAnswer::from_sdp_string(&answer_sdp).map_err(|e| format!("sdp parse: {e:?}"))?;
         self.rtc.sdp_api().accept_answer(self.pending, answer).map_err(|e| format!("accept_answer: {e:?}"))?;
+        send_as(&mut self.rtc, self.share_mid, self.ssrc)?;
         Ok(PresentationLink {
             rtc: self.rtc,
             udp: self.udp,
@@ -1563,6 +1642,8 @@ pub fn run_group(mut link: GroupLink, user_id: String, controls: Arc<Controls>) 
     let mut cue: Option<Playing> = None;
 
     let mut ssrc_map: HashMap<u32, String> = HashMap::new();
+    // The participant SSRC each audio receive m-line expects, by its place in `recv_mids`.
+    let mut slots: Vec<Option<u32>> = vec![None; link.recv_mids.len()];
     let mut video_sources: Vec<TelegramGroupVideoSource> = Vec::new();
     let mut data_channel: Option<ChannelId> = None;
     let mut last_constraints = String::new();
@@ -1605,13 +1686,27 @@ pub fn run_group(mut link: GroupLink, user_id: String, controls: Arc<Controls>) 
         // Apply updated SSRC -> participant mappings from chatd.
         if let Some(sources) = controls.take_tg_sources() {
             ssrc_map.clear();
+            let mut wanted = Vec::with_capacity(sources.len());
             for TelegramGroupSource { ssrc, user_id: uid } in sources {
-                ssrc_map.insert(ssrc, uid);
+                if ssrc_map.insert(ssrc, uid).is_none() {
+                    wanted.push(ssrc);
+                }
             }
-            let ordered: Vec<String> = ssrc_map.values().cloned().collect();
+            // str0m drops RTP whose SSRC no m-line expects, and Telegram's answer names none,
+            // so each participant's is declared here on a receive m-line of its own.
+            let (gone, new) = assign_slots(&mut slots, &wanted);
+            if !link.fake_loopback {
+                let mut direct = link.rtc.direct_api();
+                for ssrc in gone {
+                    direct.remove_stream_rx(Ssrc::from(ssrc));
+                }
+                for (ssrc, slot) in new {
+                    direct.expect_stream_rx(Ssrc::from(ssrc), None, link.recv_mids[slot], None);
+                }
+            }
             for (idx, mid) in link.recv_mids.iter().enumerate() {
                 if let Some((slot_uid, _, _, _)) = streams.get_mut(mid) {
-                    if let Some(uid) = ordered.get(idx) {
+                    if let Some(uid) = slots[idx].and_then(|ssrc| ssrc_map.get(&ssrc)) {
                         *slot_uid = uid.clone();
                     }
                 }
@@ -1754,9 +1849,11 @@ pub fn run_group(mut link: GroupLink, user_id: String, controls: Arc<Controls>) 
                                 data.data.to_vec()
                             };
                             let slot_idx = link.recv_mids.iter().position(|m| *m == data.mid).unwrap_or(0);
-                            let uid = ssrc_map
-                                .values()
-                                .nth(slot_idx)
+                            let uid = slots
+                                .get(slot_idx)
+                                .copied()
+                                .flatten()
+                                .and_then(|ssrc| ssrc_map.get(&ssrc))
                                 .cloned()
                                 .unwrap_or_else(|| format!("ssrc:{slot_idx}"));
                             if !streams.contains_key(&data.mid) {
@@ -2215,8 +2312,23 @@ mod tests {
             }
         })
         .to_string();
-        let link = offer.accept(&server_params).expect("str0m accepts synthesized Telegram answer");
+        let mut link = offer.accept(&server_params).expect("str0m accepts synthesized Telegram answer");
         assert_eq!(link.ssrc, parsed["ssrc"].as_u64().unwrap() as u32);
+        // The microphone is sent under the SSRC the join announced, not one str0m chose.
+        let mic = link.mic_mid;
+        assert_eq!(*link.rtc.direct_api().stream_tx_by_mid(mic, None).expect("mic stream").ssrc(), link.ssrc);
+    }
+
+    #[test]
+    fn each_participant_ssrc_gets_a_receive_slot_of_its_own() {
+        let mut slots = [None; 3];
+        assert_eq!(assign_slots(&mut slots, &[10, 20]), (vec![], vec![(10, 0), (20, 1)]));
+        // 10 left and two came: the freed slot is reused, and one waits for want of a slot.
+        let (gone, new) = assign_slots(&mut slots, &[20, 30, 40, 50]);
+        assert_eq!((gone, new), (vec![10], vec![(30, 0), (40, 2)]));
+        assert_eq!(slots, [Some(30), Some(20), Some(40)]);
+        // Nothing changes when the same list comes again.
+        assert_eq!(assign_slots(&mut slots, &[20, 30, 40, 50]), (vec![], vec![]));
     }
 
     #[test]

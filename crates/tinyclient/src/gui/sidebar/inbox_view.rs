@@ -536,6 +536,8 @@ impl Shell {
 
         let body: AnyElement = if state.activity_loading && state.activity_items.is_empty() {
             div().pt(px(4.)).children((0..5).map(Self::inbox_placeholder)).into_any_element()
+        } else if let Some(why) = state.activity_error.as_deref().filter(|_| state.activity_items.is_empty()) {
+            empty_state("icons/bell.svg", "Couldn't load activity", why).px(px(24.)).into_any_element()
         } else if state.activity_items.is_empty() && state.activity_cursor.is_none() {
             self.inbox_empty(cx)
         } else {
@@ -633,6 +635,9 @@ impl Shell {
                 } else {
                     list_row(("activity-row", ix), height, false, false, content)
                 };
+                if ix > 0 {
+                    list_box = list_box.child(div().flex_none().h(px(1.)).mx(px(theme::INSET + 8.)).bg(theme::hairline()));
+                }
                 list_box = list_box.child(
                     row.on_click(cx.listener(move |this, _, _, cx| this.open_activity_item(picked.clone(), cx))),
                 );

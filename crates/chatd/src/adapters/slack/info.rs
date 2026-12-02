@@ -3,6 +3,7 @@
 //! threads the user follows, and the newest message of rows on screen. Each runs because the
 //! user opened or clicked something, or (previews) because the rows are on screen, paced.
 
+use super::text::Rich;
 use super::{emoji, fnv, seconds, thread_id, thread_of, Fault, Slack};
 use crate::adapters::{AccountFilesPage, ActivityPage, CatalogPage, ConversationAbout, Failure, SharedPage, SpaceAbout};
 use crate::store::Filing;
@@ -329,6 +330,9 @@ impl Slack {
         let list = {
             let mut state = self.state();
             state.channel_notify.insert(channel.to_owned(), notify);
+            // Unmuting chooses nothing: "all" here would make every message of the channel notify.
+            let level = if notify == Notify::All { Notify::Mentions } else { notify };
+            self.ctx.network_levels([(channel.to_owned(), level)], false);
             if muted {
                 state.muted.insert(channel.to_owned());
             } else {
@@ -849,23 +853,13 @@ impl Slack {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ActivityPage, Fault> {
+        // Slack's Activity feed has no missed-call items (`activity_kind` never produces
+        // `MissedCall`), so answer empty without asking Slack for the full feed.
+        if kind == Some(ActivityItemKind::MissedCall) {
+            return Ok(ActivityPage { items: Vec::new(), cursor: None });
+        }
         let count = limit.clamp(1, 50).to_string();
-        let mut params = vec![("limit", count.as_str())];
-        if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
-            params.push(("cursor", cursor));
-        }
-        let types_filter = kind.and_then(|k| match k {
-            ActivityItemKind::Mention => Some("at_mention,broadcast,keyword,usergroup_mention"),
-            ActivityItemKind::ThreadReply => Some("thread_v2,thread"),
-            ActivityItemKind::Reaction => Some("reaction"),
-            ActivityItemKind::MissedCall => None,
-            ActivityItemKind::App => Some("app_mention,bot_dm,workflow"),
-            ActivityItemKind::Invite => Some("channel_invite"),
-            ActivityItemKind::Other => None,
-        });
-        if let Some(types) = types_filter {
-            params.push(("types", types));
-        }
+        let params = activity_params(kind, &count, cursor);
         let feed = self.api("activity.feed", &params)?;
         let raw_items = feed["items"].as_array().map_or(&[][..], Vec::as_slice);
         let mut items = Vec::with_capacity(raw_items.len());
@@ -878,6 +872,7 @@ impl Slack {
             }
             items.push(mapped);
         }
+        self.fill_activity_text(&mut items);
         let next = feed["response_metadata"]["next_cursor"]
             .as_str()
             .or_else(|| feed["next_cursor"].as_str())
@@ -886,41 +881,72 @@ impl Slack {
         Ok(ActivityPage { items, cursor: next })
     }
 
+    /// The feed names a message by channel and timestamp and carries no text. One
+    /// `messages.list`, as the web client sends it, fetches the whole page. A row whose
+    /// message does not come back keeps no preview.
+    fn fill_activity_text(&self, items: &mut [ActivityItem]) {
+        let mut wanted: Vec<(String, Vec<String>)> = Vec::new();
+        for item in items.iter().filter(|item| item.text.is_empty() && !item.message_id.is_empty()) {
+            let channel = item.conversation.id.as_str();
+            match wanted.iter_mut().find(|(known, _)| known == channel) {
+                Some((_, stamps)) => {
+                    if !stamps.contains(&item.message_id) {
+                        stamps.push(item.message_id.clone());
+                    }
+                }
+                None => wanted.push((channel.to_owned(), vec![item.message_id.clone()])),
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let ids = Value::Array(
+            wanted.iter().map(|(channel, stamps)| json!({ "channel": channel, "timestamps": stamps })).collect(),
+        )
+        .to_string();
+        let params = [("message_ids", ids.as_str()), ("org_wide_aware", "true"), ("cached_latest_updates", "{}")];
+        let Ok(found) = self.api("messages.list", &params) else {
+            return;
+        };
+        for item in items.iter_mut().filter(|item| item.text.is_empty()) {
+            let Some(message) = found["messages_data"][item.conversation.id.as_str()]["messages"]
+                .as_array()
+                .and_then(|list| list.iter().find(|m| m["ts"].as_str() == Some(item.message_id.as_str())))
+            else {
+                continue;
+            };
+            let mut rich = Rich::new(self);
+            rich.mrkdwn(message["text"].as_str().unwrap_or(""));
+            rich.finish();
+            let flat = rich.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            // A message can run to tens of thousands of characters; a row shows a line.
+            item.text = flat.chars().take(300).collect();
+            if item.actor_id.is_empty() {
+                if let Some(user) = message["user"].as_str() {
+                    item.actor_id = user.to_owned();
+                    item.actor = self.user(user).name;
+                }
+            }
+        }
+    }
+
     fn map_activity_item(&self, entry: &Value) -> Option<ActivityItem> {
         let inner = if entry["item"].is_object() { &entry["item"] } else { entry };
         let raw_type = inner["type"]
             .as_str()
             .or_else(|| entry["type"].as_str())
             .unwrap_or("");
-        let kind = match raw_type {
-            "at_mention" | "mention" | "broadcast" | "keyword" | "at_channel" | "at_here" | "at_everyone" | "usergroup_mention" => {
-                ActivityItemKind::Mention
-            }
-            "thread_v2" | "thread" | "thread_reply" => ActivityItemKind::ThreadReply,
-            "reaction" | "reaction_added" => ActivityItemKind::Reaction,
-            "app_mention" | "app_home" | "bot_dm" | "workflow" | "app" => ActivityItemKind::App,
-            "channel_invite" | "invite" => ActivityItemKind::Invite,
-            _ => ActivityItemKind::Other,
-        };
-        let msg = &inner["message"];
+        let kind = activity_kind(raw_type);
+        // Bundled items (threads, bot DMs) carry their coordinates under `bundle_info.payload`.
+        let payload = &inner["bundle_info"]["payload"];
+        let thread_entry = &payload["thread_entry"];
+        let msg = if inner["message"].is_object() { &inner["message"] } else { &payload["message"] };
         let react = &inner["reaction"];
-        let channel = msg["channel"]
-            .as_str()
-            .or_else(|| react["channel"].as_str())
-            .or_else(|| inner["channel"].as_str())
-            .or_else(|| entry["channel"].as_str())
-            .filter(|c| !c.is_empty())?;
-        let message_id = msg["ts"]
-            .as_str()
-            .or_else(|| react["item_ts"].as_str())
-            .or_else(|| react["ts"].as_str())
-            .or_else(|| inner["message_ts"].as_str())
-            .or_else(|| inner["ts"].as_str())
-            .or_else(|| entry["ts"].as_str())
-            .unwrap_or("")
-            .to_owned();
+        let (channel, message_id) = activity_message(entry)?;
+        let message_id = message_id.to_owned();
         let thread_ts = msg["thread_ts"]
             .as_str()
+            .or_else(|| thread_entry["thread_ts"].as_str())
             .or_else(|| inner["thread_ts"].as_str())
             .or_else(|| entry["thread_ts"].as_str())
             .filter(|t| !t.is_empty() && *t != message_id.as_str());
@@ -1696,6 +1722,138 @@ impl Slack {
     }
 }
 
+/// What a tab of Slack's Activity page asks for. These are the web client's own `types` values, read
+/// from its requests: the tabs All, Mentions and Threads, and the Reactions, Apps and Invitations
+/// boxes of its filter menu. Calls have no Slack filter and ask for everything.
+fn activity_types(kind: Option<ActivityItemKind>) -> &'static str {
+    match kind {
+        Some(ActivityItemKind::Mention) => "at_user,unjoined_channel_mention,at_user_group,at_channel,at_everyone,keyword",
+        Some(ActivityItemKind::ThreadReply) => "thread_v2",
+        Some(ActivityItemKind::Reaction) => "message_reaction",
+        Some(ActivityItemKind::App) => "bot_dm_bundle",
+        Some(ActivityItemKind::Invite) => {
+            "internal_channel_invite,external_channel_invite,external_dm_invite,quietly_added_to_channel"
+        }
+        Some(ActivityItemKind::MissedCall | ActivityItemKind::Other) | None => {
+            "at_user,at_user_group,at_channel,at_everyone,keyword,list_record_assigned,\
+             list_user_mentioned,list_todo_notification,list_approval_request,\
+             list_approval_reviewed,unjoined_channel_mention,thread_v2,message_reaction,\
+             bot_dm_bundle,dm,prejoin_dm_welcome_party_alert,internal_channel_invite,\
+             external_channel_invite,external_dm_invite,quietly_added_to_channel,channel,\
+             saved_reminder,list_record_edited"
+        }
+    }
+}
+
+/// The arguments of `activity.feed` that Slack's web client sends for its Activity page. Slack
+/// refuses the call without `mode` and `types` as `invalid_arguments`.
+fn activity_params<'a>(
+    kind: Option<ActivityItemKind>,
+    count: &'a str,
+    cursor: Option<&'a str>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut params = vec![("limit", count)];
+    if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
+        params.push(("cursor", cursor));
+    }
+    params.push(("types", activity_types(kind)));
+    params.push(("mode", "chrono_v1"));
+    for flag in [
+        "archive_only",
+        "unread_only",
+        "priority_only",
+        "only_salesforce_channels",
+        "exclude_automations",
+        "automations_only",
+    ] {
+        params.push((flag, "false"));
+    }
+    params.push(("is_activity_inbox", "true"));
+    params
+}
+
+/// The row kind of a feed item's `type`.
+fn activity_kind(raw_type: &str) -> ActivityItemKind {
+    match raw_type {
+        "at_mention" | "mention" | "broadcast" | "keyword" | "at_channel" | "at_here" | "at_everyone"
+        | "usergroup_mention" | "at_user" | "at_user_group" | "unjoined_channel_mention" => ActivityItemKind::Mention,
+        "thread_v2" | "thread" | "thread_reply" => ActivityItemKind::ThreadReply,
+        "reaction" | "reaction_added" | "message_reaction" => ActivityItemKind::Reaction,
+        "app_mention" | "app_home" | "bot_dm" | "workflow" | "app" | "bot_dm_bundle" => ActivityItemKind::App,
+        "channel_invite" | "invite" | "internal_channel_invite" | "external_channel_invite" | "external_dm_invite"
+        | "quietly_added_to_channel" => ActivityItemKind::Invite,
+        _ => ActivityItemKind::Other,
+    }
+}
+
+/// The channel and timestamp of the message a feed entry names. The feed carries no text, only this.
+/// A thread or an app bundle keeps them under `bundle_info.payload`.
+fn activity_message(entry: &Value) -> Option<(&str, &str)> {
+    let inner = if entry["item"].is_object() { &entry["item"] } else { entry };
+    let payload = &inner["bundle_info"]["payload"];
+    let thread_entry = &payload["thread_entry"];
+    let msg = if inner["message"].is_object() { &inner["message"] } else { &payload["message"] };
+    let react = &inner["reaction"];
+    let channel = msg["channel"]
+        .as_str()
+        .or_else(|| thread_entry["channel_id"].as_str())
+        .or_else(|| react["channel"].as_str())
+        .or_else(|| inner["channel"].as_str())
+        .or_else(|| entry["channel"].as_str())
+        .filter(|c| !c.is_empty())?;
+    let message_id = msg["ts"]
+        .as_str()
+        .or_else(|| thread_entry["latest_ts"].as_str())
+        .or_else(|| react["item_ts"].as_str())
+        .or_else(|| react["ts"].as_str())
+        .or_else(|| inner["message_ts"].as_str())
+        .or_else(|| inner["ts"].as_str())
+        .or_else(|| entry["ts"].as_str())
+        .unwrap_or("");
+    Some((channel, message_id))
+}
+
+/// What the slack-activity-feed driver checks, with no workspace and no socket: the request is the
+/// one Slack's web client sends, and the items it answers with are read where Slack puts things.
+pub(crate) fn prove_activity_feed() -> Result<(), String> {
+    let all = activity_params(None, "30", None);
+    let has = |name: &str, want: &str| all.iter().any(|(key, value)| *key == name && *value == want);
+    if !has("mode", "chrono_v1") || !has("is_activity_inbox", "true") || !has("limit", "30") {
+        return Err("the feed request lacks the mode or the Activity flag Slack asks for".to_owned());
+    }
+    if !all.iter().any(|(key, value)| *key == "types" && value.contains("thread_v2") && value.contains("bot_dm_bundle")) {
+        return Err("the unfiltered feed does not ask for threads and app messages".to_owned());
+    }
+    if activity_types(Some(ActivityItemKind::Reaction)) != "message_reaction" {
+        return Err("the Reactions tab does not ask for message_reaction".to_owned());
+    }
+    if !activity_params(None, "30", Some("c1")).contains(&("cursor", "c1")) {
+        return Err("a later page does not carry its cursor".to_owned());
+    }
+    for (raw, want) in [
+        ("at_user", ActivityItemKind::Mention),
+        ("thread_v2", ActivityItemKind::ThreadReply),
+        ("message_reaction", ActivityItemKind::Reaction),
+        ("bot_dm_bundle", ActivityItemKind::App),
+        ("internal_channel_invite", ActivityItemKind::Invite),
+        ("a_type_slack_adds_later", ActivityItemKind::Other),
+    ] {
+        if activity_kind(raw) != want {
+            return Err(format!("{raw} is not read as {want:?}"));
+        }
+    }
+    let mention = json!({"feed_ts": "1.1", "item": {"type": "at_user", "message": {"author_user_id": "U1", "channel": "C1", "ts": "1.1"}}});
+    let thread = json!({"feed_ts": "2.2", "item": {"type": "thread_v2", "bundle_info": {"payload": {"thread_entry": {"channel_id": "C2", "latest_ts": "2.2", "thread_ts": "2.0"}}}}});
+    let app = json!({"feed_ts": "3.3", "item": {"type": "bot_dm_bundle", "bundle_info": {"payload": {"message": {"channel": "D3", "ts": "3.3"}}}}});
+    let reaction = json!({"feed_ts": "4.4", "item": {"type": "message_reaction", "message": {"channel": "C4", "ts": "4.0"}, "reaction": {"name": "+1", "user": "U1"}}});
+    for (entry, want) in [(&mention, ("C1", "1.1")), (&thread, ("C2", "2.2")), (&app, ("D3", "3.3")), (&reaction, ("C4", "4.0"))] {
+        if activity_message(entry) != Some(want) {
+            return Err(format!("{entry} names {:?}, not {want:?}", activity_message(entry)));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn builtin_slash_commands() -> Vec<SlashCommand> {
     [
         ("/me", "Display action text", "[text]"),
@@ -1707,12 +1865,14 @@ pub(super) fn builtin_slash_commands() -> Vec<SlashCommand> {
         ("/leave", "Leave this channel", ""),
         ("/join", "Join a channel", "#channel"),
         ("/archive", "Archive this channel", ""),
-        ("/mute", "Mute this channel", ""),
+        ("/rename", "Rename this channel", "[name]"),
+        ("/description", "Set the channel description", "[text]"),
+        ("/mute", "Mute or unmute this channel", ""),
         ("/status", "Set your status", "[:emoji:] [text]"),
-        ("/dnd", "Pause notifications", "[minutes | off]"),
+        ("/dnd", "Pause notifications", "[minutes | 2 hours | until 5pm | off]"),
         ("/away", "Set yourself away", ""),
         ("/active", "Set yourself active", ""),
-        ("/remind", "Set a reminder", "[text] [in N minutes]"),
+        ("/remind", "Set a reminder", "[@someone or #channel] [what] [when]"),
     ]
     .into_iter()
     .map(|(command, description, usage)| SlashCommand {

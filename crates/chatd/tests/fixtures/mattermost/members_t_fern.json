@@ -1,0 +1,29 @@
+[
+  {
+    "channel_id": "c_fern",
+    "user_id": "u_me",
+    "msg_count": 2,
+    "mention_count": 0,
+    "notify_props": {
+      "mark_unread": "all"
+    }
+  },
+  {
+    "channel_id": "c_dm",
+    "user_id": "u_me",
+    "msg_count": 1,
+    "mention_count": 1,
+    "notify_props": {
+      "mark_unread": "all"
+    }
+  },
+  {
+    "channel_id": "c_group",
+    "user_id": "u_me",
+    "msg_count": 4,
+    "mention_count": 0,
+    "notify_props": {
+      "mark_unread": "all"
+    }
+  }
+]

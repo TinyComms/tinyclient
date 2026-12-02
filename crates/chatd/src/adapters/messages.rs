@@ -171,7 +171,6 @@ trait Drive: Send + Sync {
     fn mark_read(&self, conversation: &str, message: &str) -> Result<(), String>;
     fn typing(&self, conversation: &str) -> Result<(), String>;
     fn delete_message(&self, message: &str) -> Result<(), String>;
-    fn edit_message(&self, conversation: &str, message: &str, text: &str) -> Result<(), String>;
     fn star_message(&self, conversation: &str, message: &str, starred: bool) -> Result<(), String>;
     fn delete_conversation(&self, conversation: &str) -> Result<(), String>;
     fn unpair(&self) -> Result<(), String>;
@@ -269,9 +268,6 @@ impl Drive for LiveDrive {
     }
     fn delete_message(&self, message: &str) -> Result<(), String> {
         self.inner.delete_message(message)
-    }
-    fn edit_message(&self, conversation: &str, message: &str, text: &str) -> Result<(), String> {
-        self.inner.edit_message(conversation, message, text)
     }
     fn star_message(&self, conversation: &str, message: &str, starred: bool) -> Result<(), String> {
         self.inner.star_message(conversation, message, starred)
@@ -528,7 +524,9 @@ struct Held {
     name: String,
 }
 
-/// A locally scheduled text held by chatd until `at` (unix seconds).
+/// A locally scheduled text held by chatd until `at` (unix seconds). The list is also stored, so
+/// a restart neither loses one nor sends it at the wrong time.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ScheduledSend {
     conversation: String,
     client_id: String,
@@ -550,11 +548,40 @@ fn clock_now() -> i64 {
     crate::hub::now()
 }
 
+/// The time of day on this computer's clock, as the person reads it.
 fn format_hhmm(unix_secs: i64) -> String {
-    let secs_in_day = unix_secs.rem_euclid(86_400);
-    let hour = secs_in_day / 3_600;
-    let minute = (secs_in_day % 3_600) / 60;
-    format!("{hour:02}:{minute:02}")
+    let minute = crate::notify::local_minute(unix_secs);
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+const SCHEDULED_NOTE: &str = "messages-scheduled";
+
+fn save_scheduled(ctx: &Context, list: &[ScheduledSend]) {
+    ctx.set_note(SCHEDULED_NOTE, &serde_json::to_string(list).unwrap_or_default());
+}
+
+/// True when a scheduled time passed longer ago than the grace: it fails, and is never sent late.
+fn missed(at: i64, now: i64) -> bool {
+    now - at > SCHEDULE_MISSED_GRACE
+}
+
+fn fail_missed(ctx: &Context, item: &ScheduledSend) {
+    let hhmm = format_hhmm(item.at);
+    ctx.sent(&item.conversation, &item.client_id, Err(format!("Not sent: this computer was off at {hhmm}")));
+}
+
+/// The scheduled texts kept from before a restart. One whose time passed while chatd was not
+/// running fails here, before the account connects, so nothing hands it to the phone late.
+fn load_scheduled(ctx: &Context) -> Vec<ScheduledSend> {
+    let stored: Vec<ScheduledSend> =
+        ctx.note(SCHEDULED_NOTE).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    let now = clock_now();
+    let (late, kept): (Vec<_>, Vec<_>) = stored.into_iter().partition(|item| missed(item.at, now));
+    if !late.is_empty() {
+        late.iter().for_each(|item| fail_missed(ctx, item));
+        save_scheduled(ctx, &kept);
+    }
+    kept
 }
 
 /// A text this computer has not asked the phone to send yet. Kept only for this connection.
@@ -570,7 +597,8 @@ struct WaitingSend {
 }
 
 /// How far one conversation has been read this session. `started` means the phone said there
-/// is nothing older, so a later scroll does not ask again.
+/// is nothing older, so a later scroll does not ask again. `fill_stopped` means the background
+/// worker is done with this chat for this connection.
 #[derive(Default)]
 struct Span {
     oldest_id: String,
@@ -642,6 +670,9 @@ struct Account {
     outbox: Mutex<HashMap<String, Attempt>>,
     /// Newest message seen, so a chat read on the phone can move the marker there.
     newest: Mutex<HashMap<String, (String, i64)>>,
+    /// Pre-connect newest stored `(id, sent)` per conversation, captured before any live event on
+    /// this connection writes to the store so `catch_up` does not skip offline gaps.
+    connect_held: Mutex<HashMap<String, Option<(String, i64)>>>,
     /// Phone contacts cached for this session.
     contacts: Mutex<Vec<bugle::ContactEntry>>,
     contacts_loaded: std::sync::atomic::AtomicBool,
@@ -671,7 +702,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         return Err("the Messages session is for another account".to_owned());
     }
     let current: Arc<Mutex<Option<Arc<Account>>>> = Arc::default();
-    let scheduled: Arc<Mutex<Vec<ScheduledSend>>> = Arc::default();
+    let scheduled = Arc::new(Mutex::new(load_scheduled(&ctx)));
     let (send_tx, send_rx) = std::sync::mpsc::channel::<SendWork>();
     let (bg_tx, bg_rx) = std::sync::mpsc::channel::<BgWork>();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
@@ -730,6 +761,9 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                             sched.retain(|item| {
                                 item.conversation != conversation_id || item.client_id != client_id
                             });
+                            if sched.len() != before {
+                                save_scheduled(&router_ctx, &sched);
+                            }
                             sched.len() != before
                         };
                         if let Some(account) = router_current
@@ -894,10 +928,9 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                 |command| match (account(), command) {
                     (Some(account), command) => serve(&account, command),
                     (None, Command::CancelSend { client_id, .. }) => {
-                        scheduled
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .retain(|item| item.client_id != client_id);
+                        let mut sched = scheduled.lock().unwrap_or_else(|p| p.into_inner());
+                        sched.retain(|item| item.client_id != client_id);
+                        save_scheduled(&ctx, &sched);
                     }
                     (None, Command::SignOut(reply)) => {
                         if scripted() {
@@ -947,6 +980,7 @@ fn connect(
         phone: Mutex::default(),
         outbox: Mutex::default(),
         newest: Mutex::default(),
+        connect_held: Mutex::default(),
         contacts: Mutex::default(),
         contacts_loaded: std::sync::atomic::AtomicBool::new(false),
         scheduled: scheduled.clone(),
@@ -1076,11 +1110,13 @@ pub(crate) fn capability_ceiling() -> Capabilities {
         gif_file: true,
         schedule: true,
         voice_notes: true,
-        edit: true,
-        edit_window: bugle::EDIT_WINDOW_SECS,
-        close_direct: true,
+        // Deleting a chat removes it on the phone, so it is the confirmed "Delete chat", not a close.
+        clear_history: true,
         delete: true,
+        delete_for_me: true,
         reactions: true,
+        // An RCS chat carries the quote. The shell offers Reply there only.
+        reply: true,
         ..Capabilities::default()
     }
 }
@@ -1371,7 +1407,7 @@ fn apply(account: &Account, event: Event) {
                 let chat = remember(account, &[chat]);
                 let _ = account.ctx.conversation(&row(&chat[0]));
             }
-            show(account, &note, &[]);
+            show(account, &note, &[], true);
             if note.status != 300
                 && note.phones.is_none()
                 && bugle::tombstone(note.status).is_none()
@@ -1510,7 +1546,11 @@ fn clear_read(account: &Account, conversation: &str) {
     let _ = account.ctx.counts(conversation, 0, 0, Some(&id), sent);
 }
 
-fn show(account: &Account, note: &bugle::Note, page: &[bugle::Note]) {
+/// `unfurl` is false for the background read of old chats: that read fetches no links.
+fn show(account: &Account, note: &bugle::Note, page: &[bugle::Note], unfurl: bool) {
+    // Capture the pre-connect newest stored message before a live event writes to this chat, so
+    // background catch-up still fetches anything that arrived while offline.
+    snapshot_held(account, &note.conversation);
     if note.status == 300 {
         let _ = account.ctx.deleted(&note.conversation, &note.id);
         return;
@@ -1570,8 +1610,17 @@ fn show(account: &Account, note: &bugle::Note, page: &[bugle::Note]) {
         }
     }
     let id = shown.id.clone();
+    // The phone sends no link preview, so a message read again keeps the one already fetched
+    // for it, and its link is not fetched a second time.
+    let had = account.ctx.stored_message(&note.conversation, &id).ok().flatten().filter(|had| had.text == shown.text);
+    let bare = had.as_ref().map_or(true, |had| had.previews.is_empty());
+    if let Some(had) = had {
+        shown.previews = had.previews;
+    }
     let _ = account.ctx.message(&note.conversation, &shown);
-    maybe_unfurl(account, &note.conversation, &id, &shown.text, shown.outgoing);
+    if unfurl && bare {
+        maybe_unfurl(account, &note.conversation, &id, &shown.text, shown.outgoing);
+    }
     let tag = bugle::wire_tag(note.wire, carrier_of(account, &note.conversation));
     if !tag.is_empty() {
         let mut line = Message::plain(format!("{}:kind", note.id), String::new(), tag, note.sent, false);
@@ -2472,8 +2521,23 @@ fn serve_send(account: &Arc<Account>, command: Command) {
             text,
             reply_to,
         } => {
-            // If this client_id was scheduled locally, treat a direct Send as "send now".
-            let sim = take_scheduled(account, &conversation_id, &client_id).and_then(|s| s.sim);
+            // If this client_id was scheduled locally, treat a direct Send as "send now", unless
+            // its time passed long ago: that one fails, the same as when the schedule finds it.
+            let scheduled = take_scheduled(account, &conversation_id, &client_id);
+            if let Some(item) = scheduled.as_ref().filter(|item| missed(item.at, clock_now())) {
+                fail_missed(ctx, item);
+                return;
+            }
+            // A waiting row with no client id was not written on this computer: the phone
+            // scheduled it and sends it itself. Sending it from here would send it twice, so the
+            // phone's own copy of the row is read back instead.
+            let phones = scheduled.is_none()
+                && ctx.stored_message(&conversation_id, &client_id).ok().flatten().is_some_and(|row| row.client_id.is_none());
+            if phones {
+                backfill(account, &conversation_id);
+                return;
+            }
+            let sim = scheduled.and_then(|s| s.sim);
             post_text(account, &conversation_id, &client_id, text, reply_to, sim);
         }
         Command::SendWith {
@@ -2561,17 +2625,13 @@ fn serve(account: &Arc<Account>, command: Command) {
                 let _ = account.drive.typing(&conversation_id);
             }
         }
-        Command::Edit {
-            conversation_id,
-            message_id,
-            text,
-            spans: _,
-            suppress_embeds: _,
-            keep_attachments: _,
-            reply,
-        } => {
-            let answer = edit_message(account, &conversation_id, &message_id, text);
-            let _ = reply.send(answer);
+        // No edit request is sent: this adapter has no layout for one that the phone is known
+        // to accept, and an edit must never leave this computer unsealed. Edits made on a phone
+        // are still shown.
+        Command::Edit { reply, .. } => {
+            let _ = reply.send(Err(Refusal::Refused(
+                "Google Messages can't edit a message from this computer. Edit it on your phone.".into(),
+            )));
         }
         Command::StarMessage {
             conversation_id,
@@ -2620,14 +2680,18 @@ fn serve(account: &Arc<Account>, command: Command) {
             };
             let _ = reply.send(answer);
         }
-        // Leave stays unsupported. Closing the chat is what deletes it on the phone.
-        Command::CloseDirect { conversation_id, reply } => {
-            let answer = account
-                .drive
-                .delete_conversation(&conversation_id)
-                .map_err(Refusal::Refused);
+        // Leave stays unsupported. Deleting removes the whole chat on the phone, a group as well,
+        // so it is only served as the confirmed "Delete chat". The phone has no clear-only request.
+        Command::ClearHistory { conversation_id, delete_chat, reply, .. } => {
+            let answer = if delete_chat {
+                account.drive.delete_conversation(&conversation_id).map_err(Refusal::Refused)
+            } else {
+                Err(Refusal::Refused("Google Messages can only delete the whole conversation.".into()))
+            };
             if answer.is_ok() {
                 let _ = ctx.conversation_gone(&conversation_id);
+                // The phone may give a later chat this id; that one is read from its start.
+                ctx.set_note(&filled_note(&conversation_id), "");
             }
             let _ = reply.send(answer);
         }
@@ -2645,9 +2709,11 @@ fn serve(account: &Arc<Account>, command: Command) {
             reply,
         } => {
             let answer = match action {
-                RelateAction::Block => account.drive.block(&person_id).map(|_| {
-                    file_as(account, &person_id, 6);
-                }),
+                // The phone blocks a conversation, and a person is named by their participant id.
+                RelateAction::Block => match direct_with(account, &person_id) {
+                    Some(chat) => account.drive.block(&chat).map(|_| file_as(account, &chat, 6)),
+                    None => Err("Messages blocks a conversation. Open one with them first.".into()),
+                },
                 _ => Err("Messages cannot do that.".into()),
             };
             let _ = reply.send(answer.map_err(Refusal::Refused));
@@ -2713,35 +2779,15 @@ fn serve(account: &Arc<Account>, command: Command) {
     }
 }
 
-fn edit_message(
-    account: &Account,
-    conversation: &str,
-    message_id: &str,
-    text: String,
-) -> Result<(), Refusal> {
-    if !bugle::allows_edit(carrier_of(account, conversation)) {
-        return Err(Refusal::Refused("Only RCS messages can be edited.".into()));
-    }
-    let Some(mut stored) = account.ctx.stored_message(conversation, message_id).ok().flatten() else {
-        return Err(Refusal::Refused("Messages could not find that message.".into()));
-    };
-    if !stored.outgoing {
-        return Err(Refusal::Refused("You can only edit your own messages.".into()));
-    }
-    let now = crate::hub::now();
-    if now.saturating_sub(stored.sent) > i64::from(bugle::EDIT_WINDOW_SECS) {
-        return Err(Refusal::Refused("This message can no longer be edited.".into()));
-    }
-    let remote_id = phone_copy(account, message_id).unwrap_or_else(|| message_id.to_owned());
+/// The one-to-one chat with this person, by its own id or the other side's participant id.
+fn direct_with(account: &Account, person_id: &str) -> Option<String> {
     account
-        .drive
-        .edit_message(conversation, &remote_id, &text)
-        .map_err(Refusal::Refused)?;
-    stored.text = text;
-    stored.edited = true;
-    stored.edited_at = Some(now);
-    let _ = account.ctx.message(conversation, &stored);
-    Ok(())
+        .chats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .find(|chat| !chat.group && (chat.id == person_id || chat.peer == person_id))
+        .map(|chat| chat.id.clone())
 }
 
 fn star_message(
@@ -3210,7 +3256,7 @@ fn fetch_back(
         match ask_history(account, conversation, asked.as_deref()) {
             Ok(notes) => {
                 for note in &notes {
-                    show(account, note, &notes);
+                    show(account, note, &notes, !background);
                 }
                 mark_up(account);
                 let moved = note_span(account, conversation, &notes, asked.as_deref());
@@ -3275,6 +3321,68 @@ fn needs_fill(account: &Account, conversation: &str) -> bool {
     !spans(account)
         .get(conversation)
         .is_some_and(|span| span.started || span.fill_stopped)
+}
+
+/// The stored note that the background worker read this chat back to its first message, on this
+/// connection or an earlier one. Without it every connection would read every chat again.
+fn filled_note(conversation: &str) -> String {
+    format!("messages-filled:{conversation}")
+}
+
+fn filled_before(account: &Account, conversation: &str) -> bool {
+    account.ctx.note(&filled_note(conversation)).as_deref() == Some("1")
+}
+
+/// True when the chat list shows nothing later than the newest stored message of a chat.
+fn caught_up(updated: i64, held: Option<i64>) -> bool {
+    held.is_some_and(|held| updated != 0 && updated <= held)
+}
+
+/// Records the newest stored message of `conversation` before this connection writes any live
+/// messages to it, so `catch_up` does not mistake a live message for having caught up over an
+/// offline gap.
+fn snapshot_held(account: &Account, conversation: &str) -> Option<(String, i64)> {
+    {
+        let map = account
+            .connect_held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = map.get(conversation) {
+            return existing.clone();
+        }
+    }
+    let newest = account.ctx.newest(conversation).ok().flatten();
+    let entry = newest.and_then(|id| {
+        let sent = account
+            .ctx
+            .stored_message(conversation, &id)
+            .ok()
+            .flatten()?
+            .sent;
+        Some((id, sent))
+    });
+    let mut map = account
+        .connect_held
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.entry(conversation.to_owned())
+        .or_insert_with(|| entry)
+        .clone()
+}
+
+/// For a chat already read to its start: only the pages newer than the newest stored message,
+/// and no request at all when the chat list shows nothing later.
+fn catch_up(account: &Account, conversation: &str) -> bool {
+    let snapshot = snapshot_held(account, conversation);
+    let newest = snapshot.as_ref().map(|(id, _)| id.clone());
+    let held = snapshot.as_ref().map(|(_, sent)| *sent);
+    let updated = account
+        .chats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(conversation)
+        .map_or(0, |chat| chat.updated);
+    caught_up(updated, held) || fetch_back(account, conversation, None, newest, true)
 }
 
 /// The oldest message id already read, when a later page should start there.
@@ -3778,6 +3886,7 @@ fn schedule_text(
         sim,
         at,
     });
+    save_scheduled(&account.ctx, &sched);
 }
 
 fn take_scheduled(account: &Account, conversation: &str, client_id: &str) -> Option<ScheduledSend> {
@@ -3788,7 +3897,9 @@ fn take_scheduled(account: &Account, conversation: &str, client_id: &str) -> Opt
     let pos = sched
         .iter()
         .position(|item| item.conversation == conversation && item.client_id == client_id)?;
-    Some(sched.remove(pos))
+    let taken = sched.remove(pos);
+    save_scheduled(&account.ctx, &sched);
+    Some(taken)
 }
 
 fn drain_scheduled(account: &Account) {
@@ -3807,16 +3918,14 @@ fn drain_scheduled(account: &Account) {
                 i += 1;
             }
         }
+        if !ready.is_empty() {
+            save_scheduled(&account.ctx, &sched);
+        }
         ready
     };
     for item in due {
-        if now - item.at > SCHEDULE_MISSED_GRACE {
-            let hhmm = format_hhmm(item.at);
-            account.ctx.sent(
-                &item.conversation,
-                &item.client_id,
-                Err(format!("Not sent: this computer was off at {hhmm}")),
-            );
+        if missed(item.at, now) {
+            fail_missed(&account.ctx, &item);
             continue;
         }
         post(
@@ -3890,7 +3999,8 @@ fn catch_up_bg(account: &Arc<Account>) {
 }
 
 /// One older page of one chat, then the next after a pause. Stops when every chat has been read
-/// back to a short page, and when the phone is not answering.
+/// back to a short page, and when the phone is not answering. A chat read to its start on an
+/// earlier connection is only asked for what arrived since.
 fn fill_older(account: &Arc<Account>) {
     if phone(account).down || account.ctx.stopped() {
         return;
@@ -3905,8 +4015,18 @@ fn fill_older(account: &Arc<Account>) {
     let Some(conversation) = ids.into_iter().find(|id| needs_fill(account, id)) else {
         return;
     };
-    let cursor = resume_cursor(account, &conversation);
-    let ok = fetch_back(account, &conversation, cursor, None, true);
+    let ok = if filled_before(account, &conversation) {
+        let ok = catch_up(account, &conversation);
+        spans(account).entry(conversation.clone()).or_default().fill_stopped = true;
+        ok
+    } else {
+        let cursor = resume_cursor(account, &conversation);
+        let ok = fetch_back(account, &conversation, cursor, None, true);
+        if reached_start(account, &conversation) {
+            account.ctx.set_note(&filled_note(&conversation), "1");
+        }
+        ok
+    };
     if phone(account).down || account.ctx.stopped() {
         return;
     }
@@ -4158,22 +4278,35 @@ fn profile(account: &Account, person_id: &str) -> Result<super::About, Refusal> 
     Ok(about)
 }
 
+/// The country calling code of this account's own number, falling back to the most common calling
+/// code among peers' `+` numbers when the phone omits its own number.
 fn default_country_code(account: &Account) -> String {
     let chats = account
         .chats
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for chat in chats.values() {
-        for p in &chat.participants {
-            if p.is_me && p.number.starts_with('+') {
-                let digits: String = p.number.chars().filter(char::is_ascii_digit).collect();
-                if digits.len() == 11 && digits.starts_with('1') {
-                    return "+1".to_owned();
-                }
+    if let Some(own) = chats
+        .values()
+        .flat_map(|chat| &chat.participants)
+        .filter(|p| p.is_me && p.number.starts_with('+'))
+        .find_map(|p| bugle::calling_code(&digits_only(&p.number)).map(|cc| format!("+{cc}")))
+    {
+        return own;
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for p in chats.values().flat_map(|chat| &chat.participants) {
+        if !p.is_me && p.number.starts_with('+') {
+            let digits = digits_only(&p.number);
+            if let Some(cc) = bugle::calling_code(&digits) {
+                *counts.entry(cc.to_owned()).or_insert(0) += 1;
             }
         }
     }
-    "+1".to_owned()
+    counts
+        .into_iter()
+        .max_by(|(cc_a, n_a), (cc_b, n_b)| n_a.cmp(n_b).then_with(|| cc_b.cmp(cc_a)))
+        .map(|(cc, _)| format!("+{cc}"))
+        .unwrap_or_default()
 }
 
 fn resolve_number(account: &Account, person_id: &str) -> Option<String> {
@@ -4258,7 +4391,7 @@ fn start_direct(account: &Account, person_id: &str) -> Result<String, Refusal> {
     }
     let cc = default_country_code(account);
     let e164 = bugle::normalize_e164(&raw, &cc)
-        .ok_or_else(|| Refusal::Refused("Enter a valid phone number.".into()))?;
+        .ok_or_else(|| Refusal::Refused("Enter a valid phone number. Start with + and the country code.".into()))?;
     let chat = account
         .drive
         .get_or_create_conversation(&[e164], None)
@@ -4283,8 +4416,9 @@ fn create_group(
         if bugle::is_emergency_number(&raw) {
             return Err(Refusal::Refused(EMERGENCY_REASON.to_owned()));
         }
-        let e164 = bugle::normalize_e164(&raw, &cc)
-            .ok_or_else(|| Refusal::Refused("Enter valid phone numbers for each group member.".into()))?;
+        let e164 = bugle::normalize_e164(&raw, &cc).ok_or_else(|| {
+            Refusal::Refused("Enter valid phone numbers for each group member. Start with + and the country code.".into())
+        })?;
         if !numbers.contains(&e164) {
             numbers.push(e164);
         }
@@ -4326,7 +4460,7 @@ fn shared(
     before: Option<&str>,
     limit: u32,
 ) -> Result<SharedPage, Refusal> {
-    if !reached_start(account, conversation) {
+    if !reached_start(account, conversation) && !filled_before(account, conversation) {
         return Err(Refusal::Refused("Messages is still reading this chat.".into()));
     }
     let key = account.ctx.key(conversation);
@@ -4439,6 +4573,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_chat_with_nothing_newer_than_the_store_is_not_asked_again() {
+        assert!(caught_up(100, Some(100)));
+        assert!(caught_up(90, Some(100)));
+        assert!(!caught_up(101, Some(100)), "something arrived since");
+        assert!(!caught_up(100, None), "nothing stored yet");
+        assert!(!caught_up(0, Some(100)), "the chat list gave no time");
+        assert_eq!(filled_note("42"), "messages-filled:42");
+    }
+
+    #[test]
+    fn a_scheduled_text_survives_a_restart_and_one_missed_while_off_fails() {
+        let hub = Arc::new(crate::hub::Hub::new(
+            crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store"),
+        ));
+        let key = protocol::AccountKey { network: protocol::Network::Messages, account: "phone-sched".into() };
+        let (_adapter, ctx, _inbox) = crate::adapters::local(key, hub);
+        let _ = ctx.conversation(&ConversationRow::new("c1", ConversationKind::Direct, "Grace"));
+        let now = clock_now();
+        let item = |id: &str, at: i64| ScheduledSend {
+            conversation: "c1".into(),
+            client_id: id.into(),
+            text: "later".into(),
+            reply: None,
+            sim: Some("sim-2".into()),
+            at,
+        };
+        for id in ["late", "soon"] {
+            let mut row = Message::plain(id, "Ada", "later", now, true);
+            row.state = SendState::Pending;
+            row.waiting = true;
+            row.client_id = Some(id.into());
+            ctx.message("c1", &row).unwrap();
+        }
+        save_scheduled(&ctx, &[item("late", now - 3_600), item("soon", now + 3_600)]);
+
+        let kept = load_scheduled(&ctx);
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].client_id.as_str(), kept[0].sim.as_deref()), ("soon", Some("sim-2")));
+        let late = ctx.stored_message("c1", "late").unwrap().expect("the late row");
+        assert!(matches!(late.state, SendState::Failed { .. }));
+        assert_eq!(load_scheduled(&ctx).len(), 1, "the missed one is gone from the stored list");
+        assert!(!missed(now - SCHEDULE_MISSED_GRACE, now) && missed(now - SCHEDULE_MISSED_GRACE - 1, now));
+    }
+
+    #[test]
+    fn a_message_read_again_keeps_its_link_preview() {
+        let hub = Arc::new(crate::hub::Hub::new(
+            crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store"),
+        ));
+        let key = protocol::AccountKey { network: protocol::Network::Messages, account: "phone-preview".into() };
+        let (_adapter, ctx, _inbox) = crate::adapters::local(key, hub);
+        let _ = ctx.conversation(&ConversationRow::new("c1", ConversationKind::Direct, "Grace"));
+        let account = stub_account(&ctx);
+        let note = bugle::Note {
+            id: "m1".into(),
+            conversation: "c1".into(),
+            author: "grace".into(),
+            sent: 1_700_000_000,
+            text: "see https://example.com/a".into(),
+            status: 100,
+            ..bugle::Note::default()
+        };
+        show(&account, &note, &[], false);
+        let mut stored = ctx.stored_message("c1", "m1").unwrap().expect("the message");
+        let preview = crate::unfurl::parse_html("https://example.com/a", "<html><head><title>A page</title></head></html>")
+            .expect("a preview");
+        stored.previews.push(preview.clone());
+        ctx.message("c1", &stored).unwrap();
+
+        show(&account, &note, &[], false);
+        assert_eq!(ctx.stored_message("c1", "m1").unwrap().expect("the message").previews, [preview]);
+    }
+
+    #[test]
     fn a_full_page_keeps_reading_and_a_short_one_stops() {
         super::prove_message_search().unwrap();
     }
@@ -4500,12 +4708,35 @@ mod tests {
         fn mark_read(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
         fn typing(&self, _: &str) -> Result<(), String> { Ok(()) }
         fn delete_message(&self, _: &str) -> Result<(), String> { Ok(()) }
-        fn edit_message(&self, _: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
         fn star_message(&self, _: &str, _: &str, _: bool) -> Result<(), String> { Ok(()) }
         fn delete_conversation(&self, _: &str) -> Result<(), String> { Ok(()) }
         fn unpair(&self) -> Result<(), String> { Ok(()) }
         fn block(&self, _: &str) -> Result<(), String> { Ok(()) }
         fn close(&self) {}
+    }
+
+    fn stub_account(ctx: &Context) -> Account {
+        Account {
+            ctx: ctx.clone(),
+            drive: Box::new(StubDrive),
+            me: "me-1".into(),
+            name: "Ada".into(),
+            held: Mutex::default(),
+            peers: Mutex::default(),
+            pictured: Mutex::default(),
+            chats: Mutex::default(),
+            span: Mutex::default(),
+            phone: Mutex::default(),
+            outbox: Mutex::default(),
+            newest: Mutex::default(),
+            connect_held: Mutex::default(),
+            contacts: Mutex::default(),
+            contacts_loaded: std::sync::atomic::AtomicBool::new(false),
+            scheduled: Arc::default(),
+            sims: Mutex::default(),
+            send_tx: std::sync::mpsc::channel().0,
+            bg_tx: std::sync::mpsc::channel().0,
+        }
     }
 
     #[test]
@@ -4520,28 +4751,7 @@ mod tests {
         let (_adapter, ctx, _inbox) = crate::adapters::local(account_key, hub);
         let conv = "conv-1";
         let _ = ctx.conversation(&ConversationRow::new(conv, ConversationKind::Direct, "Grace"));
-        let (send_tx, _send_rx) = std::sync::mpsc::channel();
-        let (bg_tx, _bg_rx) = std::sync::mpsc::channel();
-        let account = Account {
-            ctx: ctx.clone(),
-            drive: Box::new(StubDrive),
-            me: "me-1".into(),
-            name: "Ada".into(),
-            held: Mutex::default(),
-            peers: Mutex::default(),
-            pictured: Mutex::default(),
-            chats: Mutex::default(),
-            span: Mutex::default(),
-            phone: Mutex::default(),
-            outbox: Mutex::default(),
-            newest: Mutex::default(),
-            contacts: Mutex::default(),
-            contacts_loaded: std::sync::atomic::AtomicBool::new(false),
-            scheduled: Arc::default(),
-            sims: Mutex::default(),
-            send_tx,
-            bg_tx,
-        };
+        let account = stub_account(&ctx);
 
         // 1. Store an outgoing message tracked in outbox and confirm it with status 1 (OUTGOING_COMPLETE).
         keep_copy(&account, "c-1", "relay-1");
@@ -4560,7 +4770,7 @@ mod tests {
             tmp: "relay-1".into(),
             ..bugle::Note::default()
         };
-        show(&account, &sent_ack, &[]);
+        show(&account, &sent_ack, &[], true);
 
         // 2. An out-of-order UpdateEvents echo arrives with status 4 (Pending) AND outgoing=false, author="".
         //    It must still claim "c-1" from the outbox AND must NOT regress SendState::Sent back to Pending.
@@ -4576,7 +4786,7 @@ mod tests {
             tmp: "relay-1".into(),
             ..bugle::Note::default()
         };
-        show(&account, &echo, &[]);
+        show(&account, &echo, &[], true);
 
         let stored = ctx.stored_message(conv, "c-1").unwrap().expect("claimed message stored under client_id");
         assert!(stored.outgoing, "claimed outbox message must remain outgoing");

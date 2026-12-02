@@ -2,10 +2,10 @@
 """Telegram 1:1 video calls (#458), 1:1 screen share with sound (#448), and encrypted group conferences (#450).
 
 Starts this build's chatd with TINYCLIENT_PROVE=telegram-wave18a. That build verifies that:
-- protocol::call_pictures(Network::Telegram) is enabled and parity marks Telegram camera/screen share native,
+- protocol::call_pictures(Network::Telegram) is enabled,
 - t.me/call/<slug> links parse and reject malformed/traversal URLs,
-- ConferenceE2ee chain verification updates the 4 verification emoji on every membership change
-  and fails closed (SecurityMode::Blocked, required=true) on any tampered/invalid chain block,
+- conference chain verification never reports a conference as end-to-end encrypted, moves the
+  epoch on every membership change, and fails closed (SecurityMode::Blocked, required=true) on any tampered/invalid chain block,
 - Telegram MediaRequest/MediaResponse frames (TelegramCallJoin.video, TelegramPeerState,
   TelegramConferenceBlocks, ConferenceCallInfo) serialize and round-trip cleanly.
 

@@ -3135,6 +3135,32 @@ impl World {
                 self.store(None, message.clone());
                 vec![new(message)]
             }
+            // A link whose preview Telegram is still building, then the update that says it is
+            // ready. The update names the page alone, never the message.
+            tell @ ("link-pending" | "link-ready") => {
+                let ready = tell == "link-ready";
+                let mut page: tl::types::WebPage = blank(&[&put(0u32), &put(8_802i64), &put("https://example.org/pass".to_owned()), &put("example.org".to_owned()), &put(1i32)]);
+                page.title = Some("Pass".to_owned());
+                let webpage: tl::enums::WebPage = if ready {
+                    page.into()
+                } else {
+                    tl::types::WebPagePending { id: 8_802, url: None, date: t0() }.into()
+                };
+                let mut message = message(odalys, 33, ODALYS, t0() + 85, "https://example.org/pass");
+                message.media = Some(tl::types::MessageMediaWebPage {
+                    force_large_media: false,
+                    force_small_media: false,
+                    manual: false,
+                    safe: true,
+                    webpage: webpage.clone(),
+                }.into());
+                self.store(None, message.clone());
+                if ready {
+                    vec![update(tl::types::UpdateWebPage { webpage, pts: 0, pts_count: 0 }.into())]
+                } else {
+                    vec![new(message)]
+                }
+            }
             "voice" => {
                 let voice = tl::types::Document {
                     id: 6_100,
@@ -5978,6 +6004,11 @@ impl World {
                 },
             ));
         }
+        if asked::<f::auth::ResetAuthorizations>(body).is_some() {
+            self.log("ResetAuthorizations");
+            self.sessions.retain(|s| s.5);
+            return answer(true);
+        }
         if let Some(request) = asked::<f::account::ResetAuthorization>(body) {
             self.log(&format!("ResetAuthorization {}", request.hash));
             self.sessions.retain(|s| s.0 != request.hash || s.5);
@@ -7321,9 +7352,11 @@ impl World {
                 return Err(rpc(400, "GROUPCALL_INVALID", None));
             }
             if let tl::enums::InputFileLocation::InputDocumentFileLocation(document) = &request.location {
-                if document.id == 9_300 {
+                // As Telegram does: a redirect only for a client that says it can follow one,
+                // and to a CDN data centre, never one of the five ordinary ones.
+                if document.id == 9_300 && request.cdn_supported {
                     let redirect = tl::types::upload::FileCdnRedirect {
-                        dc_id: 5,
+                        dc_id: 203,
                         file_token: b"cdn-token".to_vec(),
                         encryption_key: CDN_KEY.to_vec(),
                         encryption_iv: CDN_IV.to_vec(),
@@ -7343,6 +7376,9 @@ impl World {
             let held = match &request.location {
                 tl::enums::InputFileLocation::InputDocumentFileLocation(document) if document.id == 5001 || document.id == 5002 => {
                     packed(br#"{"tg":"the topic's icon"}"#)
+                }
+                tl::enums::InputFileLocation::InputDocumentFileLocation(document) if document.id == 9_300 => {
+                    piece_of(CDN_PLAIN, request.offset, request.limit)
                 }
                 location if is_ridge_thumb(location) => piece_of(RIDGE_M, request.offset, request.limit),
                 location if is_crew_thumb(location) => piece_of(CREW_PHOTO_M, request.offset, request.limit),

@@ -279,6 +279,9 @@ fn control_pill(
 
 impl Render for CallPopout {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if super::super::lock::held() {
+            return div().size_full().child(super::super::layout::locked_window(window)).into_any_element();
+        }
         let data: Option<PopoutSnapshot> = self
             .shell
             .upgrade()

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Signal 1:1 voice/video calls (#716) and Signal group calls (#719).
 
-Starts this build's chatd with TINYCLIENT_PROVE=signal-wave19. That build verifies that Signal
-direct and group chats advertise CallSupport::Native, call_pictures(Network::Signal) is enabled,
+Starts this build's chatd with TINYCLIENT_PROVE=signal-wave19. That build verifies that a linked
+Signal account claims no call it cannot place (calls are native only on the scripted wire),
+call_pictures(Network::Signal) is enabled,
 the P7 always-relay / non-contact relay policy holds, Signal 1:1 SDP opaque and group-call
 opaque payloads (Ring, RaiseHand, Reaction, SenderKey, MediaState) round-trip cleanly, Signal
 MediaRequest/MediaResponse frames and Participant raise-hand/reaction fields serialize cleanly,
-and the generated parity table marks Signal calls native, then exits 0. A build from before the
+and the generated parity table marks Signal calls the same way, then exits 0. A build from before the
 change ignores the variable and keeps serving, so this driver fails there.
 
 Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR.

@@ -75,6 +75,9 @@ pub const AUTO_WATCH_SHARE: &str = "auto_watch_share";
 pub const REQUIRE_CALL_E2EE: &str = "require_call_e2ee";
 /// PS1. Streamer mode: `off`, `on`, or `while_sharing` (default).
 pub const STREAMER_MODE: &str = "streamer_mode";
+/// How Mattermost people are named: by the full name on their profile, or by user name.
+pub const MATTERMOST_NAMES: &str = "mattermost_names";
+pub const MATTERMOST_NAMES_CHOICES: [&str; 2] = ["full", "username"];
 pub const STREAMER_MODE_CHOICES: [&str; 3] = ["off", "on", "while_sharing"];
 /// PS2. Exclude tinyclient's own window from capture by other applications while Streamer mode is active.
 pub const STREAMER_HIDE_WINDOW: &str = "streamer_hide_window";
@@ -346,6 +349,7 @@ fn kind(key: &str) -> Option<Kind> {
         CAMERA_BLUR => Kind::Switch(false),
         JOIN_MUTED | PUSH_TO_TALK | REQUIRE_CALL_E2EE | SIGNAL_ALWAYS_RELAY | LINK_PREVIEWS_UNKNOWN | STREAMER_HIDE_WINDOW | STREAMER_DETECT_OBS => Kind::Switch(false),
         STREAMER_MODE => Kind::Word(&STREAMER_MODE_CHOICES, "while_sharing"),
+        MATTERMOST_NAMES => Kind::Word(&MATTERMOST_NAMES_CHOICES, "full"),
         MUTED_TALK | AUTO_WATCH_SHARE => Kind::Switch(true),
         PTT_RELEASE_MS => Kind::Choice(&PTT_RELEASE_CHOICES, 200),
         CUE_VOLUME => Kind::Percent(50),
@@ -404,7 +408,7 @@ pub fn portability(key: &str) -> Option<Portability> {
         // Privacy and behaviour.
         TYPING | RECEIPTS | PRESENCE_ACTIVITY | REQUIRE_CALL_E2EE | TELEGRAM_ALWAYS_RELAY | SIGNAL_ALWAYS_RELAY | LINK_PREVIEWS
         | LINK_PREVIEWS_UNKNOWN | KEEP_DAYS | TRANSLATE_TO | TRANSLATE_LANG | STREAMER_MODE | STREAMER_HIDE_WINDOW
-        | STREAMER_DETECT_OBS | TELEGRAM_DOWNLOAD_PHOTOS | TELEGRAM_DOWNLOAD_PRIVATE | TELEGRAM_DOWNLOAD_GROUPS
+        | STREAMER_DETECT_OBS | MATTERMOST_NAMES | TELEGRAM_DOWNLOAD_PHOTOS | TELEGRAM_DOWNLOAD_PRIVATE | TELEGRAM_DOWNLOAD_GROUPS
         | TELEGRAM_DOWNLOAD_CHANNELS => Portability::Portable,
         // Voice and video preferences that name no hardware.
         JOIN_MUTED | MUTED_TALK | AUTO_WATCH_SHARE | VOICE_VOLUME | SOUNDBOARD_VOLUME | SOUNDBOARD_FAVORITES | ECHO_CANCELLATION
@@ -588,6 +592,7 @@ fn network_word(network: Network) -> &'static str {
         Network::Signal => "signal",
         Network::Messages => "messages",
         Network::Tiny => "tiny",
+        Network::Mattermost => "mattermost",
     }
 }
 
@@ -1062,6 +1067,10 @@ pub enum ProxyScheme {
     Socks5,
 }
 
+/// The environment variable chatd starts mediad with, so mediad's own download follows the
+/// proxy setting ([`ProxyConfig::for_child`]).
+pub const PROXY_ENV: &str = "TINYCLIENT_PROXY";
+
 /// Resolved proxy configuration read from settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProxyConfig {
@@ -1073,6 +1082,17 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
+    /// The value of [`PROXY_ENV`] for a child process: `None` for the system's proxy (the child
+    /// reads the environment), `none` for a direct connection, else the custom proxy's address.
+    /// A custom proxy that is not filled in names one that refuses, so nothing goes out directly.
+    pub fn for_child(&self) -> Option<String> {
+        match self.mode {
+            ProxyMode::System => None,
+            ProxyMode::None => Some("none".to_owned()),
+            ProxyMode::Custom => Some(self.custom_url(None).ok().flatten().unwrap_or_else(|| "http://127.0.0.1:1".to_owned())),
+        }
+    }
+
     /// Returns the proxy URL for `Custom` mode, or an error if `Custom` is incomplete (fail closed).
     pub fn custom_url(&self, password: Option<&str>) -> Result<Option<String>, String> {
         if self.mode != ProxyMode::Custom {
@@ -1567,6 +1587,18 @@ mod tests {
         assert!(valid(GLOBAL, AUTO_WATCH_SHARE, "on"));
         assert!(valid(GLOBAL, AUTO_WATCH_SHARE, "off"));
         assert!(!valid(&account_scope(&account(Network::Tiny)), AUTO_WATCH_SHARE, "off"));
+    }
+
+    #[test]
+    fn mattermost_names_default_to_the_full_name_and_take_only_its_two_words() {
+        let values = Values::default();
+        assert_eq!(values.word(GLOBAL, MATTERMOST_NAMES), "full");
+        for word in MATTERMOST_NAMES_CHOICES {
+            assert!(valid(GLOBAL, MATTERMOST_NAMES, word), "{word}");
+        }
+        assert!(!valid(GLOBAL, MATTERMOST_NAMES, "nickname"));
+        // One choice for the network, not for an account.
+        assert!(!valid(&account_scope(&account(Network::Mattermost)), MATTERMOST_NAMES, "username"));
     }
 
     #[test]

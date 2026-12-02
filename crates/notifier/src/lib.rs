@@ -157,6 +157,43 @@ pub fn screen_locked() -> bool {
     false
 }
 
+/// Whether the system is holding notifications now: Do Not Disturb, a Focus, a presentation or a
+/// full-screen game. The system still takes the banner and holds it; what plays its own sound
+/// asks this first. False where it cannot be told.
+pub fn system_quiet() -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static QUIET: AtomicBool = AtomicBool::new(false);
+        static READ: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut last = READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh = last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5));
+        if !fresh {
+            let now_quiet = windows::quiet();
+            QUIET.store(now_quiet, Ordering::Release);
+            *last = Some(std::time::Instant::now());
+            return now_quiet;
+        }
+        return QUIET.load(Ordering::Acquire);
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static QUIET: AtomicBool = AtomicBool::new(false);
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            QUIET.store(linux::quiet(), Ordering::Release);
+            let _ = std::thread::Builder::new().name("system-quiet".into()).spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                QUIET.store(linux::quiet(), Ordering::Release);
+            });
+        });
+        return QUIET.load(Ordering::Acquire);
+    }
+    #[cfg(not(any(windows, all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))))]
+    false
+}
+
 /// Copies `text` to the system clipboard (used by the notification "Copy code" action).
 pub fn copy_text(text: &str) -> Result<(), String> {
     #[cfg(windows)]
@@ -358,6 +395,11 @@ fn activation(arguments: &str, reply: Option<String>) -> Option<Activation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_whether_the_system_is_quiet_answers_and_keeps_its_answer() {
+        assert_eq!(system_quiet(), system_quiet());
+    }
 
     fn note(kind: Kind) -> Note {
         Note {

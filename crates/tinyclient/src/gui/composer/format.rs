@@ -63,7 +63,7 @@ impl Active {
 /// Whether `network` supports formatting `kind` in its outgoing messages.
 pub(in crate::gui) fn supports(network: Network, kind: Kind) -> bool {
     match network {
-        Network::Messages => false,
+        Network::Messages | Network::Mattermost => false,
         Network::Discord | Network::Tiny => true,
         Network::Slack => !matches!(kind, Kind::Spoiler),
         Network::Telegram => !matches!(kind, Kind::BulletList | Kind::OrderedList),
@@ -77,7 +77,7 @@ pub(in crate::gui) fn supports(network: Network, kind: Kind) -> bool {
 
 /// Whether `network` supports any composer formatting at all.
 pub(in crate::gui) fn supports_any(network: Network) -> bool {
-    !matches!(network, Network::Messages)
+    !matches!(network, Network::Messages | Network::Mattermost)
 }
 
 /// Toolbar button metadata for one formatting action.

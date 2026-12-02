@@ -140,6 +140,12 @@ pub enum PrivacyKey {
     ProfilePhoto,
     /// Who can add this account to groups and channels (`inputPrivacyKeyChatInvite`).
     ChatInvite,
+    /// Whose forwards of this account's messages link back to it (`inputPrivacyKeyForwards`).
+    Forwards,
+    /// Who can see this account's bio (`inputPrivacyKeyAbout`).
+    About,
+    /// Who can see this account's birthday (`inputPrivacyKeyBirthday`).
+    Birthday,
 }
 
 /// Base audience for a network privacy rule.
@@ -1615,6 +1621,25 @@ pub struct ChatSettings {
     /// Protected content: forbid forwarding and saving media (`messages.toggleNoForwards`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_forwards: Option<bool>,
+    /// The group's invite link: off, on, on with admin approval, or replaced by a new one (Signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_link: Option<InviteLink>,
+    /// Only admins may add members (Signal). `false` lets every member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_members_admins_only: Option<bool>,
+    /// Only admins may edit the group's name, photo, description and timer (Signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_info_admins_only: Option<bool>,
+}
+
+/// What `ChatSettings::invite_link` asks of a group's invite link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteLink {
+    Off,
+    On,
+    Approval,
+    Reset,
 }
 
 /// One read-only entry in a channel/supergroup's recent-actions log (`Request::AdminLog`).
@@ -1759,6 +1784,9 @@ pub struct Capabilities {
     /// This account supports deleting messages.
     #[serde(default, skip_serializing_if = "is_false")]
     pub delete: bool,
+    /// A message can be removed for this account alone, leaving everyone else's copy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delete_for_me: bool,
     /// This account supports starting threads on channel / announcement messages.
     #[serde(default, skip_serializing_if = "is_false")]
     pub threads: bool,
@@ -2043,6 +2071,9 @@ pub struct ActiveSession {
     pub last_active: i64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub current: bool,
+    /// A new login nobody has confirmed yet from another device (Telegram `unconfirmed`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -3153,6 +3184,9 @@ pub struct SpaceExpressions {
     pub emojis: Vec<SpaceEmoji>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stickers: Vec<SpaceSticker>,
+    /// The Space's own soundboard sounds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<crate::SoundboardSound>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<SpaceRoleChoice>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -3684,6 +3718,7 @@ mod tests {
         let expr = SpaceExpressions {
             emojis: vec![emoji.clone()],
             stickers: vec![sticker.clone()],
+            sounds: vec![crate::SoundboardSound { id: "9001".into(), name: "airhorn".into(), ..Default::default() }],
             roles: vec![SpaceRoleChoice { id: "4010".into(), name: "mods".into() }],
             static_emoji_limit: 50,
             animated_emoji_limit: 50,

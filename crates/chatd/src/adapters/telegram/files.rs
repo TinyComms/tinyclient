@@ -1072,7 +1072,9 @@ fn download(account: &Account, want: &Want, carried: &mut HashSet<i32>, start: u
         }
         let request = tl::functions::upload::GetFile {
             precise: false,
-            cdn_supported: true,
+            // A CDN redirect names a data centre the library cannot reach or key, so the file
+            // is asked of the ordinary ones, which serve every file.
+            cdn_supported: false,
             location: want.location.clone(),
             offset,
             limit,

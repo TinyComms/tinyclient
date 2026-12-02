@@ -299,6 +299,7 @@ fn network_word(network: Network) -> &'static str {
         Network::Signal => "signal",
         Network::Messages => "messages",
         Network::Tiny => "tiny",
+        Network::Mattermost => "mattermost",
     }
 }
 

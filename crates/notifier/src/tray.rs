@@ -250,9 +250,10 @@ unsafe extern "system" fn wnd_proc(window: HWND, msg: u32, wparam: WPARAM, lpara
     unsafe { DefWindowProcW(window, msg, wparam, lparam) }
 }
 
-/// The icon's click: the window, restored and in front. The same calls the taskbar's raise
-/// makes; the click itself is the person asking, so no foreground permission is needed first.
-fn open() {
+/// The icon's click, and the taskbar's raise: the window, shown if it was closed into the tray,
+/// restored if it was minimised, and in front. The click itself is the person asking, so no
+/// foreground permission is needed first.
+pub(crate) fn open() {
     let Some(window) = main_window() else { return };
     // SAFETY: plain calls on our own window.
     unsafe {

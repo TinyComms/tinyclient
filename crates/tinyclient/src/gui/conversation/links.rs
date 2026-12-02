@@ -54,7 +54,7 @@ pub fn message_link(conversation: &protocol::Key, space: Option<&str>, message: 
         }
         protocol::Network::Slack => space.map(|team| format!("slack://channel?team={team}&id={channel}&message={id}")),
         protocol::Network::Tiny => space.and_then(|origin| protocol::message_link(origin, channel, id)),
-        protocol::Network::Telegram | protocol::Network::Teams | protocol::Network::Signal | protocol::Network::Messages => None,
+        protocol::Network::Telegram | protocol::Network::Teams | protocol::Network::Signal | protocol::Network::Messages | protocol::Network::Mattermost => None,
     }
 }
 
@@ -102,6 +102,23 @@ fn https_telegram_web(url: &str) -> Option<String> {
 pub(in crate::gui) fn is_mailto(url: &str) -> bool {
     url.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
         && url.len() <= 2048
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
+}
+
+/// The address alone. A link is not asked about before the mail app opens, so it does not get
+/// to fill in a subject, a body or more recipients.
+fn mail_address(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
+/// Whether a `tg:` link is handed to Telegram's app unasked: only one from a Telegram
+/// conversation, and never a sign-in link. On another network its label can say anything.
+fn tg_handoff(url: &str, telegram: bool) -> bool {
+    let lower = url.to_ascii_lowercase();
+    telegram
+        && url.len() <= protocol::link::LINK_LIMIT
+        && lower.starts_with("tg:")
+        && !lower.trim_start_matches("tg:").trim_start_matches('/').starts_with("login")
         && !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
 }
 
@@ -185,15 +202,13 @@ impl Pane {
     pub(in crate::gui) fn open_external_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         // An e-mail address Telegram or Slack made a link of: the mail app's, not a site.
         if is_mailto(url) {
-            cx.open_url(url);
+            cx.open_url(mail_address(url));
             return;
         }
         // `tg://` is not http. Destination refuses it, so the click used to do nothing.
         let trimmed = url.trim();
-        if trimmed.len() <= protocol::link::LINK_LIMIT
-            && trimmed.to_ascii_lowercase().starts_with("tg:")
-            && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
-        {
+        let telegram = self.key().is_some_and(|key| key.network == protocol::Network::Telegram);
+        if tg_handoff(trimmed, telegram) {
             cx.open_url(trimmed);
             return;
         }
@@ -533,6 +548,17 @@ mod tests {
             assert!(!is_mailto(bad), "{bad:?}");
             assert!(Destination::parse(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_tg_link_is_handed_over_only_from_telegram_and_mail_gets_the_address_alone() {
+        assert!(tg_handoff("tg://resolve?domain=trail_bot", true));
+        assert!(!tg_handoff("tg://resolve?domain=trail_bot", false));
+        for bad in ["tg://login?token=secret-token-9", "TG:login?token=x", "tg://resolve?domain=a b", "https://t.me/x"] {
+            assert!(!tg_handoff(bad, true), "{bad}");
+        }
+        assert_eq!(mail_address("mailto:mara@example.com?subject=Hi&body=Send%20it"), "mailto:mara@example.com");
+        assert_eq!(mail_address("mailto:mara@example.com"), "mailto:mara@example.com");
     }
 
     #[test]

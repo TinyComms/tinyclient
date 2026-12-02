@@ -172,7 +172,7 @@ pub const APPEARANCE_CAPTION: &str = if cfg!(target_os = "macos") {
 };
 
 /// Settings › Shortcuts, above the list. Click a row, then press the new keys.
-pub const SHORTCUTS_CAPTION: &str = "Click a row, then press the new keys. Reset restores the defaults. A key another command uses is refused. Backspace on a row restores that one.";
+pub const SHORTCUTS_CAPTION: &str = "Click a row, then press the new keys. Reset restores the defaults. A key another command uses is refused. Backspace on a row restores that one. Delete leaves it with no key.";
 
 /// Settings › Notifications, N10: what draws attention to something new in the background.
 pub const FLASH_LABEL: &str = if cfg!(target_os = "macos") {
@@ -486,7 +486,12 @@ pub fn sign_out_caption() -> String {
 
 /// Sign-out confirmation, first paragraph.
 pub fn sign_out_body(network: &str) -> String {
-    format!("This removes from {} the saved sign-in and the saved messages, images and files of this account, and ends this session on {network}.", here())
+    format!("This removes from {} the saved sign-in and the saved messages, images and files of this account. {network} is asked to end this session, but may still list it: check the devices or sessions in {network}'s own settings.", here())
+}
+
+/// Sign-out confirmation, first paragraph, where the network is not asked to end the session.
+pub fn sign_out_body_kept(network: &str) -> String {
+    format!("This removes from {} the saved sign-in and the saved messages, images and files of this account. The session itself is not ended on {network}: to end it, sign out of your sessions in {network}'s own account settings.", here())
 }
 
 /// Clear-cache confirmation.
@@ -562,6 +567,7 @@ mod tests {
         assert_eq!(offline("Discord"), format!("Discord is offline · showing what's on {HERE}"));
         assert_eq!(nothing_opens("discord://channels"), format!("Nothing on {HERE} opens discord://channels"));
         assert!(sign_out_body("Slack").contains("Slack") && sign_out_body("Slack").contains(HERE));
+        assert!(sign_out_body_kept("Slack").contains("not ended on Slack") && sign_out_body_kept("Slack").contains(HERE));
         assert!(clear_saved().contains(HERE));
         assert!(retention_none_yet().contains(HERE));
         assert!(removed_from_here().starts_with("are removed from "));

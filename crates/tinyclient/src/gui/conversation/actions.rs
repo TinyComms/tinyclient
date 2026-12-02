@@ -115,6 +115,8 @@ pub struct Menu {
     pub reactor: Option<(usize, bool)>,
     /// The Apps submenu is open beside this menu.
     pub apps: bool,
+    /// When the reminder on this message is due, once chatd has said there is one.
+    pub reminder: Option<i64>,
 }
 
 /// The forward / copy-to picker, open for one message.
@@ -189,6 +191,8 @@ pub struct Can {
     pub translate: bool,
     /// My own sent message where the network says who read it (`Capabilities::read_by`).
     pub seen_by: bool,
+    /// The sender protected it (`Message::protected`): no copy, save, share or forward.
+    pub protected: bool,
 }
 
 /// The reaction's people are asked of the network: the account can list them, and the message
@@ -283,11 +287,12 @@ pub fn can_with_rights(
     rights: ConversationRights,
 ) -> Can {
     let caps = Capabilities {
-        reply: network != Network::Slack,
+        reply: !matches!(network, Network::Slack | Network::Mattermost),
         edit: network != Network::Messages,
         delete: network != Network::Messages,
-        threads: matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Tiny),
-        direct_threads: matches!(network, Network::Slack),
+        delete_for_me: matches!(network, Network::Signal | Network::Messages | Network::Telegram),
+        threads: matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Tiny | Network::Mattermost),
+        direct_threads: matches!(network, Network::Slack | Network::Mattermost),
         pins: network != Network::Messages,
         forward: network != Network::Messages,
         reactions: true,
@@ -309,12 +314,13 @@ pub fn can_in(
     now: i64,
 ) -> Can {
     let caps = Capabilities {
-        reply: network != Network::Slack,
+        reply: !matches!(network, Network::Slack | Network::Mattermost),
         edit: true,
         edit_window,
         delete: network != Network::Messages,
-        threads: matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Tiny),
-        direct_threads: matches!(network, Network::Slack),
+        delete_for_me: matches!(network, Network::Signal | Network::Messages | Network::Telegram),
+        threads: matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Tiny | Network::Mattermost),
+        direct_threads: matches!(network, Network::Slack | Network::Mattermost),
         pins: network != Network::Messages,
         forward: network != Network::Messages,
         reactions: true,
@@ -381,12 +387,8 @@ pub fn can_with_network_context(
             Some(allowed) => allowed,
             None => caps.delete && (own || (said && rights.delete_others)),
         };
-    let delete_me = act
-        && match network {
-            Network::Signal | Network::Messages => true,
-            Network::Telegram => !matches!(kind, ConversationKind::Channel | ConversationKind::Announcement),
-            _ => false,
-        };
+    // A channel's post is one copy for everyone, so there is none of my own to remove.
+    let delete_me = act && caps.delete_for_me && !matches!(kind, ConversationKind::Channel | ConversationKind::Announcement);
     let unsent = !sent && message.outgoing;
     let delete = delete_everyone || delete_me || (!message.deleted && unsent && own);
     let publish = act
@@ -397,24 +399,27 @@ pub fn can_with_network_context(
     Can {
         act,
         react: act && caps.reactions,
-        reply: act && caps.reply,
+        // A Messages text chat (SMS/MMS) cannot carry a quote, so Reply is not offered there.
+        reply: act && caps.reply && messages_rcs,
         thread: !in_thread && ((sent && message.thread.is_some()) || starts_thread(message, caps, kind)),
         edit,
         delete,
         pin: act && caps.pins && rights.pin,
         publish,
         suppress_embeds: act && network == Network::Discord && caps.suppress_embeds && (own || rights.delete_others),
-        forward: act && caps.forward,
+        forward: act && caps.forward && !message.protected,
         delete_everyone,
         delete_me,
         star: act && (network == Network::Messages || caps.save_messages),
-        remind: act && caps.save_messages,
+        // chatd keeps a reminder itself where the network has none, so every network has it.
+        remind: act,
         unsent,
-        report: act && network == Network::Tiny && !message.outgoing && caps.abuse_reports,
+        report: act && matches!(network, Network::Tiny | Network::Discord) && !message.outgoing && caps.abuse_reports,
         clear_reactions: act && network == Network::Discord && caps.reactions && rights.delete_others && !message.reactions.is_empty(),
         translate: act && caps.translate && network != Network::Signal && !message.text.trim().is_empty(),
         // Telegram counts readers in private chats and small groups, never in a channel.
         seen_by: act && caps.read_by && message.outgoing && !matches!(kind, ConversationKind::Channel | ConversationKind::Announcement),
+        protected: message.protected,
     }
 }
 
@@ -445,6 +450,11 @@ fn sheet_quick(width: f32, adds: bool) -> usize {
 
 fn glyph_of(emoji: &str) -> Div {
     div().text_size(px(15.)).line_height(px(20.)).child(SharedString::from(emoji::display(emoji)))
+}
+
+/// When the reminder on the message `id` is due, if it has one.
+fn reminder_due(reminders: &[protocol::MessageReminder], id: &str) -> Option<i64> {
+    reminders.iter().find(|reminder| reminder.message_id == id).map(|reminder| reminder.due)
 }
 
 /// One row of a message menu that a click or a key can run. The order is [`menu_acts`].
@@ -481,8 +491,10 @@ enum MenuAct {
     Select,
     /// Star or unstar a message (Google Messages) / Save for later (Slack).
     Star,
-    /// Set a reminder on a message ("Remind me…").
+    /// Set a reminder on a message in an hour, or cancel the one it has.
     Remind,
+    /// Set or move the reminder to tomorrow morning.
+    RemindTomorrow,
     /// Report another person's message on a Tiny server.
     Report,
     /// Moderator: remove all reactions from a message.
@@ -666,10 +678,10 @@ fn menu_acts(
     if can.publish {
         acts.push(MenuAct::Publish);
     }
-    if can.act {
+    if can.act && !can.protected {
         acts.push(MenuAct::Forward);
     }
-    if has_text {
+    if has_text && !can.protected {
         acts.push(MenuAct::Copy);
     }
     if can.translate {
@@ -702,6 +714,7 @@ fn menu_acts(
     }
     if can.remind {
         acts.push(MenuAct::Remind);
+        acts.push(MenuAct::RemindTomorrow);
     }
     if can.seen_by {
         acts.push(MenuAct::SeenBy);
@@ -1260,20 +1273,20 @@ impl Pane {
     /// Replying and editing happen in the composer, which is the composer's owner's: this
     /// hands it the message and the caret.
     pub(super) fn reply(&mut self, message: &Rc<Message>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.key().cloned() else {
+            return;
+        };
         let message = message.clone();
-        let _ = self.shell.update(cx, |shell, cx| {
-            shell.composer_reply(&message, cx);
-            shell.composer_focus(window, cx);
-        });
+        let _ = self.shell.update(cx, |shell, cx| shell.composer_reply(&key, &message, window, cx));
     }
 
     pub(super) fn edit(&mut self, message: &Rc<Message>, window: &mut Window, cx: &mut Context<Self>) {
         if message.saved_history { return; }
+        let Some(key) = self.key().cloned() else {
+            return;
+        };
         let message = message.clone();
-        let _ = self.shell.update(cx, |shell, cx| {
-            shell.composer_edit(&message, cx);
-            shell.composer_focus(window, cx);
-        });
+        let _ = self.shell.update(cx, |shell, cx| shell.composer_edit(&key, &message, window, cx));
     }
 
     /// Deletes a message. `at_once` is a Shift-click, which does not ask. A message that
@@ -1321,6 +1334,53 @@ impl Pane {
 
     // The menu.
 
+    /// Asks chatd whether the menu's message has a reminder, so the menu can offer to cancel it.
+    fn ask_reminder(&mut self, message: &Rc<Message>, cx: &mut Context<Self>) {
+        let Some(conversation) = self.key().cloned() else {
+            return;
+        };
+        let id = message.id.clone();
+        cx.spawn(async move |this, cx| {
+            let request = Request::Reminders { conversation };
+            let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
+            let Ok(Response::Reminders { reminders, .. }) = answer else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(menu) = this.menu.as_mut().filter(|menu| menu.message.id == id) {
+                    menu.reminder = reminder_due(&reminders, &id);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Sets, moves or (with `None`) cancels the reminder on a message, and says what happened:
+    /// nothing else on screen shows it.
+    fn remind(&mut self, message: &Message, remind_at: Option<i64>, cx: &mut Context<Self>) {
+        let Some(conversation) = self.key().cloned() else {
+            return;
+        };
+        let request = Request::Remind { conversation, message_id: message.id.clone(), remind_at };
+        cx.spawn(async move |this, cx| {
+            let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
+            let _ = this.update(cx, |this, cx| match answer {
+                Ok(Response::Ok) => {
+                    let words = match remind_at {
+                        Some(due) => format!("Reminder set for {}.", crate::gui::time::tooltip(due)),
+                        None => "Reminder cancelled.".to_owned(),
+                    };
+                    let _ = this.shell.update(cx, |shell, cx| shell.toast(None, words, cx));
+                }
+                Ok(Response::Error { detail, .. }) => this.say(detail, cx),
+                Ok(_) => {}
+                Err(err) => this.say(crate::client::trouble_words("set the reminder", &err), cx),
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_menu(&mut self, message: Rc<Message>, at: Point<Pixels>,
         window: &mut Window, cx: &mut Context<Self>) {
         self.close_picker(cx);
@@ -1328,7 +1388,8 @@ impl Pane {
         self.hover = Some(message.id.clone());
         self.apps_anchor.set(None);
         self.apps_menu.set(None);
-        self.menu = Some(Menu { message, at, focus_before: window.focused(cx), cursor: 0, reactor: None, apps: false });
+        self.menu = Some(Menu { message: message.clone(), at, focus_before: window.focused(cx), cursor: 0, reactor: None, apps: false, reminder: None });
+        self.ask_reminder(&message, cx);
         if let Some(key) = self.key().filter(|key| key.network == Network::Discord).cloned() {
             let _ = self.shell.update(cx, |shell, cx| shell.ask_app_commands(key, CommandKind::Message, cx));
         }
@@ -1386,7 +1447,7 @@ impl Pane {
         }
         self.apps_anchor.set(None);
         self.apps_menu.set(None);
-        self.menu = Some(Menu { message, at, focus_before: window.focused(cx), cursor: 0, reactor: Some((reaction, burst)), apps: false });
+        self.menu = Some(Menu { message, at, focus_before: window.focused(cx), cursor: 0, reactor: Some((reaction, burst)), apps: false, reminder: None });
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1545,6 +1606,7 @@ impl Pane {
         };
         let message = menu.message.clone();
         let at = menu.at;
+        let reminded = menu.reminder.is_some();
         let focus_before = menu.focus_before.clone();
         let emoji = match act {
             MenuAct::Quick(slot) => emoji::quick(self.rules(), &message.reactions, 6)
@@ -1590,6 +1652,7 @@ impl Pane {
             MenuAct::Pin => self.toggle_pin(&message, cx),
             MenuAct::SeenBy => self.seen_by(&message, cx),
             MenuAct::Publish => self.publish_message(&message, cx),
+            MenuAct::Forward if message.protected => {}
             MenuAct::Forward => {
                 let native = self.can(&message).forward;
                 self.open_forward(message, native, window, cx);
@@ -1640,15 +1703,15 @@ impl Pane {
                     cx.background_executor().spawn(async move { let _ = ask(&request); }).detach();
                 }
             }
+            // One row sets a reminder, and takes it back once the message has one.
             MenuAct::Remind => {
-                if let Some(conversation) = self.key().cloned() {
-                    let due = crate::view::now().saturating_add(3600);
-                    let request = Request::Remind {
-                        conversation,
-                        message_id: message.id.clone(),
-                        remind_at: Some(due),
-                    };
-                    cx.background_executor().spawn(async move { let _ = ask(&request); }).detach();
+                let due = (!reminded).then(|| crate::view::now().saturating_add(3600));
+                self.remind(&message, due, cx);
+            }
+            MenuAct::RemindTomorrow => {
+                let tomorrow = crate::gui::composer::schedule::presets(crate::view::now()).into_iter().find(|moment| moment.label.starts_with("Tomorrow"));
+                if let Some(moment) = tomorrow {
+                    self.remind(&message, Some(moment.at), cx);
                 }
             }
             MenuAct::Report => {
@@ -1656,8 +1719,13 @@ impl Pane {
                     let account = open.key.account();
                     let id = message.id.clone();
                     let text = (!message.text.is_empty()).then(|| message.text.clone());
+                    let conversation = open.key.clone();
                     let _ = self.shell.update(cx, |shell, cx| {
-                        shell.tiny_open_report(account, "message", id, String::new(), text, window, cx);
+                        if conversation.network == Network::Tiny {
+                            shell.tiny_open_report(account, "message", id, String::new(), text, window, cx);
+                        } else {
+                            shell.open_message_report(conversation, id, cx);
+                        }
                     });
                 }
             }
@@ -1840,6 +1908,9 @@ impl Pane {
 
     /// A file attachment already on disk, as `(path, name)`, for Save as….
     fn saveable_file(&self, message: &Message) -> Option<(String, String)> {
+        if message.protected {
+            return None;
+        }
         message.attachments.iter().find_map(|attachment| {
             if super::media::shape(attachment) != super::media::Shape::File {
                 return None;
@@ -2036,7 +2107,7 @@ impl Pane {
             if can.edit {
                 rows.push(row("sheet-edit", "icons/pencil.svg", "Edit".into(), false).on_click(then(|this, message, window, cx| this.edit(message, window, cx))).into_any_element());
             }
-            if !message.text.is_empty() {
+            if !message.text.is_empty() && !message.protected {
                 rows.push(row("sheet-copy", "icons/copy.svg", "Copy text".into(), false).on_click(then(|this, message, _, cx| this.copy_text(message, cx))).into_any_element());
             }
             if can.translate {
@@ -2130,7 +2201,7 @@ impl Pane {
                         .into_any_element(),
                 );
             }
-            if can.act {
+            if can.act && !message.protected {
                 let label = if can.forward { "Forward…" } else { "Copy to…" };
                 rows.push(
                     row("sheet-forward", "icons/corner-up-right.svg", label.into(), false)
@@ -2194,8 +2265,13 @@ impl Pane {
                                 let account = open.key.account();
                                 let id = message.id.clone();
                                 let text = (!message.text.is_empty()).then(|| message.text.clone());
+                                let conversation = open.key.clone();
                                 let _ = this.shell.update(cx, |shell, cx| {
-                                    shell.tiny_open_report(account, "message", id, String::new(), text, window, cx);
+                                    if conversation.network == Network::Tiny {
+                                        shell.tiny_open_report(account, "message", id, String::new(), text, window, cx);
+                                    } else {
+                                        shell.open_message_report(conversation, id, cx);
+                                    }
                                 });
                             }
                         }))
@@ -2391,6 +2467,7 @@ impl Pane {
         let shown = self.menu.as_ref()?;
         let message = shown.message.clone();
         let at = shown.at;
+        let reminder = shown.reminder;
         if let Some(reactor) = shown.reactor {
             return self.reactors_layer(&message, reactor, at, window, cx);
         }
@@ -2463,7 +2540,7 @@ impl Pane {
                         .on_click(go(MenuAct::Publish)),
                 );
             }
-            if can.act {
+            if can.act && !message.protected {
                 let label = if can.forward { "Forward…" } else { "Copy to…" };
                 items = items.child(
                     menu_item("forward", Some("icons/corner-up-right.svg"), label, None)
@@ -2475,7 +2552,7 @@ impl Pane {
                 selection.message == message.id && selection.head.is_some()
             });
             let copy = if selected { "Copy selection" } else { "Copy text" };
-            if !message.text.is_empty() {
+            if !message.text.is_empty() && !message.protected {
                 items = items
                     .child(menu_separator())
                     .child(menu_item("copy", Some("icons/copy.svg"), copy, Some("⌘C")).when(lit(MenuAct::Copy), |row| row.bg(theme::selected()))
@@ -2543,8 +2620,9 @@ impl Pane {
             if can.star {
                 let is_slack = self.open.as_ref().is_some_and(|o| o.key.network == Network::Slack);
                 let label = match (is_slack, message.starred) {
-                    (true, true) => "Remove from Later",
-                    (true, false) => "Save for later",
+                    // Not "Later": what is saved here is not listed in Slack's own Later or To-dos.
+                    (true, true) => "Remove from Saved",
+                    (true, false) => "Save message",
                     (false, true) => "Unstar message",
                     (false, false) => "Star message",
                 };
@@ -2555,11 +2633,21 @@ impl Pane {
                 );
             }
             if can.remind {
-                items = items.child(
-                    menu_item("remind", Some("icons/clock.svg"), "Remind me in 1 hour", None)
-                        .when(lit(MenuAct::Remind), |row| row.bg(theme::selected()))
-                        .on_click(go(MenuAct::Remind)),
-                );
+                let first = match reminder {
+                    Some(due) => format!("Cancel reminder ({})", crate::gui::time::tooltip(due)),
+                    None => "Remind me in 1 hour".to_owned(),
+                };
+                items = items
+                    .child(
+                        menu_item("remind", Some("icons/clock.svg"), first, None)
+                            .when(lit(MenuAct::Remind), |row| row.bg(theme::selected()))
+                            .on_click(go(MenuAct::Remind)),
+                    )
+                    .child(
+                        menu_item("remind-tomorrow", Some("icons/clock.svg"), "Remind me tomorrow at 9:00", None)
+                            .when(lit(MenuAct::RemindTomorrow), |row| row.bg(theme::selected()))
+                            .on_click(go(MenuAct::RemindTomorrow)),
+                    );
             }
             if can.seen_by {
                 items = items.child(
@@ -3046,17 +3134,18 @@ impl Pane {
         });
         window.focus(&self.focus, cx);
         cx.notify();
+        // A native forward stays on its account. A copy is a new message, so it may go anywhere.
         let request = Request::Find {
-            network: Some(from.network),
+            network: native.then_some(from.network),
             query: String::new(),
-            limit: 60,
+            limit: protocol::PAGE_LIMIT,
         };
         cx.spawn(async move |this, cx| {
             let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
             if let Ok(Response::Conversations { conversations, .. }) = answer {
                 let same_account: Vec<protocol::Conversation> = conversations
                     .into_iter()
-                    .filter(|c| c.key.account() == account && !c.read_only)
+                    .filter(|c| (!native || c.key.account() == account) && !c.read_only)
                     .collect();
                 let _ = this.update(cx, |this, cx| {
                     if let Some(fwd) = this.forward.as_mut() {
@@ -3166,12 +3255,14 @@ impl Pane {
         } else {
             "Copy".to_owned()
         };
-        let rows = fwd.candidates.iter().take(40).map(|conv| {
+        let rows = fwd.candidates.iter().map(|conv| {
             let key = conv.key.clone();
             let picked = fwd.selected.contains(&key);
             let title = if conv.title.is_empty() { conv.key.id.clone() } else { conv.title.clone() };
+            // A copy lists every account, so each row says which network it is on.
+            let title = if fwd.native { title } else { format!("{title} · {}", conv.key.network.label()) };
             div()
-                .id(ElementId::Name(format!("fwd-{}", conv.key.id).into()))
+                .id(ElementId::Name(format!("fwd-{}-{}-{}", conv.key.network.label(), conv.key.account, conv.key.id).into()))
                 .px(px(10.))
                 .py(px(6.))
                 .rounded(px(theme::R_CONTROL))
@@ -3195,8 +3286,9 @@ impl Pane {
             .max_h(px(max_h))
             .overflow_y_scroll()
             .child(modal_body(format!(
-                "Choose up to {} conversations on this account.",
-                protocol::FORWARD_LIMIT
+                "Choose up to {} conversations{}.",
+                protocol::FORWARD_LIMIT,
+                if fwd.native { " on this account" } else { "" }
             )))
             .child(
                 div()
@@ -4024,7 +4116,8 @@ impl Pane {
     }
 
     pub(super) fn copy_selected(&mut self, cx: &mut Context<Self>) {
-        let msgs = self.selected_messages();
+        let mut msgs = self.selected_messages();
+        msgs.retain(|message| !message.protected);
         if msgs.is_empty() {
             return;
         }
@@ -4443,6 +4536,7 @@ mod tests {
             reply: true,
             edit: true,
             delete: true,
+            delete_for_me: true,
             edit_window: 48 * 3_600,
             pins: true,
             forward: true,
@@ -4490,6 +4584,9 @@ mod tests {
                 MenuAct::Open,
                 MenuAct::Unread,
                 MenuAct::Select,
+                // chatd keeps reminders itself, so every network's menu has them.
+                MenuAct::Remind,
+                MenuAct::RemindTomorrow,
             ]
         );
         // Tiny has Copy link without Open in Tiny.
@@ -4505,7 +4602,7 @@ mod tests {
             vec![MenuAct::Retry, MenuAct::Copy, MenuAct::Drop]);
         assert_eq!(
             menu_acts(on, false, 0, false, false, false, false, true, false, false, false),
-            vec![MenuAct::Reply, MenuAct::Thread, MenuAct::Forward, MenuAct::SaveAs, MenuAct::Unread, MenuAct::Select],
+            vec![MenuAct::Reply, MenuAct::Thread, MenuAct::Forward, MenuAct::SaveAs, MenuAct::Unread, MenuAct::Select, MenuAct::Remind, MenuAct::RemindTomorrow],
         );
         assert!(menu_acts(on, false, 0, false, false, false, false, false, false, true, false).contains(&MenuAct::FavouriteGif));
         let translated = menu_acts(Can { translate: true, ..on }, false, 0, false, true, true, true, false, false, false, true);
@@ -4522,6 +4619,26 @@ mod tests {
         assert!(menu_acts(translatable, false, 0, false, true, false, false, false, false, false, false).contains(&MenuAct::Translate));
         let empty = Message::plain("3", "Mara", "   ", 3, false);
         assert!(!can(&empty, &t_caps, rights, channel, false, 10).translate);
+    }
+
+    #[test]
+    fn a_protected_message_offers_no_copy_forward_or_copy_to() {
+        let mut said = Message::plain("1", "Mara", "for your eyes", 1, false);
+        said.protected = true;
+        let rights = ConversationRights::default();
+        // With native forwarding and without it (where "Copy to…" is the fallback).
+        for forward in [true, false] {
+            let mut caps = telegram_caps();
+            caps.forward = forward;
+            let can = can_with_network(&said, Network::Telegram, &caps, rights, ConversationKind::Channel, false, 10);
+            assert!(can.protected && !can.forward);
+            let acts = menu_acts(can, false, 0, true, true, false, false, false, false, false, false);
+            assert!(!acts.contains(&MenuAct::Copy) && !acts.contains(&MenuAct::Forward), "{acts:?}");
+        }
+        said.protected = false;
+        let open = can_with_network(&said, Network::Telegram, &telegram_caps(), rights, ConversationKind::Channel, false, 10);
+        let acts = menu_acts(open, false, 0, true, true, false, false, false, false, false, false);
+        assert!(acts.contains(&MenuAct::Copy) && acts.contains(&MenuAct::Forward));
     }
 
     #[test]
@@ -4650,6 +4767,11 @@ mod tests {
         let mut mine_sms = Message::plain("s1", "Me", "hey", 1_000, true);
         let sms = can(&mine_sms, &messages_caps(), mod_rights, ConversationKind::Direct, false, 1_100);
         assert!(sms.act && sms.react && !sms.reply && !sms.edit && !sms.delete && !sms.thread && !sms.pin && !sms.forward);
+        // Reply is offered in an RCS chat only: a text chat cannot carry the quote.
+        let quoting = protocol::Capabilities { reply: true, ..messages_caps() };
+        let direct = ConversationKind::Direct;
+        let in_chat = |topic| can_with_network_context(&theirs, Network::Messages, &quoting, none, direct, protocol::Special::None, false, topic, 1_100);
+        assert!(in_chat("RCS message · Encrypted between phones").reply && !in_chat("Text message").reply);
         // Per-message override can still grant or deny edit/delete explicitly.
         mine_sms.can_edit = Some(true);
         mine_sms.can_delete = Some(true);

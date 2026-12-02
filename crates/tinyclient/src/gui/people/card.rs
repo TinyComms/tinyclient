@@ -36,10 +36,14 @@ pub enum Float {
     Conversation { conversation: Conversation, link: Option<String>, alt: bool },
     /// Asked once before a friend is removed or someone is blocked.
     Confirm(Key, RelateAction),
+    /// Asked once before a member of `space` is timed out, kicked or banned.
+    Moderate { person: Key, space: Key, act: Act },
     /// One-line modal to set or clear a friend's private nickname.
     FriendNickname(Key),
     /// Asked once before leaving a group (`silent` suppresses Discord's leave notice).
     Leave { conversation: Conversation, silent: bool },
+    /// Asked once before a channel is archived for every member.
+    Archive(Conversation),
     /// Asked once before clearing history or deleting a chat on the network.
     ClearHistory { conversation: Conversation, delete_chat: bool, revoke: bool },
     /// Confirm sheet before reporting a message, person, or conversation to the network.
@@ -59,8 +63,9 @@ impl Float {
             | Float::Menu(person)
             | Float::Person { person, .. }
             | Float::Confirm(person, _)
+            | Float::Moderate { person, .. }
             | Float::FriendNickname(person) => Some(person),
-            Float::Conversation { .. } | Float::Leave { .. } | Float::ClearHistory { .. } | Float::Report { .. } => None,
+            Float::Conversation { .. } | Float::Leave { .. } | Float::Archive(_) | Float::ClearHistory { .. } | Float::Report { .. } => None,
         }
     }
 }
@@ -144,6 +149,8 @@ pub struct Floating {
     profile_asked: u64,
     /// Read from the shell once the card is up: the Space it was opened from, and their DM.
     place: Option<(Key, String)>,
+    /// What this account may do to members of that Space.
+    space_rights: Option<protocol::SpaceRights>,
     direct: Option<Conversation>,
     /// One-line input for setting a friend's private nickname (`Float::FriendNickname`).
     nick_input: Option<Entity<TextInput>>,
@@ -181,6 +188,7 @@ impl Floating {
             profile: None,
             profile_asked: 0,
             place: None,
+            space_rights: None,
             direct: None,
             nick_input: None,
             nick_error: None,
@@ -253,6 +261,7 @@ impl Floating {
             self.profile = None;
         }
         self.place = None;
+        self.space_rights = None;
         self.direct = None;
         self.space_roles.clear();
         self.roles_loaded = false;
@@ -267,9 +276,10 @@ impl Floating {
                 let manage = place.as_ref().is_some_and(|(key, _)| {
                     shell.spaces.iter().any(|space| space.key == *key && space.key.network == Network::Discord && space.rights.manage_roles)
                 });
-                (place, direct, manage)
+                let rights = place.as_ref().and_then(|(key, _)| shell.spaces.iter().find(|space| space.key == *key)).map(|space| space.rights);
+                (place, direct, manage, rights)
             });
-            let Ok((place, direct, manage)) = held else {
+            let Ok((place, direct, manage, rights)) = held else {
                 return;
             };
             let space = place.as_ref().map(|(key, _)| key.clone());
@@ -279,6 +289,7 @@ impl Floating {
                     return;
                 }
                 this.place = place;
+                this.space_rights = rights;
                 this.direct = direct;
                 this.manage_roles = manage;
                 cx.notify();
@@ -514,6 +525,9 @@ impl Floating {
             close_direct: super::scene_can_close_direct(&self.scene, person),
             can_block: self.scene.blocks_accounts.contains(&person.account()),
             can_friend_nickname: self.scene.accounts.iter().any(|own| own.key == person.account() && own.can.friend_nickname),
+            moderate: self
+                .space_rights
+                .filter(|_| !self.scene.accounts.iter().any(|own| own.key == person.account() && own.me == person.id)),
         }
     }
 
@@ -1222,6 +1236,19 @@ impl Floating {
                     }
                 })))
             }
+            Item::Timeout | Item::Kick | Item::Ban => {
+                let (id, icon, words, act) = match item {
+                    Item::Timeout => ("menu-timeout", "icons/clock.svg", "Time out for 1 hour…", Act::Timeout),
+                    Item::Kick => ("menu-kick", "icons/log-out.svg", "Kick…", Act::Kick),
+                    _ => ("menu-ban", "icons/ban.svg", "Ban…", Act::Ban),
+                };
+                let target = person.map(|person| person.key.clone()).zip(self.place.as_ref().map(|(space, _)| space.clone()));
+                div().child(menu_item_danger(id, Some(icon), words).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some((person, space)) = target.clone() {
+                        this.turn_to(Float::Moderate { person, space, act }, cx);
+                    }
+                })))
+            }
             Item::StartVideoChat => {
                 let row = conversation.cloned();
                 let words = if row.as_ref().is_some_and(|r| r.kind == protocol::ConversationKind::Channel) {
@@ -1489,7 +1516,9 @@ impl Floating {
 
     fn confirm_clear_history(&self, row: &Conversation, delete_chat: bool, revoke: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let title = if delete_chat { format!("Delete chat with {}?", row.title) } else { format!("Clear history with {}?", row.title) };
-        let words = if delete_chat {
+        let words = if delete_chat && row.key.network == Network::Messages {
+            format!("This deletes the whole conversation with {} from the Messages app on your phone, and removes it from tinyclient.", row.title)
+        } else if delete_chat {
             format!("This permanently deletes your copy of the chat with {} on {} and removes it from tinyclient.", row.title, row.key.network.label())
         } else {
             format!("This permanently clears your message history in {} on {}.", row.title, row.key.network.label())
@@ -1497,7 +1526,8 @@ impl Floating {
         let verb = if delete_chat { "Delete chat" } else { "Clear history" };
         let size = window.viewport_size();
         let wide = CONFIRM_WIDTH.min((f32::from(size.width) - 32.).max(200.));
-        let can_revoke = row.kind == protocol::ConversationKind::Direct;
+        // Messages removes the chat from this phone only, never from the other person's.
+        let can_revoke = row.kind == protocol::ConversationKind::Direct && row.key.network != Network::Messages;
         let toggle_row = row.clone();
         let target = row.clone();
         let mut panel = div()
@@ -1655,7 +1685,8 @@ impl Floating {
             )
             .child(modal_body(format!("Choose a reason. If {network} does not accept reports from here, tinyclient will open it in {network}.")))
             .child(reasons)
-            .child(block_row)
+            // Blocking goes with reporting a person. A message's report names nobody to block.
+            .when(matches!(target, protocol::ReportTarget::Person(_)), |sheet| sheet.child(block_row))
             .child(
                 modal_buttons()
                     .child(button("report-cancel", ButtonKind::Secondary, "Cancel").on_click(cx.listener(|this, _, _, cx| this.close(cx))))
@@ -1667,10 +1698,30 @@ impl Floating {
                             block,
                         };
                         let fallback = fallback_link.clone();
+                        // A network that takes no reports from here never saw "also block".
+                        let also_block = match &send_target {
+                            protocol::ReportTarget::Person(key) if block => this.hub.person(key),
+                            _ => None,
+                        };
+                        let shell = this.shell.clone();
                         this.close(cx);
                         super::ask_later(cx, req, move |answer, cx| {
-                            if matches!(answer, Ok(Response::Error { code: protocol::ErrorCode::Unsupported, .. })) && !fallback.is_empty() {
-                                cx.open_url(&fallback);
+                            let said = match answer {
+                                Ok(Response::Error { code: protocol::ErrorCode::Unsupported, .. }) => {
+                                    if !fallback.is_empty() {
+                                        cx.open_url(&fallback);
+                                    }
+                                    if let Some(person) = &also_block {
+                                        let _ = shell.update(cx, |shell, cx| shell.relate(person, RelateAction::Block, cx));
+                                    }
+                                    None
+                                }
+                                Ok(Response::Error { detail, .. }) => Some((("icons/circle-alert.svg", theme::danger()), detail)),
+                                Ok(_) => Some((("icons/check.svg", theme::text_soft()), "Report sent.".to_owned())),
+                                Err(err) => Some((("icons/circle-alert.svg", theme::danger()), crate::client::trouble_words("people", &err))),
+                            };
+                            if let Some((icon, words)) = said {
+                                let _ = shell.update(cx, |shell, cx| shell.toast(Some(icon), words, cx));
                             }
                         });
                     }))),
@@ -1783,8 +1834,10 @@ impl Render for Floating {
         let is_modal = matches!(
             float,
             Float::Confirm(..)
+                | Float::Moderate { .. }
                 | Float::FriendNickname(_)
                 | Float::Leave { .. }
+                | Float::Archive(_)
                 | Float::ClearHistory { .. }
                 | Float::Report { .. }
         );
@@ -1816,9 +1869,19 @@ impl Render for Floating {
                 let act = super::info::act_of(action);
                 (self.confirm(act, &person.name, person.key.network, window, cx, move |shell, cx| shell.relate(&target, action, cx)), true)
             }
+            (Float::Moderate { space, act, .. }, Some(person)) => {
+                let (target, space, act) = (person.clone(), space.clone(), *act);
+                let then = move |shell: &mut Shell, cx: &mut Context<Shell>| shell.moderate_member(space.clone(), &target, act, cx);
+                (self.confirm(act, &person.name, person.key.network, window, cx, then), true)
+            }
             (Float::FriendNickname(_), Some(person)) => (self.confirm_friend_nickname(person, window, cx), true),
             (Float::Leave { conversation, silent }, _) => {
                 (self.confirm_leave(conversation, *silent, window, cx), true)
+            }
+            (Float::Archive(conversation), _) => {
+                let key = conversation.key.clone();
+                let then = move |shell: &mut Shell, cx: &mut Context<Shell>| shell.file_conversation(key.clone(), None, Some(true), None, None, cx);
+                (self.confirm(Act::Archive, &conversation.title, conversation.key.network, window, cx, then), true)
             }
             (Float::ClearHistory { conversation, delete_chat, revoke }, _) => {
                 (self.confirm_clear_history(conversation, *delete_chat, *revoke, window, cx), true)

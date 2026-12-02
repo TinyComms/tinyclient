@@ -88,7 +88,9 @@ const VIRTUAL: &[&str] = &[
 
 /// True for software devices: a call never lands on one unless the user picked it.
 pub fn is_virtual(name: &str) -> bool {
-    let name = name.to_lowercase();
+    // "Virtual surround" is a feature of real headsets (a common USB gaming headset is named
+    // for it), not a software device.
+    let name = name.to_lowercase().replace("virtual surround", "");
     VIRTUAL.iter().any(|mark| name.contains(mark))
 }
 
@@ -305,7 +307,7 @@ mod tests {
         for name in ["Krisp Speaker (Krisp Audio)", "CABLE Input (VB-Audio Virtual Cable)", "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", "Microphone (NVIDIA Broadcast)", "Speakers (Steam Streaming Speakers)"] {
             assert!(is_virtual(name), "{name}");
         }
-        for name in [HEADSET_MIC, HEADSET_EAR, "Speakers (2- USB Audio Device)", "LG ULTRAGEAR (NVIDIA High Definition Audio)", "Realtek Digital Output (Realtek(R) Audio)"] {
+        for name in [HEADSET_MIC, HEADSET_EAR, "Headset Earphone (HyperX Virtual Surround Sound)", "Speakers (2- USB Audio Device)", "LG ULTRAGEAR (NVIDIA High Definition Audio)", "Realtek Digital Output (Realtek(R) Audio)"] {
             assert!(!is_virtual(name), "{name}");
         }
     }

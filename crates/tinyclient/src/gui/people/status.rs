@@ -60,14 +60,14 @@ pub fn states(network: Network, can: &protocol::Capabilities) -> &'static [Prese
         Network::Slack => &[Presence::Online, Presence::Idle],
         Network::Tiny if can.presence_status => &[Presence::Online, Presence::Idle, Presence::Dnd, Presence::Offline],
         // Signal shows no presence at all.
-        Network::Telegram | Network::Signal | Network::Messages | Network::Tiny => &[],
+        Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => &[],
     }
 }
 
 fn has_status_text(network: Network, can: &protocol::Capabilities) -> bool {
     match network {
         Network::Tiny => can.presence_status,
-        Network::Telegram | Network::Signal | Network::Messages => false,
+        Network::Telegram | Network::Signal | Network::Messages | Network::Mattermost => false,
         _ => true,
     }
 }
@@ -163,7 +163,8 @@ impl ClearAfter {
             ClearAfter::Minutes30 => Some(now + 30 * 60),
             ClearAfter::Hour1 => Some(now + 3600),
             ClearAfter::Hours4 => Some(now + 4 * 3600),
-            ClearAfter::Today => Some(now + 24 * 3600 - (now.rem_euclid(24 * 3600))),
+            // The user's midnight, not the one in UTC.
+            ClearAfter::Today => Some(now + crate::gui::time::until_midnight(now) as i64),
             ClearAfter::ThisWeek => Some(now + 7 * 24 * 3600),
         }
     }

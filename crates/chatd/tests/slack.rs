@@ -427,6 +427,12 @@ impl Fake {
         };
         let found = match call.method.as_str() {
             "chat.postMessage" => return self.post(call),
+            "chat.command" => {
+                if channel.is_empty() || param("command").is_empty() {
+                    return refused("invalid_arguments");
+                }
+                Some(json!({"ok": true, "response": format!("Ran {} {}", param("command"), param("text"))}))
+            }
             "chat.meMessage" => {
                 let text = param("text");
                 if channel.is_empty() || text.is_empty() {
@@ -1208,62 +1214,83 @@ impl Fake {
                 self.fixture(token, &format!("conversations.history.{channel}{page}"))
             }
             "conversations.replies" => self.fixture(token, &format!("conversations.replies.{channel}")),
-            "activity.feed" => {
+            // Slack's own web client sends `mode`, `types` and the filter flags, and Slack refuses a call
+            // without them as `invalid_arguments`. An item names its message by channel and timestamp
+            // (a thread or an app bundle keeps them under `bundle_info`) and carries no text: the
+            // client asks `messages.list` for that. The shapes are those of a captured feed.
+            "activity.feed" => Some(if param("mode") != "chrono_v1" || param("types").is_empty() || param("is_activity_inbox") != "true" {
+                json!({"ok": false, "error": "invalid_arguments"})
+            } else {
+                let wanted: Vec<&str> = param("types").split(',').collect();
                 let all = vec![
                     json!({
-                        "id": "act-1",
                         "feed_ts": "1760000900.000100",
                         "is_unread": true,
                         "item": {
-                            "type": "at_mention",
-                            "message": {
-                                "channel": "C0GEN",
-                                "ts": "1760000900.000100",
-                                "user": "U0ANA",
-                                "text": "hey <@U0ME> check this"
-                            }
+                            "type": "at_user",
+                            "message": {"author_user_id": "U0ANA", "channel": "C0GEN", "is_broadcast": false, "ts": "1760000900.000100"}
                         }
                     }),
                     json!({
-                        "id": "act-2",
                         "feed_ts": "1760000901.000100",
                         "is_unread": true,
                         "item": {
                             "type": "thread_v2",
-                            "message": {
-                                "channel": "C0GEN",
-                                "ts": "1760000901.000100",
-                                "thread_ts": ROOT,
-                                "user": "U0BEN",
-                                "text": "following up in thread"
-                            }
+                            "bundle_info": {"payload": {"thread_entry": {
+                                "channel_id": "C0GEN", "latest_ts": "1760000901.000100", "thread_ts": ROOT, "unread_msg_count": 1
+                            }}}
                         }
                     }),
                     json!({
-                        "id": "act-3",
                         "feed_ts": "1760000902.000100",
                         "is_unread": true,
                         "item": {
-                            "type": "reaction",
-                            "reaction": {
-                                "channel": "C0GEN",
-                                "item_ts": ROOT,
-                                "user": "U0ANA",
-                                "name": "+1"
-                            },
-                            "message": {
-                                "channel": "C0GEN",
-                                "ts": ROOT,
-                                "text": "first message"
-                            }
+                            "type": "message_reaction",
+                            "message": {"channel": "C0GEN", "ts": ROOT},
+                            "reaction": {"name": "+1", "user": "U0ANA"}
+                        }
+                    }),
+                    json!({
+                        "feed_ts": "1760000903.000100",
+                        "is_unread": true,
+                        "is_bot": true,
+                        "item": {
+                            "type": "bot_dm_bundle",
+                            "bundle_info": {"payload": {"message": {"channel": "D0ANA", "ts": "1760000903.000100"}}, "unread_count": 1}
                         }
                     }),
                 ];
-                Some(json!({
-                    "ok": true,
-                    "items": all,
-                    "response_metadata": {"next_cursor": ""}
-                }))
+                let items: Vec<Value> = all.into_iter().filter(|item| wanted.contains(&item["item"]["type"].as_str().unwrap_or(""))).collect();
+                json!({"ok": true, "items": items, "response_metadata": {"next_cursor": ""}})
+            }),
+            // The messages of a page of the feed, in one call: `message_ids` is a JSON list of
+            // channels with the timestamps wanted in each.
+            "messages.list" => {
+                let asked: Vec<Value> = serde_json::from_str(param("message_ids")).unwrap_or_default();
+                let mut data = serde_json::Map::new();
+                for group in asked {
+                    let messages: Vec<Value> = group["timestamps"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|ts| {
+                            let ts = ts.as_str()?;
+                            let (user, text) = match ts {
+                                "1760000900.000100" => ("U0ANA", "hey <@U0ME> check this"),
+                                "1760000901.000100" => ("U0BEN", "following up in thread"),
+                                ROOT => ("U0ME", "first message"),
+                                "1760000903.000100" => ("U0BEN", "Your report is ready"),
+                                _ => return None,
+                            };
+                            Some(json!({"type": "message", "ts": ts, "user": user, "text": text}))
+                        })
+                        .collect();
+                    data.insert(
+                        group["channel"].as_str().unwrap_or("").to_owned(),
+                        json!({"messages": messages, "latest_updates": {}, "unchanged_messages": []}),
+                    );
+                }
+                Some(json!({"ok": true, "messages": {}, "messages_data": data}))
             }
             "activity.mark" => Some(json!({"ok": true})),
             "bookmarks.list" => {
@@ -1593,6 +1620,12 @@ impl Fake {
                 }
                 Some(json!({"ok": true}))
             }
+            "views.submit" => match param("view_id") {
+                "" => return refused("invalid_arguments"),
+                "V0STEPS" => Some(json!({"ok": true, "response_action": "update", "view": {"id": "V0STEPS", "type": "modal"}})),
+                "V0WRONG" => Some(json!({"ok": true, "response_action": "errors", "errors": {"b1": "Too short."}})),
+                _ => Some(json!({"ok": true})),
+            },
             method => self.fixture(token, method),
         };
         found.map_or_else(|| refused("unknown_method"), ok)
@@ -3818,6 +3851,14 @@ fn info_mute_pins_files_emoji_threads_and_a_scheduled_send_ask_slack_once_each()
     assert_eq!(scheduled.params["text"], "standup &lt;in&gt; 1h");
     assert_eq!(scheduled.params["unfurl_links"], "false");
     assert!(world.fake.calls(ALPHA, "chat.postMessage").is_empty());
+
+    // Deleting the row that stands for it calls the schedule off: nothing was posted to delete.
+    let row = world.until("the scheduled row", || world.messages(&general).into_iter().find(|message| message.id.starts_with("scheduled:")));
+    let deletes = world.fake.calls(ALPHA, "chat.delete").len();
+    assert_eq!(world.ask(Request::Delete { conversation: general.clone(), message_id: row.id.clone(), scope: protocol::DeleteScope::Everyone }), Response::Ok);
+    assert_eq!(world.fake.calls(ALPHA, "chat.deleteScheduledMessage").len(), 1);
+    assert_eq!(world.fake.calls(ALPHA, "chat.delete").len(), deletes);
+    assert!(world.message(&general, &row.id).is_none());
 }
 
 #[test]
@@ -4357,32 +4398,54 @@ fn slack_activity_feed_lists_mentions_threads_reactions_and_marks_read() {
     let account = AccountKey { network: Network::Slack, account: "T01ALPHA".into() };
     assert!(world.account("T01ALPHA").can.activity_feed, "Slack should advertise activity_feed");
 
-    // Fetch unfiltered activity feed: mention, thread reply, and reaction.
+    // The unfiltered feed: a mention, a thread reply, a reaction and an app message. Slack's feed
+    // carries no text, so the rows have it only if chatd fetched the messages.
     let Response::ActivityFeed { items, cursor } = world.ask(Request::ActivityFeed {
         account: account.clone(),
         kind: None,
         cursor: None,
         limit: 20,
     }) else {
-        panic!("expected Response::ActivityFeed");
+        panic!("expected Response::ActivityFeed, Slack refused the request");
     };
     assert!(cursor.is_none());
-    assert_eq!(items.len(), 3);
+    assert_eq!(items.len(), 4);
     assert_eq!(items[0].kind, protocol::ActivityItemKind::Mention);
     assert_eq!(items[0].conversation, alpha("C0GEN"));
     assert_eq!(items[0].message_id, "1760000900.000100");
     assert_eq!(items[0].actor, "Ana");
+    assert!(items[0].text.contains("check this"), "{:?}", items[0].text);
     assert!(items[0].unread);
 
+    // A thread row names its message inside `bundle_info`; the author comes with the text.
     assert_eq!(items[1].kind, protocol::ActivityItemKind::ThreadReply);
+    assert_eq!(items[1].conversation, alpha("C0GEN"));
     assert_eq!(items[1].thread_id.as_deref(), Some(format!("C0GEN:{ROOT}").as_str()));
+    assert_eq!(items[1].actor, "Ben Ito");
+    assert_eq!(items[1].text, "following up in thread");
 
     assert_eq!(items[2].kind, protocol::ActivityItemKind::Reaction);
     assert_eq!(items[2].emoji, "👍");
     assert_eq!(items[2].message_id, ROOT);
     assert_eq!(items[2].actor, "Ana");
+    assert_eq!(items[2].text, "first message");
 
-    // Filter by Reaction returns only the reaction row.
+    assert_eq!(items[3].kind, protocol::ActivityItemKind::App);
+    assert_eq!(items[3].conversation, alpha("D0ANA"));
+    assert_eq!(items[3].text, "Your report is ready");
+
+    // The request is the one Slack's web client sends, and one `messages.list` fetched all four.
+    let feeds = world.fake.calls(ALPHA, "activity.feed");
+    assert_eq!(feeds.len(), 1);
+    assert_eq!(feeds[0].params.get("mode").map(String::as_str), Some("chrono_v1"));
+    assert!(feeds[0].params.get("types").is_some_and(|types| types.contains("thread_v2") && types.contains("at_user")));
+    let lists = world.fake.calls(ALPHA, "messages.list");
+    assert_eq!(lists.len(), 1, "a page of rows costs one call, not one per row");
+    let asked: Vec<Value> = serde_json::from_str(&lists[0].params["message_ids"]).unwrap();
+    let wanted: usize = asked.iter().map(|group| group["timestamps"].as_array().map_or(0, Vec::len)).sum();
+    assert_eq!(wanted, 4);
+
+    // Filter by Reaction: Slack is asked for reactions only, and answers just that row.
     let Response::ActivityFeed { items: reactions, .. } = world.ask(Request::ActivityFeed {
         account: account.clone(),
         kind: Some(protocol::ActivityItemKind::Reaction),
@@ -4392,18 +4455,69 @@ fn slack_activity_feed_lists_mentions_threads_reactions_and_marks_read() {
         panic!("expected Response::ActivityFeed");
     };
     assert_eq!(reactions.len(), 1);
-    assert_eq!(reactions[0].id, "act-3");
+    assert_eq!(reactions[0].id, "1760000902.000100");
+    let feeds = world.fake.calls(ALPHA, "activity.feed");
+    assert_eq!(feeds[1].params.get("types").map(String::as_str), Some("message_reaction"));
 
     // Mark one item read calls activity.mark with item_id.
     let Response::Ok = world.ask(Request::ActivityMarkRead {
         account,
-        item_id: Some("act-3".into()),
+        item_id: Some("1760000902.000100".into()),
     }) else {
         panic!("expected Response::Ok");
     };
     let mark = world.fake.calls(ALPHA, "activity.mark");
     assert_eq!(mark.len(), 1);
-    assert_eq!(mark[0].params.get("item_id").map(String::as_str), Some("act-3"));
+    assert_eq!(mark[0].params.get("item_id").map(String::as_str), Some("1760000902.000100"));
+}
+
+#[test]
+fn slack_activity_rows_stay_without_a_preview_when_messages_list_is_refused() {
+    let world = World::start();
+    world.ready();
+    world.fake.refusing.lock().unwrap().insert("messages.list".to_owned(), "ratelimited".to_owned());
+
+    let account = AccountKey { network: Network::Slack, account: "T01ALPHA".into() };
+    let Response::ActivityFeed { items, .. } = world.ask(Request::ActivityFeed { account, kind: None, cursor: None, limit: 20 }) else {
+        panic!("expected Response::ActivityFeed, a refused messages.list must not fail the feed");
+    };
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].kind, protocol::ActivityItemKind::Mention);
+    assert_eq!(items[0].message_id, "1760000900.000100");
+    assert!(items.iter().all(|item| item.text.is_empty()), "{items:?}");
+}
+
+#[test]
+fn slack_activity_feed_filters_calls_and_other_kinds() {
+    let world = World::start();
+    world.ready();
+
+    let account = AccountKey { network: Network::Slack, account: "T01ALPHA".into() };
+
+    // MissedCall has no Slack activity equivalent: returns empty without hitting Slack.
+    let Response::ActivityFeed { items: calls, cursor } = world.ask(Request::ActivityFeed {
+        account: account.clone(),
+        kind: Some(protocol::ActivityItemKind::MissedCall),
+        cursor: None,
+        limit: 20,
+    }) else {
+        panic!("expected Response::ActivityFeed for MissedCall");
+    };
+    assert!(calls.is_empty(), "{calls:?}");
+    assert!(cursor.is_none());
+    assert!(world.fake.calls(ALPHA, "activity.feed").is_empty());
+
+    // Other asks Slack for the full feed, then drops mentions/threads/reactions/apps post-mapping.
+    let Response::ActivityFeed { items: other, .. } = world.ask(Request::ActivityFeed {
+        account,
+        kind: Some(protocol::ActivityItemKind::Other),
+        cursor: None,
+        limit: 20,
+    }) else {
+        panic!("expected Response::ActivityFeed for Other");
+    };
+    assert!(other.is_empty(), "{other:?}");
+    assert_eq!(world.fake.calls(ALPHA, "activity.feed").len(), 1);
 }
 
 #[test]
@@ -5284,7 +5398,7 @@ fn slack_save_for_later_and_reminders() {
     );
     assert!(!world.message(&general, &target).unwrap().starred);
 
-    // Set a reminder on a message -> calls reminders.add and stores reminder.
+    // A reminder on a message is chatd's own: Slack's retired reminder methods are not called.
     let future = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 3600;
     assert_eq!(
         world.ask(Request::Remind {
@@ -5294,11 +5408,12 @@ fn slack_save_for_later_and_reminders() {
         }),
         Response::Ok
     );
-    let added = world.fake.calls(ALPHA, "reminders.add");
-    assert_eq!(added.len(), 1, "expected reminders.add call");
-    assert_eq!(added[0].params.get("time").map(String::as_str), Some(future.to_string().as_str()));
+    let Response::Reminders { reminders, .. } = world.ask(Request::Reminders { conversation: general.clone() }) else {
+        panic!("expected Reminders");
+    };
+    assert_eq!(reminders.len(), 1, "the reminder is kept by chatd: {reminders:?}");
 
-    // Cancel the reminder -> calls reminders.delete.
+    // Cancelling it forgets it here.
     assert_eq!(
         world.ask(Request::Remind {
             conversation: general.clone(),
@@ -5307,7 +5422,7 @@ fn slack_save_for_later_and_reminders() {
         }),
         Response::Ok
     );
-    assert_eq!(world.fake.calls(ALPHA, "reminders.delete").len(), 1, "expected reminders.delete call");
+    assert!(world.fake.calls(ALPHA, "reminders.add").is_empty() && world.fake.calls(ALPHA, "reminders.delete").is_empty());
 }
 
 #[test]
@@ -6217,7 +6332,7 @@ fn slack_block_kit_interactive_controls_and_actions() {
     let chk_actions: Value = serde_json::from_str(&chk_call.params["actions"]).unwrap();
     assert_eq!(chk_actions[0]["selected_options"].as_array().map(Vec::len), Some(2));
 
-    // 3. Socket `view_opened` does not disrupt the socket, and `message_changed` updates controls in place.
+    // 3. Socket `view_opened` (a form with nothing to fill in) does not disrupt the socket, and `message_changed` updates controls in place.
     world.fake.push(ALPHA, json!({"type": "view_opened", "view": {"id": "V0MODAL1", "type": "modal"}}));
     world.fake.push(
         ALPHA,
@@ -6259,6 +6374,31 @@ fn slack_block_kit_interactive_controls_and_actions() {
         }
         other => panic!("expected Refused for action_not_found, got {other:?}"),
     }
+}
+
+#[test]
+fn slack_form_submit_says_what_the_app_answered() {
+    let world = World::start();
+    world.ready();
+    world.general();
+    let submit = |view: &str| {
+        world.ask(Request::ModalSubmit {
+            conversation: alpha("C0GEN"),
+            modal_id: view.into(),
+            application_id: String::new(),
+            custom_id: String::new(),
+            values: vec![("b1
+a1".into(), "ok".into())],
+        })
+    };
+    assert_eq!(submit("V0DONE"), Response::Ok);
+    let call = world.fake.calls(ALPHA, "views.submit").pop().expect("views.submit called");
+    assert_eq!(call.params.get("view_id").map(String::as_str), Some("V0DONE"));
+    let state: Value = serde_json::from_str(&call.params["state"]).unwrap();
+    assert_eq!(state["values"]["b1"]["a1"]["value"], "ok");
+    // The app's own words about a field, and a next step this form cannot show.
+    assert!(matches!(submit("V0WRONG"), Response::Error { code: ErrorCode::Refused, detail } if detail == "Too short."));
+    assert!(matches!(submit("V0STEPS"), Response::Error { code: ErrorCode::Refused, detail } if detail.contains("Continue in Slack")));
 }
 
 #[test]
@@ -7415,7 +7555,7 @@ fn slack_slash_commands_builtins_unknown_handoff_completion_and_ephemeral() {
     let me_call = world.fake.calls(ALPHA, "chat.meMessage").pop().expect("chat.meMessage called");
     assert_eq!((me_call.params["channel"].as_str(), me_call.params["text"].as_str()), ("C0GEN", "waves"));
 
-    // 2. `/unknown x` is not stored as a failed channel row. The handoff is ephemeral.
+    // 2. `/unknown x` is handed to Slack to run, never posted as channel text. Its answer is ephemeral.
     let post_before = world.fake.calls(ALPHA, "chat.postMessage").len();
     let (tx, rx) = std::sync::mpsc::channel();
     let sock = world.dir.join("chat.sock");
@@ -7436,7 +7576,7 @@ fn slack_slash_commands_builtins_unknown_handoff_completion_and_ephemeral() {
                 since = seq;
                 for change in changes {
                     if let Change::Ephemeral { conversation, message } = change {
-                        if conversation == general_wait && message.text.contains("Commands run in the official app") {
+                        if conversation == general_wait && message.text.contains("Ran /unknown x") {
                             let _ = tx.send(*message);
                             return;
                         }
@@ -7449,7 +7589,9 @@ fn slack_slash_commands_builtins_unknown_handoff_completion_and_ephemeral() {
     let _unknown = world.send(&general, "slash-unk-1", "/unknown x");
     let got = rx.recv_timeout(Duration::from_secs(5)).expect("unknown command handoff is ephemeral");
     assert!(got.ephemeral);
-    assert!(got.text.contains("Commands run in the official app"));
+    assert_eq!(got.text, "Ran /unknown x", "what Slack answered is what is shown");
+    let ran = world.fake.calls(ALPHA, "chat.command").pop().expect("chat.command called");
+    assert_eq!((ran.params["command"].as_str(), ran.params["text"].as_str(), ran.params["channel"].as_str()), ("/unknown", "x", "C0GEN"));
     assert_eq!(got.id, "ephemeral:slash-unk-1");
     assert_eq!(world.fake.calls(ALPHA, "chat.postMessage").len(), post_before, "unknown command must not post as channel text");
     world.until("pending unknown command row is gone", || {

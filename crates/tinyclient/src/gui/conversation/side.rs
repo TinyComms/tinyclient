@@ -243,7 +243,7 @@ fn apply_search_query(page: &mut SearchPage, scope: Scope, words: &str) {
 fn asked_words(code: protocol::ErrorCode, detail: &str) -> String {
     if detail.contains("does not understand") {
         crate::client::OTHER_ANSWER.to_owned()
-    } else if detail == "the network did not answer" {
+    } else if detail.starts_with("the network did not answer") {
         "The network did not answer. Try again.".to_owned()
     } else if let Some(network) = detail.strip_suffix(" is not signed in") {
         format!("{network} isn't signed in.")
@@ -426,15 +426,15 @@ fn pane_open(open: &protocol::Conversation) -> pane::Open {
 /// first reply. Discord's does not exist until the thread channel is created.
 pub(super) fn thread_key(conversation: &Key, kind: ConversationKind, root: &Message) -> Option<Key> {
     let caps = Capabilities {
-        threads: matches!(conversation.network, Network::Slack | Network::Teams | Network::Discord | Network::Tiny),
-        direct_threads: conversation.network == Network::Slack,
+        threads: matches!(conversation.network, Network::Slack | Network::Teams | Network::Discord | Network::Tiny | Network::Mattermost),
+        direct_threads: matches!(conversation.network, Network::Slack | Network::Mattermost),
         ..Capabilities::default()
     };
     let id = if let Some(thread) = &root.thread {
         thread.id.clone()
     } else if super::actions::starts_thread(root, &caps, kind) {
         match conversation.network {
-            Network::Slack | Network::Tiny if !conversation.id.contains(':') && !root.id.contains(':') => {
+            Network::Slack | Network::Tiny | Network::Mattermost if !conversation.id.contains(':') && !root.id.contains(':') => {
                 format!("{}:{}", conversation.id, root.id)
             }
             Network::Teams if !conversation.id.contains(";messageid=") && !root.id.contains(";messageid=") => {
@@ -3354,6 +3354,10 @@ mod tests {
         let chain = thread_key(&teams, channel, &root).unwrap();
         assert_eq!(chain.id, "19:general@thread.tacv2;messageid=m1");
         assert_eq!(thread_key(&teams, ConversationKind::Direct, &root), None, "a Teams chat does not start a thread");
+        // Mattermost names it as Slack does, in a channel and in a chat, since a reply there is a thread.
+        let mattermost = Key::new(&AccountKey { network: Network::Mattermost, account: "mm".into() }, "chan1");
+        assert_eq!(thread_key(&mattermost, channel, &root).unwrap().id, "chan1:m1");
+        assert_eq!(thread_key(&mattermost, ConversationKind::Direct, &root).unwrap().id, "chan1:m1");
         let mut broadcast = root.clone();
         broadcast.reply_to = Some(ReplyTo { id: "parent".into(), sender: "Ana".into(), snippet: "earlier".into(), person: None, deleted: false, thumb: None, story: false });
         assert_eq!(thread_key(&key("C_a"), channel, &broadcast), None);

@@ -56,6 +56,21 @@ pub(crate) use transfer::prove_device_transfer;
 #[cfg_attr(not(target_os = "android"), allow(unused_imports))]
 pub(crate) use signin::qr::read::luma as read_qr_luma;
 
+/// The lab's empty-conversation driver (`polish/01` §5). With nothing open, the conversation
+/// region names every network the window offers, in the rail's order.
+pub(crate) fn prove_empty_conversation() -> Result<(), &'static str> {
+    let line = state::Shell::empty_conversation_line();
+    let mut from = 0;
+    for network in layout::NETWORK_ORDER {
+        let name = network.label();
+        match line[from..].find(name) {
+            Some(at) => from += at + name.len(),
+            None => return Err("the empty conversation leaves a network out"),
+        }
+    }
+    Ok(())
+}
+
 /// The lab's focus-ring driver. A keyboard scroll frame uses an inset ring, not a fill.
 pub(crate) fn prove_focus_ring() -> Result<(), &'static str> {
     if components::scroll::frame_focus_ring().iter().all(|shadow| shadow.inset) {
@@ -206,6 +221,12 @@ pub(crate) fn prove_open_at_login() -> Result<(), &'static str> {
 /// The lab's command-palette driver. Rebinding Quick Switcher moves the chord and the label.
 pub(crate) fn prove_command_palette() -> Result<(), &'static str> {
     keymap::prove()
+}
+
+/// The lab's shortcut-no-key driver. A shortcut can be left with no key and stays that way
+/// after a restart.
+pub(crate) fn prove_shortcut_no_key() -> Result<(), &'static str> {
+    keymap::prove_no_key()
 }
 
 /// The lab's screen-lock driver. Idle past the timeout covers the window and a message names nothing.
@@ -921,11 +942,7 @@ impl Shell {
 
     /// Follow the rendered tab order, including the rail and toolbar controls.
     fn focus_region(&mut self, forward: bool, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        if forward {
-            window.focus_next(cx);
-        } else {
-            window.focus_prev(cx);
-        }
+        components::tab(forward, window, cx);
         if self.sidebar_state.focus.is_focused(window) {
             self.cursor_to_open();
             cx.notify();
@@ -935,6 +952,7 @@ impl Shell {
     /// The window's keys, on its root so they work wherever focus is. A text field's own keys
     /// win while it has focus.
     fn keys(&self, root: Div, cx: &mut Context<Self>) -> Div {
+        components::dialog_scope(cx);
         macro_rules! places {
             ($root:expr, $($action:ty => $index:expr),*) => {
                 $root$(.on_action(cx.listener(|this, _: &$action, window, cx| this.visit_place($index, window, cx))))*
@@ -1703,6 +1721,7 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
     #[cfg(feature = "gui-shot")]
     LAUNCHED.get_or_init(std::time::Instant::now);
     app::crash::install();
+    conversation::draw::clear_opened();
     app::read_reduce_motion();
     theme::read_system_contrast();
     if let Some(word) = flag("--theme") {
@@ -1851,8 +1870,15 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                 links.borrow_mut().push_back(action.link());
             }
             cx.spawn(async move |cx| {
+                let mut locked = lock::held();
                 loop {
                     cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    // An idle window draws no frames, so the lock's deadline is checked here,
+                    // and every window is drawn again when the lock comes on or goes.
+                    lock::tick();
+                    if std::mem::replace(&mut locked, lock::held()) != locked {
+                        cx.update(|cx| cx.refresh_windows());
+                    }
                     // The tray's Quit (G3) is a flag the icon's window set from GPUI's own
                     // thread; this loop delivers it, so the ask waits at most one tick and
                     // runs the menu bar's quit, which stops chatd.
@@ -1888,23 +1914,23 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                             cx.update(|cx| {
                                 dispatch_quick(action, cx);
                                 cx.refresh_windows();
-                                cx.activate(true);
+                                attention::come_forward(cx);
                             });
                         } else if let Some((server, room_id)) = protocol::parse_room_link(&next) {
                             links.borrow_mut().pop_front();
                             let _ = window.update(cx, |shell, _, cx| {
                                 shell.tiny_open_room_link(&server, &room_id, cx);
                             });
-                            cx.update(|cx| { cx.refresh_windows(); cx.activate(true); });
+                            cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
                         } else if let Some((origin, conv_id, msg_id)) = protocol::parse_message_link(&next) {
                             links.borrow_mut().pop_front();
                             let _ = window.update(cx, |shell, _, cx| {
                                 shell.tiny_open_message_link(&origin, &conv_id, &msg_id, cx);
                             });
-                            cx.update(|cx| { cx.refresh_windows(); cx.activate(true); });
+                            cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
                         } else if cx.update(|cx| signin::open_invite(&next, cx)) {
                             links.borrow_mut().pop_front();
-                            cx.update(|cx| { cx.refresh_windows(); cx.activate(true); });
+                            cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
                         }
                     }
                 }

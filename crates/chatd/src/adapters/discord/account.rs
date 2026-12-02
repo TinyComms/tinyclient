@@ -107,6 +107,7 @@ impl Discord {
                         .and_then(iso_seconds)
                         .unwrap_or_default(),
                     current: is_current,
+                    unconfirmed: false,
                 }
             })
             .collect();

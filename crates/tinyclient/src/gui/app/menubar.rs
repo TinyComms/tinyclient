@@ -263,7 +263,11 @@ fn close_secondary(cx: &mut App) -> bool {
     if !is_secondary(main.map(|main| main.window_id()), active.window_id()) {
         return false;
     }
-    if !super::super::conversation::close_popout(active, cx) && !super::super::call::popout::close_popout(active, cx) {
+    if !super::super::conversation::close_popout(active, cx)
+        && !super::super::call::popout::close_popout(active, cx)
+        && !super::super::call::share_hud::close_hud(active, cx)
+        && !settings::close_window(active, cx)
+    {
         let _ = active.update(cx, |_, window, _| window.remove_window());
     }
     true
@@ -319,9 +323,11 @@ pub fn app_actions(cx: &mut App) {
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &CloseWindow, cx| close_front_window(cx));
-    cx.on_action(|_: &ShowWindow, cx| cx.activate(true));
-    cx.on_action(|_: &Settings, cx| settings::open(settings::Section::last(), cx));
-    cx.on_action(|_: &About, cx| settings::open(settings::Section::About, cx));
+    cx.on_action(|_: &ShowWindow, cx| crate::gui::attention::come_forward(cx));
+    // No window opens over the lock, whichever window (or none) had the keys.
+    let unlocked = || !crate::gui::lock::held();
+    cx.on_action(move |_: &Settings, cx| if unlocked() { settings::open(settings::Section::last(), cx) });
+    cx.on_action(move |_: &About, cx| if unlocked() { settings::open(settings::Section::About, cx) });
     cx.on_action(|_: &CheckForUpdates, cx| {
         if matches!(crate::update::shown(), crate::update::Shown::Ready { .. }) {
             crate::update::reopen_after_quit();
@@ -337,8 +343,8 @@ pub fn app_actions(cx: &mut App) {
         })
         .detach();
     });
-    cx.on_action(|_: &KeyboardShortcuts, cx| settings::open(settings::Section::Shortcuts, cx));
-    cx.on_action(|_: &ShowLogs, cx| super::super::logs::open(cx));
+    cx.on_action(move |_: &KeyboardShortcuts, cx| if unlocked() { settings::open(settings::Section::Shortcuts, cx) });
+    cx.on_action(move |_: &ShowLogs, cx| if unlocked() { super::super::logs::open(cx) });
 }
 
 impl Shell {

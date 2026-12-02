@@ -9,6 +9,7 @@ use protocol::{
     AccountKey, Change, Key, MediaFile, Occupants, Person, Presence, RelateAction, Relation, Request, Response,
     Typist, Watching, ROWS_WATCHED, WATCH_LIMIT,
 };
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -57,7 +58,7 @@ const IDLE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// Who and what is on screen, per view, and what chatd was last told.
 #[derive(Default)]
 pub struct WatchSet {
-    sources: BTreeMap<&'static str, Vec<Key>>,
+    sources: BTreeMap<Cow<'static, str>, Vec<Key>>,
     /// The conversation rows each list has on screen, for their previews.
     rows: BTreeMap<&'static str, Vec<Key>>,
     conversation: Option<Key>,
@@ -79,12 +80,13 @@ impl WatchSet {
     }
 
     /// The people one view draws now, replacing what it drew before. True when that changed.
-    pub fn people(&mut self, source: &'static str, people: Vec<Key>, now: Instant) -> bool {
+    pub fn people(&mut self, source: impl Into<Cow<'static, str>>, people: Vec<Key>, now: Instant) -> bool {
+        let source = source.into();
         if people.is_empty() {
-            if self.sources.remove(source).is_none() {
+            if self.sources.remove(&source).is_none() {
                 return false;
             }
-        } else if self.sources.get(source) == Some(&people) {
+        } else if self.sources.get(&source) == Some(&people) {
             return false;
         } else {
             self.sources.insert(source, people);
@@ -359,7 +361,7 @@ impl Hub {
 
     /// The people `source` draws now. Call it whenever the visible rows change, with every
     /// person on screen; an empty list when the view goes away.
-    pub fn watch(&self, source: &'static str, people: impl IntoIterator<Item = Key>, cx: &mut App) {
+    pub fn watch(&self, source: impl Into<Cow<'static, str>>, people: impl IntoIterator<Item = Key>, cx: &mut App) {
         let people = people.into_iter().collect();
         if self.0.borrow_mut().watch.people(source, people, Instant::now()) {
             self.schedule(cx);
@@ -683,6 +685,13 @@ impl Hub {
             .filter(|p| p.key.account() == *account && p.relation == Relation::Friend)
             .cloned()
             .collect();
+        out.sort_by_key(|p| p.name.to_lowercase());
+        out
+    }
+
+    /// Everyone known on `account`, sorted by name.
+    pub fn everyone(&self, account: &AccountKey) -> Vec<Person> {
+        let mut out: Vec<Person> = self.0.borrow().people.values().filter(|p| p.key.account() == *account).cloned().collect();
         out.sort_by_key(|p| p.name.to_lowercase());
         out
     }
@@ -1054,5 +1063,21 @@ mod tests {
         assert!(!Fetched::Asked.ask_again(at + FILE_AGAIN * 10));
         file.path = Some("/media/a".into());
         assert!(matches!(Fetched::of(&file, at), Some(Fetched::Here(_))));
+    }
+
+    #[test]
+    fn distinct_pane_reactor_sources_do_not_clobber_each_other() {
+        let mut watch = WatchSet::default();
+        let t0 = Instant::now();
+        assert!(watch.people(Cow::Owned("reactors:1".into()), vec![key("u1")], t0));
+        assert!(watch.people(Cow::Owned("reactors:2".into()), vec![key("u2")], t0));
+        let wanted = watch.wanted();
+        assert!(wanted.people.contains(&key("u1")));
+        assert!(wanted.people.contains(&key("u2")));
+        // Repeating the same list for either pane is a no-op.
+        assert!(!watch.people(Cow::Owned("reactors:1".into()), vec![key("u1")], t0));
+        // Clearing one pane keeps the other pane's reactors intact.
+        assert!(watch.people(Cow::Owned("reactors:2".into()), Vec::new(), t0));
+        assert_eq!(watch.wanted().people, vec![key("u1")]);
     }
 }

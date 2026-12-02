@@ -4,9 +4,13 @@
 //! - Incoming conference invitation rings (`messageActionConferenceCall`) + `phone.declineConferenceCallInvite`
 //! - Adding people to a running 1:1 call (upgrading to an encrypted conference) or conference via
 //!   `phone.inviteConferenceCallParticipant`, and removing participants via `phone.deleteConferenceCallParticipants`
-//! - Synchronizing and verifying the conference E2EE blockchain via `phone.getGroupCallChainBlocks`,
+//! - Synchronizing and verifying the conference block chain via `phone.getGroupCallChainBlocks`,
 //!   `phone.sendConferenceCallBroadcast`, and `updateGroupCallChainBlocks` — FAILING CLOSED if any
 //!   chain block fails verification (never falling back to unencrypted).
+//!
+//! The blocks are this app's own format, not Telegram's: a conference only works between copies
+//! of this app, a conference Telegram's own apps are in is refused, and the call is reported as
+//! encrypted to the server only, never as end-to-end (see `mediad::telegram_e2ee`).
 
 use super::call;
 use super::peers::Who;
@@ -28,6 +32,10 @@ const BLOCK_VERSION: u8 = 1;
 const BLOCK_DOMAIN: &[u8] = b"tde2e-block-sig-v1:";
 pub const SUB_CHAIN_STATE: i32 = 0;
 pub const SUB_CHAIN_BROADCAST: i32 = 1;
+/// Said when a block is not in this app's format, which is every conference Telegram's own apps
+/// started or joined.
+const UNSUPPORTED_FORMAT: &str =
+    "This call uses Telegram's encrypted group call format, which this app does not support yet. Join it in Telegram.";
 
 pub(super) fn is_conference_id(id: &str) -> bool {
     id.starts_with(CONF_PREFIX)
@@ -37,7 +45,7 @@ pub(super) fn conv_id_of(call_id: i64) -> String {
     format!("{CONF_PREFIX}{call_id}")
 }
 
-/// Canonical `tde2e`-compatible chain block format shared with `mediad::telegram_e2ee`.
+/// This app's own chain block format, shared with `mediad::telegram_e2ee`. Not Telegram's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainMember {
     pub user_id: i64,
@@ -147,7 +155,7 @@ impl ChainVerifier {
             return Err("Empty conference chain block.".to_owned());
         }
         let block: ChainBlock =
-            serde_json::from_slice(raw).map_err(|_| "Malformed conference chain block.".to_owned())?;
+            serde_json::from_slice(raw).map_err(|_| UNSUPPORTED_FORMAT.to_owned())?;
         if block.version != BLOCK_VERSION {
             return Err("Unsupported conference chain block version.".to_owned());
         }
@@ -263,7 +271,7 @@ impl ChainVerifier {
         }
         if self.state_height.is_none() {
             return CallSecurity {
-                mode: protocol::SecurityMode::Pending,
+                mode: protocol::SecurityMode::Transport,
                 required: true,
                 ..CallSecurity::default()
             };
@@ -433,7 +441,7 @@ fn publish_conference_participants(account: &Account) {
                 muted,
                 ..Participant::default()
             });
-            if ssrc > 0 {
+            if ssrc != 0 {
                 sources.push(TelegramGroupSource { ssrc, user_id: id });
             }
         }
@@ -514,7 +522,7 @@ pub(super) fn resolve_slug(account: &Account, slug: &str) -> Result<ConferenceCa
                 participants_count: (gc.participants_count.max(0) as u32).max(participants.len() as u32),
                 participants,
                 video: false,
-                e2ee: gc.conference,
+                e2ee: false,
             })
         }
         tl::enums::GroupCall::Discarded(_) => Err(Fault::Refused("This conference call has ended.".to_owned())),
@@ -602,7 +610,8 @@ pub(super) fn create(account: &Account, video: bool, join: bool) -> Result<Confe
             participants_count: 0,
             participants: Vec::new(),
             video,
-            e2ee: true,
+            // Not end-to-end: see the module comment.
+            e2ee: false,
         });
     }
 
@@ -730,11 +739,13 @@ fn join_resolved(
             account.ctx.call_failed(
                 &conv_id,
                 CallFailure::Encryption,
-                "Encrypted conference verification failed. Refusing to join unencrypted.",
+                if why == UNSUPPORTED_FORMAT { UNSUPPORTED_FORMAT } else { "Conference verification failed. Refusing to join." },
             );
-            return Err(Fault::Refused(format!(
-                "Conference chain verification failed: {why}"
-            )));
+            return Err(Fault::Refused(if why == UNSUPPORTED_FORMAT {
+                why
+            } else {
+                format!("Conference chain verification failed: {why}")
+            }));
         }
     }
 
@@ -1047,7 +1058,7 @@ pub(super) fn on_participants(account: &Account, update: &tl::types::UpdateGroup
                 if p.left {
                     active.participants.remove(&who);
                 } else {
-                    active.participants.insert(who, (p.source.max(0) as u32, p.muted));
+                    active.participants.insert(who, (p.source as u32, p.muted));
                 }
             }
             true
@@ -1290,8 +1301,8 @@ pub fn prove_wave18a() -> Result<(), String> {
     .encode();
     verifier.verify_block(SUB_CHAIN_STATE, &b0)?;
     let sec1 = verifier.security(1001);
-    if sec1.mode != protocol::SecurityMode::EndToEnd || sec1.emojis.len() != 4 {
-        return Err("genesis conference block did not produce 4 E2EE emojis".to_owned());
+    if sec1.mode != protocol::SecurityMode::Transport || !sec1.emojis.is_empty() {
+        return Err("a conference must not be reported as end-to-end encrypted".to_owned());
     }
 
     let b0_hash: [u8; 32] = Sha256::digest(&b0).into();
@@ -1313,8 +1324,8 @@ pub fn prove_wave18a() -> Result<(), String> {
     .encode();
     verifier.verify_block(SUB_CHAIN_STATE, &b1)?;
     let sec2 = verifier.security(1001);
-    if sec2.emojis == sec1.emojis {
-        return Err("conference emojis did not update on membership change".to_owned());
+    if sec2.epoch <= sec1.epoch {
+        return Err("conference epoch did not move on membership change".to_owned());
     }
 
     let b1_hash: [u8; 32] = Sha256::digest(&b1).into();

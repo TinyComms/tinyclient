@@ -47,6 +47,8 @@ pub struct Held {
     /// The same with mentions in the network's form: what is sent.
     pub wire: String,
     pub reply_to: Option<String>,
+    /// What the send carried besides its text: it goes again with the same.
+    pub with: protocol::Outgoing,
     /// Unix seconds of the Return, for the row's place and time.
     pub since: i64,
     pub typed: Typed,
@@ -57,7 +59,12 @@ pub struct Held {
 
 impl Held {
     pub fn new(conversation: Key, client_id: String, text: String, wire: String, reply_to: Option<String>, since: i64, now: Instant) -> Held {
-        Held { conversation, client_id, text, wire, reply_to, since, typed: Typed::default(), at: now, stage: Stage::Waiting }
+        Held { conversation, client_id, text, wire, reply_to, with: protocol::Outgoing::default(), since, typed: Typed::default(), at: now, stage: Stage::Waiting }
+    }
+
+    pub fn with(mut self, with: protocol::Outgoing) -> Held {
+        self.with = with;
+        self
     }
 
     pub fn typed(mut self, typed: Typed) -> Held {

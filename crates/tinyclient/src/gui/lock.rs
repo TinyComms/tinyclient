@@ -126,6 +126,8 @@ pub struct Session {
     pub policy: Policy,
     pub held: bool,
     unlocked: bool,
+    wrong_attempts: u32,
+    cooldown_until: Option<std::time::Instant>,
 }
 
 impl Session {
@@ -134,6 +136,8 @@ impl Session {
             policy,
             held: false,
             unlocked: true,
+            wrong_attempts: 0,
+            cooldown_until: None,
         }
     }
 
@@ -144,6 +148,8 @@ impl Session {
             policy,
             held,
             unlocked: !held,
+            wrong_attempts: 0,
+            cooldown_until: None,
         }
     }
 
@@ -165,15 +171,41 @@ impl Session {
     pub fn unlock_verified(&mut self) -> bool {
         self.held = false;
         self.unlocked = true;
+        self.wrong_attempts = 0;
+        self.cooldown_until = None;
         true
     }
 
+    pub fn cooldown_remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.cooldown_until.and_then(|until| until.checked_duration_since(now)).filter(|d| !d.is_zero())
+    }
+
     pub fn unlock_phrase(&mut self, phrase: &str) -> bool {
+        self.unlock_phrase_at(phrase, std::time::Instant::now())
+    }
+
+    pub fn unlock_phrase_at(&mut self, phrase: &str, now: std::time::Instant) -> bool {
+        if self.cooldown_remaining(now).is_some() {
+            return false;
+        }
         if self.policy.passphrase_matches(phrase) {
             self.held = false;
             self.unlocked = true;
+            self.wrong_attempts = 0;
+            self.cooldown_until = None;
             true
         } else {
+            self.wrong_attempts = self.wrong_attempts.saturating_add(1);
+            let wait_secs = match self.wrong_attempts {
+                0..=4 => 0,
+                5 => 5,
+                6 => 15,
+                7 => 30,
+                _ => 60,
+            };
+            if wait_secs > 0 {
+                self.cooldown_until = Some(now + std::time::Duration::from_secs(wait_secs));
+            }
             false
         }
     }
@@ -360,6 +392,8 @@ static LIVE: Mutex<Live> = Mutex::new(Live {
         },
         held: false,
         unlocked: true,
+        wrong_attempts: 0,
+        cooldown_until: None,
     },
     error: String::new(),
     asking: false,
@@ -400,8 +434,8 @@ pub fn set_policy(policy: Policy) {
         // after unlock.
         live.session.policy = policy;
     });
-    if armed_now {
-        touch();
+    if armed_now && !held() {
+        restart_idle();
     }
     publish(held());
     refresh_cover();
@@ -436,9 +470,16 @@ pub fn set_unlock_error(words: impl Into<String>) {
 }
 
 pub fn touch() {
-    if held() {
-        return;
+    // The deadline is checked first: input after a quiet spell meets the cover, it does not
+    // push the deadline back.
+    tick();
+    if !held() {
+        restart_idle();
     }
+}
+
+/// The idle clock starts again from now: after input, an unlock, or the lock being turned on.
+fn restart_idle() {
     *TOUCHED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
@@ -453,7 +494,8 @@ fn idle_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Covers the window once the policy says so. Called from the frame.
+/// Covers the window once the policy says so. Called from the frame, from the app's timer
+/// (an idle window draws no frames) and before input counts as activity.
 pub fn tick() {
     let screen = screen_is_locked();
     let changed = with_live(|live| {
@@ -469,16 +511,19 @@ pub fn tick() {
 
 pub fn unlock_phrase(phrase: &str) -> bool {
     let ok = with_live(|live| {
-        let ok = live.session.unlock_phrase(phrase);
+        let now = std::time::Instant::now();
+        let ok = live.session.unlock_phrase_at(phrase, now);
         if ok {
             live.error.clear();
+        } else if let Some(wait) = live.session.cooldown_remaining(now) {
+            live.error = format!("Too many attempts. Try again in {}s.", wait.as_secs().max(1));
         } else {
             live.error = "That passphrase is not the one you set.".to_owned();
         }
         ok
     });
     if ok {
-        touch();
+        restart_idle();
         publish(false);
         refresh_cover();
     }
@@ -491,7 +536,7 @@ pub fn unlock_verified() {
         live.error.clear();
         live.asking = false;
     });
-    touch();
+    restart_idle();
     publish(false);
     refresh_cover();
 }
@@ -787,13 +832,29 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// The lock is one per process: the tests that set it take turns.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_minute_away_covers_the_window_and_a_message_names_nothing() {
         prove().unwrap();
     }
 
     #[test]
+    fn input_after_the_deadline_meets_the_cover() {
+        let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        install(armed(Away::Minute, false));
+        unlock_verified();
+        assert!(!held());
+        *TOUCHED.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(120));
+        touch();
+        assert!(held(), "input after two quiet minutes must not reset the idle clock");
+        unlock_verified();
+    }
+
+    #[test]
     fn a_policy_change_does_not_unlock_a_held_session() {
+        let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         install(armed(Away::Minute, false));
         assert!(held());
         set_policy(Policy::default());
@@ -802,5 +863,22 @@ mod tests {
         unlock_verified();
         assert!(!held());
         assert!(!hides_switcher());
+    }
+
+    #[test]
+    fn repeated_wrong_passphrases_trigger_cooldown() {
+        let mut policy = armed(Away::Minute, false);
+        policy.set_passphrase("correct-horse");
+        let mut session = Session::at_launch(policy);
+        let t0 = Instant::now();
+        for _ in 0..4 {
+            assert!(!session.unlock_phrase_at("wrong", t0));
+            assert!(session.cooldown_remaining(t0).is_none());
+        }
+        assert!(!session.unlock_phrase_at("wrong", t0));
+        assert!(session.cooldown_remaining(t0).is_some(), "5th wrong try must enforce cooldown");
+        assert!(!session.unlock_phrase_at("correct-horse", t0 + Duration::from_secs(2)), "blocked during cooldown");
+        assert!(session.unlock_phrase_at("correct-horse", t0 + Duration::from_secs(6)), "unlocks after cooldown");
+        assert!(!session.held);
     }
 }

@@ -12,6 +12,7 @@
 
 use super::wire::{Event, Fault, Wire};
 use super::{Saved, SavedDc};
+use crate::adapters::net;
 use grammers_client::client::{ClientConfiguration, NoRetries, UpdatesConfiguration};
 use grammers_client::peer::{Peer, PeerMap};
 use grammers_client::Client;
@@ -20,7 +21,9 @@ use grammers_session::types::{ChannelState, DcOption, PeerAuth, PeerId, PeerInfo
 use grammers_session::updates::UpdatesLike;
 use grammers_session::{BoxFuture, Session, SessionData};
 use grammers_tl_types::{self as tl, Identifiable};
+use protocol::settings::{ProxyConfig, ProxyMode};
 use std::collections::HashSet;
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -144,6 +147,71 @@ impl Vault {
     }
 }
 
+/// Loopback relays standing in for data centres while a Custom proxy is set, as
+/// `(data centre, relay)`. grammers is built without its own proxy support (it would add a
+/// resolver and a SOCKS library, and knows no HTTP proxy), so it is given the relay's address
+/// and the relay reaches the data centre through `net::dial_via_proxy`, like chatd's other
+/// connections.
+static RELAYS: Mutex<Vec<(SocketAddrV4, SocketAddrV4)>> = Mutex::new(Vec::new());
+
+/// The address grammers is to dial for `option`: its own, or a relay's with a Custom proxy.
+/// A relay that cannot be opened gives a dead address, never the data centre's.
+fn through_proxy(mut option: DcOption) -> DcOption {
+    if net::proxy_config().mode == ProxyMode::Custom {
+        option.ipv4 = relay_for(option.ipv4, net::proxy_config).unwrap_or(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1));
+    }
+    option
+}
+
+/// The data centre a relay stands in for.
+fn behind_relay(relay: SocketAddrV4) -> Option<SocketAddrV4> {
+    RELAYS.lock().ok()?.iter().find(|(_, known)| *known == relay).map(|(real, _)| *real)
+}
+
+fn relay_for(real: SocketAddrV4, config: fn() -> ProxyConfig) -> Option<SocketAddrV4> {
+    let mut relays = RELAYS.lock().ok()?;
+    if let Some((_, relay)) = relays.iter().find(|(known, _)| *known == real) {
+        return Some(*relay);
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+    let SocketAddr::V4(relay) = listener.local_addr().ok()? else {
+        return None;
+    };
+    let accept = move || {
+        for client in listener.incoming().flatten() {
+            // The setting is read for each connection. With the proxy switched off again or out
+            // of reach the connection is dropped: a relay never dials the data centre itself.
+            let _ = std::thread::Builder::new().name("telegram-proxy-pump".into()).spawn(move || {
+                if let Ok(Some(upstream)) = net::dial_via_proxy(&config(), &real.ip().to_string(), real.port()) {
+                    pump(client, upstream);
+                }
+            });
+        }
+    };
+    std::thread::Builder::new().name("telegram-proxy-relay".into()).spawn(accept).ok()?;
+    relays.push((real, relay));
+    Some(relay)
+}
+
+/// Carries bytes both ways until either side closes, then closes the other.
+fn pump(client: TcpStream, upstream: TcpStream) {
+    // The proxy handshake ran under timeouts. An idle session must not.
+    let _ = (upstream.set_read_timeout(None), upstream.set_write_timeout(None));
+    let _ = (client.set_nodelay(true), upstream.set_nodelay(true));
+    let (Ok(mut from_client), Ok(mut from_upstream)) = (client.try_clone(), upstream.try_clone()) else {
+        return;
+    };
+    let (mut to_client, mut to_upstream) = (client, upstream);
+    let up = std::thread::Builder::new().name("telegram-proxy-pump".into()).spawn(move || {
+        let _ = std::io::copy(&mut from_client, &mut to_upstream);
+        let _ = to_upstream.shutdown(Shutdown::Both);
+    });
+    if up.is_ok() {
+        let _ = std::io::copy(&mut from_upstream, &mut to_client);
+    }
+    let _ = to_client.shutdown(Shutdown::Both);
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -171,11 +239,15 @@ impl Session for Vault {
     }
 
     fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Poisoned> {
-        Ok(self.data()?.dc_options.get(&dc_id).cloned())
+        Ok(self.data()?.dc_options.get(&dc_id).cloned().map(through_proxy))
     }
 
     fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), Poisoned>> {
-        let dc_option = dc_option.clone();
+        let mut dc_option = dc_option.clone();
+        // grammers hands back the address it was given. What is kept is the data centre's.
+        if let Some(real) = behind_relay(dc_option.ipv4) {
+            dc_option.ipv4 = real;
+        }
         Box::pin(async move {
             let before = self.data()?.dc_options.insert(dc_option.id, dc_option.clone());
             if before.as_ref() != Some(&dc_option) {
@@ -362,20 +434,34 @@ async fn run(api_id: i32, vault: Arc<Vault>, mut jobs: UnboundedReceiver<Job>, e
         auto_cache_peers: true,
     };
     let client = Client::with_configuration(handle.clone(), configuration);
+    let initial_proxy_gen = net::proxy_generation();
     let pool = tokio::spawn(runner.run());
-    let following = tokio::spawn(follow(client, updates, events));
-    while let Some(job) = jobs.recv().await {
-        let Ok(home) = vault.home_dc_id() else {
-            break;
-        };
-        let thin = handle.thin.clone();
-        tokio::spawn(async move {
-            let answer = match tokio::time::timeout(job.timeout, thin.invoke_in_dc(job.dc.unwrap_or(home), job.body)).await {
-                Ok(result) => result.map_err(fault),
-                Err(_) => Err(Fault::Net("Telegram request timed out".to_owned())),
-            };
-            let _ = job.reply.send(answer);
-        });
+    let following = tokio::spawn(follow(client, updates, events.clone()));
+    let mut proxy_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    proxy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            job = jobs.recv() => {
+                let Some(job) = job else { break };
+                let Ok(home) = vault.home_dc_id() else {
+                    break;
+                };
+                let thin = handle.thin.clone();
+                tokio::spawn(async move {
+                    let answer = match tokio::time::timeout(job.timeout, thin.invoke_in_dc(job.dc.unwrap_or(home), job.body)).await {
+                        Ok(result) => result.map_err(fault),
+                        Err(_) => Err(Fault::Net("Telegram request timed out".to_owned())),
+                    };
+                    let _ = job.reply.send(answer);
+                });
+            }
+            _ = proxy_tick.tick() => {
+                if net::proxy_generation() != initial_proxy_gen {
+                    let _ = events.send(Event::Closed("proxy settings changed".to_owned()));
+                    break;
+                }
+            }
+        }
     }
     following.abort();
     handle.thin.quit();
@@ -483,6 +569,53 @@ mod tests {
         assert_eq!(dir.get(who).unwrap().member, Some(true));
         dir.learn(&[], &[named_broadcast(channel.raw)]);
         assert_eq!(dir.get(who).unwrap().member, Some(false));
+    }
+
+    #[test]
+    fn a_relay_reaches_the_data_centre_through_the_proxy_and_never_directly() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicU16;
+        static PROXY_PORT: AtomicU16 = AtomicU16::new(0);
+        fn config() -> ProxyConfig {
+            let port = PROXY_PORT.load(Ordering::Relaxed);
+            ProxyConfig {
+                mode: if port == 0 { ProxyMode::None } else { ProxyMode::Custom },
+                scheme: protocol::settings::ProxyScheme::Http,
+                host: "127.0.0.1".into(),
+                port,
+                user: None,
+            }
+        }
+        // A proxy that grants the tunnel, says which target was asked for, then echoes.
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        PROXY_PORT.store(proxy.local_addr().unwrap().port(), Ordering::Relaxed);
+        let served = std::thread::spawn(move || {
+            let (mut sock, _) = proxy.accept().unwrap();
+            let mut buf = [0u8; 256];
+            let n = sock.read(&mut buf).unwrap();
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").unwrap();
+            let mut ping = [0u8; 4];
+            sock.read_exact(&mut ping).unwrap();
+            sock.write_all(&ping).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        // A documentation address: nothing answers there, so only the proxy can.
+        let real = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 443);
+        let relay = relay_for(real, config).unwrap();
+        assert!(relay.ip().is_loopback());
+        assert_eq!(relay_for(real, config), Some(relay), "one relay per data centre");
+        assert_eq!(behind_relay(relay), Some(real));
+        let mut client = TcpStream::connect(relay).unwrap();
+        client.write_all(b"ping").unwrap();
+        let mut back = [0u8; 4];
+        client.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"ping");
+        assert!(served.join().unwrap().starts_with("CONNECT 192.0.2.7:443 HTTP/1.1"));
+        // With the proxy switched off the relay drops the connection instead of dialling out.
+        PROXY_PORT.store(0, Ordering::Relaxed);
+        let mut dropped = TcpStream::connect(relay).unwrap();
+        dropped.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(matches!(dropped.read(&mut back), Ok(0) | Err(_)));
     }
 
     #[test]

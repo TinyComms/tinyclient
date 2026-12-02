@@ -352,6 +352,8 @@ pub struct Assembler {
     obus: Vec<Vec<u8>>,
     frag: Vec<u8>,
     frag_open: bool,
+    /// Bytes taken for the temporal unit being built.
+    held: usize,
     /// A packet was lost. Nothing is emitted until a new coded video sequence (`N=1` or Sequence
     /// Header OBU) begins.
     broken: bool,
@@ -374,6 +376,11 @@ impl Assembler {
         }
         self.timestamp = Some(timestamp);
         self.next = Some(sequence.wrapping_add(1));
+        self.held = if other_time || gap { 0 } else { self.held } + payload.len();
+        if self.held > crate::h264::MAX_UNIT_BYTES {
+            self.reset_broken();
+            return None;
+        }
 
         let starts_seq = agg.n
             || (!agg.z
@@ -427,6 +434,7 @@ impl Assembler {
             let frame = assemble_temporal_unit(&self.obus);
             self.obus.clear();
             self.timestamp = None;
+            self.held = 0;
             return (!frame.is_empty()).then_some(frame);
         }
         None

@@ -205,8 +205,9 @@ fn listed() -> Vec<ScreenSource> {
     found
 }
 
-/// One screen or window, by id; the primary screen when the id is `None` or names nothing that
-/// is still there as a screen. A window that closed is said in words, so the share ends.
+/// One screen or window, by id; the primary screen only when no screen was chosen. A window
+/// that closed or a screen that is gone is said in words, so the share ends: it never moves
+/// to a screen nobody chose.
 #[cfg(windows)]
 pub(super) fn capture(id: Option<&str>) -> Result<Rgba, String> {
     let _dpi = win::Physical::new();
@@ -215,7 +216,10 @@ pub(super) fn capture(id: Option<&str>) -> Result<Rgba, String> {
     }
     let displays = win::displays();
     let device = id.and_then(|id| id.strip_prefix("display:"));
-    let display = displays.iter().find(|display| Some(display.device.as_str()) == device).or_else(|| displays.iter().find(|display| display.primary));
+    let display = match device {
+        Some(device) => Some(displays.iter().find(|display| display.device == device).ok_or_else(|| "The selected display is no longer available.".to_owned())?),
+        None => displays.iter().find(|display| display.primary),
+    };
     let Some(display) = display else {
         return Err("The screen has no size.".to_owned());
     };

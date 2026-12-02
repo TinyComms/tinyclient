@@ -74,6 +74,7 @@ pub mod signal;
 pub(crate) mod slack;
 pub(crate) mod teams;
 pub mod telegram;
+pub mod mattermost;
 pub mod tiny;
 pub mod tiny_bots;
 
@@ -1417,6 +1418,8 @@ pub enum Command {
     },
     /// Delete a custom emoji from a Space.
     DeleteEmoji { space_id: String, emoji_id: String, reply: Reply<()> },
+    /// Upload, rename or delete one of a Space's soundboard sounds.
+    ChangeSound { space_id: String, change: protocol::SoundChange, reply: Reply<()> },
     /// Upload a new custom sticker to a Space.
     CreateSticker {
         space_id: String,
@@ -2224,6 +2227,8 @@ pub enum Command {
     },
     /// The adapter is being dropped. `serve_commands` returns on it; an adapter never sees it.
     Stop,
+    /// The setting for how people are named changed (`MATTERMOST_NAMES`): name them again.
+    NamesChanged,
     /// Open a `t.me` or `telegram.me` link as a chat this account already has, or a preview of a
     /// public username. Never joins. Other adapters refuse it.
     OpenLink { url: String, reply: Reply<Option<OpenedLink>> },
@@ -2385,6 +2390,7 @@ impl Command {
             | Command::DeleteWebhook { reply, .. }
             | Command::RemoveIntegration { reply, .. }
             | Command::DeleteEmoji { reply, .. }
+            | Command::ChangeSound { reply, .. }
             | Command::DeleteSticker { reply, .. }
             | Command::CloseDirect { reply, .. }
             | Command::ClearHistory { reply, .. }
@@ -2564,6 +2570,9 @@ impl Command {
             Command::CallRaiseHand { reply, .. } | Command::CallReact { reply, .. } => {
                 let _ = reply.send(Err(Refusal::Unsupported));
             }
+            Command::GroupCallRecord { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
+            Command::GroupCallRtmpUrl { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
+            Command::GroupCallRtmpQuality { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             _ => {}
         }
     }
@@ -2603,6 +2612,10 @@ pub struct Context {
     /// The adapter's own inbox, so its socket thread can queue work for its command thread.
     pub commands: Sender<Command>,
     stop: Arc<Halt>,
+    /// Conversations whose `history-top:<id>` note was set on the current uninterrupted
+    /// connection, so live messages can advance the watermark instead of causing `close_gap`
+    /// to wipe contiguous cached history on reopen.
+    contiguous: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 type Stores = rusqlite::Result<()>;
@@ -2610,6 +2623,18 @@ type Stores = rusqlite::Result<()>;
 impl Context {
     pub fn stopped(&self) -> bool {
         self.stop.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Writes to the store unless the adapter was stopped, and says whether it wrote. A
+    /// sign-out stops the adapter and then deletes the account's rows; a thread that wakes
+    /// afterwards with something in hand must not put the account, a chat or a message back.
+    /// Looked at with the store held, so the two cannot interleave.
+    fn write_while_running(&self, write: impl FnOnce(&mut crate::store::Store) -> Stores) -> rusqlite::Result<bool> {
+        let mut store = self.hub.store();
+        if self.stopped() {
+            return Ok(false);
+        }
+        write(&mut store).map(|()| true)
     }
 
     /// Waits for `time`, or less if the adapter is stopped meanwhile. True if it was stopped.
@@ -2658,6 +2683,7 @@ impl Context {
     /// The socket is up (`Connected`) or down (`Offline`).
     pub fn link(&self, link: Link) {
         if link != Link::Connected {
+            self.contiguous.lock().unwrap_or_else(|p| p.into_inner()).clear();
             self.hub.forget_live(&self.account);
         }
         self.hub.set_link(&self.account, link, "");
@@ -2685,7 +2711,9 @@ impl Context {
 
     /// The account's name (a workspace's, or the user's own) and our person id on it.
     pub fn describe(&self, name: &str, me: &str) -> Stores {
-        self.hub.store().set_account(&self.account, name, me)?;
+        if !self.write_while_running(|store| store.set_account(&self.account, name, me))? {
+            return Ok(());
+        }
         self.hub.changed(Change::Status);
         Ok(())
     }
@@ -2877,7 +2905,9 @@ impl Context {
 
     /// One conversation: a direct message, or a channel created, renamed or moved.
     pub fn conversation(&self, row: &ConversationRow) -> Stores {
-        self.hub.store().upsert_conversation(&self.account, row)?;
+        if !self.write_while_running(|store| store.upsert_conversation(&self.account, row))? {
+            return Ok(());
+        }
         self.row_changed(&row.id, row.space.as_deref());
         if row.filing.is_some() {
             self.hub.changed(Change::Folders { account: self.account.clone() });
@@ -3148,7 +3178,10 @@ impl Context {
 
     fn live_message(&self, conversation_id: &str, message: &Message, count: bool) -> Stores {
         let conversation = self.key(conversation_id);
-        let stored = self.hub.store().ingest(&conversation, message, count)?;
+        let mut stored = Stored::Same;
+        if !self.write_while_running(|store| store.ingest(&conversation, message, count).map(|how| stored = how))? {
+            return Ok(());
+        }
         if stored == Stored::New && !message.outgoing {
             self.typing_stopped(conversation_id, &message.sender.id);
             // After the row counted it, so a notification's read check sees it unread.
@@ -3156,6 +3189,16 @@ impl Context {
         }
         self.stored(&conversation, &[stored], true);
         self.carries_timer(message);
+        if message.state != protocol::SendState::Pending
+            && message.sent > 0
+            && self.contiguous.lock().unwrap_or_else(|p| p.into_inner()).contains(conversation_id)
+        {
+            let note = format!("history-top:{conversation_id}");
+            let current = self.note(&note).and_then(|at| at.parse::<i64>().ok()).unwrap_or(0);
+            if message.sent > current {
+                self.set_note(&note, &message.sent.to_string());
+            }
+        }
         Ok(())
     }
 
@@ -3281,6 +3324,32 @@ impl Context {
             self.hub.changed(Change::Conversation { conversation });
             self.hub.changed(Change::Status);
         }
+        Ok(())
+    }
+
+    /// The newest page of a conversation, as the network just gave it. `more` says the network
+    /// holds older messages than the page. When the page does not reach down to where the last
+    /// newest page ended, the stretch between was never fetched: the stored messages under the
+    /// page go (`Store::close_gap`), so the cache never shows two stretches as one. Where the
+    /// last page ended is kept in the store, so this holds across a restart.
+    pub fn newest_page(&self, conversation_id: &str, page: &[Message], more: bool) -> Stores {
+        let sent = page.iter().map(|message| message.sent);
+        let (Some(oldest), Some(newest)) = (sent.clone().min(), sent.max()) else {
+            return Ok(());
+        };
+        let note = format!("history-top:{conversation_id}");
+        if more {
+            let covered_to = self.note(&note).and_then(|at| at.parse().ok());
+            let conversation = self.key(conversation_id);
+            if self.hub.store().close_gap(&conversation, covered_to, oldest)? > 0 {
+                self.hub.changed(Change::Messages { conversation });
+            }
+        }
+        self.set_note(&note, &newest.to_string());
+        self.contiguous
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(conversation_id.to_owned());
         Ok(())
     }
 
@@ -3453,6 +3522,18 @@ impl Context {
         }
     }
 
+    /// People were named again, by their user names or their full names. The senders of messages
+    /// already stored take the new names too, so what is on screen and what arrives agree.
+    /// `names` is each person's id to the name they now go by.
+    pub fn rename_senders(&self, names: &HashMap<String, String>) -> Stores {
+        let changed = self.hub.store().rename_senders(&self.account, names)?;
+        for conversation in changed {
+            self.hub.changed(Change::Messages { conversation: self.key(&conversation) });
+            self.hub.changed(Change::Conversation { conversation: self.key(&conversation) });
+        }
+        Ok(())
+    }
+
     /// Drops the cached messages and hides a direct or group conversation. The network is not
     /// told. A newer live message brings the row back.
     pub fn forget_conversation(&self, conversation_id: &str) -> Stores {
@@ -3546,6 +3627,14 @@ impl Context {
     /// Rows of a conversation's member list were added, removed or moved.
     pub fn members_changed(&self, conversation_id: &str) {
         self.hub.changed(Change::Members { conversation: self.key(conversation_id) });
+    }
+
+    /// The notification levels chosen on the network itself, which notifications then follow:
+    /// each conversation that has its own and, under an empty id, the account's default. With
+    /// `whole` they replace everything told for this account before.
+    pub fn network_levels(&self, levels: impl IntoIterator<Item = (String, protocol::Notify)>, whole: bool) {
+        let levels = levels.into_iter().map(|(id, level)| (self.key(&id), level)).collect();
+        self.hub.set_network_levels(&self.account, levels, whole);
     }
 
     /// The info pane's cached count is no longer true.
@@ -4471,6 +4560,7 @@ pub fn supported(network: Network) -> bool {
         Network::Signal => signal::supported(),
         Network::Messages => messages::supported(),
         Network::Tiny => tiny::supported(),
+        Network::Mattermost => mattermost::supported(),
     }
 }
 
@@ -4490,6 +4580,7 @@ pub fn accounts(network: Network, session: &str) -> Result<Vec<Signed>, String> 
         Network::Signal => signal::accounts(session)?,
         Network::Messages => messages::accounts(session)?,
         Network::Tiny => tiny::accounts(session)?,
+        Network::Mattermost => mattermost::accounts(session)?,
     };
     match found.iter().find(|signed| !safe(&signed.account)) {
         Some(bad) => Err(format!("{}: unusable account id {:?}", network.label(), bad.account)),
@@ -4508,6 +4599,7 @@ pub fn without(network: Network, session: &str, account: &str) -> Option<String>
         Network::Signal => signal::without(session, account),
         Network::Messages => messages::without(session, account),
         Network::Tiny => tiny::without(session, account),
+        Network::Mattermost => mattermost::without(session, account),
     }
 }
 
@@ -4521,6 +4613,7 @@ pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>) -> Result<Adapte
         hub,
         commands: commands.clone(),
         stop: stop.clone(),
+        contiguous: Arc::default(),
     };
     // Offline until the adapter says more, and said before its threads start: one that connects
     // at once (the scripted wires do) would otherwise have its Connected overwritten for good.
@@ -4533,6 +4626,7 @@ pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>) -> Result<Adapte
         Network::Signal => signal::start(ctx.clone(), session, inbox),
         Network::Messages => messages::start(ctx.clone(), session, inbox),
         Network::Tiny => tiny::start(ctx.clone(), session, inbox),
+        Network::Mattermost => mattermost::start(ctx.clone(), session, inbox),
     };
     if let Err(why) = started {
         // Stay Offline with the reason. SignedOut made shows() false, so messages() answered
@@ -4581,6 +4675,12 @@ pub fn prove_teams_markdown() -> Result<(), String> {
     teams::prove_teams_markdown()
 }
 
+/// The lab's mattermost-network driver. A saved Mattermost session is one account, a post reads as a
+/// message with its sender and thread, and the session goes only to the server's own address.
+pub fn prove_mattermost_network() -> Result<(), String> {
+    mattermost::prove_network()
+}
+
 /// The lab's slack-custom-emoji driver. A custom emoji is a picture, and renaming it keeps
 /// that picture under the new name.
 pub fn prove_slack_custom_emoji() -> Result<(), String> {
@@ -4591,6 +4691,12 @@ pub fn prove_slack_custom_emoji() -> Result<(), String> {
 /// two custom fields and a manager link.
 pub fn prove_slack_profile_fields() -> Result<(), String> {
     slack::prove_profile_fields()
+}
+
+/// The lab's slack-activity-feed driver. Slack's Activity feed is asked the way its web client asks,
+/// and its items are read where Slack puts them.
+pub fn prove_slack_activity_feed() -> Result<(), String> {
+    slack::prove_activity_feed()
 }
 
 /// The lab's slack-star-channel driver. Starring a Slack conversation is `stars.add` on the
@@ -4899,6 +5005,7 @@ pub(crate) fn local(account: AccountKey, hub: Arc<Hub>) -> (Adapter, Context, Re
         hub,
         commands: commands.clone(),
         stop: stop.clone(),
+        contiguous: Arc::default(),
     };
     (Adapter { commands, stop }, ctx, inbox)
 }

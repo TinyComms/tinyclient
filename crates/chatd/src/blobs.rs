@@ -46,6 +46,7 @@
 //! `Attachment::file`), so the original is fetched only when it is asked for.
 
 mod fetch;
+pub(crate) use fetch::redirected;
 // CONTRACT: `upload` belongs in `lib.rs` (`pub mod upload;`), which is frozen; until the
 // integrator moves it, adapters reach it as `crate::blobs::upload`.
 #[path = "upload.rs"]

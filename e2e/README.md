@@ -14,6 +14,18 @@ e2e/scenarios/<id>/
 
 `<id>` is lowercase letters, digits, `.`, `_`, `-`.
 
+The lab starts exactly one file per platform: `drive.windows.ps1`, `drive.macos.sh`,
+`drive.linux.sh`, `drive.ios.sh`, and `drive.android.py` (or `.ps1`). Anything else in the folder
+is a helper those call. `pr-gate` refuses a scenario that lists a platform and has no such file,
+and one whose files set `TINYCLIENT_PROVE`, read `--capabilities` or run `cargo test`: that is a
+check of the build, and it belongs in a `#[test]`. `python .github/scripts/pr-gate.py scenarios`
+lists the folders here that it refuses. They stay as a record of what was claimed; they are not
+proof and a new pull request cannot name them.
+
+The smallest scenario to copy is `telegram-discussion-unreads`: its `drive.py` starts the built
+`chatd` and `tinyclient` from `E2E_APP_DIR` on an isolated `TINYCLIENT_DIR`, watches what the app
+shows, and writes `steps.jsonl`; the three desktop drivers are one line each that call it.
+
 ```json
 {
   "id": "mute-room",
@@ -47,7 +59,9 @@ and the platform's own input. It writes `steps.jsonl` beside it, one line per st
 ```
 
 Test data is invented. Drivers use an isolated `TINYCLIENT_DIR` or a dedicated lab OS user
-signed in with made-up people. The recordings are public.
+signed in with made-up people. The recordings are public. That is also the limit of every
+scenario here: none signs in to a real third-party network, so none shows that Telegram, Discord,
+Slack, Teams, Signal or Google Messages accepts what the app sends (#1021).
 
 ## A lab run
 
@@ -172,7 +186,14 @@ Nothing in this table is a pass for macOS or iOS. Until both have a recording, `
 `report` and `e2e-proof` is not made a required check, or every change under `crates/` would be
 unmergeable.
 
-Known departures from the shipped app: the Android and iOS clips are a `demo` build (invented data
+Not built: `smoke-installed` (an install and an update through the real updater, #274). The
+release suite is `smoke` and `tiny-video-received`, and the second is a `cargo test` of chatd built
+without its default features, not the shipped programs.
+
+Known departures from the shipped app: the Linux and Windows lab builds leave out the `login`
+program that releases ship, and have no Telegram app id unless the host supplies one. While
+`TINYCLIENT_PROVE` is set, chatd polls for a join every 10 ms instead of every 2 s. The Android
+and iOS clips are a `demo` build (invented data
 compiled in), and at `origin/main` 957aaae the Android `demo` build does not compile
 (`mobile/android/loopback.rs` uses the old `mediad::picture::phone::Pictures`), so the adapter drops
 those two lines. `smoke` never opens the call screen, which is the only place they are used.

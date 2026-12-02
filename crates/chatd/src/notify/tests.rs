@@ -160,6 +160,31 @@ fn all_messages_is_global_then_per_account_then_per_conversation() {
 }
 
 #[test]
+fn the_level_chosen_on_the_network_stands_until_one_is_chosen_here() {
+    let mut values = Values::default();
+    let chatter = message("Tom", "lunch?");
+    let on_network = |level| Moment { network_level: Some(level), ..moment() };
+    assert!(posts(&values, &channel(), &chatter, &on_network(protocol::Notify::All)), "all new messages, as set on the network");
+    assert!(!posts(&values, &channel(), &mention("Tom", "@me"), &on_network(protocol::Notify::Nothing)), "nothing, not even a mention");
+    assert!(!posts(&values, &channel(), &chatter, &on_network(protocol::Notify::Mentions)));
+    assert!(posts(&values, &channel(), &mention("Tom", "@me"), &on_network(protocol::Notify::Mentions)));
+    // This device's own choice for the conversation comes first.
+    set(&mut values, &conversation_scope(&channel().key), settings::NOTIFY_ABOUT, "mentions");
+    assert!(!posts(&values, &channel(), &chatter, &on_network(protocol::Notify::All)));
+    // So does its choice for the whole account, and the one for everything.
+    for scope in [account_scope(&channel().key.account()), GLOBAL.to_owned()] {
+        let mut values = Values::default();
+        set(&mut values, &scope, settings::NOTIFY_ABOUT, "mentions");
+        assert!(!posts(&values, &channel(), &chatter, &on_network(protocol::Notify::All)), "{scope}");
+        set(&mut values, &scope, settings::NOTIFY_ABOUT, "all");
+        assert!(posts(&values, &channel(), &chatter, &on_network(protocol::Notify::Nothing)), "{scope}");
+    }
+    // A thread is not its channel.
+    let thread = row(Network::Slack, "C1:1.2", ConversationKind::Thread, "platform");
+    assert!(!posts(&Values::default(), &thread, &chatter, &on_network(protocol::Notify::All)));
+}
+
+#[test]
 fn each_kind_has_its_own_switch_and_tiny_servers_one_more() {
     let mut values = Values::default();
     let now = moment();
@@ -202,6 +227,15 @@ fn quiet_hours_cross_midnight_and_a_pause_holds_until_its_time() {
     assert!(posts(&values, &dm(), &later, &Moment { now: NOW + 3_600, ..moment() }));
     set(&mut values, GLOBAL, settings::PAUSED_UNTIL, "resume");
     assert!(!posts(&values, &dm(), &hi, &moment()));
+}
+
+#[test]
+fn the_systems_do_not_disturb_keeps_the_banner_and_drops_our_own_sound_and_ring() {
+    let values = Values::default();
+    let quiet = Moment { os_quiet: true, ..moment() };
+    assert_eq!(decide(&values, &dm(), &message("Ines", "hi"), &quiet).map(|v| v.sound), Some(None));
+    let ring = decide_ring(&values, &key(Network::Discord, "D7"), &quiet).expect("the banner is still posted");
+    assert!(ring.banner && ring.sound.is_none());
 }
 
 #[test]
