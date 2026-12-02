@@ -206,6 +206,73 @@ pub fn stop_chatd_on_quit(cx: &mut App) {
     .detach();
 }
 
+/// The main window, so ⌘W can tell it from the pop-outs, the logs and the settings.
+static MAIN_WINDOW: std::sync::Mutex<Option<gpui::AnyWindowHandle>> = std::sync::Mutex::new(None);
+
+pub fn set_main_window(handle: gpui::AnyWindowHandle) {
+    if let Ok(mut main) = MAIN_WINDOW.lock() {
+        *main = Some(handle);
+    }
+}
+
+/// The window that has the keyboard. AppKit's main window can be another one, or none yet
+/// right after a window closes.
+fn front_window(cx: &mut App) -> Option<gpui::AnyWindowHandle> {
+    let keyed = cx
+        .windows()
+        .into_iter()
+        .find(|handle| handle.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false));
+    keyed.or_else(|| cx.active_window())
+}
+
+/// ⌘W. The window the action was sent to is held until the handler returns, so updating it
+/// here fails and nothing closes: the close waits for the end of the dispatch.
+fn close_front_window(cx: &mut App) {
+    cx.defer(|cx| {
+        if !close_secondary(cx) {
+            close_window(cx);
+        }
+    });
+}
+
+/// Whether ⌘W is for the window in front alone: it is when that is not the main window and a main
+/// window is known.
+fn is_secondary<T: PartialEq>(main: Option<T>, front: T) -> bool {
+    main.is_some_and(|main| main != front)
+}
+
+/// The lab's popout-close driver. ⌘W with a pop-out in front closes that window, and with the
+/// main window in front, or none known, the app's own close rules decide.
+pub(in crate::gui) fn prove_popout_close() -> Result<(), &'static str> {
+    if !is_secondary(Some(1), 2) {
+        return Err("⌘W with a pop-out in front would close the app, not the pop-out");
+    }
+    if is_secondary(Some(1), 1) || is_secondary(None, 2) {
+        return Err("⌘W with the main window in front, or none known, would close a pop-out");
+    }
+    Ok(())
+}
+
+/// ⌘W with another window in front closes that window and nothing else. False when the main
+/// window (or no window) is in front, and the app's own close rules apply.
+fn close_secondary(cx: &mut App) -> bool {
+    let Some(active) = front_window(cx) else {
+        return false;
+    };
+    let main = MAIN_WINDOW.lock().ok().and_then(|main| *main);
+    if !is_secondary(main.map(|main| main.window_id()), active.window_id()) {
+        return false;
+    }
+    if !super::super::conversation::close_popout(active, cx)
+        && !super::super::call::popout::close_popout(active, cx)
+        && !super::super::call::share_hud::close_hud(active, cx)
+        && !settings::close_window(active, cx)
+    {
+        let _ = active.update(cx, |_, window, _| window.remove_window());
+    }
+    true
+}
+
 /// Closing the main window quits on Linux and Windows, where application hiding is not
 /// implemented — unless the tray holds it (G3, Windows only so far). On macOS, Keep receiving
 /// hides the window and leaves chatd receiving; otherwise closing quits there too.
@@ -255,7 +322,7 @@ pub fn app_actions(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &CloseWindow, cx| close_window(cx));
+    cx.on_action(|_: &CloseWindow, cx| close_front_window(cx));
     cx.on_action(|_: &ShowWindow, cx| crate::gui::attention::come_forward(cx));
     // No window opens over the lock, whichever window (or none) had the keys.
     let unlocked = || !crate::gui::lock::held();
@@ -310,6 +377,14 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_w_closes_a_pop_out_and_leaves_the_main_window_to_the_app() {
+        assert!(is_secondary(Some(1), 2), "a pop-out in front is closed alone");
+        assert!(!is_secondary(Some(1), 1), "the main window follows the app's close rules");
+        assert!(!is_secondary(None, 2), "with no main window known, nothing is closed alone");
+        assert_eq!(prove_popout_close(), Ok(()));
+    }
 
     #[test]
     fn the_bar_has_every_menu_and_names_the_open_network() {

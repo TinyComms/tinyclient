@@ -191,6 +191,17 @@ impl ShareHud {
     }
 }
 
+/// ⌘W on the floating share HUD: what its close button does, then the window goes.
+pub(in crate::gui) fn close_hud(handle: gpui::AnyWindowHandle, cx: &mut App) -> bool {
+    let Some(window) = handle.downcast::<ShareHud>() else {
+        return false;
+    };
+    let _ = window.update(cx, |this, window, cx| {
+        this.hide_hud(window, cx);
+    });
+    true
+}
+
 /// Opens the floating screen-share viewer HUD without stealing focus.
 pub fn open(
     shell: WeakEntity<Shell>,

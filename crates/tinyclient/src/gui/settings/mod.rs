@@ -360,6 +360,19 @@ fn open_now(section: Section, cx: &mut App) {
     }
 }
 
+/// ⌘W on the Settings window: what its close button does, then the window goes.
+pub(in crate::gui) fn close_window(handle: gpui::AnyWindowHandle, cx: &mut App) -> bool {
+    let Some(window) = handle.downcast::<SettingsWindow>() else {
+        return false;
+    };
+    let _ = window.update(cx, |settings, window, cx| {
+        settings.stop_test(cx);
+        settings.stop_recording(cx);
+        window.remove_window();
+    });
+    true
+}
+
 pub struct SettingsWindow {
     pub(super) shell: WeakEntity<Shell>,
     pub(super) section: Section,

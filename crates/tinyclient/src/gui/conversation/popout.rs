@@ -311,6 +311,19 @@ impl ConversationWindow {
     }
 }
 
+/// ⌘W on one of these windows: what its close button does, then the window goes.
+pub(in crate::gui) fn close_popout(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
+    let Some(window) = handle.downcast::<ConversationWindow>() else {
+        return false;
+    };
+    let _ = window.update(cx, |this, window, cx| {
+        let key = this.key.clone();
+        let _ = this.shell.update(cx, |shell, cx| shell.forget_conversation_window(&key, cx));
+        window.remove_window();
+    });
+    true
+}
+
 impl Render for ConversationWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(shell) = self.shell.upgrade() else {
