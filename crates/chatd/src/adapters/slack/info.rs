@@ -850,6 +850,11 @@ impl Slack {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ActivityPage, Fault> {
+        // Slack's Activity feed has no missed-call items (`activity_kind` never produces
+        // `MissedCall`), so answer empty without asking Slack for the full feed.
+        if kind == Some(ActivityItemKind::MissedCall) {
+            return Ok(ActivityPage { items: Vec::new(), cursor: None });
+        }
         let count = limit.clamp(1, 50).to_string();
         let params = activity_params(kind, &count, cursor);
         let feed = self.api("activity.feed", &params)?;
@@ -859,6 +864,9 @@ impl Slack {
             let Some(mapped) = self.map_activity_item(entry) else {
                 continue;
             };
+            if kind.is_some_and(|want| mapped.kind != want) {
+                continue;
+            }
             items.push(mapped);
         }
         self.fill_activity_text(&mut items);

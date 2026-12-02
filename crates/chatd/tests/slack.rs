@@ -4468,6 +4468,39 @@ fn slack_activity_rows_stay_without_a_preview_when_messages_list_is_refused() {
 }
 
 #[test]
+fn slack_activity_feed_filters_calls_and_other_kinds() {
+    let world = World::start();
+    world.ready();
+
+    let account = AccountKey { network: Network::Slack, account: "T01ALPHA".into() };
+
+    // MissedCall has no Slack activity equivalent: returns empty without hitting Slack.
+    let Response::ActivityFeed { items: calls, cursor } = world.ask(Request::ActivityFeed {
+        account: account.clone(),
+        kind: Some(protocol::ActivityItemKind::MissedCall),
+        cursor: None,
+        limit: 20,
+    }) else {
+        panic!("expected Response::ActivityFeed for MissedCall");
+    };
+    assert!(calls.is_empty(), "{calls:?}");
+    assert!(cursor.is_none());
+    assert!(world.fake.calls(ALPHA, "activity.feed").is_empty());
+
+    // Other asks Slack for the full feed, then drops mentions/threads/reactions/apps post-mapping.
+    let Response::ActivityFeed { items: other, .. } = world.ask(Request::ActivityFeed {
+        account,
+        kind: Some(protocol::ActivityItemKind::Other),
+        cursor: None,
+        limit: 20,
+    }) else {
+        panic!("expected Response::ActivityFeed for Other");
+    };
+    assert!(other.is_empty(), "{other:?}");
+    assert_eq!(world.fake.calls(ALPHA, "activity.feed").len(), 1);
+}
+
+#[test]
 fn slack_bookmarks_list_add_edit_remove_and_socket_invalidation() {
     let world = World::start();
     world.ready();
