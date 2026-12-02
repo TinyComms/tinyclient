@@ -56,6 +56,21 @@ pub(crate) use transfer::prove_device_transfer;
 #[cfg_attr(not(target_os = "android"), allow(unused_imports))]
 pub(crate) use signin::qr::read::luma as read_qr_luma;
 
+/// The lab's empty-conversation driver (`polish/01` §5). With nothing open, the conversation
+/// region names every network the window offers, in the rail's order.
+pub(crate) fn prove_empty_conversation() -> Result<(), &'static str> {
+    let line = state::Shell::empty_conversation_line();
+    let mut from = 0;
+    for network in layout::NETWORK_ORDER {
+        let name = network.label();
+        match line[from..].find(name) {
+            Some(at) => from += at + name.len(),
+            None => return Err("the empty conversation leaves a network out"),
+        }
+    }
+    Ok(())
+}
+
 /// The lab's focus-ring driver. A keyboard scroll frame uses an inset ring, not a fill.
 pub(crate) fn prove_focus_ring() -> Result<(), &'static str> {
     if components::scroll::frame_focus_ring().iter().all(|shadow| shadow.inset) {
