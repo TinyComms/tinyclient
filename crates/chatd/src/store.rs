@@ -353,7 +353,12 @@ const IN_INBOX: &str = "(NOT c.hidden AND c.special != 'request'
 const IS_UNREAD: &str = "(((c.unread > 0 AND NOT c.bot AND NOT c.archived) OR c.mentions > 0) AND NOT c.muted)";
 const IS_MENTION: &str = "(c.mentions > 0)";
 const IS_APP: &str = "(c.bot AND c.unread > 0)";
-const IS_ACTIVITY: &str = "(NOT c.muted AND (c.mentions > 0 OR (c.kind = 'thread' AND c.followed AND c.unread > 0) OR c.unread_reactions > 0))";
+/// The fallback Activity list (`InboxFilter::Activity`) shows any unmuted conversation with
+/// mentions, an unread followed thread, unread reactions, or a reaction on one of my messages.
+/// The Activity badge (`IS_ACTIVITY_BADGE`) counts only unread reactions so a read reaction does
+/// not leave a sticky badge on networks that never populate `unread_reactions`.
+const IS_ACTIVITY: &str = "(NOT c.muted AND (c.mentions > 0 OR (c.kind = 'thread' AND c.followed AND c.unread > 0) OR c.unread_reactions > 0 OR EXISTS (SELECT 1 FROM message m WHERE m.network = c.network AND m.account = c.account AND m.conversation = c.id AND m.reacted_mine = 1)))";
+const IS_ACTIVITY_BADGE: &str = "(NOT c.muted AND (c.mentions > 0 OR (c.kind = 'thread' AND c.followed AND c.unread > 0) OR c.unread_reactions > 0))";
 
 const PERSON: &str = "
     SELECT p.network, p.account, p.id, p.name, p.handle, p.bot, p.relation, p.status, p.link,
@@ -2436,7 +2441,7 @@ impl Store {
         self.db.query_row(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM({IS_UNREAD}), 0), COALESCE(SUM({IS_MENTION}), 0),
-                        COALESCE(SUM({IS_APP}), 0), COALESCE(SUM({IS_ACTIVITY}), 0)
+                        COALESCE(SUM({IS_APP}), 0), COALESCE(SUM({IS_ACTIVITY_BADGE}), 0)
                    FROM conversation c WHERE {IN_INBOX} AND (?1 IS NULL OR c.network = ?1){}",
                 not_these(hidden)
             ),
@@ -2485,7 +2490,7 @@ impl Store {
         let counts = self.db.query_row(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM({IS_UNREAD}), 0), COALESCE(SUM({IS_MENTION}), 0),
-                        COALESCE(SUM({IS_APP}), 0), COALESCE(SUM({IS_ACTIVITY}), 0)
+                        COALESCE(SUM({IS_APP}), 0), COALESCE(SUM({IS_ACTIVITY_BADGE}), 0)
                    FROM conversation c WHERE {belongs}"
             ),
             key,
@@ -6310,18 +6315,24 @@ mod tests {
         mine.reactions.push(Reaction { emoji: "👍".into(), file: None, count: 1, mine: false, who: Vec::new(), ..Reaction::default() });
         store.ingest(&dm, &mine, true).unwrap();
         let activity = |store: &Store| store.inbox_counts(None, &[]).unwrap().activity;
-        assert_eq!(activity(&store), 0, "a reaction nobody has to read is not activity");
+        let listed = |store: &Store| store.inbox(None, InboxFilter::Activity, 0, 10, &[]).unwrap().0;
+        assert_eq!(activity(&store), 0, "a reaction nobody has to read is not badge activity");
+        assert_eq!(listed(&store).len(), 1, "the fallback Activity list still shows reactions on my messages");
+        assert_eq!(listed(&store)[0].key, dm);
 
         // The network says one is new, and the count follows it both ways.
         store.set_unread_reactions(&dm, 1).unwrap();
         assert_eq!(activity(&store), 1);
+        assert_eq!(listed(&store).len(), 1);
         store.set_unread_reactions(&dm, 0).unwrap();
         assert_eq!(activity(&store), 0);
+        assert_eq!(listed(&store).len(), 1);
 
-        // A muted conversation counts for nothing.
+        // A muted conversation counts for nothing and leaves the list.
         store.set_unread_reactions(&dm, 1).unwrap();
         store.set_muted(&dm, true).unwrap();
         assert_eq!(activity(&store), 0);
+        assert!(listed(&store).is_empty());
     }
 
     #[test]
