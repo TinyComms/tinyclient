@@ -1365,8 +1365,8 @@ pub struct GuildSettings {
     pub hide_muted_channels: bool,
     #[serde(default, deserialize_with = "nullable")]
     pub flags: u32,
-    /// 0 all, 1 mentions, 2 nothing.
-    #[serde(default, deserialize_with = "nullable")]
+    /// 0 all, 1 mentions, 2 nothing, 3 as the server's own default says.
+    #[serde(default = "inherit", deserialize_with = "nullable_inherit")]
     pub message_notifications: u8,
 }
 

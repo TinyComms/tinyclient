@@ -1,0 +1,24 @@
+name: Dependency audit
+
+# Known vulnerabilities in what Cargo.lock pins (the RustSec advisory database). Weekly, because
+# an advisory is published after the dependency was taken, and whenever the lock file changes on
+# main. Not part of the pull request gate: a new advisory must not block unrelated work.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  push:
+    branches: [main]
+    paths: ["Cargo.lock", ".github/workflows/audit.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Advisories for the pinned dependencies
+        run: cargo audit

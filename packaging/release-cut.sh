@@ -165,26 +165,28 @@ if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then
     block "version: v$next already exists"
 fi
 
+# The pull request origin/main was just squash-merged from, when its head commit has the exact
+# same git tree: what ran on that commit ran on this code.
+same_tree_sha=
+head_tree=$(git rev-parse "$head^{tree}")
+pr_info=$(gh api "repos/$repo/commits/$head/pulls" \
+    --jq '[.[] | select(.merged_at != null)][0] | "\(.number) \(.head.sha)"' 2>/dev/null) || pr_info=
+pr_num=${pr_info%% *}
+pr_sha=${pr_info#* }
+if [ -n "$pr_num" ] && [ "$pr_num" != "null" ] && [ -n "$pr_sha" ] && [ "$pr_sha" != "null" ]; then
+    pr_tree=$(gh api "repos/$repo/git/commits/$pr_sha" --jq '.tree.sha' 2>/dev/null) || pr_tree=
+    [ "$pr_tree" != "$head_tree" ] || same_tree_sha=$pr_sha
+fi
+
 ci=$(gh run list -R "$repo" --workflow ci.yml --commit "$head" -L 1 --json status,conclusion,url \
     --jq '.[0] | "\(.status) \(.conclusion) \(.url)"' 2>/dev/null) || ci=
-if case "$ci" in "completed success "*) false ;; *) true ;; esac; then
-    # If origin/main was just squash-merged from a PR whose head commit has the exact same git
-    # tree and already passed ci.yml, accept that green PR CI run without waiting for a duplicate.
-    head_tree=$(git rev-parse "$head^{tree}")
-    pr_info=$(gh api "repos/$repo/commits/$head/pulls" \
-        --jq '[.[] | select(.merged_at != null)][0] | "\(.number) \(.head.sha)"' 2>/dev/null) || pr_info=
-    pr_num=${pr_info%% *}
-    pr_sha=${pr_info#* }
-    if [ -n "$pr_num" ] && [ "$pr_num" != "null" ] && [ -n "$pr_sha" ] && [ "$pr_sha" != "null" ]; then
-        pr_tree=$(gh api "repos/$repo/git/commits/$pr_sha" --jq '.tree.sha' 2>/dev/null) || pr_tree=
-        if [ "$pr_tree" = "$head_tree" ]; then
-            pr_ci=$(gh run list -R "$repo" --workflow ci.yml --commit "$pr_sha" -L 1 --json status,conclusion,url \
-                --jq '.[0] | "\(.status) \(.conclusion) \(.url)"' 2>/dev/null) || pr_ci=
-            case "$pr_ci" in
-                "completed success "*) ci="pr-green $pr_num ${pr_ci#completed success }" ;;
-            esac
-        fi
-    fi
+if [ -n "$same_tree_sha" ] && case "$ci" in "completed success "*) false ;; *) true ;; esac; then
+    # Accept that pull request's green ci.yml run without waiting for a duplicate.
+    pr_ci=$(gh run list -R "$repo" --workflow ci.yml --commit "$same_tree_sha" -L 1 --json status,conclusion,url \
+        --jq '.[0] | "\(.status) \(.conclusion) \(.url)"' 2>/dev/null) || pr_ci=
+    case "$pr_ci" in
+        "completed success "*) ci="pr-green $pr_num ${pr_ci#completed success }" ;;
+    esac
 fi
 case "$ci" in
     "completed success "*) ok "CI: green on $(git rev-parse --short "$head")" ;;
@@ -196,6 +198,44 @@ case "$ci" in
     *) block "CI: $(git rev-parse --short "$head") is $ci" ;;
 esac
 
+# The Windows and macOS tests (platform-matrix.yml) run on pull requests and nightly, not on every
+# push to main. Only a failed Windows test job blocks: macOS runners are frequently cancelled for
+# hosted capacity and perf-windows is not a test failure (docs/quality-gate.md). None yet, or one
+# still running, is said and does not block: the cut does not wait for them.
+pm_id=
+pm_status=
+pm_url=
+for sha in "$head" $same_tree_sha; do
+    pm=$(gh run list -R "$repo" --workflow platform-matrix.yml --commit "$sha" -L 1 --json databaseId,status,url \
+        --jq '.[0] | "\(.databaseId) \(.status) \(.url)"' 2>/dev/null) || pm=
+    case "$pm" in ""|"null null null") pm= ;; *)
+        pm_id=${pm%% *}
+        pm_rest=${pm#* }
+        pm_status=${pm_rest%% *}
+        pm_url=${pm_rest#* }
+        break
+        ;;
+    esac
+done
+if [ -z "$pm_id" ]; then
+    echo "  note   platforms: no Windows or macOS test run on this code (they run on pull requests and nightly)"
+elif [ "$pm_status" != completed ]; then
+    echo "  note   platforms: Windows and macOS tests are $pm_status ($pm_url); this does not block"
+else
+    win_bad=$(gh run view "$pm_id" -R "$repo" --json jobs \
+        --jq '[.jobs[] | select(.name | startswith("test (windows-latest")) | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")' 2>/dev/null) || win_bad=
+    other_bad=$(gh run view "$pm_id" -R "$repo" --json jobs \
+        --jq '[.jobs[] | select((.name | startswith("test (windows-latest")) | not) | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != null) | "\(.name)=\(.conclusion)"] | join(", ")' 2>/dev/null) || other_bad=
+    if [ -n "$win_bad" ]; then
+        block "platforms: Windows tests failed on this code ($win_bad): $pm_url"
+    elif [ -n "$other_bad" ]; then
+        ok "platforms: Windows tests green on this code"
+        echo "  note   platforms: non-blocking jobs not green ($other_bad): $pm_url"
+    else
+        ok "platforms: Windows and macOS tests green on this code"
+    fi
+fi
+
 # The lab's recorded run of the release suite on this exact SHA (e2e/README.md, docs/quality-gate.md):
 # every platform driven by the real app, with a recording of each. e2e/gate.json says whether a
 # missing one blocks yet: "report" until every platform's lab is in, then "enforce".
@@ -203,8 +243,10 @@ gatefile=$root/e2e/gate.json
 if [ -f "$gatefile" ]; then
     e2e_context=$(sed -n 's/.*"release_context": *"\([^"]*\)".*/\1/p' "$gatefile")
     e2e_mode=$(sed -n 's/.*"release_proof": *"\([^"]*\)".*/\1/p' "$gatefile")
+    # Only a status the lab's own account posted counts (`lab_actors`; an empty list trusts anyone).
+    e2e_actors=$(sed -n 's/.*"lab_actors": *\(\[[^]]*\]\).*/\1/p' "$gatefile")
     e2e=$(gh api "repos/$repo/commits/$head/statuses?per_page=100" \
-        --jq "[.[] | select(.context == \"$e2e_context\")][0] | \"\\(.state) \\(.target_url)\"" 2>/dev/null) || e2e=
+        --jq "[.[] | select(.context == \"$e2e_context\") | select(.creator.login as \$who | ${e2e_actors:-[]} | length == 0 or index(\$who) != null)][0] | \"\\(.state) \\(.target_url)\"" 2>/dev/null) || e2e=
     case "$e2e" in
         "success "*) ok "e2e: the lab recorded the release suite green on $(git rev-parse --short "$head"): ${e2e#success }" ;;
         ""|"null null") e2e_now="no $e2e_context status" ;;

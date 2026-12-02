@@ -80,11 +80,6 @@ pub(crate) fn capability_ceiling() -> protocol::Capabilities {
     sync::capability_ceiling()
 }
 
-/// Direct 1:1 voice calls run natively inside tinyclient (`#469`).
-pub(crate) fn direct_call_ceiling() -> protocol::CallSupport {
-    sync::user_call(false, false, None).support
-}
-
 /// Live group and channel voice chats join natively (`#461`).
 pub(crate) fn group_call_ceiling() -> protocol::CallSupport {
     sync::group_call_ceiling()
@@ -300,6 +295,9 @@ struct Live {
     group_calls: group_call::GroupCalls,
     /// Encrypted Telegram group conferences (`#450`).
     conferences: conference::Conferences,
+    /// Messages whose link preview Telegram was still building, as `(page id, chat, message)`:
+    /// the finished preview comes later in an update that names only the page.
+    pending_pages: VecDeque<(i64, Who, i32)>,
     /// The newest post of each broadcast channel told to Telegram as viewed (`sync::viewed`).
     viewed: HashMap<Who, i32>,
     /// What the picker's items send.

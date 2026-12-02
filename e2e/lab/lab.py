@@ -407,7 +407,10 @@ def main():
     if args.mode == "release":
         sha = git("rev-parse", args.sha or "origin/main")
         ensure(sha)
-        full_plan = list(ALL)
+        waived = pr_gate.waived(CFG)
+        for platform, why in sorted(waived.items()):
+            log("waived, not recorded: %s: %s" % (platform, why))
+        full_plan = [p for p in ALL if p not in waived]
         run_plan = [p for p in full_plan if not want or p in want]
         narrowed = run_plan != full_plan
         args.tag = "main-" + sha[:7]

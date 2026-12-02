@@ -304,8 +304,9 @@ impl Wire {
         }
         // READY for an account in many servers is larger than the default frame limit.
         let config = WebSocketConfig::default().max_frame_size(Some(64 << 20)).max_message_size(Some(128 << 20));
-        let (socket, _) =
-            tungstenite::client::connect_with_config(request, Some(config), 3).map_err(io::Error::other)?;
+        // Dialled like every other socket here, so a Custom proxy carries the gateway too.
+        let tcp = crate::adapters::net::dial_ws(url)?;
+        let (socket, _) = tungstenite::client_tls_with_config(request, tcp, Some(config), None).map_err(io::Error::other)?;
         let Some(tcp) = crate::tls::tcp(socket.get_ref()) else {
             return Err(io::Error::other("unexpected stream"));
         };

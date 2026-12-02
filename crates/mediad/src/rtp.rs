@@ -174,6 +174,13 @@ impl Cipher {
         Some((sealed, counter))
     }
 
+    /// Seals `body` behind the clear prefix `aad` and appends the nonce counter: the layout
+    /// [`Cipher::open_aad`] reads. Outgoing RTCP feedback is sent this way.
+    pub fn seal_aad(&self, aad: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+        let (sealed, counter) = self.seal(Payload { msg: body, aad })?;
+        Some([aad, &sealed[..], &counter[..]].concat())
+    }
+
     /// Opens a datagram whose clear prefix is `aad` and whose sealed body is `body`, using the
     /// nonce counter that followed the tag. Video's generic NACKs use an 8-byte RTCP header.
     pub fn open_aad(&self, counter: [u8; COUNTER], aad: &[u8], body: &[u8]) -> Option<Vec<u8>> {

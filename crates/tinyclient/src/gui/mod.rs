@@ -916,11 +916,7 @@ impl Shell {
 
     /// Follow the rendered tab order, including the rail and toolbar controls.
     fn focus_region(&mut self, forward: bool, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        if forward {
-            window.focus_next(cx);
-        } else {
-            window.focus_prev(cx);
-        }
+        components::tab(forward, window, cx);
         if self.sidebar_state.focus.is_focused(window) {
             self.cursor_to_open();
             cx.notify();
@@ -930,6 +926,7 @@ impl Shell {
     /// The window's keys, on its root so they work wherever focus is. A text field's own keys
     /// win while it has focus.
     fn keys(&self, root: Div, cx: &mut Context<Self>) -> Div {
+        components::dialog_scope(cx);
         macro_rules! places {
             ($root:expr, $($action:ty => $index:expr),*) => {
                 $root$(.on_action(cx.listener(|this, _: &$action, window, cx| this.visit_place($index, window, cx))))*
@@ -1698,6 +1695,7 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
     #[cfg(feature = "gui-shot")]
     LAUNCHED.get_or_init(std::time::Instant::now);
     app::crash::install();
+    conversation::draw::clear_opened();
     app::read_reduce_motion();
     theme::read_system_contrast();
     if let Some(word) = flag("--theme") {
@@ -1845,8 +1843,15 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                 links.borrow_mut().push_back(action.link());
             }
             cx.spawn(async move |cx| {
+                let mut locked = lock::held();
                 loop {
                     cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    // An idle window draws no frames, so the lock's deadline is checked here,
+                    // and every window is drawn again when the lock comes on or goes.
+                    lock::tick();
+                    if std::mem::replace(&mut locked, lock::held()) != locked {
+                        cx.update(|cx| cx.refresh_windows());
+                    }
                     // The tray's Quit (G3) is a flag the icon's window set from GPUI's own
                     // thread; this loop delivers it, so the ask waits at most one tick and
                     // runs the menu bar's quit, which stops chatd.
@@ -1882,23 +1887,23 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                             cx.update(|cx| {
                                 dispatch_quick(action, cx);
                                 cx.refresh_windows();
-                                cx.activate(true);
+                                attention::come_forward(cx);
                             });
                         } else if let Some((server, room_id)) = protocol::parse_room_link(&next) {
                             links.borrow_mut().pop_front();
                             let _ = window.update(cx, |shell, _, cx| {
                                 shell.tiny_open_room_link(&server, &room_id, cx);
                             });
-                            cx.update(|cx| { cx.refresh_windows(); cx.activate(true); });
+                            cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
                         } else if let Some((origin, conv_id, msg_id)) = protocol::parse_message_link(&next) {
                             links.borrow_mut().pop_front();
                             let _ = window.update(cx, |shell, _, cx| {
                                 shell.tiny_open_message_link(&origin, &conv_id, &msg_id, cx);
                             });
-                            cx.update(|cx| { cx.refresh_windows(); cx.activate(true); });
+                            cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
                         } else if cx.update(|cx| signin::open_invite(&next, cx)) {
                             links.borrow_mut().pop_front();
-                            cx.update(|cx| { cx.refresh_windows(); cx.activate(true); });
+                            cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
                         }
                     }
                 }

@@ -117,6 +117,8 @@ struct Pipe {
     stdin: Option<Box<dyn std::io::Write + Send>>,
     /// Replies to requests, passed on by the thread that reads mediad's stdout.
     replies: Receiver<MediaResponse>,
+    /// Replies whose request stopped waiting. mediad still sends each, ahead of any later one.
+    late: usize,
 }
 
 /// The way to ask a running mediad, held without the slot's lock.
@@ -768,6 +770,11 @@ impl ActiveCall {
         let path = mediad_path()?;
         let mut command = Command::new(&path);
         command.arg("1");
+        // mediad's own download (the video codec) follows the proxy setting too.
+        command.env_remove(protocol::settings::PROXY_ENV);
+        if let Some(proxy) = crate::adapters::net::proxy_config().for_child() {
+            command.env(protocol::settings::PROXY_ENV, proxy);
+        }
         protocol::launch::no_console(&mut command);
         protocol::log_policy::share_session(&mut command);
         // The process on a desktop; mediad's threads in this process on a phone.
@@ -854,7 +861,7 @@ impl ActiveCall {
         Ok(ActiveCall {
             id,
             child,
-            pipe: Arc::new(Mutex::new(Pipe { stdin, replies })),
+            pipe: Arc::new(Mutex::new(Pipe { stdin, replies, late: 0 })),
             live,
         })
     }
@@ -898,13 +905,30 @@ impl ActiveCall {
     }
 }
 
+/// The reply to the request just written. mediad answers in the order it was asked and its
+/// frames carry no id, so a reply that arrives after its request gave up is still ahead of
+/// this one. `late` counts those, and each is let go here: no request takes another's answer.
+fn next_reply(replies: &Receiver<MediaResponse>, late: &mut usize, wait: Duration) -> Option<MediaResponse> {
+    let until = Instant::now() + wait;
+    loop {
+        match replies.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(reply) if *late == 0 => return Some(reply),
+            Ok(_) => *late -= 1,
+            Err(_) => {
+                *late += 1;
+                return None;
+            }
+        }
+    }
+}
+
 impl Handle {
     fn request(&self, request: &MediaRequest) -> io::Result<MediaResponse> {
         let mut pipe = crate::hub::lock(&self.pipe);
         let stdin = pipe.stdin.as_mut().ok_or_else(|| io::Error::other(ENGINE_SILENT))?;
         write_frame(stdin, request)?;
-        let reply = pipe.replies.recv_timeout(REPLY).map_err(|_| io::Error::other(ENGINE_SILENT))?;
-        drop(pipe);
+        let pipe = &mut *pipe;
+        let reply = next_reply(&pipe.replies, &mut pipe.late, REPLY).ok_or_else(|| io::Error::other(ENGINE_SILENT))?;
         match reply {
             MediaResponse::Streams { video } => {
                 crate::hub::lock(&self.live).call.video = video.clone();
@@ -3017,6 +3041,20 @@ pub fn prove_call_leave_clears() -> Result<(), String> {
 mod tests {
     use super::*;
     use protocol::Network;
+
+    #[test]
+    fn a_late_reply_is_not_taken_for_the_next_request() {
+        let (reply, replies) = channel();
+        let mut late = 0;
+        // The first request hears nothing in time.
+        assert!(next_reply(&replies, &mut late, Duration::from_millis(1)).is_none());
+        // Its answer comes after all, then the second request's own.
+        reply.send(MediaResponse::Done).unwrap();
+        reply.send(MediaResponse::LogsSaved { path: "second".into() }).unwrap();
+        let second = next_reply(&replies, &mut late, Duration::from_millis(50));
+        assert!(matches!(second, Some(MediaResponse::LogsSaved { .. })), "{second:?}");
+        assert_eq!(late, 0);
+    }
 
     fn live(state: CallState) -> Live {
         let conversation = Key {

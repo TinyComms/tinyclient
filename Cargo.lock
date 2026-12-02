@@ -8377,6 +8377,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "widestring",
  "windows-sys 0.61.2",
 ]
 

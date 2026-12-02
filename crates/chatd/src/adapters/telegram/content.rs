@@ -2800,6 +2800,71 @@ fn action(dir: &Directory, who: &str, action: &MessageAction) -> (String, bool) 
             let meters = if reached.distance == 1 { "1 m".to_owned() } else { format!("{} m", reached.distance) };
             named(format!("{} is within {meters} of {}", side(&reached.from_id), side(&reached.to_id)))
         }
+        A::NoForwardsToggle(toggle) => named(if toggle.new_value {
+            format!("{who} turned on content protection: messages here cannot be forwarded, copied or saved")
+        } else {
+            format!("{who} turned off content protection")
+        }),
+        A::NoForwardsRequest(asked) => named(if asked.expired {
+            "A request to change content protection expired".to_owned()
+        } else if asked.new_value {
+            format!("{who} asked to turn on content protection")
+        } else {
+            format!("{who} asked to turn off content protection")
+        }),
+        A::StarGiftUnique(gift) => named(if gift.upgrade {
+            format!("{who} upgraded a gift to a collectible")
+        } else if gift.transferred {
+            format!("{who} transferred a collectible gift")
+        } else {
+            format!("{who} sent a collectible gift")
+        }),
+        A::StarGiftPurchaseOffer(offer) => named(if offer.accepted {
+            "An offer to buy a gift was accepted".to_owned()
+        } else if offer.declined {
+            "An offer to buy a gift was declined".to_owned()
+        } else {
+            format!("{who} offered to buy a gift")
+        }),
+        A::StarGiftPurchaseOfferDeclined(offer) => named(if offer.expired {
+            "An offer to buy a gift expired".to_owned()
+        } else {
+            "An offer to buy a gift was declined".to_owned()
+        }),
+        A::PrizeStars(prize) => named(format!("A giveaway prize of {}", stars(prize.stars))),
+        A::GiftTon(_) => named(format!("{who} sent a gift of Toncoin")),
+        A::PollAppendAnswer(added) => named(match &added.answer {
+            tl::enums::PollAnswer::Answer(answer) => format!("{who} added the poll option \"{}\"", plain(&answer.text)),
+            _ => format!("{who} added a poll option"),
+        }),
+        A::PollDeleteAnswer(removed) => named(match &removed.answer {
+            tl::enums::PollAnswer::Answer(answer) => format!("{who} removed the poll option \"{}\"", plain(&answer.text)),
+            _ => format!("{who} removed a poll option"),
+        }),
+        A::TodoAppendTasks(todo) => named(format!("{who} added {} to the checklist", count_words(todo.list.len() as i32, "item", "items"))),
+        A::ChangeCreator(change) => named(format!("Ownership passed to {}", name(change.new_creator_id))),
+        A::NewCreatorPending(change) => named(format!("Ownership is being passed to {}", name(change.new_creator_id))),
+        A::SuggestBirthday(_) => named(format!("{who} suggested a birthday")),
+        A::SuggestedPostApproval(post) => named(if post.balance_too_low {
+            "A suggested post could not be approved: the balance is too low".to_owned()
+        } else if post.rejected {
+            format!("{who} rejected a suggested post")
+        } else {
+            format!("{who} approved a suggested post")
+        }),
+        A::SuggestedPostSuccess(_) => named("A suggested post was published and paid for".to_owned()),
+        A::SuggestedPostRefund(_) => named("A suggested post was refunded".to_owned()),
+        A::PaidMessagesPrice(price) => named(if price.stars == 0 {
+            format!("{who} made messages free")
+        } else {
+            format!("{who} set the price of a message to {}", stars(price.stars))
+        }),
+        A::PaidMessagesRefunded(refund) => {
+            named(format!("{who} refunded {} for {}", stars(refund.stars), count_words(refund.count, "message", "messages")))
+        }
+        A::ManagedBotCreated(_) => named(format!("{who} created a bot")),
+        A::SecureValuesSent(_) => named(format!("{who} shared Telegram Passport details")),
+        // What is left only a bot account receives (`…SentMe`), or says nothing (`Empty`).
         _ => (format!("{who} changed something tinyclient cannot show yet"), false),
     }
 }
@@ -3025,6 +3090,8 @@ pub fn map(dir: &Directory, raw: &tl::enums::Message) -> Option<Mapped> {
             message.edited_at = if raw.edit_hide { None } else { raw.edit_date.map(i64::from) };
             message.edited = message.edited_at.is_some();
             message.pinned = raw.pinned;
+            // A message from a protected chat counts as protected even when its own flag is unset.
+            message.protected = raw.noforwards || dir.get(peer).is_some_and(|known| known.noforwards);
             // The effect it was sent with, by its emoji; one Telegram has not named yet is a bare mark.
             message.effect = raw.effect.map(|id| dir.effects.get(&id).cloned().unwrap_or_default());
             // A signed channel post names its author; an anonymous admin's message, their title.
@@ -5596,6 +5663,18 @@ mod tests {
     }
 
     #[test]
+    fn a_message_is_protected_by_its_own_flag_or_by_its_chat() {
+        let mut dir = Directory::new(7_001);
+        assert!(!map(&dir, &blank_message().into()).expect("a plain message maps").message.protected);
+        let mut flagged = blank_message();
+        flagged.noforwards = true;
+        assert!(map(&dir, &flagged.into()).expect("a flagged message maps").message.protected);
+        // The other side protected this private chat: every message of it counts, flag or not.
+        dir.set_noforwards(Who::User(7_002), true);
+        assert!(map(&dir, &blank_message().into()).expect("a plain message maps").message.protected);
+    }
+
+    #[test]
     fn a_message_sent_through_an_inline_bot_names_that_bot() {
         let mut dir = Directory::new(7_001);
         dir.learn(&[bot(7_060, "Wiki", "wiki").into()], &[]);
@@ -5870,6 +5949,11 @@ mod tests {
             message: None,
         };
         assert_eq!(said(premium.into()), "Ada gifted Telegram Premium for 30 days");
+        let protect = tl::types::MessageActionNoForwardsToggle { prev_value: false, new_value: true };
+        assert!(said(protect.into()).starts_with("Ada turned on content protection"));
+        let price = tl::types::MessageActionPaidMessagesPrice { broadcast_messages_allowed: false, stars: 5 };
+        assert_eq!(said(price.into()), "Ada set the price of a message to 5 Stars");
+        assert_eq!(said(tl::types::MessageActionChangeCreator { new_creator_id: 1 }.into()), "Ownership passed to you");
         let code = tl::types::MessageActionGiftCode {
             via_giveaway: false,
             unclaimed: false,

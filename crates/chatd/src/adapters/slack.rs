@@ -340,10 +340,11 @@ struct State {
     info_asked: HashMap<String, Instant>,
     /// The card last read for each person, answered again inside that hour.
     abouts: HashMap<String, About>,
-    /// Active Slack reminder ids keyed by `(channel_id, message_id)` so cancel calls `reminders.delete`.
-    reminders: HashMap<(String, String), String>,
     /// App/bot id per `(channel, ts)` for messages carrying interactive Block Kit controls.
     message_apps: HashMap<(String, String), String>,
+    /// Where the user last pressed an app's control or ran a command: the form an app opens in
+    /// answer (`view_opened`) names no conversation of its own.
+    acted_in: Option<String>,
     /// Synced Slack drafts keyed by conversation id (`C0…` or `C0…:root_ts`).
     drafts: HashMap<String, SlackDraft>,
     /// Unix seconds of the latest local draft edit per conversation (conflict rule: newest wins).
@@ -1559,7 +1560,11 @@ impl Slack {
                 self.subteam_updated(event);
                 Ok(())
             }
-            "view_opened" | "view_updated" | "view_closed" => {
+            "view_opened" => {
+                self.view_opened(&event["view"]);
+                Ok(())
+            }
+            "view_updated" | "view_closed" => {
                 tracing::debug!(event_type = event["type"].as_str().unwrap_or(""), "chatd: Slack modal view event");
                 Ok(())
             }
@@ -1639,6 +1644,26 @@ impl Slack {
         })
     }
 
+    /// A scheduled message is kept as a row under Slack's id for the schedule (`send::schedule`).
+    /// When a message of ours arrives and that row's time has come, it is the message itself
+    /// arriving under its own timestamp: the row goes, or the message would stay shown twice.
+    fn scheduled_posted(&self, conversation: &str) {
+        let key = self.ctx.key(conversation);
+        let now = crate::hub::now();
+        // Dated when it was due, such a row is the newest the conversation holds as its message arrives.
+        // shortcut: missed when someone else's message lands in between, upgrade to a store query by id prefix.
+        for _ in 0..8 {
+            let newest = self.ctx.hub.store().newest(&key);
+            let Ok(Some(id)) = newest else {
+                return;
+            };
+            let due = id.starts_with("scheduled:") && self.ctx.stored_message(conversation, &id).ok().flatten().is_some_and(|row| row.sent <= now);
+            if !due || self.ctx.deleted(conversation, &id).is_err() {
+                return;
+            }
+        }
+    }
+
     fn arrived(&self, channel: &str, event: &Value) -> Result<(), Failure> {
         // A conversation Slack will not describe to this workspace is not this workspace's.
         if !self.known(channel)? {
@@ -1669,6 +1694,7 @@ impl Slack {
                 if self.state().drafts.remove(channel).is_some() {
                     self.ctx.draft(channel, "")?;
                 }
+                self.scheduled_posted(channel);
             }
             self.ctx.message(channel, &message)?;
             return Ok(());
@@ -1680,6 +1706,7 @@ impl Slack {
             if self.state().drafts.remove(&thread).is_some() {
                 self.ctx.draft(&thread, "")?;
             }
+            self.scheduled_posted(&thread);
         }
         if message.mentions_me || self.is_following_thread(&thread) {
             self.ctx.message(&thread, &message)?;
@@ -1890,6 +1917,9 @@ impl Slack {
         // A huddle that was running before this connection says so on the page, read anyway.
         // Before the page is stored, so the row already lists it when the shell reads it again.
         self.rooms_read(channel, entries);
+        if matches!(bounds, Bounds::Newest) {
+            self.ctx.newest_page(channel, &messages, history["has_more"] == true)?;
+        }
         self.ctx.history(channel, &messages)?;
 
         let listed: Vec<&str> = entries.iter().filter_map(|entry| entry["ts"].as_str()).collect();
@@ -2126,9 +2156,6 @@ impl Slack {
             Command::StarredMessages { conversation_id, limit, reply } => {
                 answer(reply, self.starred_messages(conversation_id.as_deref(), limit))
             }
-            Command::Remind { conversation_id, message_id, remind_at, reply } => {
-                answer(reply, self.remind_message(&conversation_id, &message_id, remind_at))
-            }
             Command::ScheduledList { conversation_id, reply } => {
                 answer(reply, self.scheduled_messages(&conversation_id))
             }
@@ -2141,6 +2168,9 @@ impl Slack {
             Command::Pinned { conversation_id, reply } => answer(reply, self.pinned(&conversation_id)),
             Command::Pin { conversation_id, message_id, pinned, reply, .. } => {
                 answer(reply, self.pin(&conversation_id, &message_id, pinned))
+            }
+            Command::ModalSubmit { modal_id, values, reply, .. } => {
+                let _ = reply.send(self.modal_submit(&modal_id, &values).map_err(Refusal::Refused));
             }
             Command::MessageAction {
                 conversation_id,
@@ -2302,6 +2332,8 @@ impl Slack {
                 let _ = reply.send(Ok(()));
             }
             // Slack has no friends to accept or block (`Relate`), and no calls tinyclient carries.
+            // A reminder on a message (`Remind`) is chatd's own, which every network gets: the
+            // Slack methods for it are retired.
             command => command.unsupported(&self.ctx),
         }
     }
@@ -2441,8 +2473,8 @@ impl Slack {
     ///
     /// Built-in slash commands (`/me`, `/shrug`, `/topic`, `/invite`, `/kick`, `/remove`,
     /// `/leave`, `/join`, `/archive`, `/mute`, `/status`, `/dnd`, `/away`, `/active`, `/remind`)
-    /// are intercepted before `chat.postMessage`. Unknown `/commands` are refused with the
-    /// hand-off message and never posted as raw channel text.
+    /// are intercepted before `chat.postMessage`. Any other `/command` is handed to Slack to run
+    /// (`slack_command`) and never posted as raw channel text.
     fn send(&self, conversation: &str, client_id: &str, text: &str, reply_to: Option<&str>, suppress: bool) {
         let _ = crate::sendtime::run(client_id, || -> Result<(), ()> {
             if let Some((cmd, arg)) = parse_slash_command(text) {
@@ -2593,10 +2625,24 @@ impl Slack {
                 Ok(()) => SlashOutcome::Done(Some("Channel archived.".to_owned())),
                 Err(fault) => SlashOutcome::Message(Err(reason(fault))),
             },
-            "mute" => match self.set_mute(channel, protocol::Notify::Nothing) {
-                Ok(()) => SlashOutcome::Done(Some("Channel muted.".to_owned())),
+            "rename" | "description" | "purpose" if arg.is_empty() => SlashOutcome::Message(Err(format!("Usage: /{cmd} <text>"))),
+            "rename" => match self.update_conversation(channel, Some(arg), None, None) {
+                Ok(()) => SlashOutcome::Done(Some("Channel renamed.".to_owned())),
                 Err(fault) => SlashOutcome::Message(Err(reason(fault))),
             },
+            "description" | "purpose" => match self.update_conversation(channel, None, None, Some(arg)) {
+                Ok(()) => SlashOutcome::Done(Some("Channel description updated.".to_owned())),
+                Err(fault) => SlashOutcome::Message(Err(reason(fault))),
+            },
+            // Slack's `/mute` is a toggle: a muted channel is unmuted.
+            "mute" => {
+                let muted = self.ctx.known(channel).ok().flatten().is_some_and(|known| known.muted);
+                let (notify, said) = if muted { (protocol::Notify::All, "Channel unmuted.") } else { (protocol::Notify::Nothing, "Channel muted.") };
+                match self.set_mute(channel, notify) {
+                    Ok(()) => SlashOutcome::Done(Some(said.to_owned())),
+                    Err(fault) => SlashOutcome::Message(Err(reason(fault))),
+                }
+            }
             "away" => match self.set_presence(Presence::Idle, None, None, None) {
                 Ok(()) => SlashOutcome::Done(Some("You are now set to away.".to_owned())),
                 Err(fault) => SlashOutcome::Message(Err(reason(fault))),
@@ -2630,28 +2676,42 @@ impl Slack {
                         Ok(()) => SlashOutcome::Done(Some("Notifications resumed.".to_owned())),
                         Err(fault) => SlashOutcome::Message(Err(reason(fault))),
                     }
-                } else {
-                    let mins = parse_duration_minutes(arg).unwrap_or(30);
+                } else if let Some(mins) = parse_duration_minutes(arg) {
                     let until = crate::hub::now() + mins * 60;
                     match self.set_presence(Presence::Dnd, None, None, Some(until)) {
                         Ok(()) => SlashOutcome::Done(Some(format!("Notifications paused for {mins} minutes."))),
                         Err(fault) => SlashOutcome::Message(Err(reason(fault))),
                     }
+                } else {
+                    // "until 5pm", "tomorrow": Slack reads its own time words, nothing is guessed here.
+                    self.slack_command(conversation, client_id, cmd, arg)
                 }
             }
-            "remind" => {
-                if arg.is_empty() {
-                    return SlashOutcome::Message(Err("Usage: /remind <text>".to_owned()));
-                }
-                let when = crate::hub::now() + parse_duration_minutes(arg).unwrap_or(30) * 60;
-                let when_str = when.to_string();
-                match self.api("reminders.add", &[("text", arg), ("time", when_str.as_str())]) {
-                    Ok(_) => SlashOutcome::Done(Some("Reminder set.".to_owned())),
-                    Err(fault) => SlashOutcome::Message(Err(reason(fault))),
-                }
-            }
-            // Not a channel message: the pending row is dropped and the handoff is ephemeral.
-            _ => SlashOutcome::Done(Some("Commands run in the official app.".to_owned())),
+            // `/remind` (who, what and when are Slack's own grammar), a workspace app's command,
+            // and every built-in not carried out above.
+            _ => self.slack_command(conversation, client_id, cmd, arg),
+        }
+    }
+
+    /// Hands a command to Slack to run, the way Slack's own client does (`chat.command`), so the
+    /// workspace's apps and Slack's own parser answer it. What Slack says back is shown only to
+    /// the user; a refusal is a failed send that names the command.
+    // CONTRACT: `chat.command` is the web client's call, not in Slack's published method list,
+    // and unverified against a live workspace. Nothing is reported as run unless Slack said so.
+    fn slack_command(&self, conversation: &str, client_id: &str, cmd: &str, arg: &str) -> SlashOutcome {
+        let (channel, thread) = match thread_of(conversation) {
+            Some((channel, root)) => (channel, Some(root)),
+            None => (conversation, None),
+        };
+        let command = format!("/{cmd}");
+        self.state().acted_in = Some(conversation.to_owned());
+        let mut params = vec![("command", command.as_str()), ("disp", command.as_str()), ("text", arg), ("channel", channel), ("client_token", client_id)];
+        if let Some(root) = thread {
+            params.push(("thread_ts", root));
+        }
+        match self.api_with("chat.command", &params, SEND_PATIENCE) {
+            Ok(answer) => SlashOutcome::Done(answer["response"].as_str().filter(|said| !said.is_empty()).map(str::to_owned)),
+            Err(fault) => SlashOutcome::Message(Err(format!("Slack did not run {command}: {}", reason(fault)))),
         }
     }
 
@@ -2781,7 +2841,9 @@ impl Slack {
         Ok(())
     }
 
-    /// Saves or removes a message in Slack Later (`stars.add` / `stars.remove` with channel + timestamp).
+    /// Saves or removes a message (`stars.add` / `stars.remove` with channel + timestamp).
+    // CONTRACT: this is tinyclient's saved list, kept on Slack as stars. It is not Slack's own
+    // Later / To-dos, which Slack no longer fills from stars and whose calls are unpublished.
     fn star_message(&self, conversation_id: &str, message_id: &str, starred: bool) -> Result<(), Fault> {
         let channel = thread_of(conversation_id).map_or(conversation_id, |(c, _)| c);
         match self.api(star_method(starred), &[("channel", channel), ("timestamp", message_id)]) {
@@ -2803,7 +2865,7 @@ impl Slack {
         Ok(())
     }
 
-    /// Lists messages saved for Later from Slack (`stars.list`), newest first.
+    /// Lists the messages saved with `star_message` (`stars.list`), newest first.
     fn starred_messages(&self, conversation_id: Option<&str>, limit: u32) -> Result<Vec<Message>, Fault> {
         let count = limit.clamp(1, 100).to_string();
         let listed = self.api("stars.list", &[("count", count.as_str())])?;
@@ -2827,52 +2889,6 @@ impl Slack {
         out.sort_by_key(|m| std::cmp::Reverse(m.sent));
         out.truncate(limit.clamp(1, 200) as usize);
         Ok(out)
-    }
-
-    /// Sets or cancels a Slack reminder for a message (`reminders.add` / `reminders.delete`).
-    fn remind_message(&self, conversation_id: &str, message_id: &str, remind_at: Option<i64>) -> Result<(), Fault> {
-        let (channel, thread) = match thread_of(conversation_id) {
-            Some((c, root)) => (c, Some(root)),
-            None => (conversation_id, None),
-        };
-        let key = (channel.to_owned(), message_id.to_owned());
-        match remind_at {
-            Some(due) => {
-                let link = self.permalink(channel, message_id, thread.filter(|r| *r != message_id));
-                let snippet = self
-                    .ctx
-                    .stored_message(conversation_id, message_id)
-                    .ok()
-                    .flatten()
-                    .map(|m| m.text)
-                    .unwrap_or_default();
-                let text = if snippet.is_empty() {
-                    link
-                } else {
-                    format!("{snippet} ({link})")
-                };
-                let time = due.to_string();
-                let added = self.api("reminders.add", &[("text", text.as_str()), ("time", time.as_str())])?;
-                if let Some(id) = added["reminder"]["id"].as_str().filter(|s| !s.is_empty()) {
-                    self.state().reminders.insert(key, id.to_owned());
-                }
-                Ok(())
-            }
-            None => {
-                let existing = self.state().reminders.remove(&key);
-                if let Some(id) = existing {
-                    self.reminder_delete(&id)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    pub(super) fn reminder_delete(&self, reminder_id: &str) -> Result<(), Fault> {
-        match self.api("reminders.delete", &[("reminder", reminder_id)]) {
-            Err(Fault::Slack(error)) if error == "not_found" => Ok(()),
-            other => other.map(drop),
-        }
     }
 
     /// Who added this reaction. One documented `reactions.get`, then the names and avatars already
@@ -2958,6 +2974,10 @@ impl Slack {
             Some((channel, root)) => (channel, root),
             None => (conversation, ts),
         };
+        // The row of a message still waiting for its time: deleting it calls the schedule off.
+        if ts.starts_with("scheduled:") {
+            return self.cancel_scheduled(conversation, ts);
+        }
         self.api("chat.delete", &[("channel", channel), ("ts", ts)])?;
         let gone = self.ctx.deleted(channel, ts).and_then(|()| self.ctx.deleted(&thread_id(channel, root), ts));
         gone.map_err(|err| Fault::Net(err.to_string()))
@@ -3093,8 +3113,38 @@ impl Slack {
         if !service_id.is_empty() {
             params.push(("service_id", service_id.as_str()));
         }
+        // Before the call: the form it opens can arrive on the socket before the answer does.
+        self.state().acted_in = Some(conversation.to_owned());
         self.api("blocks.actions", &params)?;
         Ok(())
+    }
+
+    /// An app opened a form (a modal view) in answer to a control or a command. One made only of
+    /// text fields is shown as the shell's form; any other is said to need Slack, so that the
+    /// press is not met with silence.
+    fn view_opened(&self, view: &Value) {
+        if view["type"] != "modal" {
+            return;
+        }
+        let Some(conversation) = self.state().acted_in.clone() else {
+            return;
+        };
+        match modal_form(view) {
+            Some(modal) => self.ctx.interaction_modal(&conversation, modal),
+            None => self.ctx.interaction_failed(&conversation, "", "", "This app opened a form that tinyclient cannot show. Fill it in in Slack."),
+        }
+    }
+
+    /// Sends a filled-in form back to its app (`views.submit`). What the app finds wrong with a
+    /// field is the refusal's words.
+    // CONTRACT: `views.submit` is the web client's call, not in Slack's published method list,
+    // and unverified against a live workspace.
+    fn modal_submit(&self, view_id: &str, values: &[(String, String)]) -> Result<(), String> {
+        let state = modal_state(values).to_string();
+        let client_token = format!("tiny-{}", crate::hub::now());
+        let params = [("view_id", view_id), ("state", state.as_str()), ("client_token", client_token.as_str())];
+        let answer = self.api("views.submit", &params).map_err(reason)?;
+        modal_answered(&answer)
     }
 
     /// `pin_added`, `pin_removed`: flips the stored message's pinned flag live without reloading history.
@@ -3808,6 +3858,72 @@ pub(crate) fn capability_ceiling() -> protocol::Capabilities {
     }
 }
 
+/// A modal view as the shell's form, when all it asks for is text: each `input` block holding a
+/// `plain_text_input`, at most as many as the form shows, and a submit button. `None` for a view
+/// with any other kind of field or with controls of its own, which the form could not send back.
+fn modal_form(view: &Value) -> Option<protocol::InteractionModal> {
+    let length = |limit: &Value| limit.as_u64().and_then(|n| u16::try_from(n).ok());
+    let mut fields = Vec::new();
+    for block in view["blocks"].as_array().into_iter().flatten() {
+        match block["type"].as_str().unwrap_or("") {
+            "input" => {
+                let element = &block["element"];
+                if element["type"] != "plain_text_input" {
+                    return None;
+                }
+                fields.push(protocol::ModalField {
+                    // A field is answered under its block and its element, so both are its name.
+                    custom_id: format!("{}\n{}", block["block_id"].as_str()?, element["action_id"].as_str()?),
+                    label: block["label"]["text"].as_str().unwrap_or("").to_owned(),
+                    value: element["initial_value"].as_str().unwrap_or("").to_owned(),
+                    placeholder: element["placeholder"]["text"].as_str().unwrap_or("").to_owned(),
+                    required: block["optional"] != true,
+                    multiline: element["multiline"] == true,
+                    min_length: length(&element["min_length"]),
+                    max_length: length(&element["max_length"]),
+                });
+            }
+            "actions" => return None,
+            // Words and pictures around the fields: the form shows the fields.
+            _ => {}
+        }
+    }
+    // A view without an id could not be sent back.
+    let id = view["id"].as_str().filter(|id| !id.is_empty())?;
+    (view["submit"].is_object() && !fields.is_empty() && fields.len() <= protocol::MODAL_FIELDS_LIMIT).then(|| protocol::InteractionModal {
+        id: id.to_owned(),
+        application_id: view["app_id"].as_str().unwrap_or("").to_owned(),
+        custom_id: view["callback_id"].as_str().unwrap_or("").to_owned(),
+        title: view["title"]["text"].as_str().unwrap_or("").to_owned(),
+        fields,
+        nonce: String::new(),
+    })
+}
+
+/// What the app answered a submitted form with. A next step (`update`, `push`) is a view this
+/// form cannot show, so it is said rather than closed as done.
+fn modal_answered(answer: &Value) -> Result<(), String> {
+    match answer["response_action"].as_str() {
+        Some("errors") => {
+            let said: Vec<&str> = answer["errors"].as_object().into_iter().flatten().filter_map(|(_, words)| words.as_str()).collect();
+            Err(if said.is_empty() { "The app did not accept the form.".to_owned() } else { said.join(" ") })
+        }
+        Some("update" | "push") => Err("The app has more to ask. Continue in Slack.".to_owned()),
+        _ => Ok(()),
+    }
+}
+
+/// The `state` a form made by `modal_form` is submitted with.
+fn modal_state(values: &[(String, String)]) -> Value {
+    let mut filled = json!({});
+    for (name, value) in values {
+        if let Some((block, action)) = name.split_once('\n') {
+            filled[block][action] = json!({"type": "plain_text_input", "value": value});
+        }
+    }
+    json!({"values": filled})
+}
+
 enum SlashOutcome {
     Message(Result<Message, String>),
     Done(Option<String>),
@@ -3832,23 +3948,19 @@ fn parse_slash_command(text: &str) -> Option<(&str, &str)> {
     Some((head, tail))
 }
 
-/// Parses a simple duration in minutes from `/dnd 30`, `/dnd 2h`, or `/remind ... in 15 minutes`.
+/// The minutes in `/dnd 30`, `/dnd 2h`, `/dnd 2 hours` or `/dnd for 90 min`, a day at most.
+/// `None` for anything else ("until 5pm", "tomorrow"), so that nothing is guessed.
 fn parse_duration_minutes(text: &str) -> Option<i64> {
-    let lower = text.to_ascii_lowercase();
-    for token in lower.split_whitespace() {
-        if let Some(h) = token.strip_suffix('h').and_then(|n| n.parse::<i64>().ok()).filter(|&n| n > 0) {
-            return Some((h * 60).min(24 * 60));
-        }
-        if let Some(m) = token.strip_suffix('m').and_then(|n| n.parse::<i64>().ok()).filter(|&n| n > 0) {
-            return Some(m.min(24 * 60));
-        }
-        if let Ok(n) = token.parse::<i64>() {
-            if n > 0 {
-                return Some(n.min(24 * 60));
-            }
-        }
-    }
-    None
+    let lower = text.trim().to_ascii_lowercase();
+    let lower = lower.strip_prefix("for ").unwrap_or(&lower).trim_start();
+    let digits = lower.find(|c: char| !c.is_ascii_digit()).unwrap_or(lower.len());
+    let count = lower[..digits].parse::<i64>().ok().filter(|&n| n > 0)?;
+    let each = match lower[digits..].trim() {
+        "" | "m" | "min" | "mins" | "minute" | "minutes" => 1,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 60,
+        _ => return None,
+    };
+    Some(count.saturating_mul(each).min(24 * 60))
 }
 
 /// Every Slack conversation can hold a huddle, which the official app carries.
@@ -4220,6 +4332,33 @@ pub(crate) fn prove_fast_send_non_blocking() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_form_of_text_fields_is_shown_and_any_other_is_not() {
+        use super::{modal_form, modal_state};
+        let input = |kind: &str| json!({"type": "input", "block_id": "b1", "optional": true, "label": {"type": "plain_text", "text": "Why"}, "element": {"type": kind, "action_id": "a1", "multiline": true, "max_length": 300}});
+        let view = |blocks: Value| json!({"id": "V1", "type": "modal", "app_id": "A1", "callback_id": "approve", "title": {"type": "plain_text", "text": "Approve"}, "submit": {"type": "plain_text", "text": "Send"}, "blocks": blocks});
+        let modal = modal_form(&view(json!([{"type": "section", "text": {"type": "mrkdwn", "text": "Release v2"}}, input("plain_text_input")]))).expect("a text form");
+        assert_eq!((modal.id.as_str(), modal.title.as_str(), modal.fields.len()), ("V1", "Approve", 1));
+        let field = &modal.fields[0];
+        assert_eq!((field.label.as_str(), field.required, field.multiline, field.max_length), ("Why", false, true, Some(300)));
+        let state = modal_state(&[(field.custom_id.clone(), "ok".to_owned())]);
+        assert_eq!(state["values"]["b1"]["a1"], json!({"type": "plain_text_input", "value": "ok"}));
+        assert!(modal_form(&view(json!([input("static_select")]))).is_none(), "a menu cannot be answered as text");
+        assert!(modal_form(&view(json!([]))).is_none(), "nothing to fill in");
+        let mut nameless = view(json!([input("plain_text_input")]));
+        nameless["id"] = Value::Null;
+        assert!(modal_form(&nameless).is_none(), "no id to submit it under");
+    }
+
+    #[test]
+    fn a_pause_is_read_whole_or_not_at_all() {
+        use super::parse_duration_minutes as minutes;
+        assert_eq!((minutes("30"), minutes("2h"), minutes("2 hours"), minutes("for 90 min")), (Some(30), Some(120), Some(120), Some(90)));
+        assert_eq!(minutes("48 hours"), Some(24 * 60));
+        // Slack's own time words are left to Slack, not read as the first number in them.
+        assert_eq!((minutes("until 5pm"), minutes("tomorrow at 9am"), minutes("2 days"), minutes("")), (None, None, None, None));
+    }
+
     use super::*;
 
     #[test]

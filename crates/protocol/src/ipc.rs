@@ -33,7 +33,14 @@ impl ChatListener {
         }
         let owned = socket_path(path);
         let name = owned.to_fs_name::<GenericFilePath>()?;
-        let listener = ListenerOptions::new().name(name).create_sync()?;
+        let options = ListenerOptions::new().name(name);
+        // Only the account that owns the pipe may open it, not every account on this computer.
+        #[cfg(windows)]
+        let options = {
+            use interprocess::os::windows::{local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor};
+            options.security_descriptor(SecurityDescriptor::deserialize(widestring::u16cstr!("D:P(A;;GA;;;OW)"))?)
+        };
+        let listener = options.create_sync()?;
         // Explicit, not whatever the umask leaves: only this user can connect. The folder above
         // is owner-only as well, so the socket is never reachable in the time between the two.
         #[cfg(not(windows))]
@@ -60,7 +67,14 @@ impl ChatStream {
         check_sun_path(path)?;
         let owned = socket_path(path);
         let name = owned.to_fs_name::<GenericFilePath>()?;
-        Ok(Self::new(Stream::connect(name)?))
+        let stream = Stream::connect(name)?;
+        // A pipe's name is anyone's to take while chatd is not running: nothing is written to
+        // one another account serves.
+        #[cfg(windows)]
+        if !served_by_this_user(&stream) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the chat pipe is served by another account"));
+        }
+        Ok(Self::new(stream))
     }
 
     /// A read that waits longer fails with `WouldBlock` on Unix and `TimedOut` on Windows.
@@ -133,6 +147,61 @@ impl io::Write for ChatStream {
     }
 }
 
+/// The user a process runs as: its token's user data, in aligned storage the SID points into.
+#[cfg(windows)]
+fn token_user(process: windows_sys::Win32::Foundation::HANDLE) -> Option<Vec<usize>> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    let mut token = std::ptr::null_mut();
+    // SAFETY: `process` is an open process handle and `token` receives a handle closed below.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut len = 0;
+    // SAFETY: the first call only asks for the size; the second writes at most `len` bytes
+    // into storage that large.
+    let data = unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut data = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
+        let ok = len > 0 && GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), len, &mut len) != 0;
+        CloseHandle(token);
+        ok.then_some(data)
+    };
+    data
+}
+
+/// True when the process serving this pipe runs as the same user as this one, by the server
+/// process id the system reports for the handle.
+#[cfg(windows)]
+fn served_by_this_user(stream: &Stream) -> bool {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{EqualSid, TOKEN_USER};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let Stream::NamedPipe(pipe) = stream;
+    let mut pid = 0;
+    // SAFETY: the handle is this stream's open pipe; the process handle is closed before
+    // returning; each buffer holds a TOKEN_USER whose SID points inside it and outlives the
+    // comparison.
+    unsafe {
+        if GetNamedPipeServerProcessId(pipe.as_handle().as_raw_handle(), &mut pid) == 0 {
+            return false;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let same = match (token_user(GetCurrentProcess()), token_user(process)) {
+            (Some(ours), Some(theirs)) => EqualSid((*ours.as_ptr().cast::<TOKEN_USER>()).User.Sid, (*theirs.as_ptr().cast::<TOKEN_USER>()).User.Sid) != 0,
+            _ => false,
+        };
+        CloseHandle(process);
+        same
+    }
+}
+
 /// A Unix socket path longer than `sun_path` cannot be bound or connected. Said here, by name,
 /// instead of as the system's generic failure.
 #[cfg(not(windows))]
@@ -192,5 +261,20 @@ mod tests {
         let _again = ChatListener::bind(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn the_chat_pipe_is_for_its_owner_alone_and_still_answers() {
+        let path = std::env::temp_dir().join(format!("protocol-ipc-{}", std::process::id())).join(crate::CHAT_SOCK_NAME);
+        let listener = ChatListener::bind(&path).unwrap();
+        let client = std::thread::spawn(move || ChatStream::connect(&path).map(drop));
+        assert!(listener.accept().is_ok());
+        // This process serves the pipe, so the check for who serves it passes.
+        assert!(client.join().unwrap().is_ok());
     }
 }

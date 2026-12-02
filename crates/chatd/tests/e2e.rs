@@ -810,6 +810,9 @@ fn a_row_says_where_it_is_and_a_thread_lives_and_dies_with_its_parent() {
     let mut places: Vec<(String, String)> = conversations.into_iter().map(|row| (row.title, row.space_title)).collect();
     places.sort();
     assert_eq!(places, [("general".into(), "Moss & Lichen".into()), ("general".into(), "Rustaceans".into())]);
+    // No words lists conversations: the Forward, Copy to and share pickers ask this way.
+    let listed = chatd.ask(Request::Find { network: None, query: String::new(), limit: 10 });
+    assert!(matches!(&listed, Response::Conversations { conversations, .. } if conversations.len() >= 2), "{listed:?}");
     let tree = chatd.ask(Request::Tree { space: key(Network::Discord, "G1"), offset: 0, limit: 50, peek: true });
     let Response::Tree { groups, conversations, .. } = tree else {
         panic!("not a tree: {tree:?}");

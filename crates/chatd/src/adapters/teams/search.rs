@@ -375,9 +375,9 @@ impl Teams {
         filters: &SearchFilters,
         cursor: Option<&str>,
         at: Instant,
-    ) -> Result<Vec<MessageHit>, Fault> {
+    ) -> Result<(Vec<MessageHit>, Option<String>), Fault> {
         if at.elapsed() > SEARCH_PATIENCE {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         // Pace search independently from chat calls.
         {
@@ -404,7 +404,7 @@ impl Teams {
         });
         let query_string = build_query_string(query, from_term.as_deref(), filters);
         if query_string.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
 
         let offset: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
@@ -455,6 +455,7 @@ impl Teams {
         };
 
         let raw_hits = extract_raw_hits(&answer);
+        let next = next_cursor(offset, raw_hits.len());
         let mut hits = Vec::new();
         for raw in raw_hits {
             let Some(parsed) = parse_hit(raw, &me) else {
@@ -531,7 +532,7 @@ impl Teams {
             });
         }
 
-        Ok(hits)
+        Ok((hits, next))
     }
 
     fn search_endpoint(&self) -> Result<String, Fault> {
@@ -550,10 +551,24 @@ impl Teams {
     }
 }
 
+/// Where the next page starts, when the service filled this one. It counts what the service
+/// sent, not what was kept: hits are filtered here afterwards, so a page can show fewer.
+fn next_cursor(offset: usize, received: usize) -> Option<String> {
+    (received >= SEARCH_PAGE_SIZE).then(|| (offset + received).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use protocol::{AccountKey, Key, Network};
+
+    #[test]
+    fn a_full_page_of_hits_hands_back_where_the_next_one_starts() {
+        assert_eq!(next_cursor(0, SEARCH_PAGE_SIZE), Some("25".to_owned()));
+        assert_eq!(next_cursor(25, SEARCH_PAGE_SIZE), Some("50".to_owned()));
+        assert_eq!(next_cursor(50, 7), None, "a short page is the last one");
+        assert_eq!(next_cursor(0, 0), None);
+    }
 
     #[test]
     fn query_string_combines_text_and_structured_filters() {

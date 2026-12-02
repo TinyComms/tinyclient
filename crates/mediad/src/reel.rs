@@ -437,7 +437,8 @@ fn mp4_children(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
         } else {
             (size32, 8usize)
         };
-        if box_size < header_len || at + box_size > data.len() {
+        // Compared without adding: a size near the largest number must not wrap past the end.
+        if box_size < header_len || box_size > data.len() - at {
             return None;
         }
         let payload = &data[at + header_len..at + box_size];
@@ -1060,6 +1061,15 @@ impl Reel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_box_with_an_impossible_size_ends_the_walk() {
+        let mut data = vec![0, 0, 0, 8, b'f', b'r', b'e', b'e', 0, 0, 0, 1, b't', b'r', b'a', b'k'];
+        data.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfc]);
+        data.extend_from_slice(&[0; 16]);
+        assert_eq!(mp4_children(&data).count(), 1);
+        assert!(parse_mp4_moov(&data).is_none());
+    }
 
     fn box_of(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + payload.len());

@@ -11,14 +11,20 @@ The `policy` field sent to `PUT /v1/e2ee/community` is UTF-8 JSON (base64-encode
 {
   "v": 1,
   "require_invite_signing": false,
-  "require_e2ee_new": false
+  "require_e2ee_new": false,
+  "n": 3
 }
 ```
 
 - `v`: integer schema version (`1`).
-- `require_invite_signing`: when `true`, new devices joining the community should be signed via an
-  invite capability key (future enforcement by the server and invite flow).
-- `require_e2ee_new`: when `true`, new conversations default to end-to-end encryption.
+- `require_invite_signing`: reserved. Invites carry no capability key yet, so nothing enforces it
+  and the settings page offers no switch for it.
+- `require_e2ee_new`: when `true`, every channel, direct message and group a member's client
+  makes is end-to-end encrypted, whatever the server says it allows. A client that cannot make it
+  encrypted refuses to make it.
+- `n`: counts up with every policy signed under one root. The signature covers it. A member's
+  client keeps the highest `n` it accepted and treats a policy with a lower one as not valid, so
+  an older signed policy cannot be served again. Policies from before this field count as `0`.
 - Clients ignore unknown fields when reading a policy so newer fields remain forward-compatible.
 
 ## 2. Root key and signature
@@ -33,13 +39,18 @@ The `policy` field sent to `PUT /v1/e2ee/community` is UTF-8 JSON (base64-encode
 ## 3. Where the owner's root private key lives
 
 - The root private key is generated on the owner's device (NIST P-256 scalar, PKCS#8 DER).
-- It is stored locally under `<support>/e2ee/Tiny-<account>/text/community_root.key` inside the
-  account's owner-only (`0700` / owner-only ACL) E2EE directory, sealed with the account's keychain
-  `StateKey` (never uploaded to the server, never logged).
+- It is stored locally as `community_root.pkcs8` in the account's owner-only (`0700` / owner-only
+  ACL) E2EE directory. It is never uploaded or logged. It is not yet sealed under the account's
+  keychain key, unlike the device's other secrets.
 - If the owner loses all devices holding the private key, another `manage_server` holder can
   publish a new root with `replace: true`; every member's app will warn about the replacement.
 
 ## 4. Member pinning and root-change warnings
+
+The record is read when the app starts, when the server announces a change (`e2ee.community`),
+and when the Encryption page opens. While a replaced root waits to be acknowledged, the client
+sends nothing to that server. Acknowledging pins the root that was shown, and only with a policy
+that root signed.
 
 Every member's client pins the community root key on first sight in
 `<support>/e2ee/Tiny-<account>/text/community_pin.json`:

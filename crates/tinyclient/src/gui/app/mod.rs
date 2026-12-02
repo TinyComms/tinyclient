@@ -625,6 +625,7 @@ impl Shell {
                 if let Some(guard) = protocol::log_policy::current() {
                     guard.apply(protocol::log_policy::LogPolicy::for_settings(&values));
                 }
+                crate::update::set_proxy(values.proxy());
                 prefs::set_values(values);
                 this.badge_setting_changed();
                 cx.refresh_windows();

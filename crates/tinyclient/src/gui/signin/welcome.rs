@@ -78,8 +78,15 @@ impl Shell {
             let dimmed = self.signing_in.is_some() && !waiting;
             let failed = self.sign_in_failed.as_ref().filter(|(failed, _)| *failed == network).map(|(_, why)| why.clone());
             let words: SharedString = if waiting { format!("Finish signing in on {}'s page.", name(network)).into() } else { line(network).into() };
+            let said = match &failed {
+                Some(why) => format!("Sign in to {}. {words} {why}", name(network)),
+                None => format!("Sign in to {}. {words}", name(network)),
+            };
             let row = div()
                 .id(("phone-network", ix))
+                .role(gpui::Role::Button)
+                .aria_label(said)
+                .aria_disabled(dimmed || waiting)
                 .min_h(px(76.))
                 .px(px(16.))
                 .py(px(14.))
@@ -91,6 +98,7 @@ impl Shell {
                 .when(waiting, |row| row.bg(theme::hover()))
                 .when(!dimmed && !waiting, |row| {
                     row.cursor_pointer()
+                        .tab_index(0)
                         .active(|style| style.bg(theme::pressed()))
                         .on_click(cx.listener(move |this, _, _, cx| this.sign_in(network, cx)))
                 })

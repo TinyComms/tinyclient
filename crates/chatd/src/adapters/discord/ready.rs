@@ -163,17 +163,36 @@ impl Quiet {
             && !parent.is_some_and(|parent| self.opted_in.contains(parent))
     }
 
-    /// The network's notification setting for one conversation, mute first.
-    pub(super) fn notify(&self, channel: &str, parent: Option<&str>, now: i64) -> protocol::Notify {
+    /// The level chosen for the server as a whole, or the server's own `default` when none was.
+    pub(super) fn server_level(&self, default: u8) -> u8 {
+        if self.level > 2 {
+            default
+        } else {
+            self.level
+        }
+    }
+
+    /// The network's notification setting for one conversation, mute first. `default` is the
+    /// level the server gives a member who chose none.
+    pub(super) fn notify(&self, channel: &str, parent: Option<&str>, default: u8, now: i64) -> protocol::Notify {
         if self.mutes(channel, parent, now) {
             return protocol::Notify::Nothing;
         }
         let level = self.levels.get(channel).or_else(|| parent.and_then(|parent| self.levels.get(parent))).copied();
-        match level.unwrap_or(self.level) {
+        match level.unwrap_or(self.server_level(default)) {
             1 => protocol::Notify::Mentions,
             2 => protocol::Notify::Nothing,
             _ => protocol::Notify::All,
         }
+    }
+
+    /// What chatd's notifications are told for one conversation: `notify`, except that "All
+    /// messages" merely inherited from the server's default is nobody's choice, so it is left
+    /// to the levels chosen on this device.
+    pub(super) fn told(&self, channel: &str, parent: Option<&str>, default: u8, now: i64) -> Option<protocol::Notify> {
+        let level = self.notify(channel, parent, default, now);
+        let chosen = self.level <= 2 || self.levels.contains_key(channel) || parent.is_some_and(|parent| self.levels.contains_key(parent));
+        (chosen || level != protocol::Notify::All).then_some(level)
     }
 
     /// The next time one of its mutes runs out.
@@ -279,6 +298,9 @@ impl GuildInfo {
             manage_roles: not_timed_out && (perms & MANAGE_ROLES != 0),
             view_audit_log: perms & VIEW_AUDIT_LOG != 0,
             manage_server: not_timed_out && (perms & MANAGE_GUILD != 0),
+            kick_members: not_timed_out && (perms & KICK_MEMBERS != 0),
+            ban_members: not_timed_out && (perms & BAN_MEMBERS != 0),
+            timeout_members: not_timed_out && (perms & model::MODERATE_MEMBERS != 0),
         }
     }
 
@@ -496,7 +518,7 @@ impl Discord {
             system_channel_id: guild.system_channel_id().map(str::to_owned),
             afk_channel_id: guild.afk_channel_id().map(str::to_owned),
             afk_timeout: guild.afk_timeout().unwrap_or(300),
-            default_message_notifications: guild.default_message_notifications().unwrap_or(0),
+            default_message_notifications: guild.default_message_notifications().unwrap_or(1),
             timeout_until: member.and_then(|member| member.communication_disabled_until.as_deref()).and_then(model::iso_seconds),
             onboarding_defaults: HashSet::new(),
             onboarding_fetched: false,
@@ -1467,6 +1489,7 @@ impl Discord {
             self.record_folders(folders)?;
         }
         self.reschedule_unmute();
+        self.publish_levels();
         for presence in &ready.presences {
             self.presence(presence);
         }
@@ -1693,6 +1716,7 @@ impl Discord {
             }
             state.guilds.insert(guild.id.clone(), info);
         }
+        self.publish_levels();
         Ok(self.spaces()?)
     }
 
@@ -2154,7 +2178,30 @@ impl Discord {
         for (id, muted) in rows {
             self.ctx.muted(&id, muted)?;
         }
+        self.publish_levels();
         Ok(())
+    }
+
+    /// Tells chatd's notifications the level every server channel has on Discord itself, so
+    /// "All messages" and "Nothing" chosen there (or here, which is saved there) are followed.
+    /// "All messages" that is only the server's default for new members is not published.
+    /// Direct conversations are left to this device's own rule.
+    pub(super) fn publish_levels(&self) {
+        let now = now();
+        let levels: Vec<(String, protocol::Notify)> = {
+            let state = lock(&self.state);
+            let guilds = state.guilds.values();
+            guilds
+                .flat_map(|info| {
+                    info.channels.iter().filter_map(move |(channel, parent)| {
+                        let (channel, parent) = (channel.to_string(), parent.to_string());
+                        let level = info.quiet.told(&channel, Some(&parent), info.default_message_notifications, now)?;
+                        Some((channel, level))
+                    })
+                })
+                .collect()
+        };
+        self.ctx.network_levels(levels, true);
     }
 
     pub(super) fn reschedule_unmute(&self) {

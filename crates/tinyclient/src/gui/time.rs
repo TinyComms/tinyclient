@@ -88,7 +88,9 @@ fn set_style(style: Style) {
 /// The style for a locale such as `en_US` or `de_DE`, with System Settings' 12/24-hour
 /// override (`Some(true)` forces 24-hour).
 pub fn style_for(locale: &str, force24: Option<bool>) -> Style {
-    let region = locale.split(['_', '-', '@']).nth(1).unwrap_or("");
+    // `en_US.UTF-8@euro`: the encoding and the modifier are not part of the region.
+    let named = locale.split(['.', '@']).next().unwrap_or("");
+    let region = named.split(['_', '-']).nth(1).unwrap_or("");
     // Regions whose clocks read 12-hour by default.
     const TWELVE: [&str; 12] = ["US", "CA", "AU", "NZ", "IN", "PH", "PK", "BD", "EG", "SA", "MY", "CO"];
     // Regions that write the month before the day.
@@ -548,6 +550,9 @@ mod tests {
     #[test]
     fn the_clock_follows_the_region_and_the_override() {
         assert_eq!(style_for("en_US", None), US);
+        assert_eq!(style_for("en_US.UTF-8", None), US);
+        assert_eq!(style_for("de_DE.UTF-8@euro", None), UK);
+        assert_eq!(style_for("C.UTF-8", None), US);
         assert_eq!(style_for("en_GB", None), UK);
         assert_eq!(style_for("de_DE", None), UK);
         assert_eq!(style_for("en_US", Some(true)), Style { hour24: true, month_first: true });

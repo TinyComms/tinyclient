@@ -32,6 +32,10 @@ struct PolicyWire {
     require_invite_signing: bool,
     #[serde(default)]
     require_e2ee_new: bool,
+    /// Counts up with every policy signed under one root. The signature covers it, so an older
+    /// signed policy cannot be served again as the current one.
+    #[serde(default)]
+    n: u64,
 }
 
 fn policy_v1() -> u32 {
@@ -59,7 +63,15 @@ pub(crate) struct PinnedRoot {
     /// Base64 of the 65-byte uncompressed P-256 public key.
     pub root_key: String,
     pub version: u64,
+    /// The counter of the last policy accepted under this root, and what it asked for.
+    #[serde(default)]
+    pub n: u64,
+    #[serde(default)]
+    pub require_e2ee_new: bool,
 }
+
+pub(crate) const ROOT_CHANGED: &str =
+    "This community's encryption key changed. Review it under Encryption in the server's settings before sending.";
 
 /// Compute SHA-256(`"tiny-e2ee-v1 community-policy" || policy_bytes`).
 fn policy_digest(policy_bytes: &[u8]) -> [u8; 32] {
@@ -80,14 +92,19 @@ pub(crate) fn root_fingerprint(root_key_bytes: &[u8]) -> String {
         .join(" ")
 }
 
-/// Encode `CommunityPolicy` as canonical v1 JSON bytes.
-pub(crate) fn encode_policy(policy: &CommunityPolicy) -> Vec<u8> {
+/// Encode `CommunityPolicy` as canonical v1 JSON bytes, as the `n`th policy of its root.
+pub(crate) fn encode_policy(policy: &CommunityPolicy, n: u64) -> Vec<u8> {
     let wire = PolicyWire {
         v: 1,
         require_invite_signing: policy.require_invite_signing,
         require_e2ee_new: policy.require_e2ee_new,
+        n,
     };
     serde_json::to_vec(&wire).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn policy_counter(bytes: &[u8]) -> u64 {
+    serde_json::from_slice::<PolicyWire>(bytes).map(|wire| wire.n).unwrap_or(0)
 }
 
 /// Decode `policy` JSON bytes into `CommunityPolicy`, ignoring unknown fields.
@@ -166,8 +183,9 @@ pub(crate) fn evaluate_pin(
         .as_deref()
         .and_then(|s| STANDARD.decode(s).ok())
         .unwrap_or_default();
-    let signature_valid = verify_policy(&root_bytes, &policy_bytes, &sig_bytes);
+    let mut signature_valid = verify_policy(&root_bytes, &policy_bytes, &sig_bytes);
     let policy = decode_policy(&policy_bytes);
+    let n = policy_counter(&policy_bytes);
     let fingerprint = if root_bytes.is_empty() {
         String::new()
     } else {
@@ -184,14 +202,27 @@ pub(crate) fn evaluate_pin(
                 *pinned = Some(PinnedRoot {
                     root_key: root_b64.to_owned(),
                     version: remote.version,
+                    n,
+                    require_e2ee_new: policy.require_e2ee_new,
                 });
                 dirty = true;
             }
         }
         Some(existing) if existing.root_key == root_b64 => {
-            if signature_valid && remote.version > existing.version {
-                existing.version = remote.version;
-                dirty = true;
+            if signature_valid && n < existing.n {
+                // An older policy of this root, served again: not the current one.
+                signature_valid = false;
+            } else if signature_valid {
+                let next = PinnedRoot {
+                    root_key: root_b64.to_owned(),
+                    version: remote.version.max(existing.version),
+                    n,
+                    require_e2ee_new: policy.require_e2ee_new,
+                };
+                if *existing != next {
+                    *existing = next;
+                    dirty = true;
+                }
             }
         }
         Some(existing) => {
@@ -233,11 +264,6 @@ fn load_key(dir: &Path) -> Option<SigningKey> {
     SigningKey::from_pkcs8_der(&bytes).ok()
 }
 
-fn save_key(dir: &Path, key: &SigningKey) -> Result<(), String> {
-    let der = key.to_pkcs8_der().map_err(|err| format!("encode key: {err}"))?;
-    std::fs::write(dir.join(KEY_FILE), der.as_bytes()).map_err(|err| format!("save key: {err}"))
-}
-
 /// Fetch `GET /v1/e2ee/community` and evaluate/update this device's local pin.
 /// Returns `None` if the server does not support the route (e.g. 404).
 pub(crate) fn read_status(saved: &Saved, dir: &Path) -> Option<CommunityRootStatus> {
@@ -253,7 +279,13 @@ pub(crate) fn read_status(saved: &Saved, dir: &Path) -> Option<CommunityRootStat
             save_pin(dir, pin);
         }
     }
+    super::note_community(saved, pinned.as_ref(), status.root_changed, &status.fingerprint);
     Some(status)
+}
+
+/// What this device pinned before, so the policy holds from the first send after a restart.
+pub(crate) fn recall(saved: &Saved, dir: &Path) {
+    super::note_community(saved, load_pin(dir).as_ref(), false, "");
 }
 
 /// Acknowledge a replaced community root key by re-pinning what the server currently serves.
@@ -263,10 +295,17 @@ pub(crate) fn accept_root(saved: &Saved, dir: &Path) -> Result<(), String> {
     };
     let remote: RemoteCommunity =
         serde_json::from_value(body).map_err(|_| "Could not read the community encryption record.".to_owned())?;
-    let Some(root_b64) = remote.root_key.filter(|s| !s.is_empty()) else {
-        return Err("No community root key is set.".to_owned());
+    // The key that is pinned is the one the person was shown, with a policy it signed.
+    let mut fresh = None;
+    let (status, _) = evaluate_pin(&mut fresh, &remote, false);
+    let Some(pin) = fresh else {
+        return Err(if status.set { BAD_E2EE } else { "No community root key is set." }.to_owned());
     };
-    save_pin(dir, &PinnedRoot { root_key: root_b64, version: remote.version });
+    if status.fingerprint != super::community_shown(saved) {
+        return Err("The community encryption key changed again. Review it before accepting.".to_owned());
+    }
+    save_pin(dir, &pin);
+    super::note_community(saved, Some(&pin), false, &status.fingerprint);
     Ok(())
 }
 
@@ -295,8 +334,22 @@ pub(crate) fn publish_policy(
     } else {
         generate_root_key()?
     };
+    // Saved before the server hears of it: a root nobody holds the key of could only be replaced.
+    let pending = dir.join(format!("{KEY_FILE}.new"));
+    let der = signing.to_pkcs8_der().map_err(|err| format!("encode key: {err}"))?;
+    std::fs::write(&pending, der.as_bytes()).map_err(|err| format!("save key: {err}"))?;
     let root_bytes = public_key_bytes(&signing);
-    let policy_bytes = encode_policy(policy);
+    // One past every policy this device or the server knows of, so members take it as newer.
+    let served = match asked("GET", saved, "/v1/e2ee/community", None) {
+        Ok((200, body)) => serde_json::from_value::<RemoteCommunity>(body).ok(),
+        _ => None,
+    };
+    let served_n = served
+        .and_then(|remote| remote.policy)
+        .and_then(|policy| STANDARD.decode(policy).ok())
+        .map_or(0, |bytes| policy_counter(&bytes));
+    let n = load_pin(dir).map_or(0, |pin| pin.n).max(served_n) + 1;
+    let policy_bytes = encode_policy(policy, n);
     let sig_bytes = sign_policy(&signing, &policy_bytes)?;
     let mut payload = json!({
         "root_key": STANDARD.encode(&root_bytes),
@@ -308,14 +361,19 @@ pub(crate) fn publish_policy(
     }
     match asked("PUT", saved, "/v1/e2ee/community", Some(payload))? {
         (200, body) => {
-            save_key(dir, &signing)?;
+            std::fs::rename(&pending, dir.join(KEY_FILE)).map_err(|err| format!("save key: {err}"))?;
             let remote: RemoteCommunity = serde_json::from_value(body).unwrap_or_default();
             if let Some(root_b64) = remote.root_key.filter(|s| !s.is_empty()) {
-                save_pin(dir, &PinnedRoot { root_key: root_b64, version: remote.version });
+                let pin = PinnedRoot { root_key: root_b64, version: remote.version, n, require_e2ee_new: policy.require_e2ee_new };
+                save_pin(dir, &pin);
+                super::note_community(saved, Some(&pin), false, &root_fingerprint(&root_bytes));
             }
             Ok(())
         }
-        (status, body) => Err(explain_put_error(status, &body)),
+        (status, body) => {
+            let _ = std::fs::remove_file(&pending);
+            Err(explain_put_error(status, &body))
+        }
     }
 }
 
@@ -325,7 +383,7 @@ mod tests {
 
     fn signed_remote(signing: &SigningKey, policy: &CommunityPolicy, version: u64) -> RemoteCommunity {
         let root_bytes = public_key_bytes(signing);
-        let policy_bytes = encode_policy(policy);
+        let policy_bytes = encode_policy(policy, version);
         let sig_bytes = sign_policy(signing, &policy_bytes).unwrap();
         RemoteCommunity {
             root_key: Some(STANDARD.encode(&root_bytes)),
@@ -368,6 +426,14 @@ mod tests {
         assert_eq!(s2.policy, p2);
         assert!(dirty);
         assert_eq!(pinned.as_ref().unwrap().version, 2);
+
+        // An older signed policy of the same root, served again under a higher version, is not
+        // taken: what the newer one asked for stays pinned.
+        let mut replayed = signed_remote(&key_a, &p1, 1);
+        replayed.version = 9;
+        let (old, dirty) = evaluate_pin(&mut pinned, &replayed, true);
+        assert!(!old.signature_valid && !dirty);
+        assert_eq!((pinned.as_ref().unwrap().n, pinned.as_ref().unwrap().version), (2, 2));
 
         // 4. Different root triggers root_changed warning and preserves the old pin until accepted.
         let r3 = signed_remote(&key_b, &p2, 3);

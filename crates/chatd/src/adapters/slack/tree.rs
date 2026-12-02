@@ -1261,6 +1261,8 @@ impl Slack {
                     state.global_notify = parsed.global;
                     state.channel_notify = parsed.channel_notify;
                     state.suppress_at_channel = parsed.suppress_at_channel;
+                    let whole = parsed.global_told.then(|| (String::new(), parsed.global));
+                    self.ctx.network_levels(state.channel_notify.clone().into_iter().chain(whole), true);
                     ids.into_iter().collect()
                 };
                 for id in &affected {
@@ -1451,6 +1453,8 @@ impl Slack {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct NotificationPrefs {
     pub global: protocol::Notify,
+    /// The document named a level for the whole workspace: `global` is not just the default.
+    pub global_told: bool,
     pub channel_notify: HashMap<String, protocol::Notify>,
     pub muted: HashSet<String>,
     pub suppress_at_channel: HashSet<String>,
@@ -1475,6 +1479,7 @@ pub(super) fn parse_notification_prefs(value: &Value) -> Option<NotificationPref
     let mut out = NotificationPrefs::default();
     if let Some(desktop) = doc["global"]["desktop"].as_str().and_then(parse_notify_level) {
         out.global = desktop;
+        out.global_told = true;
     }
     if let Some(channels) = doc["channels"].as_object() {
         for (id, prefs) in channels {

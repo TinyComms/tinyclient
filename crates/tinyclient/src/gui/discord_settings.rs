@@ -67,6 +67,22 @@ fn parse_role_color(text: &str) -> Result<u32, ()> {
     u32::from_str_radix(text, 16).map_err(|_| ())
 }
 
+/// When a saved event starts and ends. An event being edited keeps its own times (`kept`)
+/// until a new start is picked, and then keeps its length.
+fn event_times(now: i64, hours_ahead: i64, duration_hours: i64, kept: Option<(i64, Option<i64>)>) -> (i64, Option<i64>) {
+    match kept {
+        Some(times) if hours_ahead <= 0 => times,
+        _ => {
+            let start = now + hours_ahead.max(1) * 3600;
+            let length = match kept {
+                Some((was, Some(end))) if end > was => end - was,
+                _ => duration_hours.max(1) * 3600,
+            };
+            (start, Some(start + length))
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::gui) struct State {
     pub open: Option<Open>,
@@ -110,6 +126,8 @@ pub(in crate::gui) struct Open {
     pub event_place_kind: EventPlaceKind,
     pub event_channel_id: String,
     pub event_hours_ahead: i64,
+    /// The start and end of the event being edited; kept unless a new start is picked.
+    pub event_kept_times: Option<(i64, Option<i64>)>,
     pub event_duration_hours: i64,
     pub event_image: Option<String>,
 
@@ -204,6 +222,7 @@ impl Shell {
             event_place_kind: EventPlaceKind::Voice,
             event_channel_id: String::new(),
             event_hours_ahead: 1,
+            event_kept_times: None,
             event_duration_hours: 1,
             event_image: None,
             invites: Vec::new(),
@@ -594,8 +613,8 @@ impl Shell {
         }
         let description = open.event_desc.read(cx).text().trim().to_owned();
         let location = open.event_location.read(cx).text().trim().to_owned();
-        let start = crate::view::now() + open.event_hours_ahead.max(1) * 3600;
-        let end = Some(start + open.event_duration_hours.max(1) * 3600);
+        let (start, end) =
+            event_times(crate::view::now(), open.event_hours_ahead, open.event_duration_hours, open.event_kept_times);
         let edit = SpaceEventEdit {
             name,
             description,
@@ -624,6 +643,8 @@ impl Shell {
                     match answer {
                         Ok(Response::Event { .. }) => {
                             open.editing_event_id = None;
+                            open.event_kept_times = None;
+                            open.event_hours_ahead = 1;
                             open.event_image = None;
                             let n = open.event_name.clone();
                             let d = open.event_desc.clone();
@@ -683,6 +704,8 @@ impl Shell {
             return;
         };
         open.editing_event_id = Some(ev.key.id.clone());
+        open.event_kept_times = Some((ev.start, ev.end));
+        open.event_hours_ahead = 0;
         open.event_place_kind = ev.place_kind;
         open.event_channel_id = ev.conversation.as_ref().map(|c| c.id.clone()).unwrap_or_default();
         let n = open.event_name.clone();
@@ -1917,9 +1940,12 @@ impl Shell {
             );
         }
 
-        let start_choices: [(i64, &str); 4] = [(1, "In 1 hour"), (3, "In 3 hours"), (24, "Tomorrow"), (168, "Next week")];
+        let start_choices: [(i64, &str); 5] =
+            [(0, "Keep time"), (1, "In 1 hour"), (3, "In 3 hours"), (24, "Tomorrow"), (168, "Next week")];
         let mut start_bar = segmented();
-        for (ix, (hrs, label)) in start_choices.into_iter().enumerate() {
+        // "Keep time" only means something while an existing event is being edited.
+        let skip = usize::from(open.event_kept_times.is_none());
+        for (ix, (hrs, label)) in start_choices.into_iter().enumerate().skip(skip) {
             start_bar = start_bar.child(
                 segment(("ds-ev-start", ix), label, open.event_hours_ahead == hrs)
                     .px(px(8.))
@@ -1962,6 +1988,8 @@ impl Shell {
                                 b.child(button("ds-ev-cancel-edit", ButtonKind::Ghost, "Cancel edit").on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(o) = this.discord_settings.open.as_mut() {
                                         o.editing_event_id = None;
+                                        o.event_kept_times = None;
+                                        o.event_hours_ahead = 1;
                                         cx.notify();
                                     }
                                 })))
@@ -2018,5 +2046,20 @@ impl Shell {
             }
         }
         col
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::event_times;
+
+    #[test]
+    fn editing_an_event_keeps_its_times_until_a_new_start_is_picked() {
+        let kept = Some((900_000, Some(907_200)));
+        assert_eq!(event_times(1_000, 0, 1, kept), (900_000, Some(907_200)));
+        // A new start moves it and keeps the two-hour length.
+        assert_eq!(event_times(1_000, 3, 1, kept), (11_800, Some(19_000)));
+        // A new event starts in an hour at the earliest and lasts an hour.
+        assert_eq!(event_times(1_000, 0, 1, None), (4_600, Some(8_200)));
     }
 }
