@@ -630,6 +630,11 @@ pub struct Pane {
     /// Ephemeral messages ("Only visible to you") for the currently open conversation; kept in
     /// memory only and cleared on conversation switch or dismissal.
     ephemeral: Vec<Rc<Message>>,
+    /// Distinct per-pane watch source in `people::Hub` so thread panes and popout windows never
+    /// clobber each other's reactor watches.
+    reactor_source: std::borrow::Cow<'static, str>,
+    /// Last deduplicated reactor list pushed to `people::Hub`, so unchanged renders never trigger IPC.
+    watched_reactors: Vec<Key>,
     #[cfg(feature = "gui-shot")]
     script: shot::Script,
 }
@@ -638,6 +643,15 @@ impl Pane {
     /// `thread`: the pane under a message, which reads down from its root and has no
     /// conversation's own staging. A desktop draws it `DENSE`; a phone, as its conversations.
     fn new(metrics: Metrics, thread: bool, shell: WeakEntity<Shell>, cx: &mut Context<Self>) -> Pane {
+        static NEXT_REACTOR_SOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let reactor_source = std::borrow::Cow::Owned(format!(
+            "reactors:{}",
+            NEXT_REACTOR_SOURCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        cx.on_release(|this: &mut Pane, cx| {
+            this.clear_reactors(cx);
+        })
+        .detach();
         // A thread reads down from its root; a conversation up from its newest message.
         let alignment = if thread { ListAlignment::Top } else { ListAlignment::Bottom };
         Pane {
@@ -770,6 +784,8 @@ impl Pane {
             unread_jumps_for: None,
             unread_mention_ids: Vec::new(),
             unread_reaction_ids: Vec::new(),
+            reactor_source,
+            watched_reactors: Vec::new(),
             #[cfg(feature = "gui-shot")]
             script: if thread { shot::Script::default() } else { shot::Script::from_env() },
         }
@@ -1238,6 +1254,7 @@ impl Pane {
         self.uploads.clear();
         self.pending_at.clear();
         self.relay(true, ListOffset::default());
+        self.watch_reactors(cx);
         if gated {
             self.gated_open = Some((landing, back, around));
         } else {
@@ -1550,6 +1567,7 @@ impl Pane {
         }
         let pin_on_load = pinned || mine || (purpose == Purpose::Open && !self.is_thread());
         self.relay(pin_on_load, top);
+        self.watch_reactors(cx);
         match &purpose {
             Purpose::Jump(id) => self.reveal(id, cx),
             Purpose::Bottom => self.snap_to_end(),
@@ -1614,6 +1632,7 @@ impl Pane {
         let keep = self.window.messages.len().saturating_sub(1);
         self.window.trim(keep);
         self.relay(true, top);
+        self.watch_reactors(cx);
         self.snap_to_end();
         cx.notify();
     }

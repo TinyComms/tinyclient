@@ -1,0 +1,38 @@
+[
+  {
+    "channel_id": "c_town",
+    "user_id": "u_me",
+    "msg_count": 3,
+    "mention_count": 1,
+    "notify_props": {
+      "mark_unread": "all"
+    }
+  },
+  {
+    "channel_id": "c_ops",
+    "user_id": "u_me",
+    "msg_count": 3,
+    "mention_count": 0,
+    "notify_props": {
+      "mark_unread": "mention"
+    }
+  },
+  {
+    "channel_id": "c_dm",
+    "user_id": "u_me",
+    "msg_count": 1,
+    "mention_count": 1,
+    "notify_props": {
+      "mark_unread": "all"
+    }
+  },
+  {
+    "channel_id": "c_group",
+    "user_id": "u_me",
+    "msg_count": 4,
+    "mention_count": 0,
+    "notify_props": {
+      "mark_unread": "all"
+    }
+  }
+]

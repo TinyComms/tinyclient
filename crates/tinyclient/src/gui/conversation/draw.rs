@@ -151,6 +151,8 @@ pub(crate) fn waiting_line(network: &str) -> String {
     format!("Waiting for {network}")
 }
 /// Lines of a code block shown before "Show more".
+/// Most reactors one view tells the people hub about.
+const REACTORS_WATCHED: usize = 100;
 const CODE_LINES: usize = 20;
 
 fn ink_style(ink: super::highlight::Ink) -> HighlightStyle {
@@ -1741,6 +1743,57 @@ impl Pane {
     pub(super) fn person(&self, id: &str) -> Option<Key> {
         let open = self.open.as_ref()?;
         (!id.is_empty()).then(|| Key { id: id.to_owned(), ..open.key.clone() })
+    }
+
+    /// Everyone who reacted to a message in the window, told to the people hub, so chatd names them.
+    /// Without it a name is known only for someone who wrote in this window, and the rest of a
+    /// reaction's tooltip reads Someone. Each pane uses its own source and sends only when the
+    /// deduplicated set changes, avoiding cross-pane clobbering and repaint loops.
+    pub(super) fn watch_reactors(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<Key> = match self.open.as_ref() {
+            Some(open) => {
+                let mut seen = std::collections::HashSet::new();
+                open.root
+                    .iter()
+                    .map(|(root, _)| root)
+                    .chain(self.window.messages.iter())
+                    .flat_map(|message| message.reactions.iter())
+                    .flat_map(|reaction| reaction.who.iter())
+                    .filter(|id| !id.is_empty() && seen.insert(id.as_str()))
+                    .take(REACTORS_WATCHED)
+                    .map(|id| Key { id: id.clone(), ..open.key.clone() })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        if keys == self.watched_reactors {
+            return;
+        }
+        self.watched_reactors = keys.clone();
+        let shell = self.shell.clone();
+        let source = self.reactor_source.clone();
+        cx.defer(move |cx| {
+            if let Some(shell) = shell.upgrade() {
+                let hub = shell.read(cx).people_state.hub();
+                hub.watch(source, keys, cx);
+            }
+        });
+    }
+
+    /// Drops this pane's reactor watch source when the pane is released.
+    pub(super) fn clear_reactors(&mut self, cx: &mut gpui::App) {
+        if self.watched_reactors.is_empty() {
+            return;
+        }
+        self.watched_reactors.clear();
+        let shell = self.shell.clone();
+        let source = self.reactor_source.clone();
+        cx.defer(move |cx| {
+            if let Some(shell) = shell.upgrade() {
+                let hub = shell.read(cx).people_state.hub();
+                hub.watch(source, [], cx);
+            }
+        });
     }
 
     /// Someone in this conversation, from what its messages say of them, else from the people

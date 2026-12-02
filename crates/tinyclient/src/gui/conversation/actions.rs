@@ -287,12 +287,12 @@ pub fn can_with_rights(
     rights: ConversationRights,
 ) -> Can {
     let caps = Capabilities {
-        reply: network != Network::Slack,
+        reply: !matches!(network, Network::Slack | Network::Mattermost),
         edit: network != Network::Messages,
         delete: network != Network::Messages,
         delete_for_me: matches!(network, Network::Signal | Network::Messages | Network::Telegram),
-        threads: matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Tiny),
-        direct_threads: matches!(network, Network::Slack),
+        threads: matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Tiny | Network::Mattermost),
+        direct_threads: matches!(network, Network::Slack | Network::Mattermost),
         pins: network != Network::Messages,
         forward: network != Network::Messages,
         reactions: true,
@@ -314,13 +314,13 @@ pub fn can_in(
     now: i64,
 ) -> Can {
     let caps = Capabilities {
-        reply: network != Network::Slack,
+        reply: !matches!(network, Network::Slack | Network::Mattermost),
         edit: true,
         edit_window,
         delete: network != Network::Messages,
         delete_for_me: matches!(network, Network::Signal | Network::Messages | Network::Telegram),
-        threads: matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Tiny),
-        direct_threads: matches!(network, Network::Slack),
+        threads: matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Tiny | Network::Mattermost),
+        direct_threads: matches!(network, Network::Slack | Network::Mattermost),
         pins: network != Network::Messages,
         forward: network != Network::Messages,
         reactions: true,

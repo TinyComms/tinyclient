@@ -40,7 +40,7 @@ const REASON: &str = "Approve sending your Tiny accounts and settings to another
 /// Whether a network's session may travel in `mode`, and what to say about it.
 pub(crate) fn travels(network: Network, mode: DeviceTransferMode) -> bool {
     match network {
-        Network::Discord | Network::Slack | Network::Teams | Network::Telegram => true,
+        Network::Discord | Network::Slack | Network::Teams | Network::Telegram | Network::Mattermost => true,
         Network::Messages => mode == DeviceTransferMode::Move,
         Network::Signal | Network::Tiny => false,
     }

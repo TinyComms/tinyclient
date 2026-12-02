@@ -262,7 +262,8 @@ impl Shell {
                     let requests = Request::Home { network, account: None, folder: None, shelf: Shelf::Requests, offset: 0, limit: 1 };
                     read.requests = conversations(&requests)?.1;
                 }
-                Network::Slack | Network::Tiny => {}
+                // Their chats are a workspace's tree, read as a tree.
+                Network::Slack | Network::Tiny | Network::Mattermost => {}
             }
             Ok(read)
         };

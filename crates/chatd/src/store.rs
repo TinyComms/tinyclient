@@ -3703,6 +3703,101 @@ impl Store {
             .unwrap_or_default())
     }
 
+    /// Gives the senders of stored messages new names: `names` is a person's id to the name they
+    /// go by now. A message that quotes one of them, and a conversation whose preview says who
+    /// spoke last, follow. Returns the conversations that changed.
+    pub fn rename_senders(&mut self, account: &AccountKey, names: &HashMap<String, String>) -> rusqlite::Result<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        const BATCH: i64 = 500;
+        let clipped: HashMap<&str, String> = names
+            .iter()
+            .map(|(id, name)| {
+                let mut value = name.clone();
+                protocol::clip(&mut value, 200);
+                (id.as_str(), value)
+            })
+            .collect();
+        let tx = self.db.transaction()?;
+        let mut read_first = tx.prepare(
+            "SELECT conversation, id, body FROM message
+              WHERE network = ?1 AND account = ?2
+              ORDER BY conversation ASC, id ASC
+              LIMIT ?3",
+        )?;
+        let mut read_next = tx.prepare(
+            "SELECT conversation, id, body FROM message
+              WHERE network = ?1 AND account = ?2
+                AND (conversation, id) > (?3, ?4)
+              ORDER BY conversation ASC, id ASC
+              LIMIT ?5",
+        )?;
+        let mut update = tx.prepare(
+            "UPDATE message SET body = ?5
+              WHERE network = ?1 AND account = ?2 AND conversation = ?3 AND id = ?4",
+        )?;
+        let mut cursor: Option<(String, String)> = None;
+        let mut rewritten: Vec<(String, String, String)> = Vec::new();
+        let mut touched: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let net = word(&account.network);
+        loop {
+            rewritten.clear();
+            let mut scanned: i64 = 0;
+            let mut next_cursor: Option<(String, String)> = None;
+            {
+                let mut rows = match &cursor {
+                    None => read_first.query(params![net, account.account, BATCH])?,
+                    Some((last_conv, last_id)) => read_next.query(params![net, account.account, last_conv, last_id, BATCH])?,
+                };
+                while let Some(row) = rows.next()? {
+                    scanned += 1;
+                    let (conversation, id, body): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                    next_cursor = Some((conversation.clone(), id.clone()));
+                    let Ok(mut message) = serde_json::from_str::<serde_json::Value>(&body) else { continue };
+                    // Only a field that is there is written: indexing a missing one would make it, and
+                    // an empty quote is no quote.
+                    let mut changed = false;
+                    for (who, owner, field) in [("/sender/id", "sender", "name"), ("/reply_to/person/id", "reply_to", "sender")] {
+                        let Some(name) = message.pointer(who).and_then(|id| id.as_str()).and_then(|id| clipped.get(id)) else { continue };
+                        let Some(object) = message.get_mut(owner).and_then(|owner| owner.as_object_mut()) else { continue };
+                        if object.get(field).and_then(|current| current.as_str()) != Some(name.as_str()) {
+                            object.insert(field.to_owned(), serde_json::Value::String(name.clone()));
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        rewritten.push((conversation, id, message.to_string()));
+                    }
+                }
+            }
+            for (conversation, id, body) in &rewritten {
+                update.execute(params![net, account.account, conversation, id, body])?;
+                if seen.insert(conversation.clone()) {
+                    touched.push(conversation.clone());
+                }
+            }
+            if scanned < BATCH {
+                break;
+            }
+            cursor = next_cursor;
+        }
+        drop(read_first);
+        drop(read_next);
+        drop(update);
+        // The list row says who spoke last, from the message it previews.
+        tx.execute(
+            "UPDATE conversation SET preview_from = coalesce((SELECT json_extract(m.body, '$.sender.name') FROM message m
+                  WHERE m.network = conversation.network AND m.account = conversation.account
+                    AND m.conversation = conversation.id AND m.id = conversation.preview_id), preview_from)
+              WHERE network = ?1 AND account = ?2 AND preview_from != '' AND preview_id != ''",
+            params![net, account.account],
+        )?;
+        tx.commit()?;
+        Ok(touched)
+    }
+
     /// Drops the cached messages and the badge. A direct or group conversation is also hidden,
     /// so it leaves the Inbox until a newer live message arrives. The other person's copy on
     /// the network is left alone. True when the row was there.
@@ -7376,5 +7471,29 @@ mod tests {
         }
         let queued: Vec<String> = store.queued(&account).unwrap().into_iter().map(|(_, message)| message.id).collect();
         assert_eq!(queued, ["offline"]);
+    }
+
+    #[test]
+    fn rename_senders_clips_names_and_rewrites_across_batches() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let account = AccountKey { network: Network::Mattermost, account: "mm.test-u1".into() };
+        store.upsert_conversation(&account, &ConversationRow::new("c1", ConversationKind::Channel, "Town")).unwrap();
+        let key = Key::new(&account, "c1");
+        // Insert > 500 rows so keyset batching runs at least two batches.
+        for i in 0..520 {
+            let mut msg = said(&format!("m{i:04}"), "hi", NOW - 1000 + i);
+            msg.sender.id = "u2".into();
+            msg.sender.name = "Old Name".into();
+            store.ingest(&key, &msg, false).unwrap();
+        }
+        let long_name = "A".repeat(300);
+        let names = HashMap::from([("u2".to_owned(), long_name)]);
+        let touched = store.rename_senders(&account, &names).unwrap();
+        assert_eq!(touched, vec!["c1".to_owned()]);
+        let first = store.message(&key, "m0000").unwrap().unwrap();
+        let last = store.message(&key, "m0519").unwrap().unwrap();
+        assert_eq!(first.sender.name.chars().count(), 200);
+        assert_eq!(last.sender.name.chars().count(), 200);
+        assert_eq!(first.sender.name, last.sender.name);
     }
 }

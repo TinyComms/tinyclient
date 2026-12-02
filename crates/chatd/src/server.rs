@@ -707,6 +707,14 @@ impl Chat {
                     }
                 }
             }
+            // The people of a Mattermost server are named again, by what the adapter was told.
+            settings::MATTERMOST_NAMES => {
+                for (account, adapter) in lock(&self.adapters).iter() {
+                    if account.network == Network::Mattermost {
+                        adapter.command(Command::NamesChanged);
+                    }
+                }
+            }
             settings::KEEP_DAYS => self.hub.prune_soon(),
             settings::CACHE_MB => self.blobs.cap_changed(),
             settings::SOUNDS
@@ -1088,7 +1096,7 @@ impl Chat {
                 let title = first_line(&text, 40);
                 if title.is_empty() { "Replies".to_owned() } else { title }
             }
-            Network::Slack => {
+            Network::Slack | Network::Mattermost => {
                 if parent.kind.is_direct() {
                     format!("Thread with {}", parent.title)
                 } else {
@@ -4130,6 +4138,7 @@ impl Chat {
             Network::Signal => adapters::signal::signin::step(&self.hub, input, Box::new(adopt)),
             Network::Messages => adapters::messages::signin::step(&self.hub, input, Box::new(adopt)),
             Network::Tiny => adapters::tiny::signin::step_target(&self.hub, input, target, Box::new(adopt)),
+            Network::Mattermost => adapters::mattermost::signin::step(input, Box::new(adopt)),
             _ => Err(format!("{} signs in in its own window.", network.label())),
         };
         match step {
@@ -6690,6 +6699,7 @@ impl Chat {
                     Network::Signal => adapters::signal::signin::cancel(),
                     Network::Messages => adapters::messages::signin::cancel(),
                     Network::Tiny => adapters::tiny::signin::cancel(),
+                    Network::Mattermost => adapters::mattermost::signin::cancel(),
                     _ => {}
                 }
                 Response::Ok
@@ -8284,6 +8294,7 @@ fn merged(network: Network, session: &str) -> Result<String, String> {
         Network::Tiny => adapters::tiny::combine as fn(&str, &str) -> Result<String, String>,
         Network::Discord => adapters::discord::combine,
         Network::Teams => adapters::teams::combine,
+        Network::Mattermost => adapters::mattermost::combine,
         _ => return Ok(session.to_owned()),
     };
     // A scratch directory has no keychain item to fold into. The session just signed in is the
@@ -8617,6 +8628,14 @@ fn derivable_thread(conversation: &Key) -> Option<(String, String)> {
         Network::Teams => {
             let (channel, root) = conversation.id.split_once(";messageid=")?;
             if channel.is_empty() || root.is_empty() || root.contains(";messageid=") {
+                return None;
+            }
+            Some((channel.to_owned(), root.to_owned()))
+        }
+        // Mattermost's is the same as Slack's.
+        Network::Mattermost => {
+            let (channel, root) = conversation.id.split_once(':')?;
+            if channel.is_empty() || root.is_empty() || root.contains(':') {
                 return None;
             }
             Some((channel.to_owned(), root.to_owned()))

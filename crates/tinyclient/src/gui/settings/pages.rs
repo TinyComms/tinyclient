@@ -19,7 +19,7 @@ use protocol::settings::{
     CACHE_MB_CHOICES, CUE_CONNECTION, CUE_JOINS, CUE_MINE, CUE_VOLUME, ECHO_CANCELLATION, GLOBAL, INPUT, INPUT_VOLUME, JOIN_MUTED, KEEP_DAYS,
     KEEP_DAYS_CHOICES, KEEP_RUNNING, NOISE_CHOICES, NOISE_SUPPRESSION, OUTPUT, PTT_RELEASE_CHOICES, PTT_RELEASE_MS, PUSH_TO_TALK, PRESENCE_ACTIVITY, QUALITY_CHOICES,
     RECEIPTS, REQUIRE_CALL_E2EE, SENSITIVITY, SHARE_FPS, SHARE_FPS_CHOICES, SHARE_QUALITY, SHARE_QUALITY_CHOICES, SHARE_RESOLUTION, SHARE_RESOLUTION_CHOICES, SIGNAL_ALWAYS_RELAY, SOUNDS, SOUNDBOARD_VOLUME,
-    STREAMER_DETECT_OBS, STREAMER_HIDE_WINDOW, STREAMER_MODE, STREAMER_MODE_CHOICES, TRANSLATE_TO, TRANSLATE_TO_CHOICES, TYPING, VIDEO_QUALITY, VIDEO_QUALITY_CHOICES, VOICE_QUALITY, VOICE_VOLUME,
+    STREAMER_DETECT_OBS, STREAMER_HIDE_WINDOW, STREAMER_MODE, STREAMER_MODE_CHOICES, MATTERMOST_NAMES, MATTERMOST_NAMES_CHOICES, TRANSLATE_TO, TRANSLATE_TO_CHOICES, TYPING, VIDEO_QUALITY, VIDEO_QUALITY_CHOICES, VOICE_QUALITY, VOICE_VOLUME,
 };
 use protocol::{AccountStatus, Link, Network, Request, Response};
 use std::rc::Rc;
@@ -458,7 +458,15 @@ impl SettingsWindow {
                     .when(!phone::active(), |group| group.child(caption(crate::host::APPEARANCE_CAPTION))),
             ],
             // A phone has no Return key to choose: its keyboard's own key sends.
-            Section::Messages => vec![self.group(if phone::active() { &["M2", "M3", "M4", "M5", "M6", "M7", "M8"] } else { &["M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8"] }, None, window, cx)],
+            Section::Messages => {
+                let mut ids: Vec<&'static str> = if phone::active() { vec!["M2", "M3", "M4", "M5", "M6", "M7", "M8"] } else { vec!["M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8"] };
+                // Only for someone with a Mattermost server: it names people, and no other network lets you choose.
+                let mattermost = self.shell.upgrade().is_some_and(|shell| shell.read(cx).snapshot.as_ref().is_some_and(|snapshot| snapshot.accounts.iter().any(|account| account.key.network == Network::Mattermost)));
+                if mattermost {
+                    ids.push("M10");
+                }
+                vec![self.group(&ids, None, window, cx)]
+            }
             Section::Privacy => {
                 let lock_rows: &[&str] = if cfg!(target_os = "linux") { &["LK", "LS", "LP"] } else { &["LK", "LS"] };
                 let mut groups = vec![self.group(lock_rows, Some("Lock"), window, cx).child(caption(crate::gui::lock::CAPTION))];
@@ -837,6 +845,15 @@ impl SettingsWindow {
             "M1" => {
                 let second = crate::gui::shortcuts::label(if choices.command_return { "Return adds a line." } else { "⇧Return adds a line." });
                 self.segmented_row(id, &["Return", "⌘Return"], usize::from(choices.command_return), 0, Some(second), |this, ix, cx| this.choose(|c| c.command_return = ix == 1, cx), cx)
+            }
+            "M10" => {
+                let at = MATTERMOST_NAMES_CHOICES.iter().position(|word| *word == values.word(GLOBAL, MATTERMOST_NAMES)).unwrap_or(0);
+                let second = Some("How people are named in messages, chats and the people list.".to_owned());
+                self.segmented_row(id, &["Full names", "Usernames"], at, 0, second, |this, ix, cx| {
+                    let word = MATTERMOST_NAMES_CHOICES[ix.min(MATTERMOST_NAMES_CHOICES.len() - 1)];
+                    let stored = (word != Values::default().word(GLOBAL, MATTERMOST_NAMES)).then(|| word.to_owned());
+                    this.set("M10", GLOBAL.into(), MATTERMOST_NAMES, stored, cx);
+                }, cx)
             }
             "M2" => self.segmented_row(id, &["First unread", "Newest message"], usize::from(choices.newest), 0, None, |this, ix, cx| this.choose(|c| c.newest = ix == 1, cx), cx),
             "M3" => self.switch_row(id, choices.typing, true, None, |this, on, cx| this.choose(|c| c.typing = on, cx), cx),
@@ -3188,6 +3205,17 @@ impl SettingsWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row with no arm in `control_row` is drawn as nothing, with no error: it is listed, searched
+    /// and counted, and simply not there. Every row of the Messages page needs its own arm.
+    #[test]
+    fn every_row_of_the_messages_page_is_drawn() {
+        let source = include_str!("pages.rs");
+        for row in super::rows::ROWS.iter().filter(|row| row.section == Section::Messages) {
+            let arm = |tail: &str| source.contains(&format!("\"{}\" {tail}", row.id));
+            assert!(arm("=>") || arm("if") || arm("|"), "{} ({}) has no arm in control_row, so it draws as nothing", row.id, row.label);
+        }
+    }
 
     #[test]
     fn theme_picker_zero_surprise_click_semantics_preserve_day_night_pairing() {

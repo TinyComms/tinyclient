@@ -34,6 +34,7 @@ fn line(network: Network) -> &'static str {
         Network::Signal => "Link from your primary Signal app; delivers while open",
         Network::Messages => "Pair by QR from an Android phone; arrives while open",
         Network::Tiny => "An invite, or your own",
+        Network::Mattermost => "Your server, user name and password",
     }
 }
 
@@ -211,7 +212,7 @@ mod tests {
     #[test]
     fn a_phone_offers_every_network() {
         let offered: Vec<Network> = phone_networks().collect();
-        assert_eq!(offered, vec![Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny]);
+        assert_eq!(offered, vec![Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny, Network::Mattermost]);
         assert!(on_phone(Network::Signal) && on_phone(Network::Messages));
         assert!(line(Network::Messages).contains("QR"));
         assert!(line(Network::Messages).contains("while open"));

@@ -60,14 +60,14 @@ pub fn states(network: Network, can: &protocol::Capabilities) -> &'static [Prese
         Network::Slack => &[Presence::Online, Presence::Idle],
         Network::Tiny if can.presence_status => &[Presence::Online, Presence::Idle, Presence::Dnd, Presence::Offline],
         // Signal shows no presence at all.
-        Network::Telegram | Network::Signal | Network::Messages | Network::Tiny => &[],
+        Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => &[],
     }
 }
 
 fn has_status_text(network: Network, can: &protocol::Capabilities) -> bool {
     match network {
         Network::Tiny => can.presence_status,
-        Network::Telegram | Network::Signal | Network::Messages => false,
+        Network::Telegram | Network::Signal | Network::Messages | Network::Mattermost => false,
         _ => true,
     }
 }
