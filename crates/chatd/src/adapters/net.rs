@@ -308,6 +308,23 @@ pub fn dial_via_proxy(cfg: &ProxyConfig, target_host: &str, target_port: u16) ->
     Ok(Some(stream))
 }
 
+/// Dials the TCP stream a websocket `url` runs over: through the Custom proxy when one is set,
+/// and never around it. The handshake timeouts are on; the caller sets its own afterwards.
+pub fn dial_ws(url: &str) -> io::Result<TcpStream> {
+    let (host, port, _is_tls) = parse_ws_target(url)?;
+    let cfg = proxy_config();
+    let tcp = if cfg.mode == ProxyMode::Custom {
+        dial_via_proxy(&cfg, &host, port)?
+            .ok_or_else(|| io::Error::new(ErrorKind::ConnectionRefused, "proxy dial failed closed"))?
+    } else {
+        connect_tcp(&host, port, CONNECT_TIMEOUT)?
+    };
+    let _ = tcp.set_nodelay(true);
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    Ok(tcp)
+}
+
 pub struct Socket(WebSocket<MaybeTlsStream<TcpStream>>);
 
 impl Socket {
@@ -318,17 +335,7 @@ impl Socket {
             let value = HeaderValue::from_str(value).map_err(io::Error::other)?;
             request.headers_mut().insert(*name, value);
         }
-        let (host, port, _is_tls) = parse_ws_target(url)?;
-        let cfg = proxy_config();
-        let tcp = if cfg.mode == ProxyMode::Custom {
-            dial_via_proxy(&cfg, &host, port)?
-                .ok_or_else(|| io::Error::new(ErrorKind::ConnectionRefused, "proxy dial failed closed"))?
-        } else {
-            connect_tcp(&host, port, CONNECT_TIMEOUT)?
-        };
-        let _ = tcp.set_nodelay(true);
-        tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        let tcp = dial_ws(url)?;
         let (socket, _) = tungstenite::client_tls(request, tcp).map_err(io::Error::other)?;
         let Some(tcp) = crate::tls::tcp(socket.get_ref()) else {
             return Err(io::Error::other("unexpected stream"));

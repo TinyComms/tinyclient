@@ -1740,12 +1740,14 @@ pub(super) fn invoke_card_action(
             self.chain_known(channel, root)?;
             let (messages, older) = self.page(conversation, CHAIN, "startTime=1")?;
             self.remember_cursor(conversation, &messages, &older);
-            self.record(conversation, &messages, !older.is_empty())?;
+            let own = self.record(conversation, &messages, !older.is_empty())?;
+            self.ctx.newest_page(conversation, &own, !older.is_empty())?;
             return Ok(());
         }
         let (messages, older) = self.page(conversation, PAGE, "startTime=1")?;
         self.remember_cursor(conversation, &messages, &older);
         let own = self.record(conversation, &messages, !older.is_empty())?;
+        self.ctx.newest_page(conversation, &own, !older.is_empty())?;
         // Refine Teams' boolean unread flag into an exact count against the consumption horizon.
         if let Some(row) = self.ctx.known(conversation)? {
             if row.unread > 0 || row.last_read.is_some() {

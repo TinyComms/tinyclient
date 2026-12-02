@@ -199,6 +199,9 @@ fn side_button(id: impl Into<ElementId>, which: Icon) -> Stateful<Div> {
 impl Pane {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn share_viewed(&mut self, cx: &mut Context<Self>) {
+        if self.viewed_protected(cx) {
+            return;
+        }
         let Some((_, attachment)) = self.viewed() else { return };
         let path = attachment.file.path.as_ref().or_else(|| self.known.get(&attachment.file.id));
         if let Some(path) = path {
@@ -475,8 +478,24 @@ impl Pane {
         fit_zoom((attachment.file.width as f32, attachment.file.height as f32), room, window.scale_factor())
     }
 
+    /// The picture on show rides a protected message: says so, and nothing is copied or saved.
+    fn viewed_protected(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.viewed().is_some_and(|(message, _)| message.protected) {
+            return false;
+        }
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.note = Some("The sender does not allow copying or saving this.".to_owned());
+            viewer.saved = None;
+            cx.notify();
+        }
+        true
+    }
+
     /// Puts the original on the clipboard as the picture it is, not as a path.
     fn copy_viewed(&mut self, cx: &mut Context<Self>) {
+        if self.viewed_protected(cx) {
+            return;
+        }
         let Some(path) = self.viewed().and_then(|(_, attachment)| attachment.file.path) else {
             return;
         };
@@ -504,6 +523,9 @@ impl Pane {
 
     /// Copies the original into Downloads, under a name that is not taken.
     fn save_viewed(&mut self, cx: &mut Context<Self>) {
+        if self.viewed_protected(cx) {
+            return;
+        }
         let Some((_, attachment)) = self.viewed() else {
             return;
         };
@@ -526,6 +548,9 @@ impl Pane {
 
     /// Asks where to put the original, then copies it there.
     fn save_viewed_as(&mut self, cx: &mut Context<Self>) {
+        if self.viewed_protected(cx) {
+            return;
+        }
         let Some((_, attachment)) = self.viewed() else {
             return;
         };
@@ -595,6 +620,10 @@ impl Pane {
             // A phone has no `xdg-open` or `open -a Preview`: GPUI opens the file's URL here.
             cx.open_url(&format!("file://{path}"));
         } else if preview {
+            // Windows opens it through the shell, never through a command line.
+            #[cfg(windows)]
+            std::thread::spawn(move || drop(crate::gui::call::open_path(std::path::Path::new(&path))));
+            #[cfg(not(windows))]
             std::thread::spawn(move || {
                 let _ = {
                     #[cfg(target_os = "macos")]
@@ -605,14 +634,8 @@ impl Pane {
                     {
                         std::process::Command::new("xdg-open").arg(&path)
                     }
-                    #[cfg(windows)]
-                    {
-                        let mut command = std::process::Command::new("cmd");
-                        protocol::launch::no_console(command.args(["/C", "start", "", &path]));
-                        command
-                    }
                     // Other targets (phones) take the GPUI branch above; this keeps them compiling.
-                    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     {
                         std::process::Command::new("true")
                     }
@@ -1640,6 +1663,9 @@ impl Pane {
         match (keys.key.as_str(), command) {
             ("escape", _) => self.close_text_viewer(cx),
             ("c", true) => {
+                if self.text_viewer.as_ref().is_some_and(|viewer| self.protected_file(&viewer.file_id)) {
+                    return true;
+                }
                 if let Some(viewer) = self.text_viewer.as_mut() {
                     cx.write_to_clipboard(ClipboardItem::new_string(viewer.text.clone()));
                     viewer.copied = true;
@@ -1713,6 +1739,9 @@ impl Pane {
                             bar_button("tv-copy", if copied { Icon::Check } else { Icon::Copy })
                                 .tooltip(tip(if copied { "Copied" } else { "Copy text" }, Some("⌘C")))
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.text_viewer.as_ref().is_some_and(|v| this.protected_file(&v.file_id)) {
+                                        return;
+                                    }
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                                     if let Some(v) = this.text_viewer.as_mut() {
                                         v.copied = true;

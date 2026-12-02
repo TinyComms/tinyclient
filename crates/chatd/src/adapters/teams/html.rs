@@ -1017,6 +1017,7 @@ struct Item {
 
 enum Block {
     Para(String),
+    Heading { level: u8, body: String },
     Quote(String),
     List(Vec<Item>),
     Code { language: String, body: String },
@@ -1309,6 +1310,13 @@ fn list_marker(line: &str) -> Option<(u8, bool, &str)> {
     None
 }
 
+/// `# Title`, `## Title` or `### Title` at the start of a line: the three heading sizes Teams has.
+fn heading(line: &str) -> Option<(u8, &str)> {
+    let level = line.bytes().take_while(|byte| *byte == b'#').count();
+    let body = line[level..].strip_prefix(' ')?.trim();
+    ((1..=3).contains(&level) && !body.is_empty()).then_some((level as u8, body))
+}
+
 fn closed_fence(lines: &[&str], open: usize) -> Option<usize> {
     fence_open(lines.get(open).copied()?)?;
     lines.iter().skip(open + 1).position(|line| is_fence_close(line)).map(|rel| open + 1 + rel)
@@ -1321,7 +1329,7 @@ fn structured(text: &str) -> bool {
         if closed_fence(&lines, i).is_some() {
             return true;
         }
-        if quote_body(lines[i]).is_some() || list_marker(lines[i]).is_some() {
+        if quote_body(lines[i]).is_some() || list_marker(lines[i]).is_some() || heading(lines[i]).is_some() {
             return true;
         }
         i += 1;
@@ -1368,6 +1376,12 @@ fn split_blocks(text: &str) -> Vec<Block> {
             let language = fence_open(lines[i]).unwrap_or_default();
             blocks.push(Block::Code { language, body: lines[i + 1..close].join("\n") });
             i = close + 1;
+            continue;
+        }
+        if let Some((level, body)) = heading(lines[i]) {
+            flush_para(&mut para, &mut blocks, true);
+            blocks.push(Block::Heading { level, body: body.to_owned() });
+            i += 1;
             continue;
         }
         if quote_body(lines[i]).is_some() {
@@ -1457,6 +1471,11 @@ fn emit_code(out: &mut String, language: &str, body: &str) {
 fn emit_block(out: &mut String, block: Block, mentions: &mut Vec<OutMention>) {
     match block {
         Block::Para(body) => emit_paragraph(out, &body, false, mentions),
+        Block::Heading { level, body } => {
+            out.push_str(&format!("<h{level}>"));
+            inline_into(out, &body, mentions);
+            out.push_str(&format!("</h{level}>"));
+        }
         Block::Quote(body) => emit_paragraph(out, &body, true, mentions),
         Block::Code { language, body } => emit_code(out, &language, &body),
         Block::List(items) => write_list(out, &items, mentions),
@@ -1486,7 +1505,7 @@ pub(super) fn compose_rich(text: &str) -> (String, Vec<OutMention>) {
 }
 
 /// The text the user typed, as HTML Teams will show. Bold, italic, strike, code, quotes,
-/// lists and links become tags. Underline, headings, colour and tables have no markdown, so
+/// lists, headings and links become tags. Underline, colour and tables have no markdown, so
 /// they stay as typed. Only http, https and mailto become links; everything else is escaped.
 #[cfg(test)]
 pub(super) fn compose(text: &str) -> String {
@@ -1749,9 +1768,12 @@ mod tests {
         assert_eq!(parsed.text, "let a = 1;\n  let b = 2;");
         assert!(has(&parsed, "let a = 1;\n  let b = 2;", Style::CodeBlock { language: "rust".into() }));
 
-        // Underline, headings, colour and tables have no markdown in what we send.
-        let plain = read(&compose("# Title\n__nope__\nsnake_case"));
-        assert_eq!(plain.text, "# Title\n__nope__\nsnake_case");
+        assert_eq!(compose("# Title\nbody\n### Small **one**"), "<h1>Title</h1><p>body</p><h3>Small <strong>one</strong></h3>");
+        assert_eq!(compose("#hashtag and #### four"), "<p>#hashtag and #### four</p>");
+
+        // Underline, colour and tables have no markdown in what we send.
+        let plain = read(&compose("__nope__\nsnake_case"));
+        assert_eq!(plain.text, "__nope__\nsnake_case");
         assert!(plain.spans.is_empty());
         prove_markdown().unwrap();
         let (shown, spans) = styled("**today**");

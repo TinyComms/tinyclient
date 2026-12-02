@@ -1246,6 +1246,9 @@ pub enum Body {
     Edit { target: u64, text: String, ranges: Vec<Range>, timer: Timer },
     /// Delete for everyone.
     Delete { target: u64 },
+    /// A direct chat's disappearing-message timer changed: the other person and the user's
+    /// other devices are told now, not by the next message. A group's timer is a group change.
+    Timer { timer: Timer },
     /// Delete for me: the user's other devices drop this message, and nobody else is told.
     DeleteForMe { author: String, target: u64 },
     /// Start a poll. `options` has 2 to 10 choices.

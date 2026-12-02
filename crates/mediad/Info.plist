@@ -8,6 +8,8 @@
 	<string>tinyclient</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>tinyclient uses the camera so the people in your call can see you.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>tinyclient uses the microphone so the people in your call can hear you.</string>
 </dict>

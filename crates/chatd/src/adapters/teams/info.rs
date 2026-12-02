@@ -554,6 +554,7 @@ impl Teams {
             let _ = self.chat("PUT", &settings_path, Body::Json(&settings_body), false);
         }
         self.state().notify.insert(thread.to_owned(), notify);
+        self.ctx.network_levels([(thread.to_owned(), notify)], false);
         self.ctx.set_note(&format!("notify:{thread}"), notify_word(notify));
         self.ctx.muted(thread, notify == Notify::Nothing)?;
         Ok(())

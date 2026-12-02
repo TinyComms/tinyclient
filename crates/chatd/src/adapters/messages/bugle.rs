@@ -749,15 +749,16 @@ fn outgoing(
 }
 
 /// Action 46, `UnpairRequest`: the pairing attempt id in field 1. Gaia pairing actions travel
-/// in the clear (field 3 of the envelope), the same as 44, 45 and 47.
+/// in the clear (field 3 of the envelope), the same as 44 and 45.
 pub fn unpair_request(attempt: &str) -> Vec<u8> {
     let mut buf = Buf::new();
     buf.text(1, attempt);
     buf.0
 }
 
+/// Only the pairing requests this adapter sends. Anything else is sealed for the phone.
 pub fn clear_action(action: u32) -> bool {
-    matches!(action, 44..=47)
+    matches!(action, 44..=46)
 }
 
 /// Where the next page starts. Field 1 is the last item already seen, field 2 its time in
@@ -1455,8 +1456,27 @@ pub fn is_emergency_number(number: &str) -> bool {
     )
 }
 
-/// Normalises a user-typed phone number to E.164 using `default_cc` (e.g. `"+1"`).
-/// Refuses alphanumeric senders, emergency numbers, and too-short/too-long inputs.
+/// The country calling code at the start of an international number's digits. Calling codes are
+/// prefix-free: `1` and `7` are whole codes, the pairs listed are the two-digit codes, and every
+/// other code has three digits.
+pub fn calling_code(digits: &str) -> Option<&str> {
+    const PAIRS: &[&str] = &[
+        "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44", "45", "46", "47", "48", "49",
+        "51", "52", "53", "54", "55", "56", "57", "58", "60", "61", "62", "63", "64", "65", "66", "81", "82", "84",
+        "86", "90", "91", "92", "93", "94", "95", "98",
+    ];
+    let len = match digits.as_bytes().first()? {
+        b'1' | b'7' => 1,
+        _ if PAIRS.contains(&digits.get(..2)?) => 2,
+        _ => 3,
+    };
+    digits.get(..len)
+}
+
+/// Normalises a user-typed phone number to E.164 using `default_cc` (e.g. `"+1"`), the country
+/// of the account's own number. Refuses alphanumeric senders, emergency numbers, too-short and
+/// too-long inputs, and a national number when the country is not known: a guessed country
+/// would text a stranger.
 pub fn normalize_e164(input: &str, default_cc: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() || is_alphanumeric_sender(trimmed) || is_emergency_number(trimmed) {
@@ -1482,7 +1502,10 @@ pub fn normalize_e164(input: &str, default_cc: &str) -> Option<String> {
         }
     }
     let cc: String = default_cc.chars().filter(char::is_ascii_digit).collect();
-    let cc = if cc.is_empty() { "1" } else { cc.as_str() };
+    if cc.is_empty() {
+        return None;
+    }
+    let cc = cc.as_str();
     if cc == "1" {
         if digits.len() == 10 {
             return Some(format!("+1{digits}"));
@@ -1491,7 +1514,17 @@ pub fn normalize_e164(input: &str, default_cc: &str) -> Option<String> {
             return Some(format!("+{digits}"));
         }
     }
-    if digits.starts_with(cc) && digits.len() >= 10 {
+    // The prefix dialled inside the country is not part of the number abroad: 0 in most
+    // countries, 8 in +7. Italy's 0 belongs to the number.
+    let trunk = match cc {
+        "1" | "39" => None,
+        "7" if digits.len() == 11 => digits.strip_prefix('8'),
+        _ => digits.strip_prefix('0'),
+    };
+    if let Some(national) = trunk {
+        return Some(format!("+{cc}{national}"));
+    }
+    if cc == "1" && digits.starts_with(cc) && digits.len() >= 10 {
         Some(format!("+{digits}"))
     } else {
         Some(format!("+{cc}{digits}"))
@@ -1715,14 +1748,6 @@ pub fn wire_tag(wire: u64, carrier: u64) -> &'static str {
         4 => "RCS",
         _ => "",
     }
-}
-
-/// Google Messages lets a person edit an RCS message for 15 minutes after sending.
-pub const EDIT_WINDOW_SECS: u32 = 15 * 60;
-
-/// Editing is only allowed in an RCS conversation (`Conversation.type` 2), never SMS/MMS.
-pub fn allows_edit(carrier: u64) -> bool {
-    carrier == 2
 }
 
 /// A reply reference is only sent in an RCS conversation (`Conversation.type` 2). SMS, MMS,
@@ -2151,7 +2176,8 @@ impl Session {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Asks the phone to drop this computer. An empty attempt id has nothing to revoke.
+    /// Asks the phone to drop this computer. A QR pairing has no attempt id and nothing here
+    /// revokes one, so that sign-out says the phone still lists this computer.
     pub fn unpair(&self) -> Result<(), String> {
         let attempt = self
             .live
@@ -2161,7 +2187,7 @@ impl Session {
             .pairing_id
             .clone();
         if attempt.is_empty() {
-            return Ok(());
+            return Err(super::STILL_LISTED.to_owned());
         }
         let _ = self.rpc(46, &unpair_request(&attempt), 2)?;
         Ok(())
@@ -2719,11 +2745,6 @@ impl Session {
             return Err("Messages didn't delete that. Keep the phone online.".into());
         }
         Ok(())
-    }
-
-    pub fn edit_message(&self, conversation: &str, message: &str, text: &str) -> Result<(), String> {
-        let bytes = self.rpc(47, &edit_message_request(conversation, message, text), 2)?;
-        refused(&bytes)
     }
 
     pub fn star_message(&self, conversation: &str, message: &str, starred: bool) -> Result<(), String> {
@@ -3911,18 +3932,6 @@ fn decode_edit_status(msg: &[Field]) -> (bool, Option<i64>) {
     (false, None)
 }
 
-fn edit_message_request(conversation: &str, message: &str, text: &str) -> Vec<u8> {
-    let mut content = Buf::new();
-    content.text(1, text);
-    let mut info = Buf::new();
-    info.msg(2, &content.0);
-    let mut req = Buf::new();
-    req.text(1, conversation);
-    req.text(2, message);
-    req.msg(3, &info.0);
-    req.0
-}
-
 fn star_message_request(conversation: &str, message: &str, starred: bool) -> Vec<u8> {
     let mut req = Buf::new();
     req.text(1, conversation);
@@ -4635,6 +4644,8 @@ mod tests {
         assert!(clear_action(46));
         assert!(clear_action(44));
         assert!(!clear_action(3));
+        // Message content is never one of the clear pairing requests.
+        assert!(!clear_action(47));
     }
 
     #[test]
@@ -4663,11 +4674,7 @@ mod tests {
     }
 
     #[test]
-    fn rcs_edit_flag_decodes_and_edit_request_encodes() {
-        assert!(allows_edit(2));
-        assert!(!allows_edit(1));
-        assert!(!allows_edit(0));
-
+    fn rcs_edit_flag_decodes() {
         let mut edit_info = Buf::new();
         edit_info.int(2, 1_791_893_000_000_000);
         let mut msg = Buf::new();
@@ -4686,12 +4693,6 @@ mod tests {
         assert!(notes[0].edited);
         assert_eq!(notes[0].edited_at, Some(1_791_893_000));
         assert_eq!(notes[0].text, "corrected");
-
-        let req = fields(&edit_message_request("c-rcs", "m-edit", "updated text"));
-        assert_eq!(field_text(&req, 1), "c-rcs");
-        assert_eq!(field_text(&req, 2), "m-edit");
-        let inner = fields(&field_bytes(&req, 3));
-        assert_eq!(field_text(&fields(&field_bytes(&inner, 2)), 1), "updated text");
     }
 
     #[test]
@@ -4727,6 +4728,16 @@ mod tests {
         assert_eq!(normalize_e164("911", "+1"), None);
         assert_eq!(normalize_e164("BANKOTP", "+1"), None);
         assert_eq!(normalize_e164("123", "+1"), None);
+        // A national number takes the country of the account's own number, not +1.
+        assert_eq!(calling_code("491711234567"), Some("49"));
+        assert_eq!(calling_code("15550100099"), Some("1"));
+        assert_eq!(calling_code("358401234567"), Some("358"));
+        assert_eq!(normalize_e164("0171 1234567", "+49").as_deref(), Some("+491711234567"));
+        assert_eq!(normalize_e164("8 912 345-67-89", "+7").as_deref(), Some("+79123456789"));
+        assert_eq!(normalize_e164("06 1234 5678", "+39").as_deref(), Some("+390612345678"));
+        assert_eq!(normalize_e164("612 345 678", "+34").as_deref(), Some("+34612345678"));
+        assert_eq!(normalize_e164("0171 1234567", ""), None, "no country known: nothing is guessed");
+        assert_eq!(normalize_e164("+49 171 1234567", "").as_deref(), Some("+491711234567"));
 
         let single = fields(&get_or_create_conversation_request(&["+15550100099".into()], None));
         let nums: Vec<String> = single

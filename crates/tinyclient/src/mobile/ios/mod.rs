@@ -15,6 +15,7 @@
 //! AuthenticationServices needs is done on the main thread through [`on_main`]; the waiting
 //! (a permission answer, a script's result) happens on the caller's thread, never the main one.
 
+mod annexb;
 mod audio;
 mod auth;
 mod approval;

@@ -1,6 +1,6 @@
-//! Discord server emoji and sticker management (#411).
+//! Discord server emoji, sticker and soundboard-sound management (#411).
 //!
-//! Soundboard playback lives with the voice call. This module is emoji and stickers only.
+//! Soundboard playback lives with the voice call.
 //! Files are validated locally (path safety via `upload::allowed`, byte size, format, and
 //! image dimensions) before any upload is sent to Discord. Uploads use one-shot HTTP calls so
 //! Discord's 429 rate-limit wait surfaces directly instead of retrying silently.
@@ -20,6 +20,7 @@ use std::io::{Cursor, Read};
 const EMOJI_MAX_BYTES: usize = 256 * 1024;
 const STICKER_MAX_BYTES: usize = 512 * 1024;
 const STICKER_DIM: u32 = 320;
+const SOUND_MAX_BYTES: usize = 512 * 1024;
 
 /// Static (and separately animated) custom emoji slot limit by guild `premium_tier`.
 pub(super) fn emoji_slot_limit(premium_tier: u8) -> u32 {
@@ -259,6 +260,30 @@ pub(super) fn validate_sticker_bytes(bytes: &[u8]) -> Result<StickerFileKind, Re
     ))
 }
 
+/// A soundboard sound's name, as Discord takes it: 2 to 32 characters on one line.
+pub(super) fn validate_sound_name(raw: &str) -> Result<String, Refusal> {
+    let name = raw.trim();
+    if !(2..=32).contains(&name.chars().count()) || !one_line(name) {
+        return Err(Refusal::Refused("A sound's name is 2 to 32 characters.".to_owned()));
+    }
+    Ok(name.to_owned())
+}
+
+/// The data URI of a sound file, which is an MP3 or an Ogg of at most 512 KB. Its length, which
+/// Discord caps at about five seconds, is left to Discord to judge.
+pub(super) fn validate_sound_bytes(bytes: &[u8]) -> Result<String, Refusal> {
+    if bytes.len() > SOUND_MAX_BYTES {
+        return Err(Refusal::Refused("That sound is larger than 512 KB.".to_owned()));
+    }
+    let mp3 = bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0);
+    let mime = match bytes {
+        _ if bytes.starts_with(b"OggS") => "audio/ogg",
+        _ if mp3 => "audio/mpeg",
+        _ => return Err(Refusal::Refused("A sound must be an MP3 or Ogg file.".to_owned())),
+    };
+    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
 fn read_allowed_file(path: &str, max_bytes: usize) -> Result<Vec<u8>, Refusal> {
     let (real, _) = upload::allowed(path).map_err(|why| Refusal::Refused(format!("That file {why}")))?;
     let mut bytes = Vec::new();
@@ -390,10 +415,18 @@ impl Discord {
         if !media.is_empty() {
             let _ = self.ctx.media(&media);
         }
+        // The sounds are an extra: a server that will not list them still shows the rest.
+        let sounds = self
+            .call("GET", &format!("/guilds/{guild_id}/soundboard-sounds"), None)
+            .ok()
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+            .map(|listed| super::voice_ux::parse_soundboard(&listed["items"].to_string()))
+            .unwrap_or_default();
         let emoji_limit = emoji_slot_limit(premium_tier);
         Ok(SpaceExpressions {
             emojis,
             stickers,
+            sounds,
             roles,
             static_emoji_limit: emoji_limit,
             animated_emoji_limit: emoji_limit,
@@ -402,6 +435,36 @@ impl Discord {
             can_create,
             premium_tier,
         })
+    }
+
+    /// Uploads, renames or deletes a soundboard sound (`/guilds/{id}/soundboard-sounds`).
+    /// Discord lets a member with the create permission change the sounds they added, and
+    /// answers for the rest, so the create permission is all that is asked here.
+    pub(super) fn change_sound(&self, guild_id: &str, change: protocol::SoundChange) -> Result<(), Refusal> {
+        let (_, can_create, _, _) = self.expression_perms(guild_id)?;
+        if !can_create {
+            return Err(Refusal::Refused("You need permission to manage sounds in this server.".to_owned()));
+        }
+        let base = format!("/guilds/{guild_id}/soundboard-sounds");
+        let sound_path = |sound_id: &str| match safe_discord_id(sound_id) {
+            true => Ok(format!("{base}/{sound_id}")),
+            false => Err(Refusal::Refused("Invalid sound id.".to_owned())),
+        };
+        match change {
+            protocol::SoundChange::Create { name, path } => {
+                let name = validate_sound_name(&name)?;
+                let sound = validate_sound_bytes(&read_allowed_file(&path, SOUND_MAX_BYTES)?)?;
+                let body = json!({ "name": name, "sound": sound, "volume": 1.0 });
+                self.rest.call_once_with("POST", &base, Some(body), &[]).map(drop).map_err(refusal)
+            }
+            protocol::SoundChange::Rename { sound_id, name } => {
+                let body = json!({ "name": validate_sound_name(&name)? });
+                self.call("PATCH", &sound_path(&sound_id)?, Some(body)).map(drop).map_err(refusal)
+            }
+            protocol::SoundChange::Delete { sound_id } => {
+                self.call("DELETE", &sound_path(&sound_id)?, None).map(drop).map_err(refusal)
+            }
+        }
     }
 
     /// Uploads a new custom emoji (`POST /guilds/{id}/emojis`, base64 data URI, no 429 retry).
@@ -600,6 +663,18 @@ mod tests {
             .write_to(&mut buf, image::ImageFormat::Png)
             .unwrap();
         buf.into_inner()
+    }
+
+    #[test]
+    fn a_sound_is_a_named_mp3_or_ogg_of_at_most_512_kb() {
+        assert!(validate_sound_bytes(b"OggS....").unwrap().starts_with("data:audio/ogg;base64,"));
+        assert!(validate_sound_bytes(b"ID3\x03....").unwrap().starts_with("data:audio/mpeg;base64,"));
+        assert!(validate_sound_bytes(&[0xFF, 0xFB, 0x90, 0x00]).unwrap().starts_with("data:audio/mpeg;base64,"));
+        assert!(validate_sound_bytes(b"RIFF....WAVE").is_err());
+        assert!(validate_sound_bytes(&vec![b'O'; SOUND_MAX_BYTES + 1]).is_err());
+        assert_eq!(validate_sound_name("  airhorn ").unwrap(), "airhorn");
+        assert!(validate_sound_name("a").is_err());
+        assert!(validate_sound_name(&"x".repeat(33)).is_err());
     }
 
     #[test]

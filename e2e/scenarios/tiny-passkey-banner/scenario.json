@@ -1,0 +1,12 @@
+{
+  "id": "tiny-passkey-banner",
+  "title": "Tiny server pane prompts members without a passkey with a one-click Set up passkey banner when passkeys are active",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "Desktop GPUI Tiny server pane banner; mobile passkey prompts use the mobile shell.",
+    "ios": "Desktop GPUI Tiny server pane banner; mobile passkey prompts use the mobile shell."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

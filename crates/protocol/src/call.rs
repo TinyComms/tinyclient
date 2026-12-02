@@ -845,6 +845,16 @@ pub struct SoundboardSound {
     pub volume: u8,
 }
 
+/// One change to a Space's own soundboard sounds (`Request::ChangeSound`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SoundChange {
+    /// Uploads the MP3 or Ogg file at `path` under `name`.
+    Create { name: String, path: String },
+    Rename { sound_id: String, name: String },
+    Delete { sound_id: String },
+}
+
 /// What the user asked of a Discord stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -950,19 +960,14 @@ impl CallSecurity {
         })
     }
 
-    /// Builds [`CallSecurity`] for a verified Telegram E2EE conference call.
-    /// The four emoji are derived from the verified chain state hash and change on every membership update.
-    pub fn telegram_conference_verified(state_hash: &[u8; 32], epoch: u64, members: Vec<SecureMember>) -> Self {
-        let emojis = crate::telegram_call_emoji::telegram_conference_emojis(state_hash)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+    /// Builds [`CallSecurity`] for a Telegram conference whose chain checked out. The chain is
+    /// this app's own format, not Telegram's key exchange, and its blocks pass through the
+    /// server, so the call is reported as encrypted to the server only: no end-to-end badge and
+    /// no verification emoji.
+    pub fn telegram_conference_verified(_state_hash: &[u8; 32], epoch: u64, _members: Vec<SecureMember>) -> Self {
         CallSecurity {
-            mode: SecurityMode::EndToEnd,
-            emojis,
+            mode: SecurityMode::Transport,
             epoch,
-            members,
-            required: true,
             ..CallSecurity::default()
         }
     }
@@ -973,6 +978,7 @@ impl CallSecurity {
         CallSecurity {
             mode: SecurityMode::Blocked,
             required: true,
+            server_lacks: true,
             ..CallSecurity::default()
         }
     }

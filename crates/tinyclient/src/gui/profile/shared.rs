@@ -50,8 +50,8 @@ fn none_words(network: Network, tab: Tab) -> &'static str {
         Tab::Kind(SharedKind::Gifs) => "No GIFs in this chat",
         Tab::Pinned if network == Network::Messages => "No starred messages in this chat",
         Tab::Pinned => "Nothing pinned in this chat",
-        Tab::Later if network == Network::Teams => "No saved messages",
-        Tab::Later => "Nothing saved for later",
+        Tab::Later if network == Network::Slack => "No saved messages. What you save in Slack's own Later or To-dos is not listed here.",
+        Tab::Later => "No saved messages",
     }
 }
 
@@ -353,8 +353,7 @@ pub fn draw(shared: &Shared, network: Network, has_pins: bool, hub: &Hub, width:
                 Tab::Kind(SharedKind::Gifs) => "GIFs",
                 Tab::Pinned if network == Network::Messages => "Starred",
                 Tab::Pinned => "Pinned",
-                Tab::Later if network == Network::Teams => "Saved",
-                Tab::Later => "Later",
+                Tab::Later => "Saved",
             };
             let count = shared.total_of(tab);
             let pick = pick.clone();

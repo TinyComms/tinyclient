@@ -1,5 +1,6 @@
 //! Times the send menu can hand a network. The network sends the message then.
-//! tinyclient does not run a timer, and it does not list, edit, or cancel: no request does.
+//! tinyclient does not run a timer. The send menu lists what waits, and can send it now, move
+//! it to tomorrow morning or cancel it; it does not edit the text.
 //!
 //! A network that does not set `Capabilities::schedule` is not offered a time. Putting one on
 //! the send anyway is refused, so the message does not go out now by mistake.

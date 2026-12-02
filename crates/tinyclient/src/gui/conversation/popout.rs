@@ -152,6 +152,11 @@ struct Live {
 }
 
 impl Windows {
+    /// Every composer a pop-out window types in: its conversation's and its thread's.
+    pub(in crate::gui) fn composers(&self) -> impl Iterator<Item = Entity<Composer>> + '_ {
+        self.open.iter().flat_map(|live| [live.composer.clone(), live.thread_composer.clone()]).flatten()
+    }
+
     pub(in crate::gui) fn set_pending(&mut self, pending: Vec<(Key, Frame)>) {
         self.pending = pending;
     }
@@ -311,6 +316,9 @@ impl Render for ConversationWindow {
         let Some(shell) = self.shell.upgrade() else {
             return div().into_any_element();
         };
+        if crate::gui::lock::held() {
+            return crate::gui::layout::locked_window(window);
+        }
         let thread_key = self.thread.as_ref().and_then(|pane| pane.read(cx).key().cloned());
         let (title, service, thread_has_draft) = {
             let shell = shell.read(cx);
@@ -384,6 +392,9 @@ impl Render for ConversationWindow {
             .flex()
             .flex_row()
             .bg(theme::canvas())
+            // Reading or typing here is use of the app, the same as in the main window.
+            .on_mouse_move(|_, _, _| crate::gui::lock::touch())
+            .on_key_down(|_, _, _| crate::gui::lock::touch())
             .when(!thread_replaces, |root| {
                 root.child(
                     div()

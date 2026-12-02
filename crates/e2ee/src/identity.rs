@@ -190,6 +190,8 @@ pub enum Rejection {
     KeyChanged,
     /// No cross-signature, or one that no trusted device made.
     NotCrossSigned,
+    /// A device this client saw taken off the person's list. It does not come back.
+    Revoked,
 }
 
 /// What [`Trust::verify_list`] decided about one list.
@@ -215,6 +217,10 @@ struct UserTrust {
     pinned: bool,
     /// Trusted, active devices: id to key.
     devices: BTreeMap<DeviceId, Bytes>,
+    /// Devices that were trusted and then left the list. A later list that names one again is
+    /// not believed, even though the signature that once vouched for it still verifies.
+    #[serde(default)]
+    revoked: BTreeSet<DeviceId>,
 }
 
 /// Which devices of which people this client trusts. Persisted inside the engine's state.
@@ -276,6 +282,14 @@ impl Trust {
             .get(&user)
             .and_then(|trust| trust.devices.get(&device))
             .is_some_and(|key| key[..] == *signature_key)
+    }
+
+    /// True when `device` was trusted for `user` and has since left their list. What it sent
+    /// while it was trusted is still theirs.
+    pub fn was_revoked(&self, user: UserId, device: DeviceId) -> bool {
+        self.users
+            .get(&user)
+            .is_some_and(|trust| trust.revoked.contains(&device))
     }
 
     /// The trusted devices of `user`, in id order.
@@ -345,6 +359,10 @@ impl Trust {
             }
             if check_key(&record.signature_key).is_err() {
                 rejected.push((record.device_id, Rejection::BadKey));
+                continue;
+            }
+            if entry.revoked.contains(&record.device_id) {
+                rejected.push((record.device_id, Rejection::Revoked));
                 continue;
             }
             match before.get(&record.device_id) {
@@ -428,7 +446,9 @@ impl Trust {
             .iter()
             .map(|(device, key)| (*device, Bytes(key.clone())))
             .collect();
-        self.users.insert(user, UserTrust { pinned, devices });
+        let mut revoked = entry.revoked;
+        revoked.extend(removed.iter().copied());
+        self.users.insert(user, UserTrust { pinned, devices, revoked });
         Ok(ChainReport {
             trusted,
             rejected,

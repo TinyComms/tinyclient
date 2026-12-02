@@ -462,6 +462,7 @@ fn capabilities(premium: bool, limits: &super::premium::Limits) -> Capabilities 
         edit: true,
         edit_media: true,
         delete: true,
+        delete_for_me: true,
         threads: false,
         direct_threads: false,
         pins: true,

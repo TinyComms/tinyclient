@@ -18,6 +18,9 @@ pub fn network_name(network: Network) -> &'static str {
     }
 }
 
+/// `Request::EndSession`'s `session_id` that ends every Telegram session but this device's.
+const ALL_OTHER_SESSIONS: &str = "all";
+
 /// An account's state in words: the link, or what stands in its way.
 fn account_state(account: &AccountStatus) -> String {
     if !account.required.is_empty() {
@@ -279,6 +282,7 @@ impl SettingsWindow {
                         touch(button(("edit-profile", ix + 10 * network as usize), ButtonKind::Secondary, "Edit profile…"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.profile_space = None;
+                                this.load_own_profile(&acc, cx);
                                 this.profile_accent.update(cx, |input, cx| input.set_text("", cx));
                                 this.profile_server_about.update(cx, |input, cx| input.set_text("", cx));
                                 this.profile_server_pronouns.update(cx, |input, cx| input.set_text("", cx));
@@ -419,7 +423,8 @@ impl SettingsWindow {
                 match answer {
                     Ok(protocol::Response::Ok) => {
                         if let Some(list) = this.tg_sessions.get_mut(&account) {
-                            list.retain(|s| s.id != session_id);
+                            // "all" names no session: it ended every one but this device's.
+                            list.retain(|s| if session_id == ALL_OTHER_SESSIONS { s.current } else { s.id != session_id });
                         }
                     }
                     Ok(protocol::Response::Error { detail, .. }) => {
@@ -481,6 +486,9 @@ impl SettingsWindow {
                     } else {
                         format!("{} · {}", sess.location, sess.platform)
                     };
+                    // A login nobody confirmed yet is called out, so a stranger's can be ended.
+                    let detail = if sess.unconfirmed { format!("New login, not confirmed. End it if this was not you. {detail}") } else { detail };
+                    let detail_color = if sess.unconfirmed { theme::danger() } else { theme::text_soft() };
                     let confirming = self.tg_session_confirm.as_ref() == Some(&(account.key.clone(), sess.id.clone()));
                     let control = if sess.current {
                         div().type_small().text_color(theme::accent_text()).child("This device").into_any_element()
@@ -535,11 +543,27 @@ impl SettingsWindow {
                                     .gap(px(2.))
                                     .child(div().type_ui().text_color(theme::text()).truncate().child(title))
                                     .when(!detail.is_empty(), |d| {
-                                        d.child(div().type_small().text_color(theme::text_soft()).truncate().child(detail))
+                                        d.child(div().type_small().text_color(detail_color).truncate().child(detail))
                                     }),
                             )
                             .child(control),
                     );
+                }
+                if list.iter().any(|sess| !sess.current) {
+                    let all = (account.key.clone(), ALL_OTHER_SESSIONS.to_owned());
+                    let confirming = self.tg_session_confirm.as_ref() == Some(&all);
+                    let label = if confirming { "End every other session now" } else { "End all other sessions" };
+                    let kind = if confirming { ButtonKind::Primary } else { ButtonKind::Ghost };
+                    box_div = box_div.child(div().px(px(12.)).py(px(6.)).flex().justify_end().child(
+                        button(("tg-sess-all", ix), kind, label).on_click(cx.listener(move |this, _, _, cx| {
+                            if this.tg_session_confirm.as_ref() == Some(&all) {
+                                this.end_active_session(all.0.clone(), all.1.clone(), cx);
+                            } else {
+                                this.tg_session_confirm = Some(all.clone());
+                                cx.notify();
+                            }
+                        })),
+                    ));
                 }
             }
         }
@@ -734,6 +758,9 @@ impl SettingsWindow {
             protocol::PrivacyKey::PhoneNumber,
             protocol::PrivacyKey::ProfilePhoto,
             protocol::PrivacyKey::ChatInvite,
+            protocol::PrivacyKey::Forwards,
+            protocol::PrivacyKey::About,
+            protocol::PrivacyKey::Birthday,
         ];
         cx.spawn(async move |this, cx| {
             let acc = account.clone();
@@ -857,7 +884,7 @@ impl SettingsWindow {
             .stored(&scope, protocol::settings::TELEGRAM_ALWAYS_RELAY)
             == Some("on");
         let mut box_div = div().flex().flex_col();
-        let rows: [(&str, &str, protocol::PrivacyKey); 7] = [
+        let rows: [(&str, &str, protocol::PrivacyKey); 10] = [
             ("Who can call me", "Controls who can place voice or video calls to you on Telegram.", protocol::PrivacyKey::PhoneCall),
             ("Peer-to-Peer", "Controls when Telegram may share your IP address directly during a call.", protocol::PrivacyKey::PhoneP2p),
             ("Voice & video messages", "Controls who may send you voice and round video messages.", protocol::PrivacyKey::VoiceMessages),
@@ -865,6 +892,9 @@ impl SettingsWindow {
             ("Who can see my phone number", "Controls who can see the phone number on this account.", protocol::PrivacyKey::PhoneNumber),
             ("Who can see my photo", "Controls who can see your profile photo.", protocol::PrivacyKey::ProfilePhoto),
             ("Who can add me", "Controls who can add you to groups and channels.", protocol::PrivacyKey::ChatInvite),
+            ("Link in forwarded messages", "Controls whose forwards of your messages link back to your account.", protocol::PrivacyKey::Forwards),
+            ("Who can see my bio", "Controls who can see the bio on your profile.", protocol::PrivacyKey::About),
+            ("Who can see my birthday", "Controls who can see your birthday.", protocol::PrivacyKey::Birthday),
         ];
         for (row_ix, (title, sub, pkey)) in rows.into_iter().enumerate() {
             let policy = self.tg_privacy.get(&(account.key.clone(), pkey)).cloned();
@@ -1528,6 +1558,11 @@ impl SettingsWindow {
             crate::host::sign_out_body(network),
             format!("Nothing is deleted on {network}. Your other accounts are not touched."),
         ];
+        // Slack's session is the browser sign-in, shared with the user's other workspaces: signing
+        // out here forgets the token and ends nothing on Slack, and the sheet says so.
+        if account.key.network == Network::Slack {
+            lines[0] = crate::host::sign_out_body_kept(network);
+        }
         if account.key.network == Network::Teams {
             lines.push(
                 "This removes TinyClient's push registration at Microsoft. To end Microsoft sessions across devices, visit myaccount.microsoft.com.".to_owned(),
@@ -1838,8 +1873,15 @@ impl SettingsWindow {
         let save_key = key.clone();
         let save = button("profile-save", ButtonKind::Primary, "Save").on_click(cx.listener(move |this, _, _, cx| {
             let name = can.profile_name.then(|| this.profile_name.read(cx).text().trim().to_owned()).filter(|s| !s.is_empty());
-            let about = can.profile_about.then(|| this.profile_about.read(cx).text().trim().to_owned());
-            let pronouns = can.profile_pronouns.then(|| this.profile_pronouns.read(cx).text().trim().to_owned());
+            let was = this.profile_was.as_ref();
+            let about = can
+                .profile_about
+                .then(|| changed_text(this.profile_about.read(cx).text().trim(), was.map(|w| w.0.as_str())))
+                .flatten();
+            let pronouns = can
+                .profile_pronouns
+                .then(|| changed_text(this.profile_pronouns.read(cx).text().trim(), was.map(|w| w.1.as_str())))
+                .flatten();
             let accent = can.profile_accent.then(|| accent_u32(&this.profile_accent.read(cx).text())).flatten();
             let username = can
                 .profile_username
@@ -1902,10 +1944,56 @@ fn accent_u32(text: &str) -> Option<u32> {
     u32::from_str_radix(text, 16).ok().map(|color| color & 0x00FF_FFFF)
 }
 
+/// What Save sends for a profile text field: only a change. `was` is what the network holds,
+/// when it could be loaded; without it an empty field means "leave it", never "clear it".
+fn changed_text(now: &str, was: Option<&str>) -> Option<String> {
+    match was {
+        Some(was) => (now != was).then(|| now.to_owned()),
+        None => (!now.is_empty()).then(|| now.to_owned()),
+    }
+}
+
+impl SettingsWindow {
+    /// Fills the edit-profile fields with what the network holds, so Save keeps what was not touched.
+    fn load_own_profile(&mut self, account: &AccountStatus, cx: &mut Context<Self>) {
+        self.profile_was = None;
+        for input in [&self.profile_name, &self.profile_about, &self.profile_pronouns] {
+            input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        let key = account.key.clone();
+        let person = protocol::Key { network: key.network, account: key.account.clone(), id: account.me.clone() };
+        let req = protocol::Request::Profile { person, space: None };
+        self.off_thread(cx, move || crate::client::ask(&req), move |this, answer, cx| {
+            let Ok(protocol::Response::Profile { profile }) = answer else {
+                return;
+            };
+            // Another account's dialog, or one the user already typed in, is left alone.
+            let open = matches!(&this.confirm, Some(Confirm::EditProfile(open)) if open.key == key);
+            let untouched = this.profile_about.read(cx).text().is_empty() && this.profile_pronouns.read(cx).text().is_empty();
+            if !open || !untouched {
+                return;
+            }
+            let (about, pronouns) = (profile.bio.trim().to_owned(), profile.pronouns.trim().to_owned());
+            this.profile_about.update(cx, |input, cx| input.set_text(&about, cx));
+            this.profile_pronouns.update(cx, |input, cx| input.set_text(&pronouns, cx));
+            this.profile_was = Some((about, pronouns));
+            cx.notify();
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use protocol::{AccountKey, Capabilities};
+
+    #[test]
+    fn saving_a_profile_sends_only_the_text_that_changed() {
+        assert_eq!(changed_text("", None), None, "an unloaded, empty field wipes nothing");
+        assert_eq!(changed_text("hi", None), Some("hi".to_owned()));
+        assert_eq!(changed_text("same", Some("same")), None);
+        assert_eq!(changed_text("", Some("old")), Some(String::new()), "a loaded field can be cleared");
+    }
 
     fn tiny_status(name: &str, link: Link) -> AccountStatus {
         AccountStatus {

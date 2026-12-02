@@ -1165,6 +1165,8 @@ impl Picker {
                         swatches = swatches.child(
                             div()
                                 .id(("tone", tone))
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("Skin tone {} of {}", tone + 1, TONES.len()))
                                 .size(px(24.))
                                 .rounded(px(theme::R_CONTROL))
                                 .flex()
@@ -1216,6 +1218,8 @@ impl Picker {
                 let hand = emoji::toned(&table::EMOJI[emoji::find("✋").unwrap_or(0)], self.tone);
                 let tone = div()
                     .id("tone-open")
+                    .role(gpui::Role::Button)
+                    .aria_label("Skin tone")
                     .flex_none()
                     .size(px(28.))
                     .rounded(px(theme::R_CONTROL))
@@ -1386,6 +1390,9 @@ impl Picker {
                         line = line.child(
                             div()
                                 .id(("cell", ix * COLUMNS + column))
+                                .role(gpui::Role::Button)
+                                .aria_label(emoji::name_of(&cell, &self.customs))
+                                .aria_selected(selected)
                                 .size(px(CELL))
                                 .flex_none()
                                 .rounded(px(theme::R_CONTROL))
@@ -1517,6 +1524,8 @@ impl Picker {
             let star = (hovered || selected).then(|| {
                 div()
                     .id(("star", at))
+                    .role(gpui::Role::Button)
+                    .aria_label(star_tip.trim_end_matches("  F"))
                     .absolute()
                     .top(px(4.))
                     .right(px(4.))
@@ -1539,6 +1548,9 @@ impl Picker {
             row = row.child(
                 div()
                     .id(("item", at))
+                    .role(gpui::Role::Button)
+                    .aria_label(if item.name.is_empty() { if gifs { "GIF".to_owned() } else { "Sticker".to_owned() } } else { item.name.clone() })
+                    .aria_selected(selected)
                     .relative()
                     .w(px(w))
                     .h(px(h))

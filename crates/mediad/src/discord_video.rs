@@ -149,6 +149,21 @@ impl StreamAssembler {
     }
 }
 
+/// An RTCP Picture Loss Indication (PT 206, FMT 1) from `ours` about the stream `media`: the
+/// request for a keyframe. The 8-byte header stays clear, the rest is sealed like any datagram.
+fn picture_loss(cipher: &Cipher, ours: u32, media: u32) -> Option<Vec<u8>> {
+    let mut header = [0x81, 206, 0, 2, 0, 0, 0, 0];
+    header[4..].copy_from_slice(&ours.to_be_bytes());
+    cipher.seal_aad(&header, &media.to_be_bytes())
+}
+
+/// The least time between two keyframe requests for one picture.
+const PLI_EVERY: Duration = Duration::from_millis(500);
+
+fn pli_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= PLI_EVERY)
+}
+
 fn frame_is_key(codec: VideoCodec, frame: &[u8]) -> bool {
     match codec {
         VideoCodec::H264 => h264::is_key(frame),
@@ -161,6 +176,8 @@ struct SlotState {
     slot: usize,
     ssrc: u32,
     last_seen: Instant,
+    /// When this picture's sender was last asked for a keyframe.
+    last_pli: Option<Instant>,
 }
 
 /// One picture leg: capture, packetizing, and the decoded pictures arriving for other people.
@@ -190,6 +207,8 @@ pub struct Drive {
     /// Last share config version announced to the gateway.
     announced_version: u64,
     user_id: String,
+    /// Our audio SSRC, which signs a keyframe request while we send no picture.
+    pub audio_ssrc: u32,
 }
 
 impl Drive {
@@ -234,6 +253,7 @@ impl Drive {
             last_prune: Instant::now(),
             announced_version: picture::share_config_version(),
             user_id,
+            audio_ssrc: 0,
         }
     }
 
@@ -353,6 +373,7 @@ impl Drive {
         let slot = if let Some(state) = self.slots.get_mut(user) {
             if state.ssrc != ssrc {
                 state.ssrc = ssrc;
+                state.last_pli = None;
                 self.video.reset_slot(state.slot);
             }
             state.last_seen = now;
@@ -373,7 +394,7 @@ impl Drive {
                 idx
             });
             self.video.watch_slot(slot, small);
-            self.slots.insert(user.to_owned(), SlotState { slot, ssrc, last_seen: now });
+            self.slots.insert(user.to_owned(), SlotState { slot, ssrc, last_seen: now, last_pli: None });
             let before = self.refused.len();
             self.refused.retain(|(uid, k)| !(uid == user && *k == kind));
             if self.refused.len() != before {
@@ -434,8 +455,9 @@ impl Drive {
     /// Sends what the capture thread has, once the gateway has announced the SSRC. A change of
     /// the control is only reported here: nothing is sent in that same turn, because the
     /// announcement has to be on the wire first.
-    pub fn tick(&mut self, dave: &Mutex<Dave>, socket: &UdpSocket, report: &Sender<FromMedia>) {
+    pub fn tick(&mut self, opener: &Cipher, dave: &Mutex<Dave>, socket: &UdpSocket, report: &Sender<FromMedia>) {
         self.prune_vanished();
+        self.ask_keys(opener, socket);
         if !self.can_send {
             return;
         }
@@ -476,6 +498,28 @@ impl Drive {
                     },
                     None => MediaResponse::SelfView { path: String::new(), width: 0, height: 0, generation: 0, share },
                 }),
+            }
+        }
+    }
+
+    /// Asks the sender of every picture whose decoder is waiting for a keyframe to send one.
+    /// Without this a tile that lost a packet, or whose sender changed layer, stays frozen
+    /// until the sender happens to send a keyframe by itself.
+    fn ask_keys(&mut self, opener: &Cipher, socket: &UdpSocket) {
+        let ours = self.pipe.as_ref().map_or(self.audio_ssrc, |pipe| pipe.ssrc).max(1);
+        let now = Instant::now();
+        for slot in self.video.keys_wanted() {
+            let Some(state) = self.slots.values_mut().find(|state| state.slot == slot) else {
+                continue;
+            };
+            // A decoder asks again on every frame it cannot paint; the sender is asked at most
+            // twice a second, and the decoder's own retry covers a request skipped here.
+            if !pli_due(state.last_pli, now) {
+                continue;
+            }
+            state.last_pli = Some(now);
+            if let Some(datagram) = picture_loss(opener, ours, state.ssrc) {
+                let _ = socket.send(&datagram);
             }
         }
     }
@@ -577,6 +621,8 @@ impl Drive {
 pub struct Leg {
     pub socket: UdpSocket,
     pub opener: Cipher,
+    /// Our audio SSRC on this connection: who a keyframe request is from when no picture is sent.
+    pub ssrc: u32,
     pub dave: Arc<Mutex<Dave>>,
     pub controls: Arc<Controls>,
     pub report: Sender<FromMedia>,
@@ -740,6 +786,7 @@ pub fn run(mut leg: Leg) {
         quiet: 0,
     });
     let mut drive = Drive::new(leg.controls.clone(), leg.user_id.clone(), leg.videos.clone(), leg.announced.clone(), leg.pipe.take(), true, !leg.watch);
+    drive.audio_ssrc = leg.ssrc;
     let owner = leg.stream_owner.as_deref().filter(|_| leg.watch).and_then(|owner| {
         Some((owner.to_owned(), owner.parse().ok()?, protocol::discord_stream_gain_key(owner)))
     });
@@ -767,7 +814,7 @@ pub fn run(mut leg: Leg) {
         if now > next + tick * 5 {
             next = now + tick;
         }
-        drive.tick(&leg.dave, &leg.socket, &leg.report);
+        drive.tick(&leg.opener, &leg.dave, &leg.socket, &leg.report);
         if let Some(sound) = sound.as_mut() {
             sound.tick(&leg);
         }
@@ -813,5 +860,33 @@ mod tests {
         assert_eq!(camera.wants().rates.share, 0, "a camera does not spend the share's rate");
         assert!(camera.wants().rates.high > 0 && camera.wants().rates.low > 0, "simulcast camera asks for high and low layers");
         crate::picture::choose_quality(None);
+    }
+
+    #[test]
+    fn a_keyframe_request_names_the_stream_and_opens_with_the_transport_key() {
+        let cipher = Cipher::new(rtp::AES_GCM, &[7u8; 32]).unwrap();
+        let datagram = picture_loss(&cipher, 0x0102_0304, 0x0a0b_0c0d).unwrap();
+        assert_eq!(datagram[..8], [0x81, 206, 0, 2, 1, 2, 3, 4]);
+        let end = datagram.len() - 4;
+        let counter = datagram[end..].try_into().unwrap();
+        assert_eq!(cipher.open_aad(counter, &datagram[..8], &datagram[8..end]).unwrap(), [0x0a, 0x0b, 0x0c, 0x0d]);
+    }
+
+    #[test]
+    fn a_keyframe_request_never_reuses_a_nonce_of_the_sending_side() {
+        // The session hands the receiving side a clone of the sending cipher.
+        let seal = Cipher::new(rtp::AES_GCM, &[7u8; 32]).unwrap();
+        let opener = seal.clone();
+        let sent = seal.seal_aad(&[0u8; 8], b"media").unwrap();
+        let asked = picture_loss(&opener, 1, 2).unwrap();
+        assert_ne!(sent[sent.len() - 4..], asked[asked.len() - 4..]);
+    }
+
+    #[test]
+    fn keyframe_requests_for_one_picture_are_spaced() {
+        let now = Instant::now();
+        assert!(pli_due(None, now));
+        assert!(!pli_due(Some(now), now + Duration::from_millis(100)));
+        assert!(pli_due(Some(now), now + PLI_EVERY));
     }
 }

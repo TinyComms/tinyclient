@@ -341,7 +341,7 @@ fn apply_participants(tracked: &mut TrackedGroupCall, list: &[tl::enums::GroupCa
             None if p.min => prev.and_then(|old| old.presentation.clone()),
             None => None,
         };
-        let source = p.source.max(0) as u32;
+        let source = p.source as u32;
         let speaking = !p.muted && p.active_date.is_some();
         let inserted = tracked
             .participants
@@ -483,9 +483,14 @@ fn publish_occupants(account: &Account, who: Who) {
                     ..Participant::default()
                 })
                 .collect();
-            let sources: Vec<TelegramGroupSource> = sorted
+            let mut unmuted: Vec<&GroupParticipant> = sorted
                 .iter()
-                .filter(|p| !p.is_self && p.who != self_who && p.source > 0)
+                .copied()
+                .filter(|p| !p.is_self && p.who != self_who && p.source != 0 && !p.muted)
+                .collect();
+            unmuted.sort_by_key(|p| (!p.speaking, p.order));
+            let sources: Vec<TelegramGroupSource> = unmuted
+                .into_iter()
                 .map(|p| TelegramGroupSource {
                     ssrc: p.source,
                     user_id: p.who.text(),

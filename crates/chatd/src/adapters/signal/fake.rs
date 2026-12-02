@@ -1768,6 +1768,7 @@ impl Wire for Fake {
                 format!("send {} vote {target}-{author} {picked} serial={serial}", describe(to))
             }
             Body::PollEnd { target } => format!("send {} endpoll {target}", describe(to)),
+            Body::Timer { timer } => format!("send {} timer {} v{}", describe(to), timer.seconds, timer.version),
             Body::Contact { contact, timer } => format!("send {} contact {}{}", describe(to), contact.name, exp(*timer)),
             Body::Pin { author, target, duration_secs } => {
                 let dur = duration_secs.map_or_else(|| "forever".to_owned(), |s| s.to_string());

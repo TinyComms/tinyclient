@@ -27,6 +27,7 @@ use gpui::{
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use protocol::{Attachment, Card, Forwarded, InviteState, Key, MediaFile, MentionKind, Message, MessageInvite, MessageKind, Network, Preview, Receipt, Request, Response, ScheduledEvent, SendState, Via};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -64,7 +65,19 @@ fn message_label(message: &Message, hidden: bool) -> String {
     let sender = if message.outgoing { "You" } else if message.sender.name.is_empty() {
         "Unknown sender"
     } else { &message.sender.name };
-    let mut parts = vec![sender.to_owned(), short_clock(message.sent)];
+    // The day and the half of the day: the divider and the gutter show them, and neither is read.
+    let mut parts = vec![sender.to_owned(), format!("{} {}", time::divider(now(), message.sent), time::clock(message.sent))];
+    match &message.state {
+        protocol::SendState::Failed { reason } => parts.push(format!("Not sent: {reason}")),
+        protocol::SendState::Pending => parts.push("Sending".into()),
+        protocol::SendState::Sent => {}
+    }
+    if let Some(reply) = message.reply_to.as_ref().filter(|_| !message.deleted && !hidden) {
+        parts.push(if reply.sender.is_empty() { "Reply".to_owned() } else { format!("Reply to {}", reply.sender) });
+    }
+    if message.forwarded.is_some() {
+        parts.push("Forwarded".into());
+    }
     if message.deleted {
         parts.push("Message deleted".into());
     } else if hidden {
@@ -82,8 +95,27 @@ fn message_label(message: &Message, hidden: bool) -> String {
             else { "Attachment".into() }
         }));
         parts.extend(message.reactions.iter().map(|reaction| format!("{} {}", reaction.count, reaction.emoji)));
+        if message.edited {
+            parts.push("Edited".into());
+        }
+        match message.thread.as_ref().map_or(0, |thread| thread.replies) {
+            0 => {}
+            1 => parts.push("1 reply in thread".into()),
+            replies => parts.push(format!("{replies} replies in thread")),
+        }
     }
     parts.join(", ")
+}
+
+#[test]
+fn a_message_label_says_it_was_not_sent_and_which_half_of_the_day() {
+    let mut message = Message::plain("m1", "Nadia", "On my way", 0, true);
+    message.state = protocol::SendState::Failed { reason: "No connection".into() };
+    message.edited = true;
+    let label = message_label(&message, false);
+    assert!(label.contains("Not sent: No connection"), "{label}");
+    assert!(label.contains(&time::clock(0)), "{label}");
+    assert!(label.ends_with("Edited"), "{label}");
 }
 
 #[test]
@@ -186,7 +218,7 @@ fn opened_dir() -> std::path::PathBuf {
 
 /// Empties [`opened_dir`], once a run. A player that still has a file open keeps it: the
 /// link goes, the bytes stay until it closes them.
-fn clear_opened() {
+pub(crate) fn clear_opened() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| drop(std::fs::remove_dir_all(opened_dir())));
 }
@@ -231,6 +263,15 @@ pub(super) fn open_file(path: &str, name: &str, then: Then, cx: &mut gpui::App) 
     let (path, name) = (path.to_owned(), name.to_owned());
     std::thread::spawn(move || {
         let path = named(&path, &name);
+        // Windows opens it through the shell, never through a command line.
+        #[cfg(windows)]
+        {
+            let _ = then;
+            if let Err(err) = crate::gui::call::open_path(&path) {
+                tracing::warn!("tinyclient: could not open a file: {err}");
+            }
+        }
+        #[cfg(not(windows))]
         let mut command;
         #[cfg(target_os = "macos")]
         {
@@ -249,13 +290,7 @@ pub(super) fn open_file(path: &str, name: &str, then: Then, cx: &mut gpui::App) 
             command = Command::new("xdg-open");
             command.arg(&path);
         }
-        #[cfg(windows)]
-        {
-            let _ = then;
-            command = Command::new("cmd");
-            command.arg("/C").arg("start").arg("").arg(&path);
-            protocol::launch::no_console(&mut command);
-        }
+        #[cfg(not(windows))]
         let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
     });
 }
@@ -551,6 +586,16 @@ fn in_box(which: Icon, words: Option<&'static str>) -> Div {
 
 /// The label over a still that says what a click will do.
 pub(super) fn badge(words: String) -> Div {
+    badge_chip().child(words)
+}
+
+/// The same label with a play mark in front of it, for a GIF that is not moving: it says a click
+/// plays it without a disc over the middle of the picture.
+pub(super) fn play_badge(words: String) -> Div {
+    badge_chip().gap(px(4.)).child(icon(Icon::Play, 10., theme::on_media())).child(words)
+}
+
+fn badge_chip() -> Div {
     div()
         .absolute()
         .bottom(px(6.))
@@ -563,7 +608,6 @@ pub(super) fn badge(words: String) -> Div {
         .type_micro()
         .font_weight(theme::SEMIBOLD)
         .text_color(theme::on_media())
-        .child(words)
 }
 
 pub(super) fn play_disc() -> Div {
@@ -1222,8 +1266,8 @@ impl Pane {
         };
         let flashing = self.flash.as_deref() == Some(message.id.as_str());
         // The message in the composer for editing is marked, so it is plain which one is changing.
-        let editing = self.shell.upgrade().and_then(|shell| shell.read(cx).composer_editing(cx));
-        let editing = !self.is_thread() && editing.as_deref() == Some(message.id.as_str());
+        let editing = self.shell.upgrade().zip(self.key()).and_then(|(shell, key)| shell.read(cx).composer_editing_in(key, cx));
+        let editing = editing.as_deref() == Some(message.id.as_str());
         let selecting = self.multi_select.active;
         let ticked = selecting && self.multi_select.contains(&message.id);
         let bar = if editing || ticked {
@@ -1776,6 +1820,16 @@ impl Pane {
     }
 
     /// The head line: who, when, and the marks a message carries.
+    /// A message that reached an end-to-end encrypted Tiny conversation in the clear: what it
+    /// held before it was encrypted. It says so, and never passes for an encrypted one.
+    fn unsealed_here(&self, message: &Message) -> bool {
+        message.seal.is_plain()
+            && message.kind == protocol::MessageKind::Normal
+            && message.call.is_none()
+            && message.state == protocol::SendState::Sent
+            && self.open.as_ref().is_some_and(|open| open.key.network == protocol::Network::Tiny && open.encrypted)
+    }
+
     fn header(&self, message: &Message, receipt: Option<Receipt>, cx: &mut Context<Self>) -> Div {
         let name = message.shown_sender().to_owned();
         let phone = self.metrics == Metrics::PHONE;
@@ -1866,6 +1920,7 @@ impl Pane {
             )
             .children(message.sender.bot.then(|| tag("App")))
             .children(message.saved_history.then(|| tag("Saved")))
+            .children(self.unsealed_here(message).then(|| tag("Not encrypted")))
             .children(message.published.then(|| tag("Published")))
             .children((!message.crosspost_source.is_empty()).then(|| {
                 div()
@@ -2570,7 +2625,7 @@ impl Pane {
                             let url = format!("https://t.me/{username}");
                             self.open_link(&url, alt, window, cx);
                         }
-                        RunAction::Copyable if !run_text.is_empty() => {
+                        RunAction::Copyable if !run_text.is_empty() && !self.find(id).is_some_and(|message| message.protected) => {
                             cx.write_to_clipboard(ClipboardItem::new_string(run_text.clone()));
                             let _ = self.shell.update(cx, |shell, cx| shell.toast(None, format!("Copied {run_text}"), cx));
                         }
@@ -2673,6 +2728,7 @@ impl Pane {
     }
 
     fn code_block(&mut self, message: &Message, block: usize, language: &str, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        let protected = message.protected;
         let key = (message.id.clone(), block);
         let lines = text.lines().count();
         let folded = lines > CODE_LINES && !self.expanded.contains(&key);
@@ -2714,6 +2770,9 @@ impl Pane {
                         tool(("copy", block), if copied { Icon::Check } else { Icon::Copy }, if phone { 36. } else { 24. })
                             .when(!phone, |copy| copy.tooltip(tip("Copy code", None)))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if protected {
+                                    return;
+                                }
                                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                                 this.copied = Some(copy.clone());
                                 cx.notify();
@@ -3107,15 +3166,17 @@ impl Pane {
             && (page.starts_with("https://") || page.starts_with("http://"))
             && self.open.as_ref().is_some_and(|open| open.key.network == protocol::Network::Discord);
         let tile = match shape {
-            MediaShape::Video => self.moving(message, attachment, tile, cx),
-            MediaShape::Gif if media::is_video(attachment) => self.moving(message, attachment, tile, cx),
+            MediaShape::Video => self.moving(message, attachment, tile, false, cx),
+            // A GIF Discord also sends as video, whose poster is an animated image: it is playing
+            // already, so there is nothing for a play button to offer.
+            MediaShape::Gif if media::is_video(attachment) => self.moving(message, attachment, tile, frames, cx),
             _ => {
                 // A GIF says so where it does not play by itself. One held still (the setting
                 // is Never, the network sent a still, or there was no room) shows that a click
                 // plays it: the viewer does.
                 let tile = match (shape == MediaShape::Gif || moves, frames) {
-                    (true, false) => tile.child(play_disc()).child(badge("GIF".to_owned()).left(px(6.))),
-                    (true, true) if anim::badged(Play::Inline) => tile.child(badge("GIF".to_owned()).left(px(6.))),
+                    (true, false) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
+                    (true, true) if anim::badged(Play::Inline) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
                     _ => tile,
                 };
                 // A described picture says so, and says what on hover.
@@ -3290,14 +3351,17 @@ impl Pane {
                             this.fetch_then(&open, Then::Open, cx);
                         })),
                 )
-                .child(
-                    tool("reveal", Icon::Folder, 28.)
-                        .tooltip(tip(crate::host::REVEAL, None))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.reveal_path(std::path::Path::new(&reveal));
-                        })),
-                )
+                // A protected file opens, but its copy on disk is not pointed out to be taken.
+                .when(!message.protected, |row| {
+                    row.child(
+                        tool("reveal", Icon::Folder, 28.)
+                            .tooltip(tip(crate::host::REVEAL, None))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.reveal_path(std::path::Path::new(&reveal));
+                            })),
+                    )
+                })
             }
             None => row.child(tool("download", Icon::Download, 28.).tooltip(tip("Download", None))),
         };
@@ -3315,6 +3379,7 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let attachment = message.attachments[index].clone();
+        let protected = message.protected;
         let file_id = attachment.file.id.clone();
         let preview = match self.text_previews.get(&file_id) {
             Some(Some(preview)) => Rc::clone(preview),
@@ -3475,6 +3540,9 @@ impl Pane {
                                         .when(!phone, |b| b.tooltip(tip("Copy text", None)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
+                                            if protected {
+                                                return;
+                                            }
                                             cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                                             this.copied = Some(copy_key.clone());
                                             cx.notify();
@@ -4079,8 +4147,11 @@ impl Pane {
         };
         let account = open.key.account();
         let mut rows = Vec::new();
-        if matches!(element_type, "discord_user_select" | "discord_mentionable_select") {
-            for person in shell.people_state.hub().friends(&account) {
+        let slack = open.key.network == Network::Slack;
+        if matches!(element_type, "discord_user_select" | "discord_mentionable_select" | "users_select" | "multi_users_select") {
+            // A Slack workspace has no friends: its people menu is everyone the shell has met.
+            let hub = shell.people_state.hub();
+            for person in if slack { hub.everyone(&account) } else { hub.friends(&account) } {
                 if person.name.is_empty() || person.key.id.is_empty() {
                     continue;
                 }
@@ -4091,7 +4162,8 @@ impl Pane {
                 });
             }
         }
-        if element_type == "discord_channel_select" {
+        // Slack's "conversations" menu also takes direct chats; only the workspace's channels are held here.
+        if matches!(element_type, "discord_channel_select" | "channels_select" | "multi_channels_select" | "conversations_select" | "multi_conversations_select") {
             let space = shell
                 .snapshot
                 .as_ref()
@@ -4233,6 +4305,12 @@ impl Pane {
                             | "discord_role_select"
                             | "discord_mentionable_select"
                             | "discord_channel_select"
+                            | "users_select"
+                            | "multi_users_select"
+                            | "channels_select"
+                            | "multi_channels_select"
+                            | "conversations_select"
+                            | "multi_conversations_select"
                     );
                     let menu_options = if !options.is_empty() {
                         options.clone()

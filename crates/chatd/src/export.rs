@@ -148,8 +148,8 @@ fn render_conversation_html(
     html
 }
 
-fn export_one(
-    store: &Store,
+fn export_one<S: std::ops::Deref<Target = Store>>(
+    store: &impl Fn() -> S,
     conv: &Conversation,
     dir: &Path,
     since: Option<i64>,
@@ -158,9 +158,10 @@ fn export_one(
     now: i64,
 ) -> Result<(u64, u64, Option<i64>, Option<i64>), String> {
     fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let messages = store
+    let mut messages = store()
         .export_messages(&conv.key, since, until, now)
         .map_err(|e| format!("read cached messages: {e}"))?;
+    messages.retain(|m| !m.protected);
     let earliest = messages.first().map(|m| m.sent);
     let latest = messages.last().map(|m| m.sent);
     let mut copied_media = std::collections::HashMap::new();
@@ -226,19 +227,26 @@ fn export_one(
     Ok((doc.messages.len() as u64, files, earliest, latest))
 }
 
-/// Runs a local cache export into `destination`.
-pub fn run(
-    store: &Store,
+/// Runs a local cache export into `destination`. `store` hands out the store for one read at a
+/// time: it is held to list the conversations and to read each one's messages, and never
+/// while a file is copied or written, so the rest of chatd keeps answering during a long export.
+pub fn run<S: std::ops::Deref<Target = Store>>(
+    store: impl Fn() -> S,
     scope: &ExportScope,
+    withheld: &[protocol::AccountKey],
     destination: &Path,
     since: Option<i64>,
     until: Option<i64>,
     include_files: bool,
     now: i64,
 ) -> Result<Summary, String> {
-    let conversations = store
+    let mut conversations = store()
         .export_conversations(scope)
         .map_err(|e| format!("read cached conversations: {e}"))?;
+    // Never the chats of an account the window hides (signed out, its rows kept for the next
+    // sign-in), and a stranger's message request only when it was asked for by itself.
+    let one = matches!(scope, ExportScope::Conversation { .. });
+    conversations.retain(|conv| !withheld.contains(&conv.key.account()) && (one || conv.special != protocol::Special::Request));
     if conversations.is_empty() {
         return Err("No cached conversations matched that export scope.".to_owned());
     }
@@ -250,7 +258,7 @@ pub fn run(
     let mut latest: Option<i64> = None;
 
     if matches!(scope, ExportScope::Conversation { .. }) && conversations.len() == 1 {
-        let (msgs, files, e, l) = export_one(store, &conversations[0], destination, since, until, include_files, now)?;
+        let (msgs, files, e, l) = export_one(&store, &conversations[0], destination, since, until, include_files, now)?;
         return Ok(Summary {
             path: destination.to_path_buf(),
             conversations: 1,
@@ -274,7 +282,7 @@ pub fn run(
             sanitize_component(&conv.key.id)
         );
         let sub = destination.join(&acct_dir).join(&conv_dir);
-        let (msgs, files, e, l) = export_one(store, conv, &sub, since, until, include_files, now)?;
+        let (msgs, files, e, l) = export_one(&store, conv, &sub, since, until, include_files, now)?;
         total_messages += msgs;
         total_files += files;
         if let Some(e) = e {
@@ -352,8 +360,9 @@ mod tests {
 
         let out_dir = tmp.join("out");
         let summary = run(
-            &store,
+            || &store,
             &ExportScope::Conversation { conversation: conv.clone() },
+            &[],
             &out_dir,
             None,
             None,
@@ -386,8 +395,9 @@ mod tests {
         // Date range + include_files=false
         let out_range = tmp.join("out_range");
         let ranged = run(
-            &store,
+            || &store,
             &ExportScope::Conversation { conversation: conv },
+            &[],
             &out_range,
             Some(1_041),
             Some(1_050),
@@ -397,6 +407,9 @@ mod tests {
         .unwrap();
         assert_eq!(ranged.messages, 10);
         assert_eq!(ranged.files, 0);
+
+        // An account the window hides is left out of an export of everything.
+        assert!(run(|| &store, &ExportScope::All, &[account], &tmp.join("hidden"), None, None, false, now).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

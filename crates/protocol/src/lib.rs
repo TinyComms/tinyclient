@@ -152,6 +152,19 @@ impl Network {
         Network::Tiny,
     ];
 
+    /// The lowercase word stored in JSON, scopes, and the local store.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Network::Telegram => "telegram",
+            Network::Discord => "discord",
+            Network::Slack => "slack",
+            Network::Teams => "teams",
+            Network::Signal => "signal",
+            Network::Messages => "messages",
+            Network::Tiny => "tiny",
+        }
+    }
+
     /// The label the shell shows on a row. The network is a label, never a different layout.
     pub fn label(self) -> &'static str {
         match self {
@@ -303,6 +316,15 @@ pub struct SpaceRights {
     /// May edit server safety setup and AutoMod rules (Discord `MANAGE_GUILD`, and not timed out).
     #[serde(default, skip_serializing_if = "is_false")]
     pub manage_server: bool,
+    /// May remove a member from the Space (Discord `KICK_MEMBERS`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kick_members: bool,
+    /// May ban a member from the Space (Discord `BAN_MEMBERS`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ban_members: bool,
+    /// May time a member out (Discord `MODERATE_MEMBERS`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timeout_members: bool,
 }
 
 impl SpaceRights {
@@ -322,6 +344,9 @@ impl SpaceRights {
             | (u32::from(self.manage_channels) << 4)
             | (u32::from(self.view_audit_log) << 5)
             | (u32::from(self.manage_server) << 6)
+            | (u32::from(self.kick_members) << 7)
+            | (u32::from(self.ban_members) << 8)
+            | (u32::from(self.timeout_members) << 9)
     }
 
     pub fn from_bits(bits: u32) -> Self {
@@ -333,6 +358,9 @@ impl SpaceRights {
             manage_channels: bits & 16 != 0,
             view_audit_log: bits & 32 != 0,
             manage_server: bits & 64 != 0,
+            kick_members: bits & 128 != 0,
+            ban_members: bits & 256 != 0,
+            timeout_members: bits & 512 != 0,
         }
     }
 }
@@ -2808,6 +2836,11 @@ pub enum Request {
     DeleteEmoji {
         space: Key,
         emoji_id: String,
+    },
+    /// Uploads, renames or deletes one of a Space's soundboard sounds. Answers `Ok`.
+    ChangeSound {
+        space: Key,
+        change: SoundChange,
     },
     /// Upload a new custom sticker (PNG, APNG, or Lottie JSON) to a Space.
     CreateSticker {
@@ -6314,6 +6347,9 @@ mod tests {
             manage_roles: true,
             view_audit_log: true,
             manage_server: true,
+            kick_members: true,
+            ban_members: true,
+            timeout_members: true,
             ..SpaceRights::default()
         };
         assert_eq!(SpaceRights::from_bits(space_all.to_bits()), space_all);

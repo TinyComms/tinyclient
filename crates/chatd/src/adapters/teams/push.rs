@@ -395,6 +395,7 @@ impl Teams {
         }
         if let Some(level) = super::info::parse_notify(props, super::tree::is_channel(id)) {
             self.state().notify.insert(id.to_owned(), level);
+            self.ctx.network_levels([(id.to_owned(), level)], false);
             self.ctx.set_note(&format!("notify:{id}"), super::info::notify_word(level));
             self.ctx.muted(id, level == protocol::Notify::Nothing)?;
         }

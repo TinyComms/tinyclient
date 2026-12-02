@@ -69,8 +69,8 @@ const CACHED: usize = 20_000;
 const JOIN_WAIT: Duration = Duration::from_secs(15);
 /// How often a waiting send asks again. Asking is what has the server sign the batch.
 fn join_poll() -> Duration {
-    // Unit tests and the lab prove use a short poll so a held commit batch finishes quickly.
-    if cfg!(test) || std::env::var_os("TINYCLIENT_PROVE").is_some() {
+    // Unit tests use a short poll so a held commit batch finishes quickly.
+    if cfg!(test) {
         Duration::from_millis(10)
     } else {
         Duration::from_secs(2)
@@ -1277,12 +1277,25 @@ pub(super) struct FastMeta {
     ws_connected: AtomicBool,
     synced_convs: RwLock<HashSet<String>>,
     pub(super) siblings_asking: AtomicBool,
+    /// The community's root key is not the pinned one, and the person has not accepted it yet.
+    root_changed: AtomicBool,
+    /// The pinned root's signed policy says new conversations are end-to-end encrypted.
+    encrypted_new: AtomicBool,
+    /// The fingerprint of the root key the Encryption page last showed.
+    root_shown: Mutex<String>,
+    /// The other person of each direct conversation, as the list names them.
+    directs: RwLock<HashMap<String, String>>,
 }
 
+/// Words for a direct conversation whose encryption group holds someone else's device.
+const OUTSIDER: &str = "Someone who is not part of this conversation was put into its encryption. Nothing was sent.";
+
 impl FastMeta {
+    /// The server's word can add encryption to a conversation, never take it away.
     pub(super) fn note_encrypted(&self, conversation_id: &str, encrypted: bool) {
         let mut map = self.encrypted.write().unwrap_or_else(|p| p.into_inner());
-        map.insert(conversation_id.to_owned(), encrypted);
+        let known = map.entry(conversation_id.to_owned()).or_insert(encrypted);
+        *known |= encrypted;
     }
 
     fn set_ready(&self, ready: bool) {
@@ -1326,6 +1339,13 @@ impl FastMeta {
     }
 }
 
+/// The place of an edit among the edits of one message. Ids are random and say nothing about
+/// time: the server's minute orders them, then the author's own clock from inside the envelope,
+/// and only a tie falls to the id.
+fn edit_place<'a>(id: &'a str, edit: &Opened) -> (i64, i64, &'a str) {
+    (edit.at, edit.sent_at.unwrap_or(0), id)
+}
+
 type Shared = Arc<Mutex<Device>>;
 
 fn devices() -> &'static Mutex<HashMap<(String, String), Shared>> {
@@ -1355,6 +1375,51 @@ fn meta_or_insert(saved: &Saved) -> Arc<FastMeta> {
     map.entry(key)
         .or_insert_with(|| Arc::new(FastMeta::default()))
         .clone()
+}
+
+/// A direct conversation and the one other person in it. Nobody else belongs in its group.
+pub(crate) fn note_direct(saved: &Saved, conversation_id: &str, peer: &str) {
+    let meta = meta_or_insert(saved);
+    let mut directs = meta.directs.write().unwrap_or_else(|p| p.into_inner());
+    // The first peer heard for a direct stays: a later list that names someone else does not
+    // make that person one of its two, so their devices are still refused as outsiders.
+    match directs.get(conversation_id) {
+        Some(known) if known != peer => {
+            tracing::warn!("chatd: Tiny e2ee: {conversation_id}: the list names a different person for this direct conversation");
+        }
+        Some(_) => {}
+        None => { directs.insert(conversation_id.to_owned(), peer.to_owned()); }
+    }
+}
+
+/// What the community record means for sending, remembered for the send path.
+fn note_community(saved: &Saved, pinned: Option<&community::PinnedRoot>, root_changed: bool, shown: &str) {
+    let meta = meta_or_insert(saved);
+    meta.root_changed.store(root_changed, Ordering::Release);
+    meta.encrypted_new.store(pinned.is_some_and(|pin| pin.require_e2ee_new), Ordering::Release);
+    *lock(&meta.root_shown) = shown.to_owned();
+}
+
+fn community_shown(saved: &Saved) -> String {
+    meta_get(saved).map(|meta| lock(&meta.root_shown).clone()).unwrap_or_default()
+}
+
+/// Why nothing may be sent to this server now: its community root key was replaced and the
+/// person has not looked at the new one yet.
+pub(crate) fn sending_stopped(saved: &Saved) -> Option<&'static str> {
+    meta_get(saved)
+        .is_some_and(|meta| meta.root_changed.load(Ordering::Acquire))
+        .then_some(community::ROOT_CHANGED)
+}
+
+/// Whether the community's signed policy says a conversation made now must be encrypted.
+pub(crate) fn community_encrypts_new(saved: &Saved) -> bool {
+    meta_get(saved).is_some_and(|meta| meta.encrypted_new.load(Ordering::Acquire))
+}
+
+/// The community's root key or policy changed: it is read again. Asks the server.
+pub(crate) fn community_heard(saved: &Saved) {
+    let _ = community::read_status(saved, &dir_of(saved));
 }
 
 /// Marks `e2ee::begin` as in flight for this account before `tiny-router` starts accepting sends.
@@ -1633,6 +1698,7 @@ pub(crate) fn begin(saved: &Saved, commands: std::sync::mpsc::Sender<crate::adap
         }
     }
     let finish = Finish(meta);
+    community::recall(saved, &dir_of(saved));
     let shared = device(saved);
     let ready = {
         let mut device = lock(&shared);
@@ -1645,9 +1711,12 @@ pub(crate) fn begin(saved: &Saved, commands: std::sync::mpsc::Sender<crate::adap
     drop(finish);
     if ready {
         let bg = shared.clone();
+        let saved = saved.clone();
         let _ = std::thread::Builder::new()
             .name("tiny-e2ee-catchup".into())
             .spawn(move || {
+                // A root or policy that changed while this device was away.
+                community_heard(&saved);
                 let mut device = lock(&bg);
                 if device.ready() {
                     let gained = device.catch_up().into_iter().collect();
@@ -2331,9 +2400,20 @@ impl Device {
         Ok(known)
     }
 
+    /// A conversation this device ever knew as encrypted, or holds a group of, stays encrypted
+    /// whatever the server says later: there is no way back to plaintext.
     pub(crate) fn note_encrypted(&mut self, conversation_id: &str, encrypted: bool) {
+        let encrypted = encrypted || self.encrypted.get(conversation_id) == Some(&true) || self.holds_group(conversation_id);
         self.encrypted.insert(conversation_id.to_owned(), encrypted);
         self.meta.note_encrypted(conversation_id, encrypted);
+    }
+
+    /// Whether this device holds group state of the conversation, read from its own files only.
+    fn holds_group(&self, conversation_id: &str) -> bool {
+        let (Ok(conversation), Some(engine)) = (ConversationId::parse(conversation_id), self.engine.as_ref()) else {
+            return false;
+        };
+        engine.active_group(conversation).is_ok_and(|active| active.head_hash.is_some())
     }
 
     fn has_active_group(&mut self, conversation_id: &str) -> bool {
@@ -2732,7 +2812,29 @@ impl Device {
     }
 
     /// Commits the pending proposals if any. True when a commit went through.
+    /// Who is in a group is the server's word, except in a direct conversation: this client knows
+    /// its two people. A group that holds, or is about to take in, a device of anyone else is
+    /// not committed to and not sent to.
+    fn only_its_two(&mut self, conversation_id: &str, conv: ConversationId) -> Result<(), String> {
+        let peer = self.meta.directs.read().unwrap_or_else(|p| p.into_inner()).get(conversation_id).cloned();
+        let (Some(Ok(peer)), Ok(me)) = (peer.map(|peer| UserId::parse(&peer)), UserId::parse(&self.saved.user_id)) else {
+            return Ok(());
+        };
+        let engine = self.engine()?;
+        if !engine.has_group(conv) {
+            return Ok(());
+        }
+        let mut devices = engine.roster(conv).unwrap_or_default();
+        devices.extend(engine.pending(conv).map(|pending| pending.adds).unwrap_or_default());
+        if devices.iter().any(|device| device.user != me && device.user != peer) {
+            tracing::warn!("chatd: Tiny e2ee: {conversation_id}: a device of a third person is in, or proposed for, a direct conversation's group");
+            return Err(OUTSIDER.to_owned());
+        }
+        Ok(())
+    }
+
     fn commit(&mut self, conversation_id: &str, conv: ConversationId) -> Result<bool, String> {
+        self.only_its_two(conversation_id, conv)?;
         let engine = self.engine()?;
         if !engine.has_group(conv) {
             return Ok(false);
@@ -2870,11 +2972,13 @@ impl Device {
         // One sync attempt per encryption group on this page. A blocked historical
         // generation must not spend the current group's Welcome attempt.
         let mut synced = BTreeSet::new();
+        // One fresh look at a sender's device list per page.
+        let mut relisted = BTreeSet::new();
         let mut engine_touched = false;
         let mut ordered: Vec<&Row> = rows.iter().collect();
         ordered.sort_by_key(|row| (row.generation.unwrap_or(0), row.epoch));
         for row in ordered {
-            let read = self.read_one(conversation_id, conv, row, &mut synced, &mut engine_touched);
+            let read = self.read_one(conversation_id, conv, row, &mut synced, &mut relisted, &mut engine_touched);
             out.insert(row.id.to_owned(), read);
         }
         // An edit counts once its target is known, and only from the target's author.
@@ -2892,7 +2996,13 @@ impl Device {
             if target_auth.author != author || target_auth.kind != "message" || target_auth.conversation_id.to_string() != conversation_id { continue; }
             // A malformed current target row must not be restored through the edit path.
             if rows.iter().any(|row| row.id == target && !target_auth.matches(conversation_id, row)) { continue; }
-            if opened.edited_by.as_deref().is_some_and(|by| by >= edit_id.as_str()) { continue; }
+            let applied = opened.edited_by.clone();
+            let stale = applied.as_deref().is_some_and(|by| {
+                by == edit_id
+                    || self.cache(conversation_id).and_then(|cache| cache.rows.get(by))
+                        .is_some_and(|old| edit_place(by, old) >= edit_place(&edit_id, &edit))
+            });
+            if stale { continue; }
             opened.text = edit.text;
             opened.attachments = edit.attachments;
             opened.edited_by = Some(edit_id);
@@ -2922,6 +3032,7 @@ impl Device {
         _conv: ConversationId,
         row: &Row,
         synced: &mut BTreeSet<ConversationId>,
+        relisted: &mut BTreeSet<String>,
         engine_touched: &mut bool,
     ) -> Read {
         let cached = self.cache(conversation_id).and_then(|cache| cache.rows.get(row.id).cloned());
@@ -3000,8 +3111,33 @@ impl Device {
             );
             engine = again;
         }
+        // The sending device is still in the group's tree, and this client holds no cross-signed
+        // record of it: new to this client, or revoked. Their list is read again, once. A device
+        // that is not on it does not speak as the person.
+        if matches!(opened, Err(Error::UntrustedDevices(_))) && relisted.insert(row.author_id.to_owned()) {
+            self.engine = Some(engine);
+            if let Err(why) = self.verify_user(row.author_id) {
+                tracing::warn!("chatd: Tiny e2ee: {conversation_id}: {why}");
+            }
+            let Some(mut again) = self.engine.take() else {
+                return fallback();
+            };
+            opened = Self::receive_committed(
+                &mut again,
+                self,
+                conversation_id,
+                conv,
+                row,
+                &ciphertext,
+                &claimed,
+                kind,
+                legacy.as_ref(),
+            );
+            engine = again;
+        }
         self.engine = Some(engine);
-        if matches!(opened, Err(Error::FutureEpoch { .. } | Error::NoGroup)) {
+        // UntrustedDevices too: one failed read of the sender's device list must not be final.
+        if matches!(opened, Err(Error::FutureEpoch { .. } | Error::NoGroup | Error::UntrustedDevices(_))) {
             self.unopened.insert(conversation_id.to_owned());
         }
         match opened {
@@ -3035,6 +3171,11 @@ impl Device {
     ) -> Result<Opened, Error> {
         let mut committed = None;
         engine.decrypt_committed(conv, ciphertext, claimed, |incoming| {
+            // A device its owner removed later (a replaced laptop) still wrote its old messages.
+            // Only a device this client never trusted is refused.
+            if !incoming.sender_trusted && !incoming.sender_revoked {
+                return Err(Error::UntrustedDevices(Vec::new()));
+            }
             let opened = Opened {
                 text: incoming.envelope.text.clone(),
                 generation: Some(row.generation.unwrap_or(0)),
@@ -3142,6 +3283,7 @@ impl Device {
             }
             let active = self.active(conversation_id)?;
             let conv = active.group_id;
+            self.only_its_two(conversation_id, conv)?;
             let sealed = match self.engine()?.encrypt(conv, kind, target_id, envelope) {
                 Ok(sealed) => sealed,
                 Err(Error::PendingProposals | Error::PendingRemove | Error::CommitInFlight) => {
@@ -4612,6 +4754,20 @@ mod receive_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_edit_is_newer_whatever_its_id_and_plaintext_never_comes_back() {
+        let edit = |at: i64, sent_at: i64| -> Opened { serde_json::from_value(json!({"text": "x", "at": at, "sent_at": sent_at})).unwrap() };
+        assert!(edit_place("00000000", &edit(120, 125_000)) > edit_place("ffffffff", &edit(60, 61_000)));
+        assert!(edit_place("00000000", &edit(60, 62_000)) > edit_place("ffffffff", &edit(60, 61_000)), "inside one minute");
+
+        let meta = FastMeta::default();
+        meta.note_encrypted("c", true);
+        meta.note_encrypted("c", false);
+        meta.note_encrypted("plain", false);
+        let known = meta.encrypted.read().unwrap();
+        assert_eq!((known.get("c"), known.get("plain")), (Some(&true), Some(&false)));
+    }
     #[cfg(windows)]
     use e2ee::store::Store;
 

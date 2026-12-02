@@ -6884,6 +6884,26 @@ impl Shell {
     /// Keep row selection on arrows; paging keys scroll the list that already has focus.
     pub(super) fn page_sidebar(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.in_lists(window) || self.sidebar_state.switcher.is_some() || self.layout_state.menu.is_some() { return; }
+        // The Menu key or Shift-F10 on the cursor's row: the menu a right click opens (mute,
+        // archive, mark unread, pin, delete). It opens beside the list and Tab steps into it.
+        let keys = &event.keystroke;
+        let other = keys.modifiers.control || keys.modifiers.alt || keys.modifiers.platform;
+        if !other && (keys.key == "contextmenu" || (keys.key == "f10" && keys.modifiers.shift)) {
+            let at = gpui::point(px(super::layout::RAIL_WIDTH + 24.), window.viewport_size().height * 0.3);
+            let state = &self.sidebar_state;
+            let folder = match state.cursor.and_then(|ix| state.home_items.get(ix)).filter(|_| state.listed() && state.mode != Mode::Inbox) {
+                Some(home::Item::Folder { key, .. }) => Some(key.clone()),
+                _ => None,
+            };
+            let menu = match (folder, state.cursor.and_then(|ix| self.listed_at(ix))) {
+                (Some(key), _) => Menu::Folder(key, at),
+                (None, Some(row)) => Menu::Row(row, at),
+                (None, None) => return,
+            };
+            self.open_menu(menu, cx);
+            cx.stop_propagation();
+            return;
+        }
         let state = &self.sidebar_state;
         let target: crate::gui::components::scroll::ScrollTarget = match &state.mode {
             Mode::Inbox if !state.inbox.fresh => state.inbox_list.clone().into(),

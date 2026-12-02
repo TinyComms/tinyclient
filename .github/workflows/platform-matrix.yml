@@ -1,8 +1,13 @@
 name: Platform Matrix
 
-# Asynchronous cross-platform test coverage (macOS + Windows) and site perf measurement on main.
-# Separated from ci.yml so platform matrix runs never block rapid release cuts.
+# The Windows and macOS tests, and the doc tests: on every pull request, and nightly on main with
+# the site's perf measurement. Hosted runners, so they never wait on the release runners.
+# packaging/release-cut.sh refuses a commit whose run here failed.
+#
+# `test (windows-latest 1/2)` and `test (windows-latest 2/2)` are meant to be required on main. The
+# macOS ones are not until hosted macOS runners stop failing to start (docs/quality-gate.md).
 on:
+  pull_request:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
@@ -21,7 +26,9 @@ env:
 jobs:
   test:
     name: test (${{ matrix.os }} ${{ matrix.shard }}/${{ matrix.shards }})
-    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
+    permissions:
+      contents: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -44,27 +51,55 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
+      # A required check has to report on every pull request, so the path filter is a step and
+      # not a trigger: a docs-only pull request stops here and the job is green. Same list as
+      # `what changed` in ci.yml.
+      - name: Does this change need the tests
+        id: scope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename' | tr -d '\r')
+            grep -qvE '^(site/|docs/|\.github/review/|\.github/scripts/|\.github/workflows/pr-review[^/]*\.yml$|\.github/pull_request_template\.md$)|\.md$' <<<"$files" || run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
-      # Read-only cache so platform matrix test caches never evict critical-path Linux test or release caches.
+        if: steps.scope.outputs.run == 'true'
+      # No cache, so these jobs never evict the release caches.
       - uses: ./.github/actions/setup-rust
+        if: steps.scope.outputs.run == 'true'
         with:
           cache-key: none
       - uses: taiki-e/install-action@nextest
+        if: steps.scope.outputs.run == 'true'
       - name: Build test programs
+        if: steps.scope.outputs.run == 'true'
         shell: bash
         run: |
           cargo nextest run --no-run --workspace --features tinyclient/gui
           echo "TINYCLIENT_TEST_MEDIAD=$GITHUB_WORKSPACE/target/debug/mediad${{ runner.os == 'Windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
       - name: Test
+        if: steps.scope.outputs.run == 'true'
         run: cargo nextest run --workspace --features tinyclient/gui --partition hash:${{ matrix.shard }}/${{ matrix.shards }}
+      - name: Name the tests that only passed on a retry
+        if: ${{ !cancelled() && steps.scope.outputs.run == 'true' }}
+        shell: bash
+        run: |
+          "$(command -v python || command -v python3)" .github/scripts/flaky-tests.py target/nextest/ci/junit.xml
       - name: Doc tests
-        if: matrix.shard == 1
+        if: steps.scope.outputs.run == 'true' && matrix.shard == 1
         run: cargo test --workspace --doc --features tinyclient/gui
 
   # Measures the Windows release build for tinyclient.io and keeps the Windows release cache warm.
   perf-windows:
     name: perf & warm cache (windows)
-    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
+    # Nightly and by hand only: it reads secrets and writes the release cache.
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:

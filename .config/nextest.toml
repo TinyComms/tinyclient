@@ -30,8 +30,14 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 failure-output = "immediate-final"
 success-output = "never"
 
+# .github/scripts/flaky-tests.py reads this (target/nextest/ci/junit.xml) and puts every test that
+# needed a retry on the run's page as a warning, so the retries above cannot hide one.
+[profile.ci.junit]
+path = "junit.xml"
+
 # Known to fail now and then on a loaded runner and pass on the next run. More tries here
-# keep it from failing the build while it is looked into.
+# keep it from failing the build while it is looked into. This retry, the one above and the test
+# left out above are TCI-8 in TinyComms/tinyclient#1026: the retries go when the tests are fixed.
 [[profile.ci.overrides]]
 filter = 'binary_id(chatd::telegram) & test(=a_channel_posts_comments_count_rides_the_post)'
 retries = 3

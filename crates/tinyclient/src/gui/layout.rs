@@ -696,11 +696,20 @@ impl Shell {
                 (true, true) => button_disabled("Waiting…").into_any_element(),
                 (true, false) => {
                     let kind = if focused { ButtonKind::Primary } else { ButtonKind::Secondary };
-                    button(("sign-in", ix), kind, "Sign in").tab_stop(false).into_any_element()
+                    // The row is the button a screen reader and Tab find; this one is its picture.
+                    button(("sign-in", ix), kind, "Sign in").tab_stop(false).aria_hidden().into_any_element()
                 }
+            };
+            let said = match (failed, available) {
+                (Some((_, why)), _) => format!("Sign in to {name}. {line} {why}"),
+                (None, true) => format!("Sign in to {name}. {line}"),
+                (None, false) => format!("{name}. {line}"),
             };
             div()
                 .id(("network", ix))
+                .role(gpui::Role::Button)
+                .aria_label(said)
+                .aria_disabled(!available || dimmed || waiting)
                 .min_h(px(64.))
                 .py(px(10.))
                 .px(px(16.))
@@ -711,6 +720,8 @@ impl Shell {
                 .when(focused || waiting, |row| row.bg(theme::hover()))
                 .when(available && !dimmed && !waiting, |row| {
                     row.cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(|style| style.shadow(theme::focus_ring()))
                         .hover(|style| style.bg(theme::hover()))
                         .on_click(cx.listener(move |this, _, _, cx| this.sign_in(network, cx)))
                 })
@@ -734,6 +745,10 @@ impl Shell {
                             column.child(
                                 div()
                                     .id(("teams-personal", ix))
+                                    .role(gpui::Role::Link)
+                                    .aria_label("Sign in with a personal Microsoft account")
+                                    .tab_index(0)
+                                    .focus_visible(|style| style.shadow(theme::focus_ring()))
                                     .type_small()
                                     .text_color(theme::accent_text())
                                     .cursor_pointer()
@@ -1554,14 +1569,14 @@ impl Shell {
                     );
                 }
                 if super::people::can_archive(conversation, &can) {
-                    let arch_key = conversation.key.clone();
+                    let arch_row = conversation.clone();
                     let next_archived = !conversation.archived;
-                    let words = if conversation.archived { "Unarchive" } else { "Archive" };
+                    let words = super::people::archive_label(conversation);
                     items.push(
                         menu_item("archive", Some("icons/folder.svg"), words, None)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_menu(cx);
-                                this.file_conversation(arch_key.clone(), None, Some(next_archived), None, None, cx);
+                                this.archive_row((*arch_row).clone(), next_archived, cx);
                             }))
                             .into_any_element(),
                     );
@@ -1603,15 +1618,18 @@ impl Shell {
                     );
                 }
                 if super::people::can_clear_history(conversation, &can) {
-                    let cleared = conversation.as_ref().clone();
-                    items.push(
-                        menu_item("clear-history", Some("icons/trash-2.svg"), "Clear history…", None)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_menu(cx);
-                                this.confirm_clear_history(cleared.clone(), false, cx);
-                            }))
-                            .into_any_element(),
-                    );
+                    // Messages deletes the whole chat on the phone and has no clear-only request.
+                    if conversation.key.network != Network::Messages {
+                        let cleared = conversation.as_ref().clone();
+                        items.push(
+                            menu_item("clear-history", Some("icons/trash-2.svg"), "Clear history…", None)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_menu(cx);
+                                    this.confirm_clear_history(cleared.clone(), false, cx);
+                                }))
+                                .into_any_element(),
+                        );
+                    }
                     let deleted = conversation.as_ref().clone();
                     items.push(
                         menu_item("delete-chat", Some("icons/trash-2.svg"), "Delete chat…", None)
@@ -1960,14 +1978,14 @@ impl Shell {
             ));
         }
         if super::people::can_archive(&row, &can) {
-            let arch_key = key.clone();
+            let arch_row = row.clone();
             let next_archived = !row.archived;
-            let words = if row.archived { "Unarchive" } else { "Archive" };
+            let words = super::people::archive_label(&row);
             items.push(act(
                 "row-archive",
                 "icons/folder.svg",
                 words.into(),
-                Box::new(move |this, cx| this.file_conversation(arch_key.clone(), None, Some(next_archived), None, None, cx)),
+                Box::new(move |this, cx| this.archive_row(arch_row.clone(), next_archived, cx)),
             ));
         }
         if super::people::can_edit_folders(&row, &can) {
@@ -2045,8 +2063,10 @@ impl Shell {
             items.push(act("row-close", "icons/x.svg", words.into(), Box::new(move |this, cx| this.close_direct(closed.clone(), cx))));
         }
         if clear {
-            let cleared = row.clone();
-            items.push(act("row-clear", "icons/trash-2.svg", "Clear history…".into(), Box::new(move |this, cx| this.confirm_clear_history(cleared.clone(), false, cx))));
+            if network != Network::Messages {
+                let cleared = row.clone();
+                items.push(act("row-clear", "icons/trash-2.svg", "Clear history…".into(), Box::new(move |this, cx| this.confirm_clear_history(cleared.clone(), false, cx))));
+            }
             let deleted = row.clone();
             items.push(act("row-delete-chat", "icons/trash-2.svg", "Delete chat…".into(), Box::new(move |this, cx| this.confirm_clear_history(deleted.clone(), true, cx))));
         }
@@ -2335,6 +2355,11 @@ impl Render for Shell {
                 &placeholder
             }
         };
+        // A toast is gone in seconds and is often the only word that something failed.
+        let root = root.child(super::components::live_status(
+            "toast-status",
+            self.layout_state.toast.as_ref().map(|(_, _, words, _)| words.clone()).unwrap_or_default(),
+        ));
         let root = root.child(super::components::live_status(
             "call-state-status",
             call_status(self.call_shown(snapshot).as_ref().map(|call| &call.state)),
@@ -2516,7 +2541,7 @@ impl Render for Shell {
             .children(self.telegram_call_modal(window, cx))
             // With no sidebar dock in view (collapsed, hidden, or narrow Tiny page), float incoming calls here.
             .children(self.call_incoming_overlay(snapshot, cx))
-            .children(self.menu_layer(snapshot, actual_sidebar_width, overview, top_offset, window, cx))
+            .children(self.menu_layer(snapshot, actual_sidebar_width, overview, top_offset, window, cx).map(super::components::focus_scope))
             .children(self.meeting_layer(window, cx))
             .children(self.story_viewer_layer(window, cx))
             .children(self.toast_layer(width, cx))
@@ -2743,6 +2768,34 @@ impl Shell {
 }
 
 /// The window's own buttons and resize edges, where the platform leaves them to the window.
+/// What every window but the main one shows while the lock is held: the main window unlocks.
+pub(in crate::gui) fn locked_window(window: &Window) -> AnyElement {
+    div()
+        .size_full()
+        .relative()
+        .flex()
+        .flex_col()
+        .bg(theme::canvas())
+        .text_color(theme::text())
+        .font_family(theme::FONT)
+        .child(drags_window(div().h(px(TOP_BAR)).w_full().flex_none()))
+        .child(
+            div()
+                .flex_1()
+                .pb(px(TOP_BAR))
+                .px(px(24.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .child(div().type_title().child("tinyclient is locked"))
+                .child(div().type_small().text_color(theme::text_soft()).child("Unlock it in the main window.")),
+        )
+        .children(chrome::buttons(window, |_, window, _| window.remove_window()))
+        .into_any_element()
+}
+
 fn window_chrome(window: &Window) -> impl Iterator<Item = AnyElement> {
     let edges = chrome::edges(window).map(IntoElement::into_any_element);
     let buttons = chrome::buttons(window, |_, _, cx: &mut App| super::app::menubar::close_window(cx));
@@ -2933,8 +2986,12 @@ impl Shell {
             let (id, icon, words) = (*id, *icon, words.clone());
             match reveal.clone() {
                 Some(path) => {
-                    let body = toast(icon, words)
+                    let body = toast(icon, words.clone())
                         .id(("toast-body", id as usize))
+                        .role(gpui::Role::Button)
+                        .aria_label(words)
+                        .tab_index(0)
+                        .focus_visible(|style| style.shadow(theme::focus_ring()))
                         .w(px(width))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {

@@ -242,6 +242,31 @@ fn http_menu(url: &str) -> Option<&str> {
     (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
 }
 
+/// Most scheduled messages the send menu lists: a menu, not a page.
+const SCHEDULED_SHOWN: usize = 8;
+
+/// One scheduled message as the send menu names it: when it goes, and how it starts.
+fn scheduled_label(message: &protocol::ScheduledMessage) -> String {
+    let start: String = message.text.chars().take(40).collect();
+    let more = if message.text.chars().count() > 40 { "…" } else { "" };
+    format!("{} · {start}{more}", crate::gui::time::tooltip(message.post_at))
+}
+
+/// Why the scheduled list could not be read or changed, in the composer's words.
+fn scheduled_trouble(answer: std::io::Result<Response>) -> String {
+    match answer {
+        Ok(Response::Error { detail, .. }) => format!("Scheduled messages: {detail}"),
+        Ok(_) => "Scheduled messages: tinyclient's background process answered something it should not have.".to_owned(),
+        Err(_) => NOT_ANSWERING.to_owned(),
+    }
+}
+
+/// The one of `fields` that writes to `key`. A field aimed elsewhere is never the answer:
+/// an edit or a reply that landed there would be sent to the wrong conversation.
+fn aimed_at<T>(mut fields: impl Iterator<Item = (Option<Key>, T)>, key: &Key) -> Option<T> {
+    fields.find(|(target, _)| target.as_ref() == Some(key)).map(|(_, field)| field)
+}
+
 /// Slack has no reply outside a thread, so its composer has no reply mode.
 fn replies_inline(network: Network) -> bool {
     network != Network::Slack
@@ -393,6 +418,10 @@ impl Target {
             (Link::SignedOut, _) => Some(Locked::SignedOut),
             (Link::Expired, _) => Some(Locked::Expired),
             _ if !self.joined => Some(Locked::NotJoined),
+            // Messages files spam and blocked chats here. The phone unblocks them; nothing here can.
+            _ if self.special == protocol::Special::Request && self.key.network == Network::Messages => Some(Locked::ReadOnly(
+                "Blocked or marked as spam on your phone. Unblock it in the Messages app to reply.".to_owned(),
+            )),
             _ if self.special == protocol::Special::Request => Some(Locked::MessageRequest),
             _ if self.blocked_peer.is_some() => Some(Locked::Blocked(self.blocked_peer.clone().unwrap())),
             _ if self.read_only => {
@@ -812,6 +841,9 @@ pub struct Composer {
     schedule_day: Option<schedule::Day>,
     /// A time the send menu chose, kept while a confirm asks how many people a broadcast reaches.
     schedule_at: Option<i64>,
+    /// The send menu's list of this conversation's messages that wait for their time. `None`:
+    /// not shown. `Some(None)`: asked of chatd, not yet answered.
+    scheduled: Option<Option<Vec<protocol::ScheduledMessage>>>,
     anchors: Rc<Anchors>,
     /// The recording of this conversation, as chatd said it (`Change::Recording`).
     recording: Option<Rec>,
@@ -936,12 +968,14 @@ const SLACK_BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("/leave", "Leave this channel", ""),
     ("/join", "Join a channel", "#channel"),
     ("/archive", "Archive this channel", ""),
-    ("/mute", "Mute this channel", ""),
+    ("/rename", "Rename this channel", "[name]"),
+    ("/description", "Set the channel description", "[text]"),
+    ("/mute", "Mute or unmute this channel", ""),
     ("/away", "Set yourself as away", ""),
     ("/active", "Set yourself as active", ""),
     ("/status", "Set or clear your status", "[text]"),
-    ("/dnd", "Pause notifications", "[minutes | off]"),
-    ("/remind", "Set a reminder", "[text]"),
+    ("/dnd", "Pause notifications", "[minutes | 2 hours | until 5pm | off]"),
+    ("/remind", "Set a reminder", "[@someone or #channel] [what] [when]"),
 ];
 
 fn default_slack_slash_commands() -> Vec<protocol::SlashCommand> {
@@ -965,34 +999,6 @@ fn slack_slash_trigger(text: &str, caret: usize) -> Option<&str> {
         return None;
     }
     Some(prefix)
-}
-
-fn slack_unknown_slash_command(text: &str) -> Option<String> {
-    let trimmed = text.trim_start();
-    if !trimmed.starts_with('/') {
-        return None;
-    }
-    let first = trimmed.split_whitespace().next()?;
-    if first.len() <= 1 {
-        return None;
-    }
-    let cmd = first.to_ascii_lowercase();
-    let is_builtin = SLACK_BUILTIN_COMMANDS.iter().any(|(name, _, _)| *name == cmd);
-    if is_builtin {
-        return None;
-    }
-    let has_space = trimmed.len() > first.len();
-    let matches_builtin_prefix = SLACK_BUILTIN_COMMANDS.iter().any(|(name, _, _)| name.starts_with(&cmd));
-    if has_space || !matches_builtin_prefix {
-        Some(cmd)
-    } else {
-        None
-    }
-}
-
-fn slack_channel_app_url(team: &str, channel: &str) -> Option<String> {
-    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    (ok(team) && ok(channel)).then(|| format!("https://app.slack.com/client/{team}/{channel}"))
 }
 
 impl Composer {
@@ -1094,6 +1100,7 @@ impl Composer {
             subject_open: false,
             schedule_day: None,
             schedule_at: None,
+            scheduled: None,
             anchors: Rc::new(Anchors::default()),
             recording: None,
             video_note: false,
@@ -1572,7 +1579,16 @@ impl Composer {
                     self.mark_keyboard(message_id);
                 }
             }
-            BotKeyKind::Phone | BotKeyKind::Location | BotKeyKind::Peer => {
+            // What cannot be shared is said at once, never after asking for consent to it.
+            BotKeyKind::Peer => {
+                self.caption = Some(("Picking a chat for a bot is not supported here yet. Use Telegram for this button.".to_owned(), Tone::Note));
+                cx.notify();
+            }
+            BotKeyKind::Location if protocol::location::provider().is_none() => {
+                self.caption = Some(("This device has no location to share. Send the bot a place from the attach menu.".to_owned(), Tone::Note));
+                cx.notify();
+            }
+            BotKeyKind::Phone | BotKeyKind::Location => {
                 self.bot_confirm = Some(BotAsk { kind: key.kind, message_id, single_use });
                 cx.notify();
             }
@@ -1622,13 +1638,28 @@ impl Composer {
                     });
                 });
             }
-            BotKeyKind::Location => {
-                self.caption = Some(("This app has no location to share.".to_owned(), Tone::Note));
-            }
-            BotKeyKind::Peer => {
-                self.caption = Some(("This app cannot pick a chat to share.".to_owned(), Tone::Note));
-            }
-            BotKeyKind::Text | BotKeyKind::Url => {}
+            BotKeyKind::Location => match protocol::location::provider().map(|provider| provider.current_location()) {
+                Some(Ok(point)) => {
+                    let this = cx.weak_entity();
+                    let client_id = format!("loc{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis());
+                    ask_later(cx, Request::SendLocation { conversation: target.key, client_id, point, reply_to: None }, move |answer, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            let detail = match answer {
+                                Ok(Response::Error { detail, .. }) => Some(detail),
+                                Err(err) => Some(err.to_string()),
+                                _ => None,
+                            };
+                            if let Some(detail) = detail {
+                                this.caption = Some((detail, Tone::Refused));
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+                Some(Err(why)) => self.caption = Some((why, Tone::Refused)),
+                None => {}
+            },
+            BotKeyKind::Peer | BotKeyKind::Text | BotKeyKind::Url => {}
         }
         cx.notify();
     }
@@ -2193,6 +2224,8 @@ impl Composer {
         if with.silent {
             SILENT.with_borrow_mut(|silent| silent.insert(out.client_id.clone()));
         }
+        // Kept beside the request: a send held for a connection goes again with the same.
+        let kept = with.clone();
         let request = Request::Send {
             conversation: out.key.clone(),
             client_id: out.client_id.clone(),
@@ -2205,7 +2238,7 @@ impl Composer {
         cx.notify();
         let this = cx.weak_entity();
         ask_later(cx, request, move |answer, cx| {
-            let _ = this.update(cx, |this, cx| this.sent(out, files, scan, answer, cx));
+            let _ = this.update(cx, |this, cx| this.sent(out, kept, files, scan, answer, cx));
         });
     }
 
@@ -2336,7 +2369,7 @@ impl Composer {
         Some(chip)
     }
 
-    fn sent(&mut self, out: Outgoing, files: bool,
+    fn sent(&mut self, out: Outgoing, with: protocol::Outgoing, files: bool,
         scan: bool, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
         if self.target.as_ref().is_some_and(|now| now.key == out.key) {
         self.sending = false;
@@ -2378,7 +2411,8 @@ impl Composer {
                     now(),
                     Instant::now(),
                 )
-                .typed(Typed { thread: self.thread, field: out.field.clone(), tokens: out.tokens.clone(), reply: out.reply.clone() });
+                .typed(Typed { thread: self.thread, field: out.field.clone(), tokens: out.tokens.clone(), reply: out.reply.clone() })
+                .with(with);
                 let held = self.shell.update(cx, |shell, cx| shell.hold_send(held, cx)).unwrap_or(false);
                 (!held).then(|| "Not sent. Too many messages are already waiting for a connection.".to_owned())
             }
@@ -4512,7 +4546,9 @@ impl Composer {
     }
 
     fn look_up_slash(&mut self, target: &Target, text: &str, caret: usize, cx: &mut Context<Self>) -> bool {
-        if self.editing.is_some() || !text.starts_with('/') {
+        // Only Discord has app commands to ask for. Elsewhere a `/` belongs to the lists that
+        // come after this one (Slack's commands, a Telegram bot's), and nothing is asked.
+        if self.editing.is_some() || !text.starts_with('/') || target.key.network != Network::Discord {
             self.app_slash_dismissed = false;
             self.app_slash = None;
             self.slash_lookup = None;
@@ -6025,6 +6061,7 @@ impl Composer {
                 cx.listener(|this, _, _, cx| {
                     let controls = this.controls();
                     this.schedule_day = None;
+                    this.scheduled = None;
                     this.actions_menu = false;
                     this.mic_menu = false;
                     this.close_picker(cx);
@@ -6248,35 +6285,6 @@ impl Composer {
             let tone = if length::over(counted, target.can.text_limit) { Tone::Warning } else { Tone::Note };
             length::line(counted, target.can.text_limit).map(|words| (words, tone))
         };
-        let slack_handoff = (target.key.network == Network::Slack && self.editing.is_none())
-            .then(|| slack_unknown_slash_command(&text))
-            .flatten()
-            .map(|cmd| {
-                let url = slack_channel_app_url(&target.key.account, &target.key.id);
-                let shell = self.shell.clone();
-                div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_color(theme::text_soft())
-                    .child(glyph("icons/info.svg", 12., theme::text_soft()))
-                    .child(div().min_w_0().truncate().child(format!("{cmd}: Commands run in the official app.")))
-                    .when_some(url, |row, url| {
-                        row.child(
-                            div()
-                                .id("slack-command-open")
-                                .flex_none()
-                                .cursor_pointer()
-                                .text_color(theme::accent_text())
-                                .hover(|s| s.underline())
-                                .child("Open in Slack")
-                                .on_click(move |_, window, cx| {
-                                    let _ = shell.update(cx, |shell, cx| shell.open_external_link(&url, window, cx));
-                                }),
-                        )
-                    })
-            });
         let slowmode_active = || {
             (unlocked && self.editing.is_none() && self.slowmode_blocks())
                 .then(|| slowmode_words(target.slowmode_seconds, target.slowmode_until, now()).map(|words| (words, Tone::Note)))
@@ -6338,7 +6346,7 @@ impl Composer {
                         })),
                 )
         });
-        if said.is_none() && chip.is_none() && slack_handoff.is_none() {
+        if said.is_none() && chip.is_none() {
             return None;
         }
         let said = said.map(|(words, tone)| {
@@ -6370,7 +6378,6 @@ impl Composer {
                 .gap(px(10.))
                 .type_small()
                 .children(chip)
-                .children(slack_handoff)
                 .children(said),
         )
     }
@@ -6571,6 +6578,57 @@ impl Composer {
 
     /// A time from the send menu. The field is sent with it, or the menu stays if the send
     /// only asked for a confirm.
+    /// Shows the messages of this conversation that wait for their time, in the send menu.
+    fn open_scheduled(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.target.as_ref().map(|target| target.key.clone()) else {
+            return;
+        };
+        self.scheduled = Some(None);
+        cx.notify();
+        let this = cx.weak_entity();
+        ask_later(cx, Request::ScheduledMessages { conversation: key.clone() }, move |answer, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if this.scheduled.is_none() || this.target.as_ref().is_none_or(|target| target.key != key) {
+                    return;
+                }
+                match answer {
+                    Ok(Response::ScheduledMessages { messages }) => this.scheduled = Some(Some(messages)),
+                    other => {
+                        this.scheduled = None;
+                        this.send_menu = false;
+                        this.tell(&key, (scheduled_trouble(other), Tone::Refused), cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// Cancels, sends now or moves one scheduled message, then reads the list again.
+    fn change_scheduled(&mut self, request: Request, cx: &mut Context<Self>) {
+        let Some(key) = self.target.as_ref().map(|target| target.key.clone()) else {
+            return;
+        };
+        self.scheduled = Some(None);
+        cx.notify();
+        let this = cx.weak_entity();
+        ask_later(cx, request, move |answer, cx| {
+            let _ = this.update(cx, |this, cx| match answer {
+                Ok(Response::Ok | Response::ScheduledMessage { .. }) => {
+                    if this.scheduled.is_some() {
+                        this.open_scheduled(cx);
+                    }
+                }
+                other => {
+                    this.scheduled = None;
+                    this.send_menu = false;
+                    this.tell(&key, (scheduled_trouble(other), Tone::Refused), cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     fn choose_schedule(&mut self, at: i64, cx: &mut Context<Self>) {
         self.schedule_at = Some(at);
         self.send_menu = false;
@@ -6743,7 +6801,37 @@ impl Composer {
         let now = now();
         let max_w = (f32::from(window.viewport_size().width) - 16.).max(180.);
         let mut items = menu().w(px(260.0_f32.min(max_w)));
-        if let Some(day) = self.schedule_day {
+        if let Some(scheduled) = &self.scheduled {
+            items = items.child(menu_item("scheduled-back", Some("icons/calendar.svg"), "Scheduled messages", None).on_click(cx.listener(|this, _, _, cx| {
+                this.scheduled = None;
+                cx.notify();
+            })));
+            match scheduled {
+                None => items = items.child(menu_item_disabled("scheduled-loading", None, "Loading…", None)),
+                Some(list) if list.is_empty() => items = items.child(menu_item_disabled("scheduled-none", None, "Nothing is scheduled here", None)),
+                Some(list) => {
+                    let tomorrow = schedule::presets(now).into_iter().find(|moment| moment.label.starts_with("Tomorrow"));
+                    for (index, message) in list.iter().take(SCHEDULED_SHOWN).enumerate() {
+                        let (conversation, id) = (message.conversation.clone(), message.id.clone());
+                        items = items.child(menu_separator()).child(menu_label(scheduled_label(message)));
+                        let request = Request::SendScheduledNow { conversation: conversation.clone(), scheduled_id: id.clone() };
+                        items = items.child(menu_item(("scheduled-now", index), Some("icons/send-horizontal.svg"), "Send now", None).on_click(cx.listener(
+                            move |this, _, _, cx| this.change_scheduled(request.clone(), cx),
+                        )));
+                        if let Some(moment) = &tomorrow {
+                            let request = Request::RescheduleMessage { conversation: conversation.clone(), scheduled_id: id.clone(), text: None, post_at: moment.at };
+                            items = items.child(menu_item(("scheduled-move", index), Some("icons/calendar.svg"), format!("Move to {}", moment.label.to_lowercase()), None).on_click(
+                                cx.listener(move |this, _, _, cx| this.change_scheduled(request.clone(), cx)),
+                            ));
+                        }
+                        let request = Request::CancelScheduled { conversation, scheduled_id: id };
+                        items = items.child(menu_item(("scheduled-cancel", index), Some("icons/trash-2.svg"), "Cancel", None).on_click(cx.listener(
+                            move |this, _, _, cx| this.change_scheduled(request.clone(), cx),
+                        )));
+                    }
+                }
+            }
+        } else if let Some(day) = self.schedule_day {
             items = items.child(menu_item("schedule-back", Some("icons/calendar.svg"), "Schedule", None).on_click(cx.listener(|this, _, _, cx| {
                 this.schedule_day = None;
                 cx.notify();
@@ -6811,6 +6899,9 @@ impl Composer {
                         )));
                     }
                 }
+                items = items.child(menu_separator()).child(
+                    menu_item("scheduled-open", Some("icons/clock.svg"), "Scheduled messages…", None).on_click(cx.listener(|this, _, _, cx| this.open_scheduled(cx))),
+                );
             }
             if controls.importance {
                 if controls.silent || controls.schedule {
@@ -6901,6 +6992,7 @@ impl Composer {
         let items = items.on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.send_menu = false;
             this.schedule_day = None;
+            this.scheduled = None;
             cx.notify();
         }));
         Some(placed("send-menu", Place::Above(anchor), Layer::Menu, window, items))
@@ -7722,17 +7814,44 @@ impl Shell {
         self.composer_in(false, cx).update(cx, |composer, cx| composer.toggle_thread_settings(cx));
     }
 
-    /// Puts one of my messages in the open conversation's composer to be edited.
-    #[allow(dead_code)]
-    pub(super) fn composer_edit(&mut self, message: &Message, cx: &mut Context<Self>) {
-        self.composer_in(false, cx).update(cx, |composer, cx| composer.edit(message, cx));
+    /// The composer that writes to `key`: the main field, the side thread's, or a pop-out
+    /// window's. A message belongs to one conversation, so its Edit and Reply go to that one's
+    /// field and to no other.
+    fn composer_aimed_at(&self, key: &Key, cx: &App) -> Option<Entity<Composer>> {
+        let own = [self.composer_state.main.get(), self.composer_state.thread.get()].into_iter().flatten().cloned();
+        let all = own.chain(self.conversation_state.windows.composers());
+        aimed_at(all.map(|composer| (composer.read(cx).target.as_ref().map(|target| target.key.clone()), composer)), key)
     }
 
-    /// Makes the next message from the open conversation's composer a reply to `message`.
+    /// Puts one of my messages of the conversation `key` in that conversation's composer to
+    /// be edited, and gives the field the caret.
+    pub(super) fn composer_edit(&mut self, key: &Key, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(composer) = self.composer_aimed_at(key, cx) else {
+            return;
+        };
+        composer.update(cx, |composer, cx| composer.edit(message, cx));
+        if composer.read(cx).can_type() {
+            window.focus(&composer.focus_handle(cx), cx);
+        }
+    }
+
+    /// Makes the next message to the conversation `key` a reply to `message`.
     /// Does nothing on Slack, where a reply is a thread.
-    #[allow(dead_code)]
-    pub(super) fn composer_reply(&mut self, message: &Message, cx: &mut Context<Self>) {
-        self.composer_in(false, cx).update(cx, |composer, cx| composer.reply_to(message, cx));
+    pub(super) fn composer_reply(&mut self, key: &Key, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(composer) = self.composer_aimed_at(key, cx) else {
+            return;
+        };
+        composer.update(cx, |composer, cx| composer.reply_to(message, cx));
+        if composer.read(cx).can_type() {
+            window.focus(&composer.focus_handle(cx), cx);
+        }
+    }
+
+    /// The id of the message the composer of the conversation `key` is editing.
+    pub(super) fn composer_editing_in(&self, key: &Key, cx: &App) -> Option<String> {
+        let composer = self.composer_aimed_at(key, cx)?;
+        let editing = composer.read(cx).editing.as_ref().map(|editing| editing.id.clone());
+        editing
     }
 
     /// The id of the message being edited, so its row can be tinted.
@@ -7865,7 +7984,7 @@ impl Shell {
             client_id: held.client_id.clone(),
             text: held.wire.clone(),
             reply_to: held.reply_to.clone(),
-            with: protocol::Outgoing::default(),
+            with: held.with.clone(),
         };
         let shell = cx.weak_entity();
         ask_later(cx, request, move |answer, cx| {
@@ -8309,6 +8428,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_edit_goes_to_the_field_of_its_own_conversation() {
+        let key = |id: &str| Key { network: Network::Discord, account: "a".into(), id: id.into() };
+        // The main window shows A, a pop-out shows B: a message of B is edited in B's field.
+        let fields = || [(Some(key("A")), "main"), (None, "thread"), (Some(key("B")), "popout")].into_iter();
+        assert_eq!(aimed_at(fields(), &key("B")), Some("popout"));
+        assert_eq!(aimed_at(fields(), &key("A")), Some("main"));
+        // No field writes to C, so nothing is put in another conversation's.
+        assert_eq!(aimed_at(fields(), &key("C")), None);
+    }
+
+    #[test]
     fn composer_rests_clean_without_default_floating_pills_or_extra_leading_icons() {
         // At rest (default importance, no effect, main chat), nothing floats above the composer.
         assert!(!send_options_visible(protocol::Importance::Normal, false, false));
@@ -8654,22 +8784,11 @@ mod tests {
     }
 
     #[test]
-    fn slack_slash_trigger_and_unknown_handoff() {
+    fn slack_slash_trigger_is_the_command_name_only() {
         assert_eq!(slack_slash_trigger("/", 1), Some("/"));
         assert_eq!(slack_slash_trigger("/to", 3), Some("/to"));
         assert_eq!(slack_slash_trigger("/topic hello", 12), None);
         assert_eq!(slack_slash_trigger("hello /me", 9), None);
-
-        assert_eq!(slack_unknown_slash_command("/me waves"), None);
-        assert_eq!(slack_unknown_slash_command("/to"), None);
-        assert_eq!(slack_unknown_slash_command("/deploy staging"), Some("/deploy".to_owned()));
-        assert_eq!(slack_unknown_slash_command("/giphy cats"), Some("/giphy".to_owned()));
-
-        assert_eq!(
-            slack_channel_app_url("T01ALPHA", "C0GEN").as_deref(),
-            Some("https://app.slack.com/client/T01ALPHA/C0GEN")
-        );
-        assert_eq!(slack_channel_app_url("T01/evil", "C0GEN"), None);
     }
 
     #[test]

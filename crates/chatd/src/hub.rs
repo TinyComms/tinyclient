@@ -196,6 +196,9 @@ pub struct Hub {
     /// The notification thread (`notify::start`), once it runs. Told of new messages, rows
     /// that may have been read, and the call.
     notifier: OnceLock<crate::notify::Line>,
+    /// The notification level chosen on the network itself, where an adapter reads one: by
+    /// conversation, and under an empty id the account's own default. Kept in memory only.
+    network_levels: Mutex<HashMap<Key, protocol::Notify>>,
     /// Runs after an account becomes [`Link::Connected`], once the links lock is dropped.
     /// chatd uses it to hand off text that was written while the account was offline.
     on_connected: Mutex<Option<OnConnected>>,
@@ -261,6 +264,7 @@ impl Hub {
             soon: Mutex::default(),
             prune_wake: Condvar::new(),
             notifier: OnceLock::new(),
+            network_levels: Mutex::default(),
             on_connected: Mutex::new(None),
         }
         .tap_settings(&settings)
@@ -636,6 +640,21 @@ impl Hub {
     }
 
     /// What the shell has on screen, or nothing when it has gone away without saying so.
+    /// What the network itself was set to for this conversation, else for its account.
+    pub fn network_level(&self, conversation: &Key) -> Option<protocol::Notify> {
+        let levels = lock(&self.network_levels);
+        levels.get(conversation).or_else(|| levels.get(&Key::new(&conversation.account(), ""))).copied()
+    }
+
+    /// Told by an adapter (`Context::network_levels`).
+    pub fn set_network_levels(&self, account: &protocol::AccountKey, told: Vec<(Key, protocol::Notify)>, whole: bool) {
+        let mut levels = lock(&self.network_levels);
+        if whole {
+            levels.retain(|key, _| key.account() != *account);
+        }
+        levels.extend(told);
+    }
+
     pub fn watching(&self) -> Arc<Watching> {
         let mut live = lock(&self.live);
         if live.asked.elapsed() > WATCH_TTL && *live.watching != Watching::default() {

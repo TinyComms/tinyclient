@@ -199,6 +199,10 @@ pub(super) fn summary(security: &CallSecurity, alone: bool) -> (&'static str, &'
         Badge::Check => ("Check who is in this call", "The call is end-to-end encrypted, but something about who holds its keys changed. Read below before you trust it."),
         Badge::Pending => ("Setting up end-to-end encryption", "Your microphone waits until it's done, so nothing you say reaches the server unlocked."),
         Badge::Transport => ("Encrypted to the server", "Encrypted between each app and the server. The server could hear this call."),
+        Badge::Blocked if security.required && security.server_lacks => (
+            "Call security check failed",
+            "The conference state could not be verified, so nothing is sent or played. Leave the call.",
+        ),
         Badge::Blocked if security.required => (
             "Encryption was turned off",
             "This call only goes on end-to-end encrypted, and the server turned encryption off, so nothing is sent or played. Leave the call.",
@@ -976,13 +980,12 @@ mod tests {
         let mut conf = call(ep1.clone());
         conf.conversation.network = protocol::Network::Telegram;
         conf.conversation.id = "conf:99001".into();
-        let shown1 = telegram_header_emojis(&conf).expect("ep1 4 emoji");
-        assert_eq!(shown1.split(' ').count(), 4);
-
+        // A conference is not end-to-end encrypted, so it shows no verification emoji and no
+        // end-to-end badge, whatever its membership.
+        assert!(telegram_header_emojis(&conf).is_none());
+        assert_eq!(badge(&ep1, false), Badge::Transport);
         conf.security = Some(ep2);
-        let shown2 = telegram_header_emojis(&conf).expect("ep2 4 emoji");
-        assert_eq!(shown2.split(' ').count(), 4);
-        assert_ne!(shown1, shown2, "header emoji must update when conference membership changes");
+        assert!(telegram_header_emojis(&conf).is_none());
 
         let blocked = CallSecurity::telegram_conference_blocked();
         assert!(!offers_carry_on(&blocked), "fail-closed conference must never allow unencrypted carry-on");

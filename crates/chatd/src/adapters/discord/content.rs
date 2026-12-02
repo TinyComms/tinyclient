@@ -1455,6 +1455,7 @@ pub fn message(posted: &Posted, place: &Place) -> (Message, Files) {
         media_unread: false,
         keyboard: None,
         story: None,
+        protected: false,
     };
     (message, rich.files)
 }

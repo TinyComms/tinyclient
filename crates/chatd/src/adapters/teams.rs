@@ -293,6 +293,10 @@ const TYPING_EVERY: Duration = Duration::from_secs(8);
 const TYPING_SHOWN: i64 = 8;
 /// A list the shell opens again within this time is not fetched again; push keeps it current.
 const TREE_FRESH: Duration = Duration::from_secs(600);
+/// How often the push socket is tried again, and the lists read, while it cannot be opened.
+const PUSH_RETRY: Duration = Duration::from_secs(60);
+/// The longest wait between those tries: each failed one doubles the wait up to this.
+const PUSH_RETRY_CAP: Duration = Duration::from_secs(16 * 60);
 /// People kept in memory between store lookups.
 const REMEMBERED: usize = 1_000;
 
@@ -1472,7 +1476,24 @@ impl Teams {
         // A sign-in that was replaced starts clean; one that is over stays over.
         self.skype()?;
         self.ctx.describe(&self.session.name, &self.me())?;
-        let mut push = self.open()?;
+        // Listing, history and sending are plain requests that need no push socket. When only
+        // the socket cannot be opened a personal account still connects, without live events,
+        // and the socket is tried again below. When the lists cannot be read either, nothing
+        // works. A work account without its socket reconnects, visibly, as before.
+        let mut push = match self.open() {
+            Ok(push) => Some(push),
+            Err(Failure::Dropped(why)) if self.cloud == TeamsCloud::Personal => {
+                if let Err(failure) = self.relist() {
+                    return Err(match failure {
+                        Failure::Dropped(_) => Failure::Dropped(why),
+                        over => over,
+                    });
+                }
+                tracing::warn!("chatd: Teams: no push socket, reading without live events: {}", super::net::redact(&why));
+                None
+            }
+            Err(over) => return Err(over),
+        };
         self.ctx.link(Link::Connected);
         let (giphy_disabled, stickers_disabled, translation_disabled) = {
             let state = self.state();
@@ -1494,13 +1515,38 @@ impl Teams {
         }
         // The teams and chats are the command thread's to list, paced, so push never waits.
         let _ = self.ctx.commands.send(Command::OpenSpace(String::new()));
+        let mut retry = PUSH_RETRY;
         while !self.ctx.stopped() {
             if let Some(why) = self.state().expired.clone() {
                 return Err(Failure::SignedOut(why));
             }
-            self.pump(&mut push)?;
+            match push.as_mut() {
+                Some(push) => self.pump(push)?,
+                None => {
+                    if self.ctx.pause(retry) {
+                        break;
+                    }
+                    match self.open() {
+                        Ok(opened) => push = Some(opened),
+                        Err(Failure::Dropped(why)) => {
+                            retry = (retry * 2).min(PUSH_RETRY_CAP);
+                            tracing::warn!("chatd: Teams: still no push socket, next try in {} s: {}", retry.as_secs(), super::net::redact(&why));
+                        }
+                        Err(over) => return Err(over),
+                    }
+                    // What changed meanwhile, with or without the socket. A failure here is the
+                    // account going offline, and is said as that.
+                    self.relist()?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Reads the teams and chats again now, on this thread.
+    fn relist(&self) -> Result<(), Failure> {
+        self.state().resync = true;
+        self.open_space().map_err(Failure::from)
     }
 
     // Commands.
@@ -1636,7 +1682,7 @@ impl Teams {
             }
             Command::Search { query, scope, filters, cursor, at, reply } => {
                 let found = self.search_messages(&query, &scope, &filters, cursor.as_deref(), at);
-                let _ = reply.send(found.map(|hits| super::SearchPage { hits, cursor: None, total: None }).map_err(refuse));
+                let _ = reply.send(found.map(|(hits, cursor)| super::SearchPage { hits, cursor, total: None }).map_err(refuse));
             }
             Command::Relate { person_id, action, reply } => {
                 let _ = reply.send(self.relate(&person_id, action).map_err(refuse));

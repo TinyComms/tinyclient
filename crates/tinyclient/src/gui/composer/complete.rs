@@ -151,6 +151,9 @@ pub fn draw(list: &List, hub: &Hub, pick: impl Fn(usize, &mut Window, &mut App) 
         let pick = pick.clone();
         div()
             .id(("complete", ix))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(format!("{} {}", row.name, row.second))
+            .aria_selected(ix == list.selected)
             .h(px(ROW))
             .px(px(8.))
             .rounded(px(theme::R_CONTROL))
@@ -170,6 +173,8 @@ pub fn draw(list: &List, hub: &Hub, pick: impl Fn(usize, &mut Window, &mut App) 
             .child(div().flex_none().max_w(px(180.)).truncate().type_ui().font_weight(theme::SEMIBOLD).child(row.name.clone()))
             .child(div().flex_1().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(row.second.clone()))
     }))
+    // Focus stays in the field, so the suggestion Up and Down move to is said from here.
+    .child(crate::gui::components::live_status("completion-status", list.rows.get(list.selected).map(|row| row.name.clone()).unwrap_or_default()))
 }
 
 #[cfg(test)]

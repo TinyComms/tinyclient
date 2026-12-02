@@ -245,13 +245,19 @@ fn expects_image(kind: MediaKind) -> bool {
 const REDIRECTS: usize = 3;
 
 /// Where a redirect leads: an address of its own, or a path on the host that sent it.
-fn redirected(from: &str, location: &str) -> Option<String> {
+pub(crate) fn redirected(from: &str, location: &str) -> Option<String> {
     if location.starts_with("https://") || location.starts_with("http://") {
         return Some(location.to_owned());
     }
     let (scheme, rest) = from.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     location.starts_with('/').then(|| format!("{scheme}://{authority}{location}"))
+}
+
+/// The scheme, host and port of an address.
+fn origin(url: &str) -> Option<&str> {
+    let end = url.find("://")? + 3;
+    Some(&url[..end + url[end..].find(['/', '?', '#']).unwrap_or(url.len() - end)])
 }
 
 /// One GET, streamed into `want.part`. Headers go only to a host this network's sessions are for.
@@ -275,7 +281,10 @@ fn get(hosts: &Hosts, agent: &ureq::Agent, want: &Want, from: &Download, buffer:
         if let Some(limit) = ranged {
             request = request.header("Range", &format!("bytes=0-{}", limit.saturating_sub(1)));
         }
-        if trust == Trust::Session {
+        // A Tiny server is any host, so its list cannot say where a redirect may take the
+        // session: the headers stay with the server the adapter chose them for.
+        let same_server = want.network != Network::Tiny || origin(&url).is_some_and(|to| Some(to) == origin(&from.url));
+        if trust == Trust::Session && same_server {
             for (name, value) in &from.headers {
                 request = request.header(name.as_str(), value.as_str());
             }
@@ -809,6 +818,11 @@ mod tests {
         assert!(fetched(&hosts, Network::Slack, &itself, None).is_err());
         assert_eq!(redirected("https://ca.slack-edge.com/T1-U1-72", "/avatars/a.png").as_deref(), Some("https://ca.slack-edge.com/avatars/a.png"));
         assert_eq!(redirected("https://ca.slack-edge.com/T1-U1-72", "a.png"), None);
+        // The session's headers follow a redirect on a Tiny server only to that same server.
+        assert_eq!(origin("https://tiny.example:8443/v1/media/1?x=1"), Some("https://tiny.example:8443"));
+        assert_eq!(origin("https://tiny.example"), Some("https://tiny.example"));
+        assert_ne!(origin("https://tiny.example/v1/media/1"), origin("http://tiny.example/v1/media/1"));
+        assert_ne!(origin("https://tiny.example/a"), origin("https://tiny.example.other/a"));
     }
 
     #[test]
