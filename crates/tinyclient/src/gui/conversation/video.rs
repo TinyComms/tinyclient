@@ -13,7 +13,7 @@
 //! each frame over as a JPEG. A click pauses, the ring is how far along it is, and the speed is
 //! the voice player's. Muted autoplay follows "Play GIFs and animated stickers".
 
-use super::draw::{badge, play_disc};
+use super::draw::{badge, play_badge, play_disc};
 use super::images::Picture;
 use super::media::{self, Shape};
 use super::player;
@@ -52,7 +52,12 @@ impl Pane {
     /// A video or GIF tile: the play disc over its still, a badge ("GIF", or the length, or
     /// "Loading…" while the file is fetched), a circle for a round video message, and a click
     /// that plays it. A round note plays in the circle. Every other video opens in the system player.
-    pub(super) fn moving(&mut self, message: &Message, attachment: &Attachment, tile: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    ///
+    /// `playing`: the picture under it is an animated image that is decoded whole. It is moving unless
+    /// the setting holds it until hover (`anim::badged`). A moving GIF wears no badge, like one drawn
+    /// as a plain picture; a held one wears the GIF badge with a play mark. A GIF never gets the disc
+    /// over its middle.
+    pub(super) fn moving(&mut self, message: &Message, attachment: &Attachment, tile: Stateful<Div>, playing: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         if attachment.round {
             // The dot stays on a round note that plays in its circle.
             let unplayed_dot = message.media_unread.then(|| div().absolute().bottom(px(8.)).left(px(8.)).size(px(8.)).rounded_full().bg(theme::accent()));
@@ -62,8 +67,13 @@ impl Pane {
         let shape = media::shape(attachment);
         let mut tile = match shape {
             Shape::Gif => {
-                let words = if fetching { "Loading…" } else { "GIF" };
-                tile.child(play_disc()).child(badge(words.to_owned()).left(px(6.)))
+                let held = !playing || anim::badged(anim::Play::Inline);
+                match (fetching, held) {
+                    (true, true) => tile.child(play_badge("Loading…".to_owned()).left(px(6.))),
+                    (true, false) => tile.child(badge("Loading…".to_owned()).left(px(6.))),
+                    (false, true) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
+                    (false, false) => tile,
+                }
             }
             _ => {
                 let words = (attachment.duration > 0).then(|| media::duration_label(attachment.duration));
