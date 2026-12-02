@@ -7463,20 +7463,93 @@ fn slack_sidebar_sections_mixed_types_paging_crud_live_events_and_paid_gating() 
     assert!(bulk.params["insert"].contains("S0CUSTOM1") && bulk.params["insert"].contains("C0GEN"));
     assert!(bulk.params["remove"].contains("S0CHAN"));
 
+    // Starred is a star on Slack, not a section to file in: into it is the move out of the
+    // section and `stars.add`, out of it is the move into a section and `stars.remove`.
+    // Moving the first channel into Starred also creates the local Starred group so it does not
+    // float ungrouped until reload.
+    let (groups_before, _) = world.tree(&space).unwrap();
+    assert!(groups_before.iter().all(|g| g.id != protocol::STARS_SECTION));
+    let stars_before = world.fake.calls(ALPHA, "stars.add").len();
     assert_eq!(
-        world.ask(Request::SectionReorder {
+        world.ask(Request::SectionMoveChannel {
             space: space.clone(),
-            section_ids: vec!["S0CUSTOM1".into(), "S0BIG".into(), "S0CHAN".into()],
+            conversation: alpha("C0GEN"),
+            from_section: Some("S0CUSTOM1".into()),
+            to_section: protocol::STARS_SECTION.into(),
         }),
         Response::Ok
     );
+    let (groups_after, rows_after) = world.tree(&space).unwrap();
+    assert!(groups_after.iter().any(|g| g.id == protocol::STARS_SECTION && g.name == "Starred"));
+    assert_eq!(rows_after.iter().find(|r| r.key.id == "C0GEN").unwrap().group.as_deref(), Some(protocol::STARS_SECTION));
+    let bulk = world.fake.calls(ALPHA, "users.channelSections.channels.bulkUpdate").pop().unwrap();
+    assert_eq!(bulk.params["insert"], "[]");
+    assert!(bulk.params["remove"].contains("S0CUSTOM1") && bulk.params["remove"].contains("C0GEN"));
+    let stars = world.fake.calls(ALPHA, "stars.add");
+    assert_eq!(stars.len(), stars_before + 1);
+    assert_eq!(stars.last().unwrap().params["channel"], "C0GEN");
+    assert_eq!(
+        world.ask(Request::SectionMoveChannel {
+            space: space.clone(),
+            conversation: alpha("C0GEN"),
+            from_section: Some(protocol::STARS_SECTION.into()),
+            to_section: "S0CUSTOM1".into(),
+        }),
+        Response::Ok
+    );
+    let bulk = world.fake.calls(ALPHA, "users.channelSections.channels.bulkUpdate").pop().unwrap();
+    assert_eq!(bulk.params["remove"], "[]");
+    assert!(bulk.params["insert"].contains("S0CUSTOM1") && bulk.params["insert"].contains("C0GEN"));
+    assert_eq!(world.fake.calls(ALPHA, "stars.remove").pop().unwrap().params["channel"], "C0GEN");
+
+    // Once Slack names its Starred section id, reordering translates `STARS_SECTION` back to
+    // Slack's id on the wire, and `channel_sections_removed` with Slack's id removes `STARS_SECTION`.
+    world.fake.push(ALPHA, json!({
+        "type": "channel_sections_upserted",
+        "channel_sections": [{
+            "channel_section_id": "S0STARS",
+            "name": "Starred",
+            "type": "stars"
+        }]
+    }));
+    // Wait until the live event has been processed before reordering with `STARS_SECTION`.
+    world.fake.push(ALPHA, json!({
+        "type": "channel_sections_upserted",
+        "channel_sections": [{
+            "channel_section_id": "S0SYNC",
+            "name": "Sync Marker",
+            "type": "standard"
+        }]
+    }));
+    world.until("stars section alias recorded", || {
+        let (groups, _) = world.tree(&space)?;
+        groups.iter().any(|g| g.id == "S0SYNC").then_some(())
+    });
+    assert_eq!(
+        world.ask(Request::SectionReorder {
+            space: space.clone(),
+            section_ids: vec![protocol::STARS_SECTION.into(), "S0CUSTOM1".into(), "S0BIG".into(), "S0CHAN".into()],
+        }),
+        Response::Ok
+    );
+    let order = world.fake.calls(ALPHA, "users.channelSections.order").pop().unwrap();
+    let wire: Vec<String> = serde_json::from_str(&order.params["channel_section_ids"]).unwrap();
+    assert_eq!(wire, ["S0STARS", "S0CUSTOM1", "S0BIG", "S0CHAN"]);
     let (groups, _) = world.tree(&space).unwrap();
     let positions: Vec<(&str, i32)> = groups
         .iter()
-        .filter(|g| matches!(g.id.as_str(), "S0CUSTOM1" | "S0BIG" | "S0CHAN"))
+        .filter(|g| matches!(g.id.as_str(), "stars" | "S0CUSTOM1" | "S0BIG" | "S0CHAN"))
         .map(|g| (g.id.as_str(), g.position))
         .collect();
-    assert_eq!(positions, [("S0CUSTOM1", 0), ("S0BIG", 1), ("S0CHAN", 2)]);
+    assert_eq!(positions, [("stars", 0), ("S0CUSTOM1", 1), ("S0BIG", 2), ("S0CHAN", 3)]);
+    world.fake.push(ALPHA, json!({
+        "type": "channel_sections_removed",
+        "channel_section_ids": ["S0STARS", "S0SYNC"]
+    }));
+    world.until("aliased stars section removed", || {
+        let (groups, _) = world.tree(&space)?;
+        groups.iter().all(|g| g.id != protocol::STARS_SECTION && g.id != "S0SYNC").then_some(())
+    });
 
     assert_eq!(
         world.ask(Request::SectionDelete {
