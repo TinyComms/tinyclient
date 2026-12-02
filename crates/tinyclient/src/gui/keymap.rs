@@ -1187,6 +1187,7 @@ impl Keymap {
 
     fn parse(text: &str) -> Keymap {
         let mut map = Keymap::stock();
+        let mut rebinds = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1195,7 +1196,14 @@ impl Keymap {
             let Some((id, key)) = line.split_once('\t') else {
                 continue;
             };
-            let _ = if key == NONE { map.unbind(id) } else { map.rebind(id, key) };
+            if key == NONE {
+                let _ = map.unbind(id);
+            } else {
+                rebinds.push((id, key));
+            }
+        }
+        for (id, key) in rebinds {
+            let _ = map.rebind(id, key);
         }
         map
     }
@@ -1332,8 +1340,12 @@ pub(crate) fn prove_no_key() -> Result<(), &'static str> {
     if map.rebind("msg-edit", &stock).is_err() {
         return Err("the key Quick Switcher gave up was not free");
     }
-    if !Keymap::parse(&map.render()).is_unbound("quick-switcher") {
+    let back = Keymap::parse(&map.render());
+    if !back.is_unbound("quick-switcher") {
         return Err("no key did not survive the saved file");
+    }
+    if back.chord("msg-edit") != stock {
+        return Err("the reused key did not survive the saved file");
     }
     map.reset_one("quick-switcher");
     if map.chord("quick-switcher") != stock {
@@ -1435,13 +1447,14 @@ mod tests {
     #[test]
     fn no_key_survives_the_saved_file() {
         let mut map = Keymap::stock();
+        let stock = map.chord("quick-switcher");
         map.unbind("quick-switcher").unwrap();
-        map.rebind("msg-edit", "x").unwrap();
+        map.rebind("msg-edit", &stock).unwrap();
         let text = map.render();
         assert!(text.contains("quick-switcher\tnone\n"), "{text}");
         let back = Keymap::parse(&text);
         assert!(back.is_unbound("quick-switcher"));
-        assert_eq!(back.keys("msg-edit"), ["x"]);
+        assert_eq!(back.keys("msg-edit"), [stock]);
         assert_eq!(Keymap::parse("quick-switcher\t\n").overrides.len(), 0);
     }
 
