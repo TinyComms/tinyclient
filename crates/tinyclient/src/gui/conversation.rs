@@ -4742,7 +4742,7 @@ mod tests {
     /// left Signal, Messages and Tiny server out.
     #[test]
     fn the_empty_conversation_names_every_network_in_rail_order() {
-        let line = empty_conversation_line();
+        let line = Shell::empty_conversation_line();
         let mut from = 0;
         for network in crate::gui::layout::NETWORK_ORDER {
             let name = network.label();
