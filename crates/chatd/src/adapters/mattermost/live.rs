@@ -52,10 +52,13 @@ impl Mattermost {
         match frame["event"].as_str().unwrap_or_default() {
             "posted" | "post_edited" => {
                 let Some(post) = inner::<Post>(data, "post") else { return Ok(()) };
+                if !super::safe_id(&post.id) || !super::safe_id(&post.channel_id) || (!post.root_id.is_empty() && !super::safe_id(&post.root_id)) {
+                    return Ok(());
+                }
                 self.heard(&post, data["mentions"].as_str().is_some_and(|ids| ids.contains(&self.me)))
             }
             "post_deleted" => match inner::<Post>(data, "post") {
-                Some(post) => {
+                Some(post) if super::safe_id(&post.id) && super::safe_id(&post.channel_id) && (post.root_id.is_empty() || super::safe_id(&post.root_id)) => {
                     self.ctx.deleted(&post.home(), &post.id)?;
                     if post.is_reply() {
                         self.state().counted.remove(&post.id);
@@ -66,20 +69,29 @@ impl Mattermost {
                     }
                     Ok(())
                 }
-                None => Ok(()),
+                _ => Ok(()),
             },
             event @ ("reaction_added" | "reaction_removed") => {
                 let Some(reacted) = inner::<Reacted>(data, "reaction") else { return Ok(()) };
+                if !super::safe_id(&reacted.post_id) || !super::safe_id(&reacted.user_id) || !super::safe_emoji_name(&reacted.emoji_name) {
+                    return Ok(());
+                }
                 if let Err(fault) = self.learn(std::iter::once(reacted.user_id.as_str())) {
                     tracing::debug!("chatd: Mattermost: {}", fault.words());
                 }
                 let who = self.name_of(&reacted.user_id);
                 let budget = std::cell::Cell::new(1);
                 let custom = |name: &str| self.emoji_file(name, &budget);
-                let reaction = super::model::reactions(std::slice::from_ref(&reacted), &self.me, &custom).remove(0);
+                let Some(reaction) = super::model::reactions(std::slice::from_ref(&reacted), &self.me, &custom).into_iter().next() else {
+                    return Ok(());
+                };
                 // The post may be a reply, in its thread, or a root, in its channel and in its thread:
                 // the others are not there, and a reaction on a post that is not there is nothing.
-                let mut homes = vec![channel.to_owned(), super::thread_id(channel, &reacted.post_id)];
+                let mut homes = Vec::new();
+                if super::safe_id(channel) {
+                    homes.push(channel.to_owned());
+                    homes.push(super::thread_id(channel, &reacted.post_id));
+                }
                 if let Some(home) = self.ctx.conversation_of_message(&reacted.post_id)? {
                     homes.push(home);
                 }
@@ -99,7 +111,7 @@ impl Mattermost {
             }
             "typing" => {
                 let user = data["user_id"].as_str().unwrap_or_default();
-                if !user.is_empty() && user != self.me {
+                if super::safe_id(user) && super::safe_id(channel) && user != self.me {
                     if let Err(fault) = self.learn(std::iter::once(user)) {
                         tracing::debug!("chatd: Mattermost: {}", fault.words());
                     }
@@ -141,8 +153,15 @@ impl Mattermost {
 
     /// The user read a channel, here or somewhere else: its counts are what the server now says.
     fn viewed(&self, channel: &str) -> Result<(), Failure> {
+        if !super::safe_id(channel) {
+            return Ok(());
+        }
         let Some(mut chan) = self.state().channels.get(channel).cloned() else { return Ok(()) };
-        let member: Member = self.get(&format!("/channels/{channel}/members/me"), &[])?;
+        let member: Member = match self.get(&format!("/channels/{channel}/members/me"), &[]) {
+            Ok(member) => member,
+            Err(super::api::Fault::Forbidden(_) | super::api::Fault::Missing(_)) => return Ok(()),
+            Err(fault) => return Err(fault.into()),
+        };
         // Read up to here means nothing in it is unread, whatever total this copy of the row has.
         chan.total_msg_count = chan.total_msg_count.max(member.msg_count);
         let total = chan.total_msg_count;

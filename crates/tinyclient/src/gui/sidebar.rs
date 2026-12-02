@@ -176,6 +176,11 @@ pub struct State {
     slack_menu: bool,
     /// Captured window bounds of the Slack workspace header trigger for `placed(...)`.
     slack_header: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// The Mattermost server on show, and whether its switcher menu is open.
+    pub mattermost: Option<Key>,
+    mattermost_menu: bool,
+    /// Captured window bounds of the Mattermost server header trigger for `placed(...)`.
+    mattermost_header: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub spaces_loaded: bool,
     /// Groups the user opened or closed against how they start, and what they revealed.
     opened: HashSet<String>,
@@ -491,6 +496,9 @@ impl State {
             slack: None,
             slack_menu: false,
             slack_header: Rc::default(),
+            mattermost: None,
+            mattermost_menu: false,
+            mattermost_header: Rc::default(),
             spaces_loaded: false,
             opened: HashSet::new(),
             closed: HashSet::new(),
@@ -738,7 +746,12 @@ impl Shell {
         let network = conversation.key.network;
         if matches!(network, Network::Slack | Network::Mattermost) {
             if let Some(id) = conversation.space.clone() {
-                self.sidebar_state.slack = Some(Key { id, ..conversation.key.clone() });
+                let space = Some(Key { id, ..conversation.key.clone() });
+                if network == Network::Slack {
+                    self.sidebar_state.slack = space;
+                } else {
+                    self.sidebar_state.mattermost = space;
+                }
             }
             if self.sidebar_state.mode == Mode::Network(network) {
                 self.show_mode(cx);
@@ -768,6 +781,7 @@ impl Shell {
         state.switch_mode(mode);
         state.cursor = None;
         state.slack_menu = false;
+        state.mattermost_menu = false;
         if !keep_discord {
             state.home_unread = false;
         }
@@ -882,7 +896,12 @@ impl Shell {
     /// The workspace a tree network shows (Slack, Mattermost): the one last used, else the first.
     pub(super) fn workspace_space(&self, network: Network) -> Option<Key> {
         let here: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == network).collect();
-        let kept = self.sidebar_state.slack.as_ref().filter(|key| here.iter().any(|s| &s.key == *key));
+        let selected = match network {
+            Network::Slack => self.sidebar_state.slack.as_ref(),
+            Network::Mattermost => self.sidebar_state.mattermost.as_ref(),
+            _ => None,
+        };
+        let kept = selected.filter(|key| here.iter().any(|s| &s.key == *key));
         kept.cloned().or_else(|| here.first().map(|s| s.key.clone()))
     }
 
@@ -2608,19 +2627,7 @@ impl Shell {
             }
             Mode::People => strip.child(pane_title("People")),
             Mode::Network(Network::Slack) => self.slack_title(strip, effective_width, cx),
-            // A Mattermost server's strip is its name and the All and Unread segments. The rail
-            // switches between servers.
-            Mode::Network(Network::Mattermost) => {
-                let key = self.workspace_space(Network::Mattermost);
-                let name = key.as_ref().and_then(|key| self.spaces.iter().find(|space| &space.key == key)).map_or_else(|| Network::Mattermost.label().to_owned(), |space| space.name.clone());
-                let unread = self.sidebar_state.home_unread;
-                let news = key.as_ref().and_then(|key| self.trees.get(key)).map_or(0, |tree| tree.conversations.iter().filter(|c| c.badge() != Badge::None).count() as u32);
-                let choices = [("mm-all", "All", 0, !unread), ("mm-unread", "Unread", news, unread)];
-                strip
-                    .child(network_icon(Network::Mattermost, 20.))
-                    .child(div().flex_1().min_w_0().truncate().type_title().text_color(theme::text()).child(name))
-                    .child(self.segments(&choices, self.sidebar_state.width.get() >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
-            }
+            Mode::Network(Network::Mattermost) => self.mattermost_title(strip, effective_width, cx),
             // A Tiny server's strip is its header: its icon and name, which open its menu.
             Mode::Network(Network::Tiny) if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.link(Network::Tiny) == Link::Connected) => {
                 strip.child(self.tiny_header(cx))
@@ -2948,13 +2955,157 @@ impl Shell {
         false
     }
 
-    /// Closes the Slack header's menu. False when it was not open.
-    pub(in crate::gui) fn close_slack_menu(&mut self, cx: &mut Context<Self>) -> bool {
-        let was = std::mem::take(&mut self.sidebar_state.slack_menu);
-        if was {
-            cx.notify();
+    /// The Mattermost header: current server name (clickable switcher menu matching Slack when
+    /// connected to one or more servers) and All / Unread segments, stacking compactly `< 320.`.
+    fn mattermost_title(&self, strip: Div, effective_width: f32, cx: &mut Context<Self>) -> Div {
+        let Some(key) = self.workspace_space(Network::Mattermost) else {
+            return strip.child(network_icon(Network::Mattermost, 20.)).child(pane_title(Network::Mattermost.label()));
+        };
+        let space = self.spaces.iter().find(|s| s.key == key);
+        let name = space.map_or_else(|| Network::Mattermost.label().to_owned(), |s| s.name.clone());
+        let others: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == Network::Mattermost && s.key != key).collect();
+        let mentions = self.slack_mentions(&others);
+        let attention = others.iter().map(|s| s.attention).sum::<u32>();
+        let elsewhere = match (mentions, attention, others.iter().any(|s| s.unread)) {
+            (0, 0, false) => None,
+            (0, 0, true) => Some(badge_dot(8., theme::unread())),
+            (0, count, _) => Some(super::components::badge_count_unread(count)),
+            (count, _, _) => Some(badge_mention(count)),
+        };
+        let unread = self.sidebar_state.home_unread;
+        let news = self.trees.get(&key).map_or(0, |tree| tree.conversations.iter().filter(|c| c.badge() != Badge::None).count() as u32);
+        let choices = [("mm-all", "All", 0, !unread), ("mm-unread", "Unread", news, unread)];
+        let header_bounds = self.sidebar_state.mattermost_header.clone();
+        let top = strip.child(
+            div()
+                .id("mattermost-server")
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_state.mattermost_menu = !this.sidebar_state.mattermost_menu;
+                    cx.notify();
+                }))
+                .child(network_icon(Network::Mattermost, 20.))
+                .child(div().min_w_0().truncate().type_title().text_color(theme::text()).child(name))
+                .child(glyph("icons/chevron-down.svg", 12., theme::text_faint()))
+                .children(elsewhere)
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            header_bounds.set(Some(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+        );
+        if effective_width < 320. {
+            let tabs = self.segments_compact(&choices, effective_width >= 240., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .child(top)
+                .child(div().flex_none().px(px(theme::INSET)).pb(px(8.)).flex().child(tabs))
+        } else {
+            top.child(self.segments(&choices, effective_width >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
         }
-        was
+    }
+
+    /// The Mattermost header's server switcher and sign-out rows.
+    fn mattermost_menu_body(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.sidebar_state.mattermost_menu {
+            return None;
+        }
+        let current = self.workspace_space(Network::Mattermost);
+        let snapshot = self.snapshot.as_ref()?;
+        let phone = super::phone::active();
+        let mut menu = div().w_full().flex().flex_col();
+        let servers: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == Network::Mattermost).collect();
+        if servers.len() > 1 {
+            menu = menu.child(super::components::menu_label("Servers"));
+            for (ix, space) in servers.iter().enumerate() {
+                let key = space.key.clone();
+                let link = snapshot.account_link(&space.key);
+                let words = (link != Link::Connected).then(|| super::components::link_word(link));
+                let row = div()
+                    .id(("mattermost-server-row", ix))
+                    .h(px(if phone { theme::row_height(theme::ROW_ONE) } else { 28. }))
+                    .px(px(8.))
+                    .mx(px(4.))
+                    .rounded(px(theme::R_CONTROL))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .when(current.as_ref() == Some(&space.key), |row| row.bg(theme::selected()))
+                    .when(!phone, |row| row.hover(|style| style.bg(theme::hover())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sidebar_state.mattermost = Some(key.clone());
+                        this.sidebar_state.mattermost_menu = false;
+                        this.show_mode(cx);
+                    }))
+                    .child(network_icon(Network::Mattermost, 20.))
+                    .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(space.name.clone()))
+                    .children(words.map(|words| div().type_small().text_color(theme::text_soft()).child(words)))
+                    .children(rollup_badge(space.attention, space.unread));
+                menu = menu.child(row);
+            }
+            menu = menu.child(super::components::menu_separator());
+        }
+        let account = current.as_ref().map(Key::account);
+        let name = current
+            .as_ref()
+            .and_then(|key| self.spaces.iter().find(|s| &s.key == key))
+            .map_or_else(|| Network::Mattermost.label().to_owned(), |s| s.name.clone());
+        menu = menu.child(super::components::menu_item_danger("mattermost-sign-out", Some("icons/log-out.svg"), format!("Sign out of {name}")).on_click(cx.listener(move |this, _, _, cx| {
+            this.sidebar_state.mattermost_menu = false;
+            if let Some(account) = account.clone() {
+                this.sign_out(account, false, cx);
+            }
+        })));
+        Some(menu)
+    }
+
+    /// The Mattermost header's menu on desktop, placed below the server header at `Layer::Menu`.
+    fn mattermost_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let body = self.mattermost_menu_body(cx)?;
+        let anchor = self.sidebar_state.mattermost_header.get().unwrap_or_else(|| {
+            place::anchor(super::layout::RAIL_WIDTH + 12., 12., 200., 28.)
+        });
+        let panel = fade_in(
+            "mattermost-menu-fade",
+            120,
+            super::components::menu()
+                .w(px(280.))
+                .max_w_full()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.sidebar_state.mattermost_menu = false;
+                    cx.notify();
+                }))
+                .child(body),
+        );
+        Some(placed("mattermost-menu", Place::Below(anchor), Layer::Menu, window, panel))
+    }
+
+    /// Closes the Slack or Mattermost header's menu. False when neither was open.
+    pub(in crate::gui) fn close_slack_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_slack = std::mem::take(&mut self.sidebar_state.slack_menu);
+        let was_mm = std::mem::take(&mut self.sidebar_state.mattermost_menu);
+        if was_slack || was_mm {
+            cx.notify();
+            true
+        } else {
+            false
+        }
     }
 
     /// Moves a Slack conversation into another sidebar section (`Request::SectionMoveChannel`).
@@ -2983,12 +3134,13 @@ impl Shell {
         );
     }
 
-    /// The Slack header's menu on a phone: the same rows as a bottom sheet over the screen.
+    /// The Slack or Mattermost header's menu on a phone: the same rows as a bottom sheet over the screen.
     pub(in crate::gui) fn phone_slack_sheet(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        let body = self.slack_menu_body(cx)?;
+        let body = self.slack_menu_body(cx).or_else(|| self.mattermost_menu_body(cx))?;
         let tall = f32::from(window.viewport_size().height);
         let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
             this.sidebar_state.slack_menu = false;
+            this.sidebar_state.mattermost_menu = false;
             cx.notify();
         });
         Some(super::phone::sheet("phone-slack-menu", tall, body, close))
@@ -6997,7 +7149,7 @@ impl Shell {
             .children(super::playing::draw(self, window, cx))
             .children(self.slots.call_dock.and_then(|draw| draw(self, window, cx)))
             .children(tiny.then(|| self.tiny_user_panel(cx)).flatten())
-            .when(!phone, |sidebar| sidebar.children(self.slack_menu(window, cx)))
+            .when(!phone, |sidebar| sidebar.children(self.slack_menu(window, cx)).children(self.mattermost_menu(window, cx)))
     }
 }
 

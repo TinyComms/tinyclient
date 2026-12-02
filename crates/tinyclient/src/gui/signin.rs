@@ -706,6 +706,7 @@ impl Sheet {
         self.country.update(cx, |input, cx| input.set_text("+1", cx));
         self.url.update(cx, |input, cx| input.set_text("", cx));
         self.invite.update(cx, |input, cx| input.set_text("", cx));
+        self.login.update(cx, |input, cx| input.set_text("", cx));
     }
 
     /// Drops a typed code and password. They live nowhere else.
@@ -1222,7 +1223,7 @@ impl Sheet {
             .children(back)
             .child(network_icon(self.network, 28.))
             .child(div().flex_1().min_w_0().type_title().child(title))
-            .child(modal_close_button("signin-close-x", cx.listener(|this, _, _, cx| this.close(false, cx))))
+            .child(modal_close_button("signin-close-x", cx.listener(|this, _, _, cx| this.close(true, cx))))
     }
 
     fn cancel(&self, label: &'static str, cx: &Context<Sheet>) -> Stateful<Div> {

@@ -2197,7 +2197,7 @@ impl Shell {
             } else if network == Network::Tiny {
                 add(network, "Add a Tiny server", "Join with a code", true, false);
             } else if network == Network::Mattermost {
-                add(network, "Add a Mattermost server", "Sign in with a token", true, false);
+                add(network, "Add a Mattermost server", "Your server, user name and password", true, false);
             }
         }
         for network in NETWORK_ORDER.into_iter().filter(|network| !AVAILABLE.contains(network)).filter(offered) {

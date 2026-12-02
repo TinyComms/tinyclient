@@ -14,6 +14,8 @@ const BODY_MAX: u64 = 16 * 1024 * 1024;
 pub(super) enum Fault {
     /// The server does not accept the token (any more). Asking again cannot help.
     SignedOut(String),
+    /// The server refused permission (403). Retrying the same request cannot help.
+    Forbidden(String),
     /// The server could not be reached at all.
     Unreachable(String),
     /// There is no such thing on the server (a 404): an emoji name that is not one.
@@ -24,7 +26,7 @@ pub(super) enum Fault {
 impl Fault {
     pub(super) fn words(&self) -> &str {
         match self {
-            Fault::SignedOut(words) | Fault::Unreachable(words) | Fault::Missing(words) | Fault::Failed(words) => words,
+            Fault::SignedOut(words) | Fault::Forbidden(words) | Fault::Unreachable(words) | Fault::Missing(words) | Fault::Failed(words) => words,
         }
     }
 }
@@ -143,6 +145,7 @@ impl Api {
             200..=299 => Ok(body),
             300..=399 => Err(Fault::Failed("The server moved. Sign in again with its new address.".to_owned())),
             401 => Err(Fault::SignedOut("Your Mattermost session has ended. Sign in again.".to_owned())),
+            403 => Err(Fault::Forbidden(refusal(status, &body))),
             404 => Err(Fault::Missing(refusal(status, &body))),
             _ => Err(Fault::Failed(refusal(status, &body))),
         }

@@ -341,7 +341,7 @@ impl World {
     fn spawn(signed_in: bool) -> World {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let fake = Fake::start();
-        let dir = std::path::absolute(format!("/tmp/tinyclient-mm-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))).unwrap();
+        let dir = std::env::temp_dir().join(format!("tinyclient-mm-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).unwrap();
         let log = if std::env::var_os("TINYCLIENT_TEST_LOG").is_some() { Stdio::inherit() } else { Stdio::null() };
         let mut command = Command::new(std::env::var("CHATD_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_chatd").to_owned()));

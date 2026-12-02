@@ -53,8 +53,16 @@ impl Hosts {
         // attaches the bearer only when the address is its own.
         // The same for Mattermost, whose files are on the user's own server: the adapter adds the
         // session only to an address under that server's.
-        if network == Network::Tiny || network == Network::Mattermost {
+        if network == Network::Tiny {
             return Some(Trust::Session);
+        }
+        if network == Network::Mattermost {
+            // Mattermost refuses cleartext HTTP over the open internet; local/private/test hosts
+            // stay allowed, and the adapter still checks `same_server` before adding its bearer.
+            if secure || protocol::reach(url) != protocol::Reach::Open || self.local.iter().any(|(local, _)| *local == host) {
+                return Some(Trust::Session);
+            }
+            return None;
         }
         if let Some((_, trust)) = self.local.iter().find(|(local, _)| *local == host) {
             // A workspace file on the test server needs the session, the same as files.slack.com.
@@ -285,9 +293,11 @@ fn get(hosts: &Hosts, agent: &ureq::Agent, want: &Want, from: &Download, buffer:
         if let Some(limit) = ranged {
             request = request.header("Range", &format!("bytes=0-{}", limit.saturating_sub(1)));
         }
-        // A Tiny server is any host, so its list cannot say where a redirect may take the
-        // session: the headers stay with the server the adapter chose them for.
-        let same_server = want.network != Network::Tiny || origin(&url).is_some_and(|to| Some(to) == origin(&from.url));
+        // Self-hosted servers (Tiny, Mattermost) can be any host, so a redirect could lead
+        // anywhere (SSRF or bearer leak). Headers stay with the origin the adapter approved, and
+        // 3xx redirects are refused outright, matching `tiny.rs` and `mattermost/api.rs`.
+        let self_hosted = matches!(want.network, Network::Tiny | Network::Mattermost);
+        let same_server = !self_hosted || origin(&url).is_some_and(|to| Some(to) == origin(&from.url));
         if trust == Trust::Session && same_server {
             for (name, value) in &from.headers {
                 request = request.header(name.as_str(), value.as_str());
@@ -301,7 +311,7 @@ fn get(hosts: &Hosts, agent: &ureq::Agent, want: &Want, from: &Download, buffer:
             200 => break response,
             206 if ranged.is_some() || want.span.is_some() => break response,
             gone @ (403 | 404) => return Err(Failed::Gone(gone)),
-            moved @ (301 | 302 | 303 | 307 | 308) if hops < REDIRECTS => {
+            moved @ (301 | 302 | 303 | 307 | 308) if !self_hosted && hops < REDIRECTS => {
                 let location = response.headers().get("location").and_then(|value| value.to_str().ok());
                 url = location.and_then(|location| redirected(&url, location)).ok_or_else(|| Failed::Other(format!("The server answered {moved}.")))?;
                 hops += 1;
@@ -755,8 +765,13 @@ mod tests {
         assert_eq!(trust(Network::Tiny, "http://127.0.0.1:9/v1/media/a"), Some(Trust::Session));
         assert_eq!(trust(Network::Tiny, "https://chat.example@evil.example/v1/media/a"), None);
         // Mattermost is the same: the address is the user's own server, and its adapter adds the
-        // session only to one under that server (`same_server`), so the host is not decided here.
+        // session only to one under that server (`same_server`), but plain HTTP over the open
+        // internet is still refused here.
         assert_eq!(trust(Network::Mattermost, "https://mm.example/api/v4/files/a"), Some(Trust::Session));
+        assert_eq!(trust(Network::Mattermost, "http://127.0.0.1:8065/api/v4/files/a"), Some(Trust::Session));
+        assert_eq!(trust(Network::Mattermost, "http://192.168.1.20:8065/api/v4/files/a"), Some(Trust::Session));
+        assert_eq!(trust(Network::Mattermost, "http://mm.example/api/v4/files/a"), None);
+        assert_eq!(trust(Network::Mattermost, "https://mm.example@evil.example/api/v4/files/a"), None);
     }
 
     #[test]
@@ -830,6 +845,16 @@ mod tests {
         assert_eq!(origin("https://tiny.example"), Some("https://tiny.example"));
         assert_ne!(origin("https://tiny.example/v1/media/1"), origin("http://tiny.example/v1/media/1"));
         assert_ne!(origin("https://tiny.example/a"), origin("https://tiny.example.other/a"));
+
+        // Self-hosted servers (Mattermost, Tiny) refuse 3xx redirects completely so a cross-origin
+        // 302 can never receive the Authorization header or trigger SSRF.
+        for network in [Network::Mattermost, Network::Tiny] {
+            let target = format!("http://localhost:{port}/stolen.png");
+            let first = via(&target);
+            let (commands, _) = adapter(first.clone());
+            assert!(fetched(&hosts, network, &first, Some(&commands)).is_err(), "{network:?} must refuse 302");
+            assert!(asked.try_recv().is_err(), "{network:?} must never contact redirect target or send Authorization");
+        }
     }
 
     #[test]

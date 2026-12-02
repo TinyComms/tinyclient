@@ -60,7 +60,8 @@ impl Chan {
             return None;
         }
         let (a, b) = self.name.split_once("__")?;
-        Some(if a == me { b } else { a }.to_owned())
+        let other = if a == me { b } else { a };
+        super::safe_id(other).then(|| other.to_owned())
     }
 }
 
@@ -223,7 +224,12 @@ pub(super) struct Page {
 impl Page {
     /// The page's posts, oldest first.
     pub(super) fn oldest_first(&self) -> Vec<&Post> {
-        self.order.iter().rev().filter_map(|id| self.posts.get(id)).filter(|post| post.delete_at == 0).collect()
+        self.order
+            .iter()
+            .rev()
+            .filter_map(|id| self.posts.get(id))
+            .filter(|post| post.delete_at == 0 && super::safe_id(&post.id))
+            .collect()
     }
 }
 
@@ -299,14 +305,15 @@ pub(super) fn message(post: &Post, cast: &Cast, direct: bool, found: &mut Files)
     let outgoing = post.user_id == cast.me;
     let (text, spans) = super::markdown::read(&post.message, cast.emoji);
     let name = (cast.name_of)(&post.user_id);
-    let mut message = Message::plain(post.id.clone(), name, text, post.create_at / 1000, outgoing);
+    let sent = post.create_at.div_euclid(1000);
+    let mut message = Message::plain(post.id.clone(), name, text, sent, outgoing);
     message.sender.id = post.user_id.clone();
     message.sender.avatar = (cast.avatar)(&post.user_id);
-    message.attachments = post.metadata.files.iter().filter(|file| !file.id.is_empty()).map(|file| attachment(file, cast.api, found)).collect();
-    message.sent_subsec_millis = (post.create_at % 1000) as u32;
+    message.attachments = post.metadata.files.iter().filter(|file| super::safe_id(&file.id)).map(|file| attachment(file, cast.api, found)).collect();
+    message.sent_subsec_millis = post.create_at.rem_euclid(1000) as u32;
     message.spans = spans;
     message.edited = post.edit_at > 0;
-    message.edited_at = (post.edit_at > 0).then_some(post.edit_at / 1000);
+    message.edited_at = (post.edit_at > 0).then_some(post.edit_at.div_euclid(1000));
     message.mentions_me = !outgoing && (direct || names_me(&post.message, cast.my_handle));
     if post.kind.starts_with("system_") {
         message.kind = MessageKind::System;
@@ -317,7 +324,7 @@ pub(super) fn message(post: &Post, cast: &Cast, direct: bool, found: &mut Files)
     }
     // A root with replies says how many, and opens them in the pane beside the channel.
     if !post.is_reply() && post.reply_count > 0 {
-        let last = if post.last_reply_at > 0 { post.last_reply_at / 1000 } else { post.create_at / 1000 };
+        let last = if post.last_reply_at > 0 { post.last_reply_at.div_euclid(1000) } else { sent };
         message.thread = Some(ThreadSummary { id: super::thread_id(&post.channel_id, &post.id), replies: post.reply_count, last, participants: Vec::new(), unread: 0 });
     }
     message.reactions = reactions(&post.metadata.reactions, cast.me, cast.emoji);
@@ -328,6 +335,9 @@ pub(super) fn message(post: &Post, cast: &Cast, direct: bool, found: &mut Files)
 pub(super) fn reactions(all: &[Reacted], me: &str, custom: &dyn Fn(&str) -> Option<MediaFile>) -> Vec<Reaction> {
     let mut out: Vec<Reaction> = Vec::new();
     for reacted in all {
+        if !super::safe_emoji_name(&reacted.emoji_name) {
+            continue;
+        }
         let standard = super::super::slack::emoji::standard(&reacted.emoji_name);
         let file = if standard.is_none() { custom(&reacted.emoji_name) } else { None };
         let emoji = standard.unwrap_or_else(|| format!(":{}:", reacted.emoji_name));
@@ -518,5 +528,29 @@ mod tests {
         .unwrap();
         let ids: Vec<&str> = page.oldest_first().iter().map(|post| post.id.as_str()).collect();
         assert_eq!(ids, ["a", "c"]);
+    }
+
+    #[test]
+    fn unsafe_file_ids_emoji_names_and_negative_timestamps_are_handled_safely() {
+        let bad_file = File { id: "../secret".into(), name: "x.png".into(), mime_type: "image/png".into(), ..File::default() };
+        let mut found = Files::default();
+        let post = Post {
+            id: "p1".into(),
+            user_id: "u2".into(),
+            create_at: -1,
+            metadata: Meta {
+                files: vec![bad_file],
+                reactions: vec![
+                    Reacted { user_id: "u2".into(), post_id: "p1".into(), emoji_name: "../evil".into() },
+                    Reacted { user_id: "u2".into(), post_id: "p1".into(), emoji_name: "+1".into() },
+                ],
+            },
+            ..Post::default()
+        };
+        let msg = message(&post, &cast(), false, &mut found);
+        assert!(msg.attachments.is_empty(), "unsafe file id must be dropped");
+        assert!(found.files.is_empty(), "unsafe file url must not be recorded");
+        assert_eq!(msg.reactions.len(), 1, "unsafe reaction emoji name must be dropped");
+        assert_eq!((msg.sent, msg.sent_subsec_millis), (-1, 999), "negative create_at must not wrap subsec millis");
     }
 }

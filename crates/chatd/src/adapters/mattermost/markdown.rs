@@ -10,6 +10,9 @@ use protocol::{MediaFile, Span, Style};
 /// The picture of a custom emoji by its name, if it is one.
 pub(super) type Custom<'a> = &'a dyn Fn(&str) -> Option<MediaFile>;
 
+/// Deepest nested inline markup parsed; anything deeper stays literal to prevent stack overflow.
+const MAX_DEPTH: u8 = 8;
+
 /// The text without its markers, and the ranges that carry what the markers asked for.
 pub(super) fn read(source: &str, custom: Custom) -> (String, Vec<Span>) {
     let mut out = String::with_capacity(source.len());
@@ -38,16 +41,16 @@ pub(super) fn read(source: &str, custom: Custom) -> (String, Vec<Span>) {
         let start = out.len();
         let (indent, rest) = split_indent(line);
         let block = if let Some((level, rest)) = heading(rest) {
-            inline(rest, &mut out, &mut spans, custom);
+            inline(rest, &mut out, &mut spans, custom, 0);
             Some(Style::Heading { level })
         } else if let Some(rest) = rest.strip_prefix("> ").or_else(|| rest.strip_prefix('>')) {
-            inline(rest, &mut out, &mut spans, custom);
+            inline(rest, &mut out, &mut spans, custom, 0);
             Some(Style::Quote)
         } else if let Some((ordered, rest)) = list_item(rest) {
-            inline(rest, &mut out, &mut spans, custom);
+            inline(rest, &mut out, &mut spans, custom, 0);
             Some(Style::ListItem { ordered, depth: (indent / 2).min(6) as u8 })
         } else {
-            inline(line, &mut out, &mut spans, custom);
+            inline(line, &mut out, &mut spans, custom, 0);
             None
         };
         if let Some(style) = block {
@@ -93,7 +96,11 @@ fn list_item(line: &str) -> Option<(bool, &str)> {
 }
 
 /// One line's inline markup, appended to `out` with its ranges.
-fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>, custom: Custom) {
+fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>, custom: Custom, depth: u8) {
+    if depth >= MAX_DEPTH {
+        out.push_str(text);
+        return;
+    }
     let mut at = 0;
     while at < text.len() {
         let rest = &text[at..];
@@ -114,7 +121,7 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>, custom: Custom) {
             let word_edge = marker == "__" && before.is_some_and(char::is_alphanumeric);
             if !word_edge {
                 if let Some(close) = closing(rest, marker.len(), marker, false) {
-                    wrap(&rest[marker.len()..close], style, out, spans, custom);
+                    wrap(&rest[marker.len()..close], style, out, spans, custom, depth + 1);
                     at += close + marker.len();
                     continue;
                 }
@@ -123,8 +130,9 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>, custom: Custom) {
         if first == '*' || first == '_' {
             let word_edge = first == '_' && before.is_some_and(char::is_alphanumeric);
             if !word_edge {
-                if let Some(close) = closing(rest, 1, &first.to_string(), first == '_') {
-                    wrap(&rest[1..close], Style::Italic, out, spans, custom);
+                let marker = if first == '*' { "*" } else { "_" };
+                if let Some(close) = closing(rest, 1, marker, first == '_') {
+                    wrap(&rest[1..close], Style::Italic, out, spans, custom, depth + 1);
                     at += close + 1;
                     continue;
                 }
@@ -132,8 +140,8 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>, custom: Custom) {
         }
         if first == '`' {
             let ticks = rest.bytes().take_while(|&byte| byte == b'`').count();
-            let marker = "`".repeat(ticks);
-            if let Some(close) = rest[ticks..].find(&marker).map(|found| found + ticks) {
+            let marker = &rest[..ticks];
+            if let Some(close) = rest[ticks..].find(marker).map(|found| found + ticks) {
                 let code = rest[ticks..close].trim_matches(' ');
                 let start = out.len();
                 out.push_str(code);
@@ -141,11 +149,14 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>, custom: Custom) {
                 at += close + ticks;
                 continue;
             }
+            out.push_str(marker);
+            at += ticks;
+            continue;
         }
         if first == '[' {
             if let Some((label, url, used)) = link(rest) {
                 let start = out.len();
-                inline(label, out, spans, custom);
+                inline(label, out, spans, custom, depth + 1);
                 span(spans, start, out.len(), Style::Link { url: url.to_owned() });
                 at += used;
                 continue;
@@ -183,9 +194,9 @@ fn inline(text: &str, out: &mut String, spans: &mut Vec<Span>, custom: Custom) {
     }
 }
 
-fn wrap(inner: &str, style: Style, out: &mut String, spans: &mut Vec<Span>, custom: Custom) {
+fn wrap(inner: &str, style: Style, out: &mut String, spans: &mut Vec<Span>, custom: Custom, depth: u8) {
     let start = out.len();
-    inline(inner, out, spans, custom);
+    inline(inner, out, spans, custom, depth);
     span(spans, start, out.len(), style);
 }
 
@@ -337,5 +348,21 @@ mod tests {
         // A standard name never asks for the server's.
         let never = |_: &str| -> Option<MediaFile> { panic!("asked about a standard emoji") };
         assert_eq!(read(":smile:", &never).0, "\u{1F604}");
+    }
+
+    #[test]
+    fn deep_nesting_is_capped_without_overflowing_the_stack() {
+        let nested = format!("{}x{}", "**a ".repeat(2000), "**".repeat(2000));
+        let (text, spans) = read(&nested, &none);
+        assert!(text.contains('x'));
+        assert!(spans.len() <= usize::from(MAX_DEPTH));
+    }
+
+    #[test]
+    fn long_unmatched_backtick_run_stays_linear_and_literal() {
+        let ticks = format!("x {}", "`".repeat(16_383));
+        let (text, spans) = read(&ticks, &none);
+        assert_eq!(text, ticks);
+        assert!(spans.is_empty());
     }
 }

@@ -87,11 +87,35 @@ impl Saved {
     }
 }
 
+/// Whether a server-supplied id (user, channel, team, post, file, emoji) is safe to place in a
+/// REST path segment, file name, or keychain account key. Matches `tiny::safe_id`.
+pub(super) fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether a Mattermost emoji / reaction name is safe to place in a REST path segment.
+pub(super) fn safe_emoji_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+}
+
 fn parse(session: &str) -> Result<Saved, String> {
-    let saved: Saved = serde_json::from_str(session).map_err(|_| "the Mattermost session is unreadable".to_owned())?;
-    if saved.url.is_empty() || saved.token.is_empty() || saved.user_id.is_empty() {
+    let mut saved: Saved = serde_json::from_str(session).map_err(|_| "the Mattermost session is unreadable".to_owned())?;
+    if !(saved.url.starts_with("https://") || saved.url.starts_with("http://")) {
+        return Err("the Mattermost session address is not allowed".to_owned());
+    }
+    let Some(url) = signin::address(&saved.url) else {
+        return Err("the Mattermost session address is not allowed".to_owned());
+    };
+    if saved.token.is_empty() || !safe_id(&saved.user_id) {
         return Err("the Mattermost session is incomplete".to_owned());
     }
+    saved.url = url;
     Ok(saved)
 }
 
@@ -245,7 +269,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
 impl From<Fault> for Failure {
     fn from(fault: Fault) -> Failure {
         match fault {
-            Fault::SignedOut(words) => Failure::SignedOut(words),
+            Fault::SignedOut(words) | Fault::Forbidden(words) => Failure::SignedOut(words),
             Fault::Unreachable(words) | Fault::Missing(words) | Fault::Failed(words) => Failure::Dropped(words),
         }
     }
@@ -303,6 +327,9 @@ impl Mattermost {
 
     fn run(&self) -> Result<std::convert::Infallible, Failure> {
         let me: User = self.get("/users/me", &[])?;
+        if !safe_id(&me.id) {
+            return Err(Failure::Dropped("Mattermost answered an unreadable user id.".to_owned()));
+        }
         {
             let mut state = self.state();
             state.handle = me.username.clone();
@@ -324,12 +351,13 @@ impl Mattermost {
     /// the direct and group chats, which belong to no team. With how much of each is unread.
     fn sync_chats(&self) -> Result<(), Failure> {
         let mut teams: Vec<Team> = self.get("/users/me/teams", &[])?;
-        teams.retain(|team| team.delete_at == 0);
+        teams.retain(|team| team.delete_at == 0 && safe_id(&team.id));
         teams.sort_by_key(|team| team.title().to_lowercase());
+        teams.truncate(KEEP);
         self.ctx.spaces(&[crate::store::SpaceRow { id: SPACE.to_owned(), name: self.host.clone(), icon: None, position: 0 }])?;
 
         let mut channels: Vec<Chan> = self.get("/users/me/channels", &[("include_deleted", "false")])?;
-        channels.retain(|chan| chan.delete_at == 0);
+        channels.retain(|chan| chan.delete_at == 0 && safe_id(&chan.id));
         channels.truncate(KEEP);
         let mut members: HashMap<String, Member> = HashMap::new();
         for team in &teams {
@@ -389,8 +417,10 @@ impl Mattermost {
     }
 
     fn counts(&self, chan: &Chan, member: &Member) -> Result<(), Failure> {
-        let unread = (chan.total_msg_count - member.msg_count).max(0) as u32;
-        self.ctx.counts(&chan.id, unread, member.mention_count.max(0) as u32, None, chan.last_post_at / 1000)?;
+        let unread = chan.total_msg_count.saturating_sub(member.msg_count).clamp(0, i64::from(u32::MAX)) as u32;
+        let mentions = member.mention_count.clamp(0, i64::from(u32::MAX)) as u32;
+        let last_post = chan.last_post_at.div_euclid(1000).max(0);
+        self.ctx.counts(&chan.id, unread, mentions, None, last_post)?;
         self.ctx.muted(&chan.id, member.muted())?;
         Ok(())
     }
@@ -400,10 +430,11 @@ impl Mattermost {
         let missing: Vec<&str> = {
             let state = self.state();
             let mut seen = std::collections::HashSet::new();
-            ids.filter(|id| !id.is_empty() && !state.users.contains_key(*id) && seen.insert(*id)).collect()
+            ids.filter(|id| safe_id(id) && !state.users.contains_key(*id) && seen.insert(*id)).collect()
         };
         for batch in missing.chunks(100) {
-            let users: Vec<User> = serde_json::from_value(self.api.post("/users/ids", &json!(batch))?).unwrap_or_default();
+            let mut users: Vec<User> = serde_json::from_value(self.api.post("/users/ids", &json!(batch))?).unwrap_or_default();
+            users.retain(|user| safe_id(&user.id));
             let usernames = self.usernames();
             let rows: Vec<_> = users.iter().map(|user| user.person(usernames)).collect();
             self.pictures(&users);
@@ -455,7 +486,11 @@ impl Mattermost {
     /// Records where people's pictures are, so the shell can fetch them when it draws them.
     fn pictures(&self, users: &[User]) {
         let base = self.api.base();
-        let files: Vec<(MediaFile, String)> = users.iter().map(|user| (user.avatar(), format!("{base}/users/{}/image?_={}", user.id, user.last_picture_update))).collect();
+        let files: Vec<(MediaFile, String)> = users
+            .iter()
+            .filter(|user| safe_id(&user.id))
+            .map(|user| (user.avatar(), format!("{base}/users/{}/image?_={}", user.id, user.last_picture_update.max(0))))
+            .collect();
         if let Err(err) = self.ctx.media(&files) {
             tracing::warn!("chatd: Mattermost: pictures could not be recorded: {err}");
         }
@@ -474,7 +509,7 @@ impl Mattermost {
             }
             for row in &rows {
                 if let (Some(name), Some(id)) = (row["name"].as_str(), row["id"].as_str()) {
-                    if row["delete_at"].as_i64().unwrap_or(0) == 0 && found.len() < KEEP {
+                    if row["delete_at"].as_i64().unwrap_or(0) == 0 && safe_emoji_name(name) && safe_id(id) && found.len() < KEEP {
                         found.insert(name.to_owned(), id.to_owned());
                     }
                 }
@@ -495,7 +530,7 @@ impl Mattermost {
         let mut named: Vec<(String, String)> = {
             let state = self.state();
             let Some(catalog) = state.catalog.as_ref() else { return Ok(CatalogPage::default()) };
-            catalog.iter().filter(|(name, _)| query.is_empty() || name.to_lowercase().contains(&query)).map(|(name, id)| (name.clone(), id.clone())).collect()
+            catalog.iter().filter(|(name, id)| safe_emoji_name(name) && safe_id(id) && (query.is_empty() || name.to_lowercase().contains(&query))).map(|(name, id)| (name.clone(), id.clone())).collect()
         };
         named.sort();
         let from: usize = cursor.and_then(|cursor| cursor.parse().ok()).unwrap_or(0);
@@ -513,9 +548,14 @@ impl Mattermost {
 
     /// The server announced a new emoji.
     pub(super) fn emoji_added(&self, name: &str, id: &str) {
+        if !safe_emoji_name(name) || !safe_id(id) {
+            return;
+        }
         let mut state = self.state();
         if let Some(catalog) = state.catalog.as_mut() {
-            catalog.insert(name.to_owned(), id.to_owned());
+            if catalog.len() < KEEP || catalog.contains_key(name) {
+                catalog.insert(name.to_owned(), id.to_owned());
+            }
         }
         state.emojis.remove(name);
     }
@@ -524,7 +564,7 @@ impl Mattermost {
     /// from the list of them when it is held; otherwise the server is asked, once for each name,
     /// and `budget` caps the asking for one page.
     fn emoji_file(&self, name: &str, budget: &Cell<u32>) -> Option<MediaFile> {
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c)) {
+        if !safe_emoji_name(name) {
             return None;
         }
         if let Some(known) = self.state().emojis.get(name) {
@@ -532,14 +572,14 @@ impl Mattermost {
         }
         let listed = self.state().catalog.as_ref().map(|catalog| catalog.get(name).cloned());
         let id = match listed {
-            Some(id) => id,
+            Some(id) => id.filter(|id| safe_id(id)),
             None => {
                 if budget.get() == 0 {
                     return None;
                 }
                 budget.set(budget.get() - 1);
                 match self.api.get(&format!("/emoji/name/{name}"), &[]) {
-                    Ok(body) => body["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
+                    Ok(body) => body["id"].as_str().filter(|id| safe_id(id)).map(str::to_owned),
                     // Not one, and will not be: remembered. Any other failure may pass, so it is not.
                     Err(Fault::Missing(_)) => None,
                     Err(_) => return None,
@@ -563,6 +603,9 @@ impl Mattermost {
 
     /// A page of history for `conversation`, stored as it arrives.
     fn page(&self, conversation: &str, query: &[(&str, &str)]) -> Result<usize, Fault> {
+        if !safe_id(conversation) {
+            return Err(Fault::Failed("That channel id is not valid.".to_owned()));
+        }
         let mut asked = vec![("per_page", PAGE)];
         asked.extend_from_slice(query);
         let page: Page = self.get(&format!("/channels/{conversation}/posts"), &asked)?;
@@ -576,15 +619,26 @@ impl Mattermost {
     /// A thread, whole: its root and every reply, stored as the conversation `{channel}:{root}`.
     /// The channel's copy of the root is made again from it, so its count of replies is the server's.
     fn thread(&self, channel: &str, root: &str) -> Result<usize, Fault> {
+        if !safe_id(channel) || !safe_id(root) {
+            return Err(Fault::Failed("That thread id is not valid.".to_owned()));
+        }
         let page: Page = self.get(&format!("/posts/{root}/thread"), &[])?;
-        let mut posts: Vec<&Post> = page.posts.values().filter(|post| post.delete_at == 0).collect();
+        let mut posts: Vec<&Post> = page.posts.values().filter(|post| post.delete_at == 0 && safe_id(&post.id)).collect();
         posts.sort_by(|a, b| a.create_at.cmp(&b.create_at).then_with(|| a.id.cmp(&b.id)));
+        posts.truncate(KEEP);
         let id = thread_id(channel, root);
         self.thread_known(channel, root).map_err(|err| Fault::Failed(err.to_string()))?;
         let messages = self.messages(&id, &posts);
         self.ctx.history(&id, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
         // The root's own count is the server's, and includes these.
-        self.state().counted.extend(posts.iter().filter(|post| post.is_reply()).map(|post| post.id.clone()));
+        {
+            let mut state = self.state();
+            let replies: Vec<String> = posts.iter().filter(|post| post.is_reply()).map(|post| post.id.clone()).collect();
+            if state.counted.len().saturating_add(replies.len()) > KEEP {
+                state.counted.clear();
+            }
+            state.counted.extend(replies.into_iter().take(KEEP));
+        }
         if let Some(root) = messages.iter().find(|message| message.id == root) {
             self.ctx.history(channel, std::slice::from_ref(root)).map_err(|err| Fault::Failed(err.to_string()))?;
         }
@@ -706,6 +760,9 @@ impl Mattermost {
             // A thread has no read marker of its own on a server without collapsed threads.
             Command::MarkRead { conversation_id, .. } if thread_of(&conversation_id).is_some() => {}
             Command::MarkRead { conversation_id, .. } => {
+                if !safe_id(&conversation_id) {
+                    return;
+                }
                 let body = json!({"channel_id": conversation_id});
                 self.report("the channel as read", self.api.post(&format!("/channels/members/{}/view", self.me), &body).map(drop));
             }
@@ -722,6 +779,9 @@ impl Mattermost {
 
     /// The page before a post, the post itself and the page after it.
     fn around(&self, conversation: &str, around: &str) -> Result<usize, Fault> {
+        if !safe_id(conversation) || !safe_id(around) {
+            return Err(Fault::Failed("That message id is not valid.".to_owned()));
+        }
         let post: Post = self.get(&format!("/posts/{around}"), &[])?;
         let mut count = self.page(conversation, &[("before", around)])?;
         let at: Vec<&Post> = vec![&post];
@@ -760,6 +820,9 @@ impl Mattermost {
     }
 
     fn edit(&self, conversation: &str, message: &str, text: &str) -> Result<(), Refusal> {
+        if !safe_id(message) {
+            return Err(Refusal::Refused("That message id is not valid.".to_owned()));
+        }
         let done = self.api.put(&format!("/posts/{message}/patch"), &json!({"message": text})).map_err(refused)?;
         let post: Post = serde_json::from_value(done).map_err(|_| Refusal::Refused("Mattermost answered something tinyclient does not read.".to_owned()))?;
         let edited = self.messages(conversation, &[&post]).remove(0);
@@ -776,12 +839,18 @@ impl Mattermost {
     }
 
     fn delete(&self, conversation: &str, message: &str) -> Result<(), Fault> {
+        if !safe_id(message) {
+            return Err(Fault::Failed("That message id is not valid.".to_owned()));
+        }
         self.api.delete(&format!("/posts/{message}"))?;
         self.ctx.deleted(conversation, message).map_err(|err| Fault::Failed(err.to_string()))
     }
 
     /// `emoji` is the character the picker gave, or `:name:` for one that has no character.
     fn react(&self, conversation: &str, message: &str, emoji: &str, on: bool) -> Result<(), Refusal> {
+        if !safe_id(message) {
+            return Err(Refusal::Refused("That message id is not valid.".to_owned()));
+        }
         // A custom one comes as its registered file's id (`emoji:name:id`) or as `:name:`.
         let name = match emoji.strip_prefix("emoji:") {
             Some(file) => file.split(':').next().unwrap_or_default().to_owned(),
@@ -793,6 +862,9 @@ impl Mattermost {
                 None => return Err(Refusal::Refused("tinyclient does not know the name of that emoji yet.".to_owned())),
             },
         };
+        if !safe_emoji_name(&name) {
+            return Err(Refusal::Refused("That emoji name is not valid.".to_owned()));
+        }
         if on {
             let body = json!({"user_id": self.me, "post_id": message, "emoji_name": name});
             self.api.post("/reactions", &body).map_err(|fault| match fault {
@@ -806,17 +878,45 @@ impl Mattermost {
         }
         let budget = Cell::new(1);
         let custom = |name: &str| self.emoji_file(name, &budget);
-        let reaction = model::reactions(&[model::Reacted { user_id: self.me.clone(), post_id: message.to_owned(), emoji_name: name }], &self.me, &custom).remove(0);
+        let Some(reaction) = model::reactions(&[model::Reacted { user_id: self.me.clone(), post_id: message.to_owned(), emoji_name: name }], &self.me, &custom).into_iter().next() else {
+            return Err(Refusal::Refused("That emoji name is not valid.".to_owned()));
+        };
         self.ctx.reacted(conversation, message, &reaction, on).map_err(|err| Refusal::Refused(err.to_string()))
     }
 }
 
 /// Whether `url` is on the server whose address is `base`: the same scheme, host and port, then a
-/// slash. Not a lookalike (`host.evil.net`), and not an address that hides another host behind
+/// slash, with no path traversal (`..`), backslashes, fragments, control chars, or arbitrary query
+/// strings. Not a lookalike (`host.evil.net`), and not an address that hides another host behind
 /// a user part (`host@evil.net`).
 fn same_server(base: &str, url: &str) -> bool {
     let base = base.trim_end_matches('/');
-    !base.is_empty() && (url == base || url.starts_with(&format!("{base}/")))
+    if base.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '#')) {
+        return false;
+    }
+    if url == base {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix(base).and_then(|rest| rest.strip_prefix('/')) else {
+        return false;
+    };
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    if let Some(query) = query {
+        // Only the avatar cache-buster `?_=<timestamp>` may carry a query string.
+        let ok = query
+            .strip_prefix("_=")
+            .is_some_and(|ts| !ts.is_empty() && ts.len() <= 24 && ts.bytes().all(|b| b.is_ascii_digit()));
+        if !ok {
+            return false;
+        }
+    }
+    !path.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        seg == "." || seg == ".." || lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")
+    })
 }
 
 /// The name of a standard emoji from the full Unicode list, ignoring a variation selector.
@@ -899,6 +999,37 @@ mod tests {
         assert!(same_server("https://host/chat", "https://host/chat/api/v4/files/x"));
         assert!(!same_server("https://host/chat", "https://host/chatter/x"));
         assert!(!same_server("https://host/chat", "https://host/other"));
+        // Traversal, backslashes, fragments, control chars, and arbitrary queries are refused.
+        assert!(!same_server("https://host/chat", "https://host/chat/../other"));
+        assert!(!same_server("https://host/chat", "https://host/chat/api/v4/%2e%2e/other"));
+        assert!(!same_server("https://host/chat", "https://host/chat\\..\\other"));
+        assert!(!same_server("https://host/chat", "https://host/chat/api/v4/files/x#frag"));
+        assert!(!same_server("https://host/chat", "https://host/chat/api/v4/files/x?evil=1"));
+        assert!(!same_server("https://host/chat", "https://host/chat?_=7"));
+        assert!(!same_server("https://host/chat", "https://host/chat/api/v4/files/x\r\n"));
+    }
+
+    #[test]
+    fn parse_rejects_cleartext_open_url_and_unsafe_user_id() {
+        let bad_http = json!({"url": "http://public.example.com", "token": "t", "user_id": "u1"}).to_string();
+        assert!(parse(&bad_http).is_err(), "cleartext open-internet URL must be rejected");
+        let bad_scheme = json!({"url": "chat.example.com", "token": "t", "user_id": "u1"}).to_string();
+        assert!(parse(&bad_scheme).is_err(), "scheme-less URL must be rejected");
+        for bad_id in ["", ".", "..", "../x", "a/b", "a?b=1", "a#b", "a\\b", "u 1"] {
+            let bad = json!({"url": "https://chat.example.com", "token": "t", "user_id": bad_id}).to_string();
+            assert!(parse(&bad).is_err(), "unsafe user_id {bad_id:?} must be rejected");
+        }
+        let ok_local = json!({"url": "http://127.0.0.1:8065", "token": "t", "user_id": "u1"}).to_string();
+        assert!(parse(&ok_local).is_ok());
+        assert!(safe_emoji_name("+1") && safe_emoji_name("my_emoji-1"));
+        for bad_emoji in ["", "../x", "a/b", "a?b", "a#b", "a b"] {
+            assert!(!safe_emoji_name(bad_emoji), "{bad_emoji:?}");
+        }
+    }
+
+    #[test]
+    fn http_403_maps_to_signed_out_not_infinite_retry() {
+        assert!(matches!(Failure::from(Fault::Forbidden("no".into())), Failure::SignedOut(_)));
     }
 }
 
