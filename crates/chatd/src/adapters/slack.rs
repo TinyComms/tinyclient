@@ -224,6 +224,7 @@ fn reason(fault: Fault) -> String {
             "already_pinned" => "This message is already pinned.",
             "no_pin" => "This message is not pinned.",
             "not_pinnable" => "This message cannot be pinned.",
+            "invalid_arguments" => "Slack did not accept that request.",
             "cannot_parse" => "Slack could not understand that reminder time.",
             "time_in_past" => "That reminder time has already passed.",
             "cannot_add_bot" => "Slack cannot set reminders for bots.",
@@ -4036,6 +4037,11 @@ fn conversation_star(event: &Value) -> Option<(String, bool)> {
     Some((id.to_owned(), starred))
 }
 
+/// What the slack-activity-feed driver checks. See `info::prove_activity_feed`.
+pub(crate) fn prove_activity_feed() -> Result<(), String> {
+    info::prove_activity_feed()
+}
+
 /// What the slack-star-channel driver checks, with no workspace and no socket.
 pub(crate) fn prove_channel_star() -> Result<(), String> {
     if star_method(true) != "stars.add" || star_method(false) != "stars.remove" {
@@ -4632,6 +4638,7 @@ mod tests {
             "This workspace does not let you post here."
         );
         assert_eq!(reason(Fault::Limited(7)), "Slack is rate limiting you. Try again in 7 s.");
+        assert_eq!(reason(Fault::Slack("invalid_arguments".into())), "Slack did not accept that request.");
         assert_eq!(reason(Fault::Slack("fatal_error".into())), "Slack refused (fatal_error).");
         let sso = reason(Fault::Slack("sso_required".into()));
         assert_eq!(sso, "Slack refused (sso_required).");
