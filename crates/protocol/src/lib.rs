@@ -165,6 +165,7 @@ impl Network {
             Network::Signal => "signal",
             Network::Messages => "messages",
             Network::Tiny => "tiny",
+            Network::Mattermost => "mattermost",
         }
     }
 
