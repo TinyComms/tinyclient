@@ -1495,6 +1495,7 @@ impl Shell {
                             .into_any_element(),
                     );
                 }
+                items.extend(self.section_move_items(conversation, cx));
                 items.push(menu_separator().into_any_element());
                 if conversation.unread > 0 || conversation.mentions > 0 {
                     let read = conversation.key.clone();
@@ -1864,6 +1865,51 @@ impl Shell {
         Some(super::phone::sheet("phone-menu", tall, body, close))
     }
 
+    /// "Move to section" for a Slack conversation: the workspace's sections, and Starred, which
+    /// Slack draws as one though a channel is in it by being starred. Empty elsewhere, and on a
+    /// free workspace, which has no sections.
+    fn section_move_items(&self, row: &Conversation, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let key = row.key.clone();
+        let sections = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.accounts.iter().find(|a| a.key == key.account()).map(|a| a.can.sidebar_sections))
+            .unwrap_or(false);
+        let Some(space_id) = row.space.as_ref().filter(|_| key.network == Network::Slack && sections) else {
+            return Vec::new();
+        };
+        let space_key = Key { network: key.network, account: key.account.clone(), id: space_id.clone() };
+        let Some(tree) = self.trees.get(&space_key) else {
+            return Vec::new();
+        };
+        let here = row.group.as_deref();
+        let mut targets: Vec<(String, String)> = tree
+            .groups
+            .iter()
+            .filter(|g| g.kind == protocol::GroupKind::Section && here != Some(g.id.as_str()))
+            .map(|g| (g.id.clone(), g.name.clone()))
+            .collect();
+        if here != Some(protocol::STARS_SECTION) && !tree.groups.iter().any(|g| g.id == protocol::STARS_SECTION) {
+            targets.push((protocol::STARS_SECTION.to_owned(), "Starred".to_owned()));
+        }
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let mut items = vec![menu_separator().into_any_element(), menu_label("Move to section").into_any_element()];
+        for (ix, (to_id, to_name)) in targets.into_iter().enumerate() {
+            let (space, conversation, from) = (space_key.clone(), key.clone(), row.group.clone());
+            items.push(
+                menu_item(SharedString::from(format!("row-move-section-{ix}")), Some("icons/folder.svg"), to_name, None)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_menu(cx);
+                        this.move_to_section(space.clone(), conversation.clone(), from.clone(), to_id.clone(), cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        items
+    }
+
     /// A conversation row's sheet on a phone: the desktop's row menu, then what Details and its
     /// "…" offer for the conversation, each where its network can do it.
     fn phone_row_items(&self, conversation: &Conversation, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1871,6 +1917,7 @@ impl Shell {
         let row = conversation.clone();
         let key = row.key.clone();
         let network = key.network;
+        let sections = self.section_move_items(&row, cx);
         let act = |id: &'static str, icon: &'static str, words: SharedString, then: Box<dyn Fn(&mut Shell, &mut Context<Shell>)>| {
             menu_item(id, Some(icon), words, None)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2014,45 +2061,7 @@ impl Shell {
                 );
             }
         }
-        if network == Network::Slack && can.sidebar_sections {
-            if let Some(space_id) = row.space.as_ref() {
-                let space_key = Key {
-                    network,
-                    account: key.account.clone(),
-                    id: space_id.clone(),
-                };
-                if let Some(tree) = self.trees.get(&space_key) {
-                    let targets: Vec<(String, String)> = tree
-                        .groups
-                        .iter()
-                        .filter(|g| g.kind == protocol::GroupKind::Section && row.group.as_deref() != Some(g.id.as_str()))
-                        .map(|g| (g.id.clone(), g.name.clone()))
-                        .collect();
-                    if !targets.is_empty() {
-                        items.push(menu_separator().into_any_element());
-                        items.push(menu_label("Move to section").into_any_element());
-                        for (ix, (to_id, to_name)) in targets.into_iter().enumerate() {
-                            let sp = space_key.clone();
-                            let conv = key.clone();
-                            let from = row.group.clone();
-                            items.push(
-                                menu_item(
-                                    SharedString::from(format!("row-move-section-{ix}")),
-                                    Some("icons/folder.svg"),
-                                    to_name,
-                                    None,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_menu(cx);
-                                    this.move_to_section(sp.clone(), conv.clone(), from.clone(), to_id.clone(), cx);
-                                }))
-                                .into_any_element(),
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        items.extend(sections);
         let close = super::people::can_close_direct(&row, &can);
         let clear = super::people::can_clear_history(&row, &can);
         if close || clear || leave {
