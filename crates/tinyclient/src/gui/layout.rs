@@ -1480,7 +1480,7 @@ impl Shell {
                     );
                 }
                 items.extend(self.section_move_items(conversation, cx));
-        items.push(menu_separator().into_any_element());
+                items.push(menu_separator().into_any_element());
                 if conversation.unread > 0 || conversation.mentions > 0 {
                     let read = conversation.key.clone();
                     items.push(

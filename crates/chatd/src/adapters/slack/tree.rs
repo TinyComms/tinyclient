@@ -687,10 +687,17 @@ impl Slack {
         }
         let ids: Vec<&str> = section_ids.iter().map(String::as_str).collect();
         self.require_sections(&ids)?;
-        let ids_json = json!(section_ids).to_string();
-        if let Err(err) = self.api("users.channelSections.order", &[("channel_section_ids", ids_json.as_str())]) {
-            self.check_paid_section_error(&err);
-            return Err(err);
+        let stars_id = self.ctx.note("group:stars").filter(|id| !id.is_empty());
+        let wire_ids: Vec<&str> = section_ids
+            .iter()
+            .filter_map(|id| if id == STARS { stars_id.as_deref() } else { Some(id.as_str()) })
+            .collect();
+        if !wire_ids.is_empty() {
+            let ids_json = json!(wire_ids).to_string();
+            if let Err(err) = self.api("users.channelSections.order", &[("channel_section_ids", ids_json.as_str())]) {
+                self.check_paid_section_error(&err);
+                return Err(err);
+            }
         }
         self.ctx
             .reorder_groups(&self.ctx.account.account, section_ids)
@@ -731,6 +738,11 @@ impl Slack {
         }
         if to == STARS {
             self.star(cid, true)?;
+            if !self.known_sections()?.iter().any(|id| id == STARS) {
+                self.ctx
+                    .group(&self.ctx.account.account, &Group::new(STARS, "Starred", 0))
+                    .map_err(|err| Fault::Net(err.to_string()))?;
+            }
         } else if from == Some(STARS) {
             self.star(cid, false)?;
         }
@@ -782,7 +794,8 @@ impl Slack {
             .filter(|s| !s.is_empty())
             .collect();
         for id in ids {
-            self.ctx.group_gone(&self.ctx.account.account, id)?;
+            let id = self.section_alias(id);
+            self.ctx.group_gone(&self.ctx.account.account, &id)?;
         }
         Ok(())
     }
