@@ -1,0 +1,12 @@
+{
+  "id": "empty-conversation",
+  "title": "With nothing open, the conversation region names every network the window offers",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window. The phone has no empty conversation region of this kind.",
+    "ios": "The phone proof build does not run the desktop window. The phone has no empty conversation region of this kind."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

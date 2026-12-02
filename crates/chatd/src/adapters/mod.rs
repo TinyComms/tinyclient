@@ -74,6 +74,7 @@ pub mod signal;
 pub(crate) mod slack;
 pub(crate) mod teams;
 pub mod telegram;
+pub mod mattermost;
 pub mod tiny;
 pub mod tiny_bots;
 
@@ -2226,6 +2227,8 @@ pub enum Command {
     },
     /// The adapter is being dropped. `serve_commands` returns on it; an adapter never sees it.
     Stop,
+    /// The setting for how people are named changed (`MATTERMOST_NAMES`): name them again.
+    NamesChanged,
     /// Open a `t.me` or `telegram.me` link as a chat this account already has, or a preview of a
     /// public username. Never joins. Other adapters refuse it.
     OpenLink { url: String, reply: Reply<Option<OpenedLink>> },
@@ -3519,6 +3522,18 @@ impl Context {
         }
     }
 
+    /// People were named again, by their user names or their full names. The senders of messages
+    /// already stored take the new names too, so what is on screen and what arrives agree.
+    /// `names` is each person's id to the name they now go by.
+    pub fn rename_senders(&self, names: &HashMap<String, String>) -> Stores {
+        let changed = self.hub.store().rename_senders(&self.account, names)?;
+        for conversation in changed {
+            self.hub.changed(Change::Messages { conversation: self.key(&conversation) });
+            self.hub.changed(Change::Conversation { conversation: self.key(&conversation) });
+        }
+        Ok(())
+    }
+
     /// Drops the cached messages and hides a direct or group conversation. The network is not
     /// told. A newer live message brings the row back.
     pub fn forget_conversation(&self, conversation_id: &str) -> Stores {
@@ -4545,6 +4560,7 @@ pub fn supported(network: Network) -> bool {
         Network::Signal => signal::supported(),
         Network::Messages => messages::supported(),
         Network::Tiny => tiny::supported(),
+        Network::Mattermost => mattermost::supported(),
     }
 }
 
@@ -4564,6 +4580,7 @@ pub fn accounts(network: Network, session: &str) -> Result<Vec<Signed>, String> 
         Network::Signal => signal::accounts(session)?,
         Network::Messages => messages::accounts(session)?,
         Network::Tiny => tiny::accounts(session)?,
+        Network::Mattermost => mattermost::accounts(session)?,
     };
     match found.iter().find(|signed| !safe(&signed.account)) {
         Some(bad) => Err(format!("{}: unusable account id {:?}", network.label(), bad.account)),
@@ -4582,6 +4599,7 @@ pub fn without(network: Network, session: &str, account: &str) -> Option<String>
         Network::Signal => signal::without(session, account),
         Network::Messages => messages::without(session, account),
         Network::Tiny => tiny::without(session, account),
+        Network::Mattermost => mattermost::without(session, account),
     }
 }
 
@@ -4608,6 +4626,7 @@ pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>) -> Result<Adapte
         Network::Signal => signal::start(ctx.clone(), session, inbox),
         Network::Messages => messages::start(ctx.clone(), session, inbox),
         Network::Tiny => tiny::start(ctx.clone(), session, inbox),
+        Network::Mattermost => mattermost::start(ctx.clone(), session, inbox),
     };
     if let Err(why) = started {
         // Stay Offline with the reason. SignedOut made shows() false, so messages() answered
@@ -4656,6 +4675,12 @@ pub fn prove_teams_markdown() -> Result<(), String> {
     teams::prove_teams_markdown()
 }
 
+/// The lab's mattermost-network driver. A saved Mattermost session is one account, a post reads as a
+/// message with its sender and thread, and the session goes only to the server's own address.
+pub fn prove_mattermost_network() -> Result<(), String> {
+    mattermost::prove_network()
+}
+
 /// The lab's slack-custom-emoji driver. A custom emoji is a picture, and renaming it keeps
 /// that picture under the new name.
 pub fn prove_slack_custom_emoji() -> Result<(), String> {
@@ -4666,6 +4691,12 @@ pub fn prove_slack_custom_emoji() -> Result<(), String> {
 /// two custom fields and a manager link.
 pub fn prove_slack_profile_fields() -> Result<(), String> {
     slack::prove_profile_fields()
+}
+
+/// The lab's slack-activity-feed driver. Slack's Activity feed is asked the way its web client asks,
+/// and its items are read where Slack puts them.
+pub fn prove_slack_activity_feed() -> Result<(), String> {
+    slack::prove_activity_feed()
 }
 
 /// The lab's slack-star-channel driver. Starring a Slack conversation is `stars.add` on the

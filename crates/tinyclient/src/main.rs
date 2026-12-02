@@ -283,6 +283,15 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    // The lab's empty-conversation driver. A build without this opens the window below and stays up.
+    #[cfg(feature = "gui")]
+    if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("empty-conversation") {
+        if let Err(err) = gui::prove_empty_conversation() {
+            eprintln!("empty-conversation: {err}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
     // The lab's focus-ring driver. A build without this opens the window below and stays up.
     #[cfg(feature = "gui")]
     if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("focus-ring") {
@@ -441,6 +450,15 @@ fn main() -> ExitCode {
     if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("discord-format") {
         if let Err(err) = gui::prove_discord_format() {
             eprintln!("discord-format: {err}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+    // The lab's shortcut-no-key driver. A build without this opens the window below and stays up.
+    #[cfg(feature = "gui")]
+    if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("shortcut-no-key") {
+        if let Err(err) = gui::prove_shortcut_no_key() {
+            eprintln!("shortcut-no-key: {err}");
             return ExitCode::from(1);
         }
         return ExitCode::SUCCESS;

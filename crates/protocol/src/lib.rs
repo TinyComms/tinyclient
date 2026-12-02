@@ -139,10 +139,12 @@ pub enum Network {
     Messages,
     /// A Tiny server the owner already runs. Optional, and separate from the others.
     Tiny,
+    /// A Mattermost server the owner signs in to with a user name and password.
+    Mattermost,
 }
 
 impl Network {
-    pub const ALL: [Network; 7] = [
+    pub const ALL: [Network; 8] = [
         Network::Telegram,
         Network::Discord,
         Network::Slack,
@@ -150,6 +152,7 @@ impl Network {
         Network::Signal,
         Network::Messages,
         Network::Tiny,
+        Network::Mattermost,
     ];
 
     /// The lowercase word stored in JSON, scopes, and the local store.
@@ -175,6 +178,7 @@ impl Network {
             Network::Signal => "Signal",
             Network::Messages => "Messages",
             Network::Tiny => "Tiny server",
+            Network::Mattermost => "Mattermost",
         }
     }
 }

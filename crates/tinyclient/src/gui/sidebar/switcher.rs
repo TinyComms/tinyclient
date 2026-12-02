@@ -213,7 +213,7 @@ fn space_word(network: Network) -> &'static str {
         Network::Teams => "Team",
         Network::Telegram => "Folder",
         // Signal has no Spaces; this is never asked of it.
-        Network::Signal | Network::Messages | Network::Tiny => "Group",
+        Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => "Group",
     }
 }
 

@@ -391,6 +391,7 @@ pub(super) fn account_word(account: &AccountKey) -> String {
         Network::Signal => "signal",
         Network::Messages => "messages",
         Network::Tiny => "tiny",
+        Network::Mattermost => "mattermost",
     };
     format!("{network}:{}", account.account)
 }

@@ -472,8 +472,8 @@ pub fn place_word(network: Network, count: u32) -> &'static str {
         (Network::Teams, _) => "teams",
         (Network::Telegram, 1) => "group",
         (Network::Telegram, _) => "groups",
-        (Network::Signal | Network::Messages | Network::Tiny, 1) => "group",
-        (Network::Signal | Network::Messages | Network::Tiny, _) => "groups",
+        (Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost, 1) => "group",
+        (Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost, _) => "groups",
     }
 }
 
@@ -1017,7 +1017,7 @@ pub fn conversation_link(conversation: &Conversation, info: Option<&Conversation
         }
         Network::Slack => conversation.space.as_ref().map(|team| format!("slack://channel?team={team}&id={id}")),
         Network::Telegram | Network::Teams | Network::Signal => told,
-        Network::Messages | Network::Tiny => None,
+        Network::Messages | Network::Tiny | Network::Mattermost => None,
     }
 }
 
@@ -1025,7 +1025,7 @@ pub fn space_link(space: &protocol::Key) -> Option<String> {
     match space.network {
         Network::Discord => Some(format!("https://discord.com/channels/{}", space.id)),
         Network::Slack => Some(format!("https://app.slack.com/client/{}", space.id)),
-        Network::Telegram | Network::Teams | Network::Signal | Network::Messages | Network::Tiny => None,
+        Network::Telegram | Network::Teams | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => None,
     }
 }
 

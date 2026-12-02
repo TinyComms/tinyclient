@@ -68,6 +68,8 @@ to it through its socket, with the network replaced by a local fake:
   `TINYCLIENT_SLACK_SOCKET` only in a scratch directory. The test serves recorded traffic from
   `crates/chatd/tests/fixtures/<network>/` and hands over a session in
   `TINYCLIENT_SESSION_<NETWORK>`.
+- Mattermost has no address variable: the server's address is part of the session the test hands
+  over, so the test puts its local fake there.
 - Telegram and Signal have no HTTP to fake. Each adapter talks to its library through a `Wire`
   trait (`adapters/<network>/wire.rs`); `TINYCLIENT_TELEGRAM_FAKE` and `TINYCLIENT_SIGNAL_FAKE`
   put a scripted wire (`fake.rs`) under the adapter instead of the real one.

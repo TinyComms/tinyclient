@@ -178,6 +178,18 @@ pub enum SignInStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         problem: Option<SignInProblem>,
     },
+    /// Ask for the user name or email and the password of an account on the Mattermost `server`.
+    Login {
+        server: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        problem: Option<SignInProblem>,
+    },
+    /// The Mattermost `server` wants the code from the user's authenticator app as well.
+    Mfa {
+        server: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        problem: Option<SignInProblem>,
+    },
     /// Ask for an invite code for `server`.
     Invite {
         server: String,
@@ -263,6 +275,10 @@ pub enum SignInInput {
     HaveCode { url: String },
     /// The invite code, as pasted.
     Invite { code: String },
+    /// A Mattermost user name or email, and the password. Neither is ever printed.
+    Login { login: String, password: String },
+    /// The code from the authenticator app.
+    Mfa { code: String },
     /// Show the browser's page again while chatd waits; after it stopped, begin it again.
     OpenBrowser,
     /// Send the code again, the way `SignInStep::Code::next` says.
@@ -292,6 +308,8 @@ impl fmt::Debug for SignInInput {
             SignInInput::Server { .. } => "Server { .. }",
             SignInInput::HaveCode { .. } => "HaveCode { .. }",
             SignInInput::Invite { .. } => "Invite { .. }",
+            SignInInput::Login { .. } => "Login { .. }",
+            SignInInput::Mfa { .. } => "Mfa { .. }",
             SignInInput::OpenBrowser => "OpenBrowser",
             SignInInput::Resend => "Resend",
             SignInInput::Skip => "Skip",

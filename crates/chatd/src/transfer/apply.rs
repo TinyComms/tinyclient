@@ -756,7 +756,7 @@ pub(crate) fn export_file_with(
     for account in &catalog.networks {
         let network = account.account.network;
         let allowed = match network {
-            Network::Discord => true,
+            Network::Discord | Network::Mattermost => true,
             Network::Slack | Network::Teams | Network::Messages => mode == DeviceTransferMode::Move,
             _ => false,
         };

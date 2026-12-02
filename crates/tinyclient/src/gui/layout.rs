@@ -55,9 +55,9 @@ pub fn rail_width() -> f32 {
 /// Height of the strip that starts every region, level with the traffic lights.
 pub const TOP_BAR: f32 = 52.;
 /// Networks in the order the rail and first launch list them.
-pub const NETWORK_ORDER: [Network; 7] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny];
+pub const NETWORK_ORDER: [Network; 8] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny, Network::Mattermost];
 /// The networks tinyclient signs in to today. The others are shown as coming later.
-pub const AVAILABLE: [Network; 7] = NETWORK_ORDER;
+pub const AVAILABLE: [Network; 8] = NETWORK_ORDER;
 
 /// Lets a strip of chrome move the window, as a title bar would. Windows does it all itself
 /// from the drag area: move, snap, double-click to maximize, the window menu. Elsewhere a press
@@ -689,6 +689,7 @@ impl Shell {
                 (_, _, Network::Signal) => "Link this device from your primary Signal app".into(),
                 (_, _, Network::Messages) => "Pair from your Android phone. It has to stay online.".into(),
                 (_, _, Network::Tiny) => "A server you already run".into(),
+                (_, _, Network::Mattermost) => "Your server, user name and password".into(),
             };
             let failed = self.sign_in_failed.as_ref().filter(|(failed, _)| *failed == network);
             let action = match (available, waiting) {
@@ -2195,6 +2196,8 @@ impl Shell {
                 add(network, title, line, true, true);
             } else if network == Network::Tiny {
                 add(network, "Add a Tiny server", "Join with a code", true, false);
+            } else if network == Network::Mattermost {
+                add(network, "Add a Mattermost server", "Your server, user name and password", true, false);
             }
         }
         for network in NETWORK_ORDER.into_iter().filter(|network| !AVAILABLE.contains(network)).filter(offered) {

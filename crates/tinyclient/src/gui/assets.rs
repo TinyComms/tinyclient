@@ -20,6 +20,7 @@ assets!(
     "networks/messages.svg",
     "networks/tiny.svg",
     "networks/tiny-mark.svg",
+    "networks/mattermost.svg",
     // The phone's call screen (`gui/call/phone`).
     "icons/audio-lines.svg",
     "icons/bluetooth.svg",
@@ -202,6 +203,7 @@ pub fn network_asset(network: Network, points: f32) -> SharedString {
         Network::Signal => "signal",
         Network::Messages => "messages",
         Network::Tiny => "tiny",
+        Network::Mattermost => "mattermost",
     };
     format!("networks/{name}.svg@{}", points_key(points.ceil())).into()
 }
