@@ -232,6 +232,8 @@ pub fn absent(id: &str) -> bool {
         "PF" => crate::gui::app::prefs::trusted_links().is_empty(),
         // The passphrase is the Linux fallback. Other systems use the device prompt.
         "LP" => !cfg!(target_os = "linux"),
+        // Only Windows and macOS can keep a window out of other apps' captures.
+        "PS2" => !cfg!(any(windows, target_os = "macos")),
         _ => false,
     }
 }

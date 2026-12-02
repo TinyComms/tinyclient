@@ -1166,6 +1166,8 @@ pub(crate) fn channel_create(account: AccountKey, channel: protocol::TinyChannel
         Ok(parsed) => parsed,
         Err(answer) => return answer,
     };
+    // A community whose signed policy asks for encrypted conversations gets no other channel.
+    let sealed = channel.e2ee == Some(true) || super::e2ee::community_encrypts_new(&saved);
     // If this device is not ready for encryption and the server requires it (or caller asked for
     // it), refuse with the same words a new direct message uses.
     if let Some(device) = super::e2ee::started(&saved) {
@@ -1173,13 +1175,13 @@ pub(crate) fn channel_create(account: AccountKey, channel: protocol::TinyChannel
             let device = device.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             (device.ready(), device.mode().to_owned())
         };
-        if !ready && (channel.e2ee == Some(true) || mode == "new_required" || mode == "required") {
+        if !ready && (sealed || mode == "new_required" || mode == "required") {
             return refused(E2EE_NOT_SET_UP);
         }
     }
     // Send `e2ee` only when true so a server from before encrypted text gets the body it has
     // always taken.
-    if channel.e2ee == Some(true) {
+    if sealed {
         body.insert("e2ee".into(), json!(true));
     }
     // When no position is given, send one past the highest position among text channels in that

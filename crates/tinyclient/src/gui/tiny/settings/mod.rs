@@ -28,7 +28,7 @@ mod kit;
 pub(in crate::gui::tiny) mod linking;
 mod members;
 mod overview;
-mod passkeys;
+pub(in crate::gui::tiny) mod passkeys;
 mod privacy;
 mod reports;
 mod roles;

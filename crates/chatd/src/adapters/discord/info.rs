@@ -967,9 +967,9 @@ impl Discord {
             Some("mentions") => Notify::Mentions,
             Some("nothing") => Notify::Nothing,
             _ => thread_notify.unwrap_or_else(|| match guild.as_ref().map(|guild| state.guilds.get(guild)) {
-                Some(Some(info)) => info.quiet.notify(channel, parent, now()),
+                Some(Some(info)) => info.quiet.notify(channel, parent, info.default_message_notifications, now()),
                 Some(None) => Notify::All,
-                None => state.quiet_directs.notify(channel, None, now()),
+                None => state.quiet_directs.notify(channel, None, 0, now()),
             }),
         };
         let members = match known.kind {
@@ -1148,8 +1148,8 @@ impl Discord {
                 .collect();
             let notify = match () {
                 _ if info.quiet.server_muted(now()) => Notify::Nothing,
-                _ if info.quiet.level == 1 => Notify::Mentions,
-                _ if info.quiet.level == 2 => Notify::Nothing,
+                _ if info.quiet.server_level(info.default_message_notifications) == 1 => Notify::Mentions,
+                _ if info.quiet.server_level(info.default_message_notifications) == 2 => Notify::Nothing,
                 _ => Notify::All,
             };
             let description = counts
@@ -1203,7 +1203,7 @@ impl Discord {
                     let level = if info.quiet.channels.get(&id).is_some_and(|until| *until > now_ts) {
                         Notify::Nothing
                     } else {
-                        match info.quiet.levels.get(&id).copied().unwrap_or(info.quiet.level) {
+                        match info.quiet.levels.get(&id).copied().unwrap_or(info.quiet.server_level(info.default_message_notifications)) {
                             1 => Notify::Mentions,
                             2 => Notify::Nothing,
                             _ => Notify::All,
@@ -1594,6 +1594,8 @@ impl Discord {
                         info.quiet.levels.remove(channel);
                     }
                 }
+                drop(state);
+                self.publish_levels();
                 Ok(())
             }
         }
@@ -3784,6 +3786,27 @@ mod moderation_tests {
         assert!(parsed.mutes("4101", None, one_hour - 1), "still muted before end_time");
         assert!(!parsed.mutes("4101", None, one_hour), "unmuted at end_time");
         assert!(!parsed.mutes("4101", None, one_hour + 60), "unmuted after end_time");
+
+        // A server the user set no level for follows the server's own default; a channel or a
+        // category that has a level of its own keeps it.
+        let settings: GuildSettings = serde_json::from_value(json!({
+            "guild_id": "4000",
+            "channel_overrides": [{"channel_id": "4102", "message_notifications": 0}, {"channel_id": "4050", "message_notifications": 2}]
+        }))
+        .unwrap();
+        let parsed = super::super::ready::quiet(&settings);
+        assert_eq!(parsed.notify("4101", None, 1, 0), Notify::Mentions);
+        assert_eq!(parsed.notify("4101", None, 0, 0), Notify::All);
+        assert_eq!(parsed.notify("4102", None, 1, 0), Notify::All);
+        assert_eq!(parsed.notify("4103", Some("4050"), 0, 0), Notify::Nothing);
+        // Only a level somebody chose is told to notifications as "all".
+        assert_eq!(parsed.told("4101", None, 0, 0), None, "the server's default is not the user's choice");
+        assert_eq!(parsed.told("4101", None, 1, 0), Some(Notify::Mentions));
+        assert_eq!(parsed.told("4102", None, 1, 0), Some(Notify::All));
+        let all: GuildSettings = serde_json::from_value(json!({"guild_id": "4000", "message_notifications": 0})).unwrap();
+        assert_eq!(super::super::ready::quiet(&all).told("4101", None, 1, 0), Some(Notify::All));
+        let chosen: GuildSettings = serde_json::from_value(json!({"guild_id": "4000", "message_notifications": 2})).unwrap();
+        assert_eq!(super::super::ready::quiet(&chosen).notify("4101", None, 0, 0), Notify::Nothing);
     }
 }
 

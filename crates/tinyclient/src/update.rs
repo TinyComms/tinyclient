@@ -746,6 +746,38 @@ fn hide_helper_console(command: &mut Command) -> &mut Command {
     command
 }
 
+/// The proxy chosen in Settings, for what this process fetches itself: the update and the
+/// Wikipedia summary. The window sets it whenever the settings arrive.
+static PROXY: Mutex<Option<protocol::settings::ProxyConfig>> = Mutex::new(None);
+
+pub fn set_proxy(config: protocol::settings::ProxyConfig) {
+    *PROXY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(config);
+}
+
+pub fn proxy() -> protocol::settings::ProxyConfig {
+    PROXY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default()
+}
+
+/// What tells curl to follow that choice. "System" is curl's own reading of the environment.
+/// A custom proxy that is not filled in names one that refuses, so nothing goes out directly.
+fn proxy_args(config: &protocol::settings::ProxyConfig) -> Vec<String> {
+    use protocol::settings::ProxyMode;
+    match config.mode {
+        ProxyMode::System => Vec::new(),
+        ProxyMode::None => vec!["--noproxy".to_owned(), "*".to_owned()],
+        ProxyMode::Custom => {
+            // The proxy password is not stored in `ProxyConfig`, so passing `user@host:port`
+            // without a password would fail closed and strand authenticated-proxy users from
+            // receiving updates. Keep the system/env path when a username is configured.
+            if config.user.as_deref().is_some_and(|u| !u.is_empty()) {
+                return Vec::new();
+            }
+            let url = config.custom_url(None).ok().flatten().unwrap_or_else(|| "http://127.0.0.1:1".to_owned());
+            vec!["--proxy".to_owned(), url]
+        }
+    }
+}
+
 /// One request, not following a redirect. Its status and where it sends us, if it does.
 fn curl_once(url: &str, out: &Path, seconds: u64, api: bool, limit: u64) -> io::Result<(u32, String)> {
     let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
@@ -767,6 +799,7 @@ fn curl_once(url: &str, out: &Path, seconds: u64, api: bool, limit: u64) -> io::
         "--write-out",
         "%{response_code} %{redirect_url}",
     ]);
+    cmd.args(proxy_args(&proxy()));
     cmd.arg("--user-agent")
         .arg(format!("tinyclient/{}", current()));
     if api {
@@ -1044,6 +1077,16 @@ mod tests {
         let args = windows_swap_args(Path::new("apply.ps1"));
         assert!(!args.iter().any(|arg| arg == "start"), "start opens a new console");
         assert!(args.iter().any(|arg| arg == "Hidden"), "the swap window stays hidden");
+    }
+
+    #[test]
+    fn the_update_is_fetched_the_way_the_proxy_setting_says() {
+        use protocol::settings::{ProxyConfig, ProxyMode, ProxyScheme};
+        let config = |mode, host: &str| ProxyConfig { mode, scheme: ProxyScheme::Socks5, host: host.to_owned(), port: 1080, user: None };
+        assert!(proxy_args(&config(ProxyMode::System, "")).is_empty());
+        assert_eq!(proxy_args(&config(ProxyMode::None, "")), ["--noproxy", "*"]);
+        assert_eq!(proxy_args(&config(ProxyMode::Custom, "10.0.0.2")), ["--proxy", "socks5://10.0.0.2:1080"]);
+        assert_eq!(proxy_args(&config(ProxyMode::Custom, "")), ["--proxy", "http://127.0.0.1:1"], "never direct");
     }
 
     #[test]

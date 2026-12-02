@@ -40,6 +40,9 @@ pub struct Seen {
     pub can_block: bool,
     /// The account supports setting a private nickname on a friend (`Capabilities::friend_nickname`).
     pub can_friend_nickname: bool,
+    /// What this account may do to them as a member of the Space they are seen in
+    /// (`Request::Moderate`). `None` outside a Space, and for ourselves.
+    pub moderate: Option<protocol::SpaceRights>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -682,6 +685,10 @@ pub enum Item {
     Block,
     Unblock,
     Report,
+    /// Member moderation in the Space the person is seen in.
+    Timeout,
+    Kick,
+    Ban,
     StartVideoChat,
     Leave,
 }
@@ -715,8 +722,7 @@ fn tidy(mut items: Vec<Item>) -> Vec<Item> {
 /// already opens them in the network's app; a row's menu has no foot, so it says it here.
 pub fn person_menu(person: &Person, seen: &Seen, alt: bool, pane: bool) -> Vec<Item> {
     let mut items = Vec::new();
-    // Messages does not serve mute. A switch that snaps back is left out.
-    if let Some((_, muted)) = seen.direct.filter(|_| !seen.in_their_dm && person.key.network != Network::Messages) {
+    if let Some((_, muted)) = seen.direct.filter(|_| !seen.in_their_dm) {
         items.extend([Item::Mute { muted }, Item::Separator]);
     }
     if !person.handle.trim_start_matches('@').is_empty() {
@@ -760,20 +766,33 @@ pub fn person_menu(person: &Person, seen: &Seen, alt: bool, pane: bool) -> Vec<I
     if !person.bot && (block || matches!(person.key.network, Network::Signal | Network::Messages | Network::Teams)) {
         items.push(Item::Report);
     }
+    if let Some(may) = seen.moderate.filter(|_| seen.online) {
+        items.push(Item::Separator);
+        if may.timeout_members && !person.bot {
+            items.push(Item::Timeout);
+        }
+        if may.kick_members {
+            items.push(Item::Kick);
+        }
+        if may.ban_members {
+            items.push(Item::Ban);
+        }
+    }
     tidy(items)
 }
 
-/// A conversation whose account serves `CloseDirect` (Discord, Messages, Teams chats).
+/// A conversation whose account serves `CloseDirect` (Discord, Teams chats).
 pub fn can_close_direct(conversation: &Conversation, can: &protocol::Capabilities) -> bool {
     can.close_direct
         && (conversation.kind == ConversationKind::Direct
             || (conversation.key.network == Network::Teams && conversation.space.is_none()))
 }
 
-/// A conversation whose account serves `ClearHistory` (Telegram, Teams chats) and is not read-only.
+/// A conversation whose account serves `ClearHistory` (Telegram, Teams chats, Messages) and is not
+/// read-only. A Messages chat that cannot be answered, such as a short code, can still be deleted.
 pub fn can_clear_history(conversation: &Conversation, can: &protocol::Capabilities) -> bool {
     can.clear_history
-        && !conversation.read_only
+        && (!conversation.read_only || conversation.key.network == Network::Messages)
         && !(conversation.key.network == Network::Teams && conversation.space.is_some())
 }
 
@@ -787,6 +806,21 @@ pub fn can_archive(conversation: &Conversation, can: &protocol::Capabilities) ->
     can.archive
         && (conversation.space.is_none()
             || (conversation.key.network == Network::Slack && conversation.kind == ConversationKind::Channel))
+}
+
+/// Archiving a Slack channel closes it for every member, where everywhere else it only files
+/// the chat away for this user: the menu says so and asks first.
+pub fn archives_for_everyone(conversation: &Conversation) -> bool {
+    conversation.key.network == Network::Slack && conversation.kind == ConversationKind::Channel
+}
+
+/// The archive item's words on a row's menu.
+pub fn archive_label(conversation: &Conversation) -> &'static str {
+    match (conversation.archived, archives_for_everyone(conversation)) {
+        (true, _) => "Unarchive",
+        (false, true) => "Archive for everyone…",
+        (false, false) => "Archive",
+    }
 }
 
 /// A conversation whose account lets the user add/remove it from network folders (`Request::File`).
@@ -1060,6 +1094,22 @@ pub enum Act {
     Block,
     RemoveFriend,
     Leave,
+    Archive,
+    Timeout,
+    Kick,
+    Ban,
+}
+
+impl Act {
+    /// The request a confirmed moderation sends. `now` is Unix seconds.
+    pub fn moderation(self, now: i64) -> Option<protocol::ModerateAction> {
+        match self {
+            Act::Timeout => Some(protocol::ModerateAction::Timeout { until: now + 3600 }),
+            Act::Kick => Some(protocol::ModerateAction::Kick),
+            Act::Ban => Some(protocol::ModerateAction::Ban { delete_seconds: 0 }),
+            _ => None,
+        }
+    }
 }
 
 pub fn confirm_words(act: Act, name: &str, network: Network) -> (String, String, &'static str) {
@@ -1088,6 +1138,26 @@ pub fn confirm_words(act: Act, name: &str, network: Network) -> (String, String,
             },
             "Leave",
         ),
+        Act::Archive => (
+            format!("Archive {name} for everyone?"),
+            format!("This closes the channel for every member of the workspace, not just for you: nobody can post in it until it is unarchived on {net}."),
+            "Archive for everyone",
+        ),
+        Act::Timeout => (
+            format!("Time out {name} for 1 hour?"),
+            "They can't send messages, react or speak in this server until it ends. The server's audit log records who did this.".to_owned(),
+            "Time out",
+        ),
+        Act::Kick => (
+            format!("Kick {name}?"),
+            "They are removed from this server and can come back with a new invite. The server's audit log records who did this.".to_owned(),
+            "Kick",
+        ),
+        Act::Ban => (
+            format!("Ban {name}?"),
+            format!("They are removed from this server and can't come back until the ban is lifted in the server's settings in {net}."),
+            "Ban",
+        ),
     }
 }
 
@@ -1102,8 +1172,6 @@ pub enum NotifyControl {
     LocalSwitch,
     /// All · Mentions · Nothing, stored locally on this device (Tiny channels).
     LocalSegmented,
-    /// The phone or the server owns this. The words are shown and nothing is sent.
-    Held(&'static str),
 }
 
 pub fn notify_control(conversation: &Conversation) -> NotifyControl {
@@ -1112,8 +1180,11 @@ pub fn notify_control(conversation: &Conversation) -> NotifyControl {
         ConversationKind::Channel | ConversationKind::Announcement | ConversationKind::Voice | ConversationKind::Forum
     );
     match conversation.key.network {
-        Network::Signal => NotifyControl::Switch,
-        Network::Messages => NotifyControl::Held("Stays on your phone"),
+        // Signal keeps a chat's mute in account storage this client cannot write, so the
+        // switch is this device's own. A mute set on the phone is still the default shown.
+        Network::Signal => NotifyControl::LocalSwitch,
+        // Messages mutes a chat on this computer; a group has the same switch as a person.
+        Network::Messages => NotifyControl::Switch,
         Network::Tiny => {
             if channel {
                 NotifyControl::LocalSegmented
@@ -1318,7 +1389,20 @@ mod tests {
         }
     }
 
-    const DM: Seen = Seen { native_calls: false, in_their_dm: true, direct: Some((CallSupport::Native, false)), online: true, close_direct: true, can_block: false, can_friend_nickname: false };
+    const DM: Seen = Seen { native_calls: false, in_their_dm: true, direct: Some((CallSupport::Native, false)), online: true, close_direct: true, can_block: false, can_friend_nickname: false, moderate: None };
+
+    #[test]
+    fn a_member_menu_offers_only_the_moderation_this_account_may_do() {
+        let juno = person(Network::Discord, Relation::Friend);
+        let may = protocol::SpaceRights { kick_members: true, timeout_members: true, ..Default::default() };
+        let menu = person_menu(&juno, &Seen { moderate: Some(may), ..DM }, false, true);
+        assert!(menu.ends_with(&[Item::Separator, Item::Timeout, Item::Kick]), "{menu:?}");
+        let none = person_menu(&juno, &DM, false, true);
+        assert!(!none.iter().any(|item| matches!(item, Item::Timeout | Item::Kick | Item::Ban)));
+        assert_eq!(Act::Ban.moderation(10), Some(protocol::ModerateAction::Ban { delete_seconds: 0 }));
+        assert_eq!(Act::Timeout.moderation(10), Some(protocol::ModerateAction::Timeout { until: 3610 }));
+        assert_eq!(Act::Block.moderation(10), None);
+    }
 
     #[test]
     fn friendship_buttons_follow_discord_relationship_state() {
@@ -1368,7 +1452,7 @@ mod tests {
 
     #[test]
     fn calls_are_native_handed_off_or_absent_by_network_and_never_for_apps() {
-        let seen = |call| Seen { native_calls: false, in_their_dm: false, direct: Some((call, false)), online: true, close_direct: false, can_block: false, can_friend_nickname: false };
+        let seen = |call| Seen { native_calls: false, in_their_dm: false, direct: Some((call, false)), online: true, close_direct: false, can_block: false, can_friend_nickname: false, moderate: None };
         let tess = person(Network::Slack, Relation::Contact);
         assert_eq!(actions(&tess, &seen(CallSupport::Handoff), Surface::Pane).call, Some(Call::Handoff("Huddle in Slack".into())));
         let omar = person(Network::Teams, Relation::Contact);
@@ -1477,7 +1561,7 @@ mod tests {
     #[test]
     fn menus_follow_the_designs_order_and_destructive_items_come_last() {
         let juno = person(Network::Discord, Relation::Friend);
-        let from_channel = Seen { native_calls: false, in_their_dm: false, direct: Some((CallSupport::Native, true)), online: true, close_direct: true, can_block: false, can_friend_nickname: false };
+        let from_channel = Seen { native_calls: false, in_their_dm: false, direct: Some((CallSupport::Native, true)), online: true, close_direct: true, can_block: false, can_friend_nickname: false, moderate: None };
         assert_eq!(
             person_menu(&juno, &from_channel, true, false),
             vec![Item::Mute { muted: true }, Item::Separator, Item::CopyHandle, Item::CopyLink, Item::CopyId, Item::OpenIn, Item::Separator, Item::RemoveFriend, Item::IgnoreUser, Item::Block, Item::Report]
@@ -1519,6 +1603,9 @@ mod tests {
         assert!(can_close_direct(&row(Network::Discord, ConversationKind::Direct), &dc_caps));
         assert!(can_clear_history(&row(Network::Telegram, ConversationKind::Direct), &tg_caps));
         assert!(!can_clear_history(&row(Network::Discord, ConversationKind::Direct), &dc_caps));
+        let mut short_code = row(Network::Messages, ConversationKind::Group);
+        short_code.read_only = true;
+        assert!(can_clear_history(&short_code, &tg_caps), "a Messages chat that cannot be answered can still be deleted");
 
         let tg_file = protocol::Capabilities { pin_chats: 5, archive: true, folders_edit: true, ..Default::default() };
         let tg_dm = row(Network::Telegram, ConversationKind::Direct);
@@ -1534,6 +1621,8 @@ mod tests {
         let mut slack_chan = row(Network::Slack, ConversationKind::Channel);
         slack_chan.space = Some("T01".into());
         assert!(can_archive(&slack_chan, &tg_file), "Slack channel can be archived when account supports archive");
+        assert!(archives_for_everyone(&slack_chan) && !archives_for_everyone(&tg_dm), "only a Slack channel's archive reaches other people");
+        assert_eq!(confirm_words(Act::Archive, "#general", Network::Slack).2, "Archive for everyone");
         assert_eq!(network_pin_label(&tg_dm), "Pin on Telegram");
         assert_eq!(network_pin_label(&tg_pinned), "Unpin on Telegram");
 
@@ -1682,7 +1771,7 @@ mod tests {
         let mut signal = row(Network::Signal, ConversationKind::Direct);
         signal.private = true;
         assert_eq!(conversation_tag(&signal, None), None);
-        assert_eq!(notify_control(&signal), NotifyControl::Switch);
+        assert_eq!(notify_control(&signal), NotifyControl::LocalSwitch);
         let signal_person = person(Network::Signal, Relation::Contact);
         let signal_seen = Seen { in_their_dm: false, direct: Some((CallSupport::None, false)), online: true, ..Seen::default() };
         let sig_menu = person_menu(&signal_person, &signal_seen, false, false);
@@ -1692,7 +1781,8 @@ mod tests {
         assert!(person_menu(&blocked_signal, &signal_seen, false, false).contains(&Item::Unblock));
         assert!(can_leave(&row(Network::Signal, ConversationKind::Group)));
         assert!(!can_leave(&row(Network::Messages, ConversationKind::Group)));
-        assert_eq!(notify_control(&row(Network::Messages, ConversationKind::Direct)), NotifyControl::Held("Stays on your phone"));
+        assert_eq!(notify_control(&row(Network::Messages, ConversationKind::Direct)), NotifyControl::Switch);
+        assert_eq!(notify_control(&row(Network::Messages, ConversationKind::Group)), NotifyControl::Switch);
         assert_eq!(notify_control(&row(Network::Teams, ConversationKind::Channel)), NotifyControl::Segmented);
         assert_eq!(notify_control(&row(Network::Tiny, ConversationKind::Channel)), NotifyControl::LocalSegmented);
         assert_eq!(notify_control(&row(Network::Tiny, ConversationKind::Direct)), NotifyControl::LocalSwitch);

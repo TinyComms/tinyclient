@@ -687,6 +687,13 @@ impl Hub {
         out
     }
 
+    /// Everyone known on `account`, sorted by name.
+    pub fn everyone(&self, account: &AccountKey) -> Vec<Person> {
+        let mut out: Vec<Person> = self.0.borrow().people.values().filter(|p| p.key.account() == *account).cloned().collect();
+        out.sort_by_key(|p| p.name.to_lowercase());
+        out
+    }
+
     /// `Unknown` for anyone not watched: it draws as no dot at all.
     pub fn presence_of(&self, person: &Key) -> Presence {
         self.0.borrow().presence.get(person).map_or(Presence::Unknown, |seen| seen.presence)

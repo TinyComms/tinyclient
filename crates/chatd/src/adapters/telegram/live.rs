@@ -280,6 +280,43 @@ pub(super) fn retry_pending(account: &Account) {
 }
 
 /// Queue an arriving update until we know the chat belongs here and how to notify for it.
+/// Link previews waited for at once. Past this the oldest is forgotten and shows on a reload.
+const PENDING_PAGES: usize = 64;
+
+/// The id of the link preview Telegram is still building for this message.
+fn pending_page(raw: &tl::enums::Message) -> Option<i64> {
+    let tl::enums::Message::Message(message) = raw else {
+        return None;
+    };
+    match message.media.as_ref()? {
+        tl::enums::MessageMedia::WebPage(media) => match &media.webpage {
+            tl::enums::WebPage::Pending(pending) => Some(pending.id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A link preview finished: the message that waited for it is read again, now with its card.
+fn page_ready(account: &Account, page: &tl::enums::WebPage) {
+    let id = match page {
+        tl::enums::WebPage::Page(page) => page.id,
+        tl::enums::WebPage::Empty(page) => page.id,
+        _ => return,
+    };
+    let waiting = {
+        let mut live = account.live();
+        let found = live.pending_pages.iter().position(|(page, _, _)| *page == id);
+        found.and_then(|at| live.pending_pages.remove(at))
+    };
+    let Some((_, who, msg_id)) = waiting else {
+        return;
+    };
+    if let Ok(Some(fresh)) = super::location::fetch_message(account, who, msg_id) {
+        message(account, &fresh, true);
+    }
+}
+
 fn message(account: &Account, raw: &tl::enums::Message, edit: bool) {
     let Some(peer) = sync::message_peer(raw) else { return };
     let membership = sync::membership(account, peer);
@@ -308,6 +345,13 @@ fn message(account: &Account, raw: &tl::enums::Message, edit: bool) {
             }
             return;
         }
+    }
+    if let Some(page) = pending_page(raw) {
+        let mut live = account.live();
+        if live.pending_pages.len() >= PENDING_PAGES {
+            live.pending_pages.pop_front();
+        }
+        live.pending_pages.push_back((page, peer, raw.id()));
     }
     let covered_by_dialog = account.live().recovered_through.iter().any(|(who, through)| *who == peer && raw.id() <= *through);
     deliver_message(account, raw, edit, covered_by_dialog);
@@ -351,6 +395,11 @@ fn deliver_message(account: &Account, raw: &tl::enums::Message, edit: bool, cove
                     _ => None,
                 }).unwrap_or(1);
                 sync::note_topic_edit(account, forum, topic_id, edited.title.as_deref(), edited.icon_emoji_id, edited.closed, edited.hidden);
+            }
+            tl::enums::MessageAction::NoForwardsToggle(toggle) => {
+                let peer = Who::of(&svc.peer_id);
+                account.dir().set_noforwards(peer, toggle.new_value);
+                let _ = account.ctx.commands.send(crate::adapters::Command::Backfill(conversation.clone()));
             }
             tl::enums::MessageAction::ConferenceCall(conf) if !svc.out && !covered_by_dialog => {
                 let inviter = svc.from_id.as_ref().map(Who::of).unwrap_or_else(|| Who::of(&svc.peer_id));
@@ -547,6 +596,8 @@ pub(super) fn apply(account: &Account, update: &Update) {
         Update::NewChannelMessage(new) => message(account, &new.message, false),
         Update::EditMessage(edit) => message(account, &edit.message, true),
         Update::EditChannelMessage(edit) => message(account, &edit.message, true),
+        Update::WebPage(ready) => page_ready(account, &ready.webpage),
+        Update::ChannelWebPage(ready) => page_ready(account, &ready.webpage),
         Update::MessageId(named) => record_message_id(account, named.id, named.random_id),
         // Outside a channel a deletion names the messages and not their chat. The chat is
         // the one this connection saw, or the note written when the message arrived, which

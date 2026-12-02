@@ -427,6 +427,12 @@ impl Fake {
         };
         let found = match call.method.as_str() {
             "chat.postMessage" => return self.post(call),
+            "chat.command" => {
+                if channel.is_empty() || param("command").is_empty() {
+                    return refused("invalid_arguments");
+                }
+                Some(json!({"ok": true, "response": format!("Ran {} {}", param("command"), param("text"))}))
+            }
             "chat.meMessage" => {
                 let text = param("text");
                 if channel.is_empty() || text.is_empty() {
@@ -1593,6 +1599,12 @@ impl Fake {
                 }
                 Some(json!({"ok": true}))
             }
+            "views.submit" => match param("view_id") {
+                "" => return refused("invalid_arguments"),
+                "V0STEPS" => Some(json!({"ok": true, "response_action": "update", "view": {"id": "V0STEPS", "type": "modal"}})),
+                "V0WRONG" => Some(json!({"ok": true, "response_action": "errors", "errors": {"b1": "Too short."}})),
+                _ => Some(json!({"ok": true})),
+            },
             method => self.fixture(token, method),
         };
         found.map_or_else(|| refused("unknown_method"), ok)
@@ -3818,6 +3830,14 @@ fn info_mute_pins_files_emoji_threads_and_a_scheduled_send_ask_slack_once_each()
     assert_eq!(scheduled.params["text"], "standup &lt;in&gt; 1h");
     assert_eq!(scheduled.params["unfurl_links"], "false");
     assert!(world.fake.calls(ALPHA, "chat.postMessage").is_empty());
+
+    // Deleting the row that stands for it calls the schedule off: nothing was posted to delete.
+    let row = world.until("the scheduled row", || world.messages(&general).into_iter().find(|message| message.id.starts_with("scheduled:")));
+    let deletes = world.fake.calls(ALPHA, "chat.delete").len();
+    assert_eq!(world.ask(Request::Delete { conversation: general.clone(), message_id: row.id.clone(), scope: protocol::DeleteScope::Everyone }), Response::Ok);
+    assert_eq!(world.fake.calls(ALPHA, "chat.deleteScheduledMessage").len(), 1);
+    assert_eq!(world.fake.calls(ALPHA, "chat.delete").len(), deletes);
+    assert!(world.message(&general, &row.id).is_none());
 }
 
 #[test]
@@ -5284,7 +5304,7 @@ fn slack_save_for_later_and_reminders() {
     );
     assert!(!world.message(&general, &target).unwrap().starred);
 
-    // Set a reminder on a message -> calls reminders.add and stores reminder.
+    // A reminder on a message is chatd's own: Slack's retired reminder methods are not called.
     let future = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 3600;
     assert_eq!(
         world.ask(Request::Remind {
@@ -5294,11 +5314,12 @@ fn slack_save_for_later_and_reminders() {
         }),
         Response::Ok
     );
-    let added = world.fake.calls(ALPHA, "reminders.add");
-    assert_eq!(added.len(), 1, "expected reminders.add call");
-    assert_eq!(added[0].params.get("time").map(String::as_str), Some(future.to_string().as_str()));
+    let Response::Reminders { reminders, .. } = world.ask(Request::Reminders { conversation: general.clone() }) else {
+        panic!("expected Reminders");
+    };
+    assert_eq!(reminders.len(), 1, "the reminder is kept by chatd: {reminders:?}");
 
-    // Cancel the reminder -> calls reminders.delete.
+    // Cancelling it forgets it here.
     assert_eq!(
         world.ask(Request::Remind {
             conversation: general.clone(),
@@ -5307,7 +5328,7 @@ fn slack_save_for_later_and_reminders() {
         }),
         Response::Ok
     );
-    assert_eq!(world.fake.calls(ALPHA, "reminders.delete").len(), 1, "expected reminders.delete call");
+    assert!(world.fake.calls(ALPHA, "reminders.add").is_empty() && world.fake.calls(ALPHA, "reminders.delete").is_empty());
 }
 
 #[test]
@@ -6217,7 +6238,7 @@ fn slack_block_kit_interactive_controls_and_actions() {
     let chk_actions: Value = serde_json::from_str(&chk_call.params["actions"]).unwrap();
     assert_eq!(chk_actions[0]["selected_options"].as_array().map(Vec::len), Some(2));
 
-    // 3. Socket `view_opened` does not disrupt the socket, and `message_changed` updates controls in place.
+    // 3. Socket `view_opened` (a form with nothing to fill in) does not disrupt the socket, and `message_changed` updates controls in place.
     world.fake.push(ALPHA, json!({"type": "view_opened", "view": {"id": "V0MODAL1", "type": "modal"}}));
     world.fake.push(
         ALPHA,
@@ -6259,6 +6280,31 @@ fn slack_block_kit_interactive_controls_and_actions() {
         }
         other => panic!("expected Refused for action_not_found, got {other:?}"),
     }
+}
+
+#[test]
+fn slack_form_submit_says_what_the_app_answered() {
+    let world = World::start();
+    world.ready();
+    world.general();
+    let submit = |view: &str| {
+        world.ask(Request::ModalSubmit {
+            conversation: alpha("C0GEN"),
+            modal_id: view.into(),
+            application_id: String::new(),
+            custom_id: String::new(),
+            values: vec![("b1
+a1".into(), "ok".into())],
+        })
+    };
+    assert_eq!(submit("V0DONE"), Response::Ok);
+    let call = world.fake.calls(ALPHA, "views.submit").pop().expect("views.submit called");
+    assert_eq!(call.params.get("view_id").map(String::as_str), Some("V0DONE"));
+    let state: Value = serde_json::from_str(&call.params["state"]).unwrap();
+    assert_eq!(state["values"]["b1"]["a1"]["value"], "ok");
+    // The app's own words about a field, and a next step this form cannot show.
+    assert!(matches!(submit("V0WRONG"), Response::Error { code: ErrorCode::Refused, detail } if detail == "Too short."));
+    assert!(matches!(submit("V0STEPS"), Response::Error { code: ErrorCode::Refused, detail } if detail.contains("Continue in Slack")));
 }
 
 #[test]
@@ -7415,7 +7461,7 @@ fn slack_slash_commands_builtins_unknown_handoff_completion_and_ephemeral() {
     let me_call = world.fake.calls(ALPHA, "chat.meMessage").pop().expect("chat.meMessage called");
     assert_eq!((me_call.params["channel"].as_str(), me_call.params["text"].as_str()), ("C0GEN", "waves"));
 
-    // 2. `/unknown x` is not stored as a failed channel row. The handoff is ephemeral.
+    // 2. `/unknown x` is handed to Slack to run, never posted as channel text. Its answer is ephemeral.
     let post_before = world.fake.calls(ALPHA, "chat.postMessage").len();
     let (tx, rx) = std::sync::mpsc::channel();
     let sock = world.dir.join("chat.sock");
@@ -7436,7 +7482,7 @@ fn slack_slash_commands_builtins_unknown_handoff_completion_and_ephemeral() {
                 since = seq;
                 for change in changes {
                     if let Change::Ephemeral { conversation, message } = change {
-                        if conversation == general_wait && message.text.contains("Commands run in the official app") {
+                        if conversation == general_wait && message.text.contains("Ran /unknown x") {
                             let _ = tx.send(*message);
                             return;
                         }
@@ -7449,7 +7495,9 @@ fn slack_slash_commands_builtins_unknown_handoff_completion_and_ephemeral() {
     let _unknown = world.send(&general, "slash-unk-1", "/unknown x");
     let got = rx.recv_timeout(Duration::from_secs(5)).expect("unknown command handoff is ephemeral");
     assert!(got.ephemeral);
-    assert!(got.text.contains("Commands run in the official app"));
+    assert_eq!(got.text, "Ran /unknown x", "what Slack answered is what is shown");
+    let ran = world.fake.calls(ALPHA, "chat.command").pop().expect("chat.command called");
+    assert_eq!((ran.params["command"].as_str(), ran.params["text"].as_str(), ran.params["channel"].as_str()), ("/unknown", "x", "C0GEN"));
     assert_eq!(got.id, "ephemeral:slash-unk-1");
     assert_eq!(world.fake.calls(ALPHA, "chat.postMessage").len(), post_before, "unknown command must not post as channel text");
     world.until("pending unknown command row is gone", || {

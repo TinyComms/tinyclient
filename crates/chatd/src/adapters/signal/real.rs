@@ -8,8 +8,8 @@
 use super::style::{self, Mark, Range};
 use super::vault::{self, Vault};
 use super::wire::{
-    call_link_room_id, decode_sdp_opaque, encode_sdp_opaque, format_call_link, format_group_invite_link,
-    gift_badge_label, parse_call_link, parse_group_invite_link, payment_label, view_once_label, Body, CallKind,
+    decode_sdp_opaque, encode_sdp_opaque, format_group_invite_link,
+    gift_badge_label, parse_group_invite_link, payment_label, view_once_label, Body, CallKind,
     CallLink, CallLinkJoin, CallLogKind, CallOutcome, CallSignal, ChatFolder, Contact, CONTINUES, Event, Fault,
     GifEntry, GroupAccess, GroupCallCredentials, GroupCallInfo, GroupCallSignal, GroupEdit, GroupInfo, GroupMember,
     GroupMembers, HangupKind, HistoryTransfer, IdentityState, InviteLinkMode, LinkPreview, Linked, Linker,
@@ -208,6 +208,22 @@ fn addressed(message: &AddressableMessage) -> Option<(String, u64)> {
 }
 
 /// A 16-byte ACI, as the delete-for-me sync writes one when it does not use the string form.
+/// An account id as this adapter names it. Current Signal apps send ids only as 16 bytes, so
+/// every id on a message is read through the library's bytes-first parsers and lands here.
+fn aci_text(aci: Option<Aci>) -> String {
+    aci.map(|aci| ServiceId::from(aci).raw_uuid().to_string()).unwrap_or_default()
+}
+
+/// The 16-byte form of an account id, sent beside the text form.
+fn aci_raw(aci: &str) -> Option<Vec<u8>> {
+    Uuid::parse_str(aci).ok().map(|id| id.as_bytes().to_vec())
+}
+
+/// Who a message sent from another of our devices went to. None when it went to a group.
+fn sent_to(sent: &sync_message::Sent) -> Option<String> {
+    sent.parse_destination_service_id().map(|id| id.raw_uuid().to_string())
+}
+
 fn aci_bytes(bytes: &[u8]) -> Option<String> {
     let raw: [u8; 16] = bytes.try_into().ok()?;
     let aci = Uuid::from_bytes(raw).to_string();
@@ -507,6 +523,8 @@ impl Real {
                         known: GroupRevisions::default(),
                         blocked_acis: HashSet::new(),
                         blocked_groups: HashSet::new(),
+                        blocked_numbers: HashSet::new(),
+                        blocked_known: false,
                     };
                     let _ = ready.send(Ok((aci, name)));
                     wire.first_run().await;
@@ -901,14 +919,19 @@ async fn own_name(manager: &mut Signal) -> Option<String> {
 }
 
 /// Whether the message's text is too long for one message: Signal carries the whole text as
-/// its own plain-text attachment, the first part of which the body repeats. Until attachments
-/// can be fetched, the body is all this device has of it.
+/// its own plain-text attachment, the first part of which the body repeats.
 fn long_text(message: &DataMessage) -> bool {
     message.attachments.first().is_some_and(|attachment| attachment.content_type.as_deref() == Some(LONG_TEXT))
 }
 
-/// The words of a message before names are put to its mentions. A long text's body carries the
-/// note that the rest follows on the phone.
+/// The whole of a long text once its attachment is read: only when it is text that begins as
+/// the body does, so nothing but the message's own words can take the body's place.
+fn whole_text(body: &str, fetched: Vec<u8>) -> Option<String> {
+    String::from_utf8(fetched).ok().filter(|text| text.starts_with(body))
+}
+
+/// The words of a message before names are put to its mentions. A long text whose attachment
+/// could not be read keeps its body, with the note that the rest follows on the phone.
 fn words(message: &DataMessage) -> String {
     let mut text = message.body.clone().unwrap_or_default();
     if long_text(message) {
@@ -961,6 +984,28 @@ struct Session {
     /// Currently blocked ACIs and group ids, so a `SyncMessage.blocked` write sends the full list.
     blocked_acis: HashSet<String>,
     blocked_groups: HashSet<String>,
+    /// Phone numbers blocked on the phone with no account id known; kept only to send them back.
+    blocked_numbers: HashSet<String>,
+    /// Whether the account's block list has reached this device (storage read or a blocked sync).
+    /// A blocked sync replaces the whole list on every device, so none is sent before then.
+    blocked_known: bool,
+}
+
+/// Said when a call link is made, changed, removed or joined on a linked account.
+const CALL_LINKS_ON_PHONE: &str = "Signal call links aren't supported here yet. Use your phone.";
+
+/// Said when a chat is archived, pinned, muted or marked unread on a linked account.
+const STORAGE_ON_PHONE: &str = "Signal keeps this on your phone. Change it there and it shows here.";
+
+/// The whole block list as other devices read it: each person in both the text and the 16-byte
+/// form (current Signal apps read only the bytes), with the blocked numbers and groups kept.
+fn blocked_list(acis: &HashSet<String>, groups: &HashSet<String>, numbers: &HashSet<String>) -> sync_message::Blocked {
+    sync_message::Blocked {
+        numbers: numbers.iter().cloned().collect(),
+        acis: acis.iter().cloned().collect(),
+        acis_binary: acis.iter().filter_map(|aci| Uuid::parse_str(aci).ok()).map(|id| id.as_bytes().to_vec()).collect(),
+        group_ids: groups.iter().filter_map(|id| unhex(id)).collect(),
+    }
 }
 
 impl Session {
@@ -1026,6 +1071,7 @@ impl Session {
         let Ok(records) = storage.read_items(keys, ikm).await else {
             return;
         };
+        self.blocked_known = true;
         let join_name = |given: &str, family: &str| -> String {
             [given.trim(), family.trim()]
                 .into_iter()
@@ -1048,6 +1094,13 @@ impl Session {
                     } else {
                         None
                     };
+                    if aci.is_none() && !contact.e164.is_empty() {
+                        if contact.blocked {
+                            self.blocked_numbers.insert(contact.e164.clone());
+                        } else {
+                            self.blocked_numbers.remove(&contact.e164);
+                        }
+                    }
                     if let Some(aci) = aci {
                         if contact.blocked {
                             self.blocked_acis.insert(aci.clone());
@@ -1400,9 +1453,29 @@ impl Session {
             return;
         }
         // Presage has already fetched this revision into the vault. The message's group_change bytes are not read.
-        let Some(group) = self.vault.group_keys().ok().and_then(|groups| groups.into_iter().find(|(stored, _)| stored == key).map(|(_, group)| group)) else {
+        let Some(mut group) = self.vault.group_keys().ok().and_then(|groups| groups.into_iter().find(|(stored, _)| stored == key).map(|(_, group)| group)) else {
             return;
         };
+        if group.revision < revision {
+            // The fetch behind this message failed, which is all a removed member ever gets.
+            // Ask once more: the answer is the new group, or that we are out of it. Any other
+            // failure leaves the revision unapplied, so the next message asks again.
+            match self.fetch_group(key).await {
+                Ok(Some(fresh)) => group = fresh,
+                Ok(None) => {
+                    let me = self.me.clone();
+                    group.members.retain(|m| ServiceId::from(m.aci).raw_uuid().to_string() != me);
+                    group.revision = revision;
+                }
+                Err(_) => return,
+            }
+            // Kept, so the same revision is not asked for again.
+            let _ = self.vault.save_group(*key, group).await;
+            let Some(kept) = self.vault.group(*key).await.ok().flatten() else {
+                return;
+            };
+            group = kept;
+        }
         let stored_revision = group.revision;
         let after = snap_of(&group);
         let Some(before) = self.known.advance(id, stored_revision, after.clone()) else {
@@ -1432,9 +1505,24 @@ impl Session {
         });
     }
 
+    /// A long text read whole from its attachment. None when it is not one, or the read failed.
+    async fn long_words(&mut self, message: &DataMessage) -> Option<String> {
+        let attachment = message.attachments.first().filter(|_| long_text(message))?;
+        let credentials = self.credentials().ok()?;
+        let held = std::env::temp_dir().join(format!("tinyclient-long-{:032x}.txt", rand::random::<u128>()));
+        let read = download_attachment_with(credentials, &pointer_of(attachment), &held).await;
+        let fetched = std::fs::read(&held);
+        let _ = std::fs::remove_file(&held);
+        read.ok()?;
+        whole_text(message.body.as_deref().unwrap_or_default(), fetched.ok()?)
+    }
+
     /// The words of a message: mentions read as names, styles kept, and what is not drawn here named.
     async fn text(&mut self, message: &DataMessage, author: &str, sent: u64) -> Text {
-        let body = words(message);
+        let body = match self.long_words(message).await {
+            Some(whole) => whole,
+            None => words(message),
+        };
         let ranges = self.ranges_of(&message.body_ranges).await;
         let styled = style::apply(&body, &ranges, &self.me);
         let text = styled.text;
@@ -1457,7 +1545,7 @@ impl Session {
                     .collect();
                 Some(Quote {
                     sent: quote.id.unwrap_or(0),
-                    author: quote.author_aci.clone().unwrap_or_default(),
+                    author: aci_text(quote.parse_author_aci()),
                     text: quoted.text,
                     spans: quoted.spans,
                     attachments: qattachments,
@@ -1601,7 +1689,7 @@ impl Session {
                     return;
                 }
             }
-            let target_author = reaction.target_author_aci.clone().unwrap_or_default();
+            let target_author = aci_text(reaction.parse_target_author_aci());
             self.tell(Event::Reacted {
                 peer,
                 by: author.to_owned(),
@@ -1894,7 +1982,7 @@ impl Session {
     /// What the user did on another of their devices.
     async fn sync(&mut self, sync: SyncMessage) {
         if let Some(sent) = sync.sent {
-            let destination = sent.destination_service_id.as_deref().and_then(ServiceId::parse_from_service_id_string).map(|id| id.raw_uuid().to_string());
+            let destination = sent_to(&sent);
             let me = self.me.clone();
             if let Some(message) = &sent.message {
                 let peer = self.peer(message.group_v2.as_ref(), destination.as_deref().unwrap_or(&me)).await;
@@ -1913,7 +2001,7 @@ impl Session {
             }
         }
         if !sync.read.is_empty() {
-            let read = sync.read.iter().filter_map(|read| Some((read.sender_aci.clone()?, read.timestamp?))).collect();
+            let read = sync.read.iter().filter_map(|read| Some((aci_text(Some(read.parse_sender_aci()?)), read.timestamp?))).collect();
             self.tell(Event::ReadElsewhere(read));
         }
         if let Some(configuration) = sync.configuration {
@@ -1958,6 +2046,8 @@ impl Session {
             let groups: Vec<String> = blocked.group_ids.into_iter().map(|id| hex(&id)).collect();
             self.blocked_acis = people.iter().cloned().collect();
             self.blocked_groups = groups.iter().cloned().collect();
+            self.blocked_numbers = blocked.numbers.into_iter().collect();
+            self.blocked_known = true;
             self.tell(Event::Blocked { people, groups });
         }
         if let Some(resp) = sync.message_request_response {
@@ -2305,13 +2395,18 @@ impl Session {
                 };
                 let _ = answer.send(found);
             }
-            Ask::SetMute { answer, .. }
-            | Ask::SetArchived { answer, .. }
+            Ask::SetMute { answer, .. } => {
+                // Mute stays a local chatd setting until Signal's storage manifest write is
+                // supported (#745).
+                let _ = answer.send(Ok(()));
+            }
+            Ask::SetArchived { answer, .. }
             | Ask::SetPinned { answer, .. }
             | Ask::SetMarkedUnread { answer, .. } => {
-                // Storage-service writes require conflict-free manifest merging (#745); keep local state
-                // updated in chatd without risking clobbering the phone's manifest.
-                let _ = answer.send(Ok(()));
+                // Nothing here writes Signal's account storage yet (it needs conflict-free manifest
+                // merging, #745), so the change is refused instead of shown and then undone by
+                // the next storage read.
+                let _ = answer.send(Err(Fault::Refused(STORAGE_ON_PHONE.to_owned())));
             }
             Ask::SetBlocked { peer, blocked, answer } => {
                 let _ = answer.send(self.set_blocked(&peer, blocked).await);
@@ -2685,6 +2780,14 @@ impl Session {
     }
 
     async fn set_blocked(&mut self, peer: &Peer, blocked: bool) -> Result<(), Fault> {
+        if !self.blocked_known {
+            let ask = SyncMessage {
+                request: Some(sync_message::Request { r#type: Some(sync_message::request::Type::Blocked.into()) }),
+                ..SyncMessage::with_padding(&mut rand::rng())
+            };
+            let _ = self.sync_to_self(ask).await;
+            return Err(Fault::Refused("Signal has not sent this device your block list yet. Try again in a moment.".to_owned()));
+        }
         match peer {
             Peer::Direct(aci) => {
                 if blocked {
@@ -2701,14 +2804,8 @@ impl Session {
                 }
             }
         }
-        let acis: Vec<String> = self.blocked_acis.iter().cloned().collect();
-        let group_ids: Vec<Vec<u8>> = self.blocked_groups.iter().filter_map(|id| unhex(id)).collect();
         let sync = SyncMessage {
-            blocked: Some(sync_message::Blocked {
-                acis,
-                group_ids,
-                ..Default::default()
-            }),
+            blocked: Some(blocked_list(&self.blocked_acis, &self.blocked_groups, &self.blocked_numbers)),
             ..SyncMessage::with_padding(&mut rand::rng())
         };
         self.sync_to_self(sync).await
@@ -2729,6 +2826,7 @@ impl Session {
         };
         let sync = SyncMessage {
             message_request_response: Some(sync_message::MessageRequestResponse {
+                thread_aci_binary: thread_aci.as_deref().and_then(|aci| Uuid::parse_str(aci).ok()).map(|id| id.as_bytes().to_vec()),
                 thread_aci,
                 group_id,
                 r#type: Some(kind.into()),
@@ -2754,60 +2852,22 @@ impl Session {
         Ok(())
     }
 
-    async fn create_call_link(&mut self, name: &str, approve_all: bool) -> Result<CallLink, Fault> {
-        let mut root_key = [0u8; 32];
-        let mut admin_passkey = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut root_key);
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut admin_passkey);
-        let sync = SyncMessage {
-            call_link_update: Some(sync_message::CallLinkUpdate {
-                root_key: Some(root_key.to_vec()),
-                admin_passkey: Some(admin_passkey.to_vec()),
-                r#type: Some(sync_message::call_link_update::Type::Update.into()),
-            }),
-            ..SyncMessage::with_padding(&mut rand::rng())
-        };
-        self.sync_to_self(sync).await?;
-        Ok(CallLink {
-            root_key,
-            url: format_call_link(&root_key),
-            name: name.to_owned(),
-            approve_all,
-            admin_passkey: Some(admin_passkey.to_vec()),
-        })
+    // A call link is a room on Signal's calling server, made, changed and removed with a
+    // credential this client does not hold yet. Nothing is pretended: each of these refuses.
+    async fn create_call_link(&mut self, _name: &str, _approve_all: bool) -> Result<CallLink, Fault> {
+        Err(Fault::Refused(CALL_LINKS_ON_PHONE.to_owned()))
     }
 
-    async fn update_call_link(&mut self, root_key: [u8; 32], name: Option<String>, approve_all: Option<bool>) -> Result<CallLink, Fault> {
-        let sync = SyncMessage {
-            call_link_update: Some(sync_message::CallLinkUpdate {
-                root_key: Some(root_key.to_vec()),
-                admin_passkey: None,
-                r#type: Some(sync_message::call_link_update::Type::Update.into()),
-            }),
-            ..SyncMessage::with_padding(&mut rand::rng())
-        };
-        self.sync_to_self(sync).await?;
-        Ok(CallLink {
-            root_key,
-            url: format_call_link(&root_key),
-            name: name.unwrap_or_default(),
-            approve_all: approve_all.unwrap_or(false),
-            admin_passkey: None,
-        })
+    async fn update_call_link(&mut self, _root_key: [u8; 32], _name: Option<String>, _approve_all: Option<bool>) -> Result<CallLink, Fault> {
+        Err(Fault::Refused(CALL_LINKS_ON_PHONE.to_owned()))
     }
 
-    async fn delete_call_link(&mut self, root_key: [u8; 32]) -> Result<(), Fault> {
-        let _ = root_key;
-        Ok(())
+    async fn delete_call_link(&mut self, _root_key: [u8; 32]) -> Result<(), Fault> {
+        Err(Fault::Refused(CALL_LINKS_ON_PHONE.to_owned()))
     }
 
-    async fn join_call_link(&mut self, url: &str) -> Result<CallLinkJoin, Fault> {
-        let root_key = parse_call_link(url).ok_or_else(|| Fault::Refused("That is not a valid Signal call link.".into()))?;
-        Ok(CallLinkJoin {
-            room_id: call_link_room_id(&root_key),
-            name: String::new(),
-            waiting_for_approval: false,
-        })
+    async fn join_call_link(&mut self, _url: &str) -> Result<CallLinkJoin, Fault> {
+        Err(Fault::Refused(CALL_LINKS_ON_PHONE.to_owned()))
     }
 
     async fn group_members(&mut self, group_id: &str) -> Result<GroupMembers, Fault> {
@@ -2841,8 +2901,19 @@ impl Session {
 
     /// Patches a group via Signal's Groups v2 API (`PATCH /v1/groups/`), sends the signed
     /// `GroupChange` in a group update message, and refreshes the stored group state.
-    async fn patch_group(&mut self, group_id: &str, actions: presage::proto::group_change::Actions) -> Result<(), Fault> {
-        let key = *self.groups.get(group_id).ok_or_else(|| Fault::Refused("This group isn't one Signal still knows for you.".to_owned()))?;
+    /// A session with the Groups service for one group: the socket, the manager that signs for
+    /// it, and today's authorization for that group.
+    async fn group_session(
+        &mut self,
+        key: &[u8; 32],
+    ) -> Result<
+        (
+            PushService,
+            presage::libsignal_service::groups_v2::GroupsManager<presage::libsignal_service::groups_v2::InMemoryCredentialsCache>,
+            presage::libsignal_service::push_service::HttpAuth,
+        ),
+        Fault,
+    > {
         let data: &RegistrationData = self.manager.registration_data();
         let password = self.vault.password().ok_or_else(|| Fault::Net("no password kept".into()))?;
         let phone = (&data.phone_number).try_into_e164().map_err(|err| Fault::Net(err.to_string()))?;
@@ -2866,11 +2937,42 @@ impl Session {
             presage::libsignal_service::groups_v2::InMemoryCredentialsCache::default(),
             server_public_params,
         );
-        let group_secret_params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key));
+        let group_secret_params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*key));
         let auth = groups_mgr
             .get_authorization_for_today(&mut rand::rng(), group_secret_params)
             .await
             .map_err(|err| fault::<vault::VaultError>(err.into()))?;
+        Ok((push, groups_mgr, auth))
+    }
+
+    /// Reads a group from the Groups service. `None` when the service says this account is not
+    /// in the group: it answers 403 to anyone who is neither a member nor invited.
+    async fn fetch_group(&mut self, key: &[u8; 32]) -> Result<Option<presage::model::groups::Group>, Fault> {
+        let (push, _, auth) = self.group_session(key).await?;
+        let resp = push
+            .request(
+                reqwest::Method::GET,
+                presage::libsignal_service::configuration::Endpoint::storage("/v1/groups/"),
+                presage::libsignal_service::push_service::HttpAuthOverride::Identified(auth),
+            )
+            .map_err(|err| fault::<vault::VaultError>(err.into()))?
+            .send()
+            .await
+            .map_err(|err| Fault::Net(err.to_string()))?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(Fault::Net(format!("group fetch: {}", resp.status())));
+        }
+        let bytes = resp.bytes().await.map_err(|err| Fault::Net(err.to_string()))?;
+        let encrypted: presage::proto::Group = prost::Message::decode(bytes).map_err(|err| Fault::Net(err.to_string()))?;
+        presage::libsignal_service::groups_v2::decrypt_group(key, encrypted).map(|group| Some(group.into())).map_err(|err| Fault::Net(err.to_string()))
+    }
+
+    async fn patch_group(&mut self, group_id: &str, actions: presage::proto::group_change::Actions) -> Result<(), Fault> {
+        let key = *self.groups.get(group_id).ok_or_else(|| Fault::Refused("This group isn't one Signal still knows for you.".to_owned()))?;
+        let (mut push, mut groups_mgr, auth) = self.group_session(&key).await?;
         let encoded_actions = prost::Message::encode_to_vec(&actions);
         let change = presage::proto::GroupChange {
             actions: encoded_actions,
@@ -3429,6 +3531,7 @@ impl Session {
                 reaction: Some(data_message::Reaction {
                     emoji: Some(emoji),
                     remove: Some(remove),
+                    target_author_aci_binary: aci_raw(&author),
                     target_author_aci: Some(author),
                     target_sent_timestamp: Some(target),
                     ..Default::default()
@@ -3488,6 +3591,14 @@ impl Session {
                     ..Default::default()
                 })
             }
+            Body::Timer { timer } => ContentBody::DataMessage(DataMessage {
+                // DataMessage.Flags.EXPIRATION_TIMER_UPDATE == 2.
+                flags: Some(2),
+                expire_timer: Some(timer.seconds),
+                expire_timer_version: (timer.version > 0).then_some(timer.version),
+                timestamp: Some(at),
+                ..Default::default()
+            }),
             Body::PollEnd { target } => ContentBody::DataMessage(DataMessage {
                 poll_terminate: Some(data_message::PollTerminate { target_sent_timestamp: Some(target) }),
                 timestamp: Some(at),
@@ -3587,6 +3698,7 @@ impl Session {
                     reaction: Some(data_message::Reaction {
                         emoji: Some(emoji),
                         remove: Some(remove),
+                        target_author_aci_binary: author_bin.clone(),
                         target_author_aci: Some(story_author.clone()),
                         target_sent_timestamp: Some(story_sent),
                         ..Default::default()
@@ -3756,7 +3868,7 @@ impl Session {
             }
         }
         let sync = SyncMessage {
-            read: read.into_iter().map(|(author, sent)| sync_message::Read { sender_aci: Some(author), timestamp: Some(sent), ..Default::default() }).collect(),
+            read: read.into_iter().map(|(author, sent)| sync_message::Read { sender_aci_binary: aci_raw(&author), sender_aci: Some(author), timestamp: Some(sent) }).collect(),
             ..SyncMessage::with_padding(&mut rand::rng())
         };
         self.sync_to_self(sync).await
@@ -3779,9 +3891,9 @@ impl Session {
             viewed: viewed
                 .into_iter()
                 .map(|(author, sent)| sync_message::Viewed {
+                    sender_aci_binary: aci_raw(&author),
                     sender_aci: Some(author),
                     timestamp: Some(sent),
-                    ..Default::default()
                 })
                 .collect(),
             ..SyncMessage::with_padding(&mut rand::rng())
@@ -3948,6 +4060,7 @@ fn proto_contact(contact: &protocol::SharedContact) -> data_message::Contact {
 fn quoted(quote: Option<super::wire::Quote>) -> Option<data_message::Quote> {
     quote.map(|quote| data_message::Quote {
         id: Some(quote.sent),
+        author_aci_binary: aci_raw(&quote.author),
         author_aci: Some(quote.author),
         body_ranges: proto_ranges(&span_ranges(&quote.text, &quote.spans)),
         text: Some(quote.text),
@@ -4584,7 +4697,7 @@ impl Linker for RealLinker {
         // Closed before the user saw it finish: undone, never left on the account.
         if cancelled.load(Ordering::Relaxed) {
             let (ready_tx, _) = async_mpsc::unbounded_channel();
-            let mut session = Session { manager, vault: store.clone(), me: aci, events: channel().0, names: HashMap::new(), groups: HashMap::new(), known: GroupRevisions::default(), blocked_acis: HashSet::new(), blocked_groups: HashSet::new(), ready_sends: ready_tx };
+            let mut session = Session { manager, vault: store.clone(), me: aci, events: channel().0, names: HashMap::new(), groups: HashMap::new(), known: GroupRevisions::default(), blocked_acis: HashSet::new(), blocked_groups: HashSet::new(), blocked_numbers: HashSet::new(), blocked_known: false, ready_sends: ready_tx };
             let _ = local.block_on(&runtime, session.unlink());
             drop(session);
             vault::remove(&pending);
@@ -4653,6 +4766,42 @@ pub fn prove_payment_labels() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_text_is_read_whole_only_when_it_continues_its_body() {
+        assert_eq!(whole_text("Dear all", b"Dear all, and the rest".to_vec()).as_deref(), Some("Dear all, and the rest"));
+        assert_eq!(whole_text("Dear all", b"something else".to_vec()), None);
+        assert_eq!(whole_text("Dear all", vec![0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn ids_sent_only_as_bytes_are_read() {
+        let aci = "9d0652a3-dcc3-4d11-975f-74d61598733f";
+        let raw = aci_raw(aci);
+        // A message typed on the phone names its chat only in bytes; unread, it files under Note to Self.
+        let sent = sync_message::Sent { destination_service_id_binary: raw.clone(), ..Default::default() };
+        assert_eq!(sent_to(&sent).as_deref(), Some(aci));
+        let reaction = data_message::Reaction { target_author_aci_binary: raw.clone(), ..Default::default() };
+        assert_eq!(aci_text(reaction.parse_target_author_aci()), aci);
+        let quote = data_message::Quote { author_aci_binary: raw.clone(), ..Default::default() };
+        assert_eq!(aci_text(quote.parse_author_aci()), aci);
+        let read = sync_message::Read { sender_aci_binary: raw, ..Default::default() };
+        assert_eq!(aci_text(read.parse_sender_aci()), aci);
+    }
+
+    #[test]
+    fn a_block_list_names_each_person_in_bytes_and_keeps_numbers_and_groups() {
+        let aci = "9d0652a3-dcc3-4d11-975f-74d61598733f";
+        let list = blocked_list(
+            &HashSet::from([aci.to_owned()]),
+            &HashSet::from(["0a0b".to_owned()]),
+            &HashSet::from(["+15550100".to_owned()]),
+        );
+        assert_eq!(list.acis, vec![aci.to_owned()]);
+        assert_eq!(list.acis_binary, vec![Uuid::parse_str(aci).unwrap().as_bytes().to_vec()]);
+        assert_eq!(list.group_ids, vec![vec![0x0a, 0x0b]]);
+        assert_eq!(list.numbers, vec!["+15550100".to_owned()]);
+    }
 
     /// A payment as the wire carries it: the sender's note beside a receipt no wallet here opens.
     fn payment(note: Option<&str>) -> DataMessage {

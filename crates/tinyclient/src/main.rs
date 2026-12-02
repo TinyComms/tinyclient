@@ -25,6 +25,15 @@ mod gui;
 #[cfg(all(test, feature = "gui"))]
 #[path = "mobile/share.rs"]
 mod mobile_share;
+// The parts of the phone layers that make no system calls, so their tests run with the desktop's.
+#[cfg(all(test, feature = "gui"))]
+#[allow(dead_code)]
+#[path = "mobile/android/wire.rs"]
+mod android_wire;
+#[cfg(all(test, feature = "gui"))]
+#[allow(dead_code)]
+#[path = "mobile/ios/annexb.rs"]
+mod ios_annexb;
 #[cfg(feature = "gui")]
 mod lottie;
 #[cfg(all(feature = "gui", target_os = "linux"))]

@@ -934,7 +934,7 @@ fn community_card(
 
     if community.root_changed {
         let detail = format!(
-            "The community encryption root key was replaced. Previous key: {}. New key: {}.",
+            "The community encryption root key was replaced. Previous key: {}. New key: {}. Nothing is sent to this server until you acknowledge it.",
             community.previous_fingerprint, community.fingerprint
         );
         body = body
@@ -966,27 +966,9 @@ fn community_card(
 
     let policy = draft.policy_draft.clone().unwrap_or_else(|| community.policy.clone());
     if can_manage {
-        let p_invite = policy.clone();
+        // Invite signing has no switch: invites carry no key yet, so nothing would enforce it.
         let p_e2ee = policy.clone();
         body = body
-            .child(
-                div()
-                    .id("tiny-e2ee-policy-invite")
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(overlay) = this.tiny_state.settings.as_mut() {
-                            let mut next = p_invite.clone();
-                            next.require_invite_signing = !next.require_invite_signing;
-                            overlay.encryption.policy_draft = Some(next);
-                            cx.notify();
-                        }
-                    }))
-                    .child(kit::check_box("tiny-e2ee-policy-invite-box", Some(policy.require_invite_signing), true))
-                    .child(kit::security_words("Require invite signing for new devices").type_small().text_color(theme::text())),
-            )
             .child(
                 div()
                     .id("tiny-e2ee-policy-new")
@@ -1077,8 +1059,7 @@ fn community_card(
         }
     } else if community.set {
         let summary = format!(
-            "Invite signing: {} · Require encryption on new chats: {}",
-            if community.policy.require_invite_signing { "required" } else { "optional" },
+            "Require encryption on new chats: {}",
             if community.policy.require_e2ee_new { "yes" } else { "no" },
         );
         body = body.child(kit::security_words(summary).type_small().text_color(theme::text_soft()));

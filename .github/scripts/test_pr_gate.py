@@ -108,6 +108,63 @@ class Gate(unittest.TestCase):
         self.assertEqual(proof, "pending")
 
 
+    def test_a_readme_edit_does_not_move_the_scenario(self):
+        files = [GUI, "e2e/scenarios/mute-room/README.md"]
+        self.assertEqual(rules(run(body("fix", scenario="mute-room"), files, scenarios=["mute-room"])), ["scenario"])
+
+
+DESKTOP = {
+    "scenario.json": '{"id": "mute-room", "platforms": ["windows", "macos", "linux"],'
+                     ' "not_applicable": {"android": "desktop menu", "ios": "desktop menu"}}',
+    "drive.windows.ps1": "python drive.py", "drive.macos.sh": "python3 drive.py", "drive.linux.sh": "python3 drive.py",
+    "drive.py": "subprocess.Popen([app / 'tinyclient'])",
+}
+
+
+class Drivers(unittest.TestCase):
+    def found(self, folder, cfg=CFG, today=None):
+        files = [GUI, "e2e/scenarios/mute-room/scenario.json"]
+        result = gate.evaluate(cfg, body("fix", scenario="mute-room"), files, lambda sid: folder, [], today)
+        return [msg for rule, msg in result[0] if rule == "driver"], result[1]
+
+    def test_a_scenario_the_lab_can_run_passes(self):
+        self.assertEqual(self.found(DESKTOP)[0], [])
+
+    def test_a_bare_scenario_json_is_refused(self):
+        found, _ = self.found({"scenario.json": DESKTOP["scenario.json"]})
+        self.assertEqual(len(found), 3)
+        self.assertIn("drive.linux.sh", " ".join(found))
+
+    def test_a_platform_left_out_needs_a_reason(self):
+        bare = {**DESKTOP, "scenario.json": '{"platforms": ["windows", "macos", "linux"]}'}
+        self.assertEqual(len(self.found(bare)[0]), 2)  # android, ios
+
+    def test_checks_of_the_build_are_not_proof(self):
+        for text in ('env["TINYCLIENT_PROVE"] = "mute-room"', "run([chatd, '--capabilities'])",
+                     "cargo test -p chatd mute", '[os.environ.get("CARGO", "cargo"), "test", "-p", "chatd"]'):
+            found, _ = self.found({**DESKTOP, "drive.py": text})
+            self.assertEqual(len(found), 1, text)
+
+    def test_subfolder_banned_command_is_refused(self):
+        found, _ = self.found({**DESKTOP, "lib/run.py": "cargo test -p chatd"})
+        self.assertEqual(len(found), 1)
+        self.assertIn("lib/run.py", found[0])
+
+    def test_coordinated_exemption_only_applies_to_device_sync(self):
+        bare = {"scenario.json": '{"platforms": ["windows", "macos", "linux", "android", "ios"], "execution": "coordinated-ipc"}'}
+        found = gate.driver_problems(bare, ["windows"], "some-other-scenario")
+        self.assertTrue(found, "arbitrary scenarios cannot skip drivers via coordinated-ipc")
+        self.assertEqual(gate.driver_problems(bare, ["windows"], "device-sync"), [])
+
+    def test_the_rule_is_enforced(self):
+        self.assertIn("driver", CFG["rules_enforced"])
+
+    def test_only_a_dated_waiver_takes_a_platform_off(self):
+        cfg = {**CFG, "waivers": [{"platform": "ios", "reason": "no lab host", "until": "2027-01-31"}]}
+        self.assertNotIn("ios", self.found(DESKTOP, cfg, "2027-01-31")[1])
+        self.assertIn("ios", self.found(DESKTOP, cfg, "2027-02-01")[1])
+
+
 class Actors(unittest.TestCase):
     def status(self, login, context="e2e-proof"):
         return {"context": context, "state": "success", "creator": {"login": login}}

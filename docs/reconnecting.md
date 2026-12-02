@@ -22,6 +22,11 @@ backends include netlink, so NetworkManager is not required. A system D-Bus
 subscription to login1's `PrepareForSleep(false)` covers suspend/hibernate resume.
 One GLib event thread serves all accounts and performs no periodic probes.
 
+On Windows, one thread waits in `NotifyAddrChange` for the next change to the
+machine's addresses, and `PowerRegisterSuspendResumeNotification` calls back when
+the machine resumes. A change that takes the network away is a hint too; the
+attempt it starts fails and backs off as usual.
+
 A hint interrupts whichever reconnect wait is running and resets that loop's
 accumulated delay. On the shared loop the next attempt starts at least one
 second after the previous attempt started, including a burst of hints. On Tiny
@@ -37,8 +42,8 @@ under chatd and mediad, not in this loop.
 
 This detects local route changes and resume, not remote service restoration or
 DNS recovery with no OS network event. Missing login1/system D-Bus leaves the
-network monitor available. Other platforms retain timed reconnection until they
-have a native recovery-event implementation. GIO is a Linux-only dependency;
+network monitor available. macOS retains timed reconnection until it
+has a native recovery-event implementation. GIO is a Linux-only dependency;
 the Linux GUI packages already supply its runtime libraries.
 
 Recovery produces a journal entry such as:

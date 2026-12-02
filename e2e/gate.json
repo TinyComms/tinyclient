@@ -66,8 +66,9 @@
     "ios": ["crates/tinyclient/src/mobile/android/**"]
   },
 
-  "rules_enforced": ["template", "scenario"],
-  "lab_actors": [],
+  "rules_enforced": ["template", "scenario", "driver"],
+  "waivers": [],
+  "lab_actors": ["itz4blitz"],
   "proof_context": "e2e-proof",
   "release_context": "e2e-release",
   "release_proof": "report"

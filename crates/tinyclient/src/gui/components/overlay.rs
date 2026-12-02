@@ -324,6 +324,7 @@ pub fn modal_close_button(
 /// A modal panel: up to 440 wide (clamped to its container), title, then the caller's body and a [`modal_buttons`] row.
 pub fn modal(title: impl Into<SharedString>) -> Div {
     let title = title.into();
+    TITLE.with(|said| said.replace(Some(title.clone())));
     floating(theme::R_MODAL)
         .w(px(440.))
         .max_w_full()
@@ -341,6 +342,7 @@ pub fn modal_with_close(
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let title = title.into();
+    TITLE.with(|said| said.replace(Some(title.clone())));
     floating(theme::R_MODAL)
         .w(px(440.))
         .max_w_full()
@@ -391,8 +393,7 @@ pub fn modal_layer(
             .justify_center()
             .on_click(on_dismiss)
             .child(
-                div()
-                    .id("modal-scroll")
+                dialog(div().id("modal-scroll"))
                     .max_w_full()
                     .max_h(px(max_h))
                     .overflow_y_scroll()
@@ -426,8 +427,7 @@ pub fn modal_layer_fit(
             .justify_center()
             .on_click(on_dismiss)
             .child(
-                div()
-                    .id("modal-scroll")
+                dialog(div().id("modal-scroll"))
                     .max_w_full()
                     .max_h_full()
                     .overflow_y_scroll()
@@ -439,6 +439,113 @@ pub fn modal_layer_fit(
     )
     .priority(Layer::Modal as usize)
     .into_any_element()
+}
+
+thread_local! {
+    /// The title of the panel [`modal`] made last, for the layer it is mounted in to name the
+    /// dialog by. Taken by the next layer that is built.
+    static TITLE: std::cell::RefCell<Option<SharedString>> = const { std::cell::RefCell::new(None) };
+    /// The one focus scope every dialog's layer tracks, so Tab can tell inside from outside.
+    static SCOPE: std::cell::RefCell<Option<gpui::FocusHandle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes the scope dialogs track. Called once, when the window is made.
+pub fn dialog_scope(cx: &mut App) {
+    SCOPE.with(|scope| scope.borrow_mut().get_or_insert_with(|| cx.focus_handle()).clone());
+}
+
+/// What a layer's panel holder is to assistive technology: a modal dialog, named by its title.
+fn dialog(holder: Stateful<Div>) -> Stateful<Div> {
+    let holder = holder.role(gpui::Role::Dialog).aria_modal(true);
+    let holder = match TITLE.with(|title| title.borrow_mut().take()) {
+        Some(title) => holder.aria_label(title),
+        None => holder,
+    };
+    focus_scope(holder)
+}
+
+/// Marks what floats over the window (a dialog, an open menu) as where [`tab`] stays.
+pub fn focus_scope<E: InteractiveElement>(floating: E) -> E {
+    match SCOPE.with(|scope| scope.borrow().clone()) {
+        Some(scope) => floating.track_focus(&scope),
+        None => floating,
+    }
+}
+
+/// Tab and Shift-Tab. While a dialog is open the step stays inside it: the scrim stops the
+/// pointer, and this stops the keyboard from reaching what is behind it. From outside an open
+/// dialog the first step goes in.
+pub fn tab(forward: bool, window: &mut Window, cx: &mut App) {
+    let step = |window: &mut Window, cx: &mut App| if forward { window.focus_next(cx) } else { window.focus_prev(cx) };
+    step(window, cx);
+    let Some(scope) = SCOPE.with(|scope| scope.borrow().clone()) else { return };
+    let landed = window.focused(cx);
+    // Walks on until a stop inside the dialog. Back where it landed means no dialog is open
+    // (or it has no stop), and the step stands as it was.
+    for _ in 0..4096 {
+        if scope.contains_focused(window, cx) {
+            return;
+        }
+        step(window, cx);
+        if window.focused(cx) == landed {
+            return;
+        }
+    }
+    if let Some(landed) = landed {
+        window.focus(&landed, cx);
+    }
+}
+
+#[cfg(all(test, feature = "gui-shot"))]
+mod dialog_tests {
+    use super::*;
+    use gpui::{FocusHandle, TestApp};
+
+    struct Page {
+        behind: FocusHandle,
+        inside: [FocusHandle; 2],
+        open: bool,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> Div {
+            let stop = |id: &'static str, handle: &FocusHandle| div().id(id).track_focus(handle).tab_index(0);
+            div()
+                .child(stop("behind", &self.behind))
+                .when(self.open, |page| {
+                    let panel = modal("Delete chat").child(stop("cancel", &self.inside[0])).child(stop("delete", &self.inside[1]));
+                    page.child(modal_layer_fit("layer", panel, |_, _, _| {}))
+                })
+        }
+    }
+
+    #[test]
+    fn tab_stays_inside_an_open_dialog_and_moves_freely_without_one() {
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, cx| {
+            dialog_scope(cx);
+            let stop = |cx: &mut Context<Page>| cx.focus_handle().tab_stop(true);
+            Page { behind: stop(cx), inside: [stop(cx), stop(cx)], open: true }
+        });
+        window.draw();
+        for _ in 0..5 {
+            window.update(|page, window, cx| {
+                tab(true, window, cx);
+                assert!(page.inside.iter().any(|stop| stop.is_focused(window)), "Tab left the dialog");
+            });
+        }
+        window.update(|page, window, cx| {
+            tab(false, window, cx);
+            assert!(page.inside.iter().any(|stop| stop.is_focused(window)), "Shift-Tab left the dialog");
+            page.open = false;
+            window.refresh();
+        });
+        window.draw();
+        window.update(|page, window, cx| {
+            tab(true, window, cx);
+            assert!(page.behind.is_focused(window), "with no dialog, Tab reaches the page");
+        });
+    }
 }
 
 pub fn accessible_modal(title: impl Into<SharedString>) -> Stateful<Div> {
@@ -492,6 +599,7 @@ pub fn sheet(title: impl Into<SharedString>) -> Div {
 /// One toast: an optional glyph in its semantic color, the words, and the caller's ghost action.
 /// 340 wide; the window's layer narrows it to `place::toast_width` in a small window.
 pub fn toast(icon: Option<(&'static str, Rgba)>, words: impl Into<SharedString>) -> Div {
+    let words = words.into();
     floating(theme::R_FLOAT)
         .w(px(340.))
         .min_h(px(40.))
@@ -501,7 +609,7 @@ pub fn toast(icon: Option<(&'static str, Rgba)>, words: impl Into<SharedString>)
         .items_center()
         .gap(px(8.))
         .children(icon.map(|(icon, color)| glyph(icon, 16., color)))
-        .child(div().flex_1().min_w_0().child(words.into()))
+        .child(super::spoken(gpui::Role::Status, words.clone()).flex_1().min_w_0().child(words))
 }
 
 /// Fades a floating element in as it mounts: menus and popovers 120 ms, modals and toasts 160.

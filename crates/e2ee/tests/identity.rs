@@ -325,6 +325,22 @@ fn revoking_a_device_removes_trust_and_its_signatures_stop_counting() {
 }
 
 #[test]
+fn a_revoked_device_listed_again_with_its_old_signature_stays_untrusted() {
+    let u = user();
+    let (a, b) = (device(u), device(u));
+    let mut trust = Trust::new();
+    let both = [record(&a, None, 1), record(&b, Some(&a), 2)];
+    trust.verify_list(u, &both).unwrap();
+    // b is revoked, then the server lists it again exactly as before.
+    let report = trust.verify_list(u, &[record(&a, None, 1)]).unwrap();
+    assert_eq!(report.removed, vec![b.device]);
+    let report = trust.verify_list(u, &both).unwrap();
+    assert_eq!(report.rejected, vec![(b.device, Rejection::Revoked)]);
+    assert!(report.added.is_empty());
+    assert!(!trust.is_trusted(u, b.device, &b.key.public_key()));
+}
+
+#[test]
 fn a_device_revoked_on_the_same_list_cannot_sign_in_a_new_one() {
     let u = user();
     let (a, b, thief) = (device(u), device(u), device(u));

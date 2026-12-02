@@ -15,7 +15,7 @@ use protocol::{
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(30);
 /// How long an adapter has to answer a command the shell is waiting on.
 const ANSWER: Duration = Duration::from_secs(30);
+/// What an action is answered with when its adapter took longer than [`ANSWER`].
+const ANSWER_LATE: &str = "the network did not answer in time. It may still go through: check before you try again";
 /// A message still pending after this many seconds did not go.
 const SEND_SECONDS: i64 = 60;
 /// How many text sends one account may hold while it is offline.
@@ -195,6 +197,14 @@ pub struct Chat {
 
 /// A refusal on its way out of a helper. Boxed, because a `Response` is large.
 type Refused = Box<Response>;
+
+/// The command a send becomes: plain text as every adapter reads it, anything more with it.
+fn send_command(conversation_id: String, client_id: String, text: String, reply_to: Option<String>, with: Outgoing) -> Command {
+    match with.is_plain() {
+        true => Command::Send { conversation_id, client_id, text, reply_to },
+        false => Command::SendWith { conversation_id, client_id, text, reply_to, with: Box::new(with) },
+    }
+}
 
 /// Text with no file, voice note, picker item, or scheduled time. Those still need a connection.
 fn queueable(with: &Outgoing) -> bool {
@@ -817,7 +827,10 @@ impl Chat {
                 format!("{} cannot do this yet", account.network.label()),
             ),
             Ok(Err(Refusal::Refused(why))) => error(ErrorCode::Refused, why),
-            Err(_) => error(ErrorCode::Offline, "the network did not answer"),
+            // The command is still in the adapter's inbox and may yet run, so this does not
+            // say it failed: a second try could do it twice.
+            Err(RecvTimeoutError::Timeout) => error(ErrorCode::Offline, ANSWER_LATE),
+            Err(RecvTimeoutError::Disconnected) => error(ErrorCode::Offline, "the network did not answer"),
         };
         Err(Box::new(refused))
     }
@@ -1433,8 +1446,10 @@ impl Chat {
                 // P2: off, the chat is read here and the network is not told, which is what
                 // others would see as a receipt. On a Tiny server, a channel read is private
                 // (stored for this person's unread count only), so always send it.
+                // Signal's adapter is told either way: a read also reaches the user's own
+                // devices and starts disappearing timers, and it withholds the receipt itself.
                 let account = conversation.account();
-                if (is_tiny_channel || self.hub.settings().receipts(&account)) && !marker.is_empty() {
+                if (is_tiny_channel || account.network == Network::Signal || self.hub.settings().receipts(&account)) && !marker.is_empty() {
                     self.command(&account, Command::MarkRead { conversation_id, message_id: marker });
                 }
                 self.hub.changed(Change::Conversation { conversation });
@@ -1503,7 +1518,7 @@ impl Chat {
             }
         }
         for (account, reads) in told {
-            if !self.hub.settings().receipts(&account) {
+            if account.network != Network::Signal && !self.hub.settings().receipts(&account) {
                 continue;
             }
             if account.network == Network::Discord {
@@ -1563,7 +1578,7 @@ impl Chat {
         let link = self.hub.link(&account);
         if link != Link::Connected {
             if link == Link::Offline && queueable(&with) {
-                return self.queue_offline(conversation, message);
+                return self.queue_offline(conversation, message, &with);
             }
             return error(ErrorCode::Offline, offline_words(&account, &with));
         }
@@ -1604,7 +1619,7 @@ impl Chat {
                 Err(err) => Err(err),
             }
         };
-        if let Err(err) = stored {
+        if let Err(err) = stored.and_then(|_| self.hub.store().keep_options(&conversation, &client_id, &with)) {
             return internal(err);
         }
         self.hub.changed(Change::Messages { conversation: conversation.clone() });
@@ -1614,10 +1629,7 @@ impl Chat {
         }
         let (conversation_id, text) = (conversation.id.clone(), message.text.clone());
         let scheduled = with.schedule.is_some();
-        let command = match with.is_plain() {
-            true => Command::Send { conversation_id, client_id, text, reply_to },
-            false => Command::SendWith { conversation_id, client_id, text, reply_to, with: Box::new(with) },
-        };
+        let command = send_command(conversation_id, client_id, text, reply_to, with);
         if !scheduled {
             if let Some(mut rules) = self.hub.send_rules.get(&conversation) {
                 if rules.slowmode_seconds > 0 {
@@ -1631,7 +1643,8 @@ impl Chat {
     }
 
     /// A text send while the account is offline. Stored pending, not handed to the adapter yet.
-    fn queue_offline(&self, conversation: Key, mut message: Message) -> Response {
+    /// What it carries besides its text is stored with it, and goes with it when the link returns.
+    fn queue_offline(&self, conversation: Key, mut message: Message, with: &Outgoing) -> Response {
         let account = conversation.account();
         let client_id = message.client_id.clone().unwrap_or_else(|| message.id.clone());
         let waiting = self.hub.store().queued_count(&account, &client_id).unwrap_or(QUEUE_LIMIT);
@@ -1663,7 +1676,7 @@ impl Chat {
                 Err(err) => Err(err),
             }
         };
-        if let Err(err) = stored {
+        if let Err(err) = stored.and_then(|_| self.hub.store().keep_options(&conversation, &message.id, with)) {
             return internal(err);
         }
         self.hub.changed(Change::Messages { conversation: conversation.clone() });
@@ -1712,15 +1725,9 @@ impl Chat {
             let conversation_id = conversation.id.clone();
             let reply_to = message.reply_to.as_ref().map(|quoted| quoted.id.clone());
             let client_id = message.client_id.clone().unwrap_or_else(|| message.id.clone());
-            self.command(
-                account,
-                Command::Send {
-                    conversation_id,
-                    client_id,
-                    text: message.text,
-                    reply_to,
-                },
-            );
+            let mut with = self.hub.store().options(&conversation, &message.id);
+            with.schedule = None;
+            self.command(account, send_command(conversation_id, client_id, message.text, reply_to, with));
         }
     }
 
@@ -3452,8 +3459,9 @@ impl Chat {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let store = self.hub.store();
-        match crate::export::run(&store, &scope, std::path::Path::new(dest), since, until, include_files, now) {
+        // Read before the store is held: an export shows no more than the window does.
+        let withheld = self.withheld();
+        match crate::export::run(|| self.hub.store(), &scope, &withheld, std::path::Path::new(dest), since, until, include_files, now) {
             Ok(summary) => Response::Exported {
                 path: summary.path.to_string_lossy().into_owned(),
                 conversations: summary.conversations,
@@ -5015,10 +5023,9 @@ impl Chat {
                     let _held = self.hub.store();
                     panic!("a test asked this request to panic");
                 }
-                let found = match query.is_empty() {
-                    true => Ok(Vec::new()),
-                    false => self.hub.store().find(network, query, limit.min(PAGE_LIMIT)),
-                };
+                // No words lists the most recently active conversations: the Forward, Copy to and
+                // share pickers ask this way.
+                let found = self.hub.store().find(network, query, limit.min(PAGE_LIMIT));
                 match found {
                     Ok(conversations) => {
                         let conversations: Vec<_> = conversations.into_iter().filter(|row| self.shows(&row.key.account())).collect();
@@ -6150,6 +6157,16 @@ impl Chat {
                     Err(refused) => *refused,
                 }
             }
+            Request::ChangeSound { space, change } => {
+                let account = space.account();
+                if let Err(refused) = self.online(&account) {
+                    return *refused;
+                }
+                match self.ask(&account, |reply| Command::ChangeSound { space_id: space.id.clone(), change, reply }) {
+                    Ok(()) => Response::Ok,
+                    Err(refused) => *refused,
+                }
+            }
             Request::CreateSticker { space, name, tags, description, path } => {
                 let account = space.account();
                 if let Err(refused) = self.online(&account) {
@@ -6415,8 +6432,11 @@ impl Chat {
             Request::Retry { conversation, client_id } => match self.unsent(&conversation, &client_id) {
                 Ok(message) => {
                     let reply_to = message.reply_to.as_ref().map(|quoted| quoted.id.clone());
-                    // The files go again from where they were; the options were the first try's.
-                    let with = Outgoing { files: outgoing_files(&message), ..Outgoing::default() };
+                    // It goes again as the first try sent it: the same files, mentions, poll and
+                    // line. A time that has passed is not kept, so the retry goes now.
+                    let kept = self.hub.store().options(&conversation, &message.id);
+                    let files = if kept.files.is_empty() { outgoing_files(&message) } else { kept.files.clone() };
+                    let with = Outgoing { files, schedule: kept.schedule.filter(|at| *at > now()), ..kept };
                     self.send(conversation, message, reply_to, with)
                 }
                 Err(refused) => *refused,
@@ -9759,6 +9779,45 @@ mod tests {
     #[test]
     fn a_text_sent_while_offline_waits_and_a_late_one_fails_instead_of_going() {
         assert_eq!(super::prove_offline_queue(), Ok(()));
+    }
+
+    #[test]
+    fn a_send_queued_offline_goes_with_what_it_carried() {
+        use crate::adapters::{self, Command};
+        use crate::hub::lock;
+        use crate::store::{ConversationRow, Store};
+        use protocol::{AccountKey, ConversationKind, Key, Link, Network, Outgoing, Request, Response};
+        use std::sync::Arc;
+
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let chat = Arc::new(super::Chat::new(store));
+        chat.arm_queue();
+        let account = AccountKey { network: Network::Messages, account: "phone".into() };
+        let conversation = Key::new(&account, "mara");
+        let (adapter, ctx, rx) = adapters::local(account.clone(), Arc::clone(&chat.hub));
+        lock(&chat.adapters).insert(account.clone(), adapter);
+        ctx.conversation(&ConversationRow::new("mara", ConversationKind::Direct, "Mara")).unwrap();
+        chat.hub.set_link(&account, Link::Offline, "");
+        let with = Outgoing { silent: true, send_as: Some("sim2".into()), ..Outgoing::default() };
+        let sent = chat.handle(Request::Send { conversation: conversation.clone(), client_id: "c1".into(), text: "hi".into(), reply_to: None, with: with.clone() });
+        assert!(matches!(&sent, Response::Sent { message } if message.waiting), "{sent:?}");
+        chat.hub.set_link(&account, Link::Connected, "");
+        let handed = rx.try_iter().find_map(|command| match command {
+            Command::SendWith { client_id, with, .. } if client_id == "c1" => Some(*with),
+            _ => None,
+        });
+        assert_eq!(handed, Some(with.clone()), "the queue dropped what the send carried");
+        // A failed message is retried with the same.
+        let mut failed = chat.hub.store().message(&conversation, "c1").unwrap().unwrap();
+        failed.state = protocol::SendState::Failed { reason: "no".into() };
+        chat.hub.store().ingest(&conversation, &failed, false).unwrap();
+        let again = chat.handle(Request::Retry { conversation: conversation.clone(), client_id: "c1".into() });
+        assert!(matches!(again, Response::Sent { .. }), "{again:?}");
+        let retried = rx.try_iter().find_map(|command| match command {
+            Command::SendWith { client_id, with, .. } if client_id == "c1" => Some(*with),
+            _ => None,
+        });
+        assert_eq!(retried, Some(with));
     }
 
     #[test]

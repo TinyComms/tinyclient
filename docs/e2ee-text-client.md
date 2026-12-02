@@ -153,6 +153,8 @@ and the recovery key.
   device-link archives and the local display order. The server still sees only its rounded date.
   Older cache rows discarded that sender date and cannot reopen already-consumed MLS ciphertext;
   they continue to use the rounded server date, including when imported from an older archive.
+  The sender's date only orders messages inside the minute the server stored them in: one outside
+  it is moved to that minute's edge, so a sender cannot place a message elsewhere in the history.
 - chatd's message store (SQLite) keeps the opened text of encrypted conversations in plain text,
   as it keeps every network's messages; the media cache keeps opened files. Only the e2ee cache is
   sealed. Sealing the store is follow-up.
@@ -161,7 +163,8 @@ and the recovery key.
 - Device linking: no OS unlock (Windows Hello, Touch ID, a phone's biometrics) before the old
   device approves; the person types the six digits instead. Messages opened before this release
   carry no date, so "last N days" leaves them out (they go with "all").
-- The community root key (`/v1/e2ee/community`, `e2ee.community`) is not pinned or checked yet.
+- The community root key is pinned and checked (`docs/e2ee-community-policy.md`). Invites carry
+  no capability key yet, so nothing binds a new person's first device to an invite.
 - Ratchet trees are always inside the Welcome; the tree endpoint (`GET .../tree`, `ratchet_tree`
   on commit) is not used, so very large groups hit the Welcome limit sooner.
 - Thumbnails, BlurHash and Padmé size padding are not sent. A reaction of an encrypted

@@ -571,17 +571,24 @@ fn new_half(
             )
             .map_err(words)?
     };
-    let messages = if let Some(archive) = archive {
-        take_in(
-            job, device, relay, link, link_id, &user, &dir, &archive, most, &signer,
-        )?
-    } else {
+    let Some(archive) = archive else {
         return Err("The approving device did not send its public identity records.".to_owned());
     };
     if job.stopped() {
         return Err(STOPPED.to_owned());
     }
-    relay.register(&device_id.to_string(), &signature_key, &cross_signature)?;
+    // Registered once the archive is whole and before any of it is kept: the server takes the
+    // cross-signature only from a device of this account, so nothing an approver sent is merged
+    // before that is known.
+    let register = || {
+        if job.stopped() {
+            return Err(Failed::Words(STOPPED.to_owned()));
+        }
+        relay.register(&device_id.to_string(), &signature_key, &cross_signature)
+    };
+    let messages = take_in(
+        job, device, relay, link, link_id, &user, &dir, &archive, most, &signer, &register,
+    )?;
     let (packages, last_resort) = {
         let mut device = lock(device);
         let engine = device.engine()?;
@@ -612,6 +619,7 @@ fn take_in(
     archive: &ArchiveRef,
     most: u64,
     signer: &e2ee::DeviceRef,
+    register: &dyn Fn() -> Result<(), Failed>,
 ) -> Result<u64, String> {
     let unreadable = "The history that came couldn't be checked, so none of it was taken in.";
     let key: [u8; 32] = unb64(&archive.key)
@@ -636,6 +644,7 @@ fn take_in(
         if got != archive.bytes || !super::subtle_eq(&hasher.finalize(), &sha256) {
             return Err(unreadable.to_owned());
         }
+        register()?;
         let members = relay.conversations()?;
         let mut device = lock(device);
         let mut into = Merging {

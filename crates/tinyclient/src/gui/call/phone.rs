@@ -197,6 +197,11 @@ pub(super) fn round(id: impl Into<ElementId>, icon: &'static str, label: impl In
     };
     div()
         .id(id)
+        // A screen reader's button, named by the word under it (the caller names one with none).
+        .role(gpui::Role::Button)
+        .when(has_label, |el| el.aria_label(label.clone()))
+        .aria_disabled(look == Look::Unavailable)
+        .tab_index(0)
         .flex_1()
         .min_w_0()
         .flex()
@@ -810,7 +815,7 @@ impl Shell {
                                 .child(div().truncate().phone_row().font_weight(theme::SEMIBOLD).child(ended.subject.title.clone()))
                                 .child(div().truncate().phone_stamp().text_color(theme::text_soft()).child(words)),
                         )
-                        .child(round("call-phone-bar-dismiss", "icons/x.svg", "", Look::Rest, 40.).flex_none().w(px(44.))),
+                        .child(round("call-phone-bar-dismiss", "icons/x.svg", "", Look::Rest, 40.).aria_label("Dismiss").flex_none().w(px(44.))),
                 ),
             );
         };
@@ -831,10 +836,12 @@ impl Shell {
         let peer_speaks = subject.kind == ConversationKind::Direct && talker.is_some();
         let lead = self.call_phone_lead(&call.conversation, &subject, call.participants.first().map(|peer| peer.id.as_str()).and_then(|id| self.call_phone_face(&call, &subject, id, cx)), 32., peer_speaks);
         let mute = round("call-phone-bar-mute", if off { "icons/mic-off.svg" } else { "icons/mic.svg" }, "", if off { Look::Off } else { Look::Rest }, 40.)
+            .aria_label(if off { "Unmute" } else { "Mute" })
             .flex_none()
             .w(px(44.))
             .on_click(cx.listener(|this, _, _, cx| this.call_mute(cx)));
         let end = round("call-phone-bar-end", "icons/phone-off.svg", "", Look::End, 40.)
+            .aria_label("End call")
             .flex_none()
             .w(px(44.))
             .on_click(cx.listener(|this, _, _, cx| this.call_leave(cx)));

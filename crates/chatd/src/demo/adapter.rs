@@ -1387,7 +1387,7 @@ impl Demo {
             Command::CreateSticker { reply, .. } | Command::EditSticker { reply, .. } => {
                 drop(reply.send(Err(Refusal::Unsupported)))
             }
-            Command::DeleteEmoji { reply, .. } | Command::DeleteSticker { reply, .. } => {
+            Command::DeleteEmoji { reply, .. } | Command::DeleteSticker { reply, .. } | Command::ChangeSound { reply, .. } => {
                 drop(reply.send(Err(Refusal::Unsupported)))
             }
             Command::GetDefaultDisappearing { reply } => drop(reply.send(Err(Refusal::Unsupported))),

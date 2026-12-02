@@ -1067,6 +1067,10 @@ pub enum ProxyScheme {
     Socks5,
 }
 
+/// The environment variable chatd starts mediad with, so mediad's own download follows the
+/// proxy setting ([`ProxyConfig::for_child`]).
+pub const PROXY_ENV: &str = "TINYCLIENT_PROXY";
+
 /// Resolved proxy configuration read from settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProxyConfig {
@@ -1078,6 +1082,17 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
+    /// The value of [`PROXY_ENV`] for a child process: `None` for the system's proxy (the child
+    /// reads the environment), `none` for a direct connection, else the custom proxy's address.
+    /// A custom proxy that is not filled in names one that refuses, so nothing goes out directly.
+    pub fn for_child(&self) -> Option<String> {
+        match self.mode {
+            ProxyMode::System => None,
+            ProxyMode::None => Some("none".to_owned()),
+            ProxyMode::Custom => Some(self.custom_url(None).ok().flatten().unwrap_or_else(|| "http://127.0.0.1:1".to_owned())),
+        }
+    }
+
     /// Returns the proxy URL for `Custom` mode, or an error if `Custom` is incomplete (fail closed).
     pub fn custom_url(&self, password: Option<&str>) -> Result<Option<String>, String> {
         if self.mode != ProxyMode::Custom {

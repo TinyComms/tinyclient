@@ -200,11 +200,15 @@ pub const PERSONAL: CloudEndpoints = CloudEndpoints {
     aggregator: "https://teams.live.com",
     presence: "https://presence.teams.live.com",
     graph: "https://graph.microsoft.com",
-    trouter: "https://teams.live.com",
+    // Personal accounts share the push service of work accounts: it has no host of its own
+    // under the consumer front door, and the session hosts it names are under these two.
+    trouter: "https://go.trouter.teams.microsoft.com",
     ours: &[
         "teams.live.com",
         "presence.teams.live.com",
         "mtsvc.fl.teams.microsoft.com",
+        "trouter.teams.microsoft.com",
+        "trouter.skype.com",
     ],
     media_hosts: &["teams.live.com"],
     fetch_open: &[],
@@ -289,6 +293,9 @@ mod tests {
         assert_eq!(personal.teams, "https://teams.live.com");
         assert_eq!(personal.presence, "https://presence.teams.live.com");
         assert!(!personal.ours.contains(&"teams.microsoft.com"));
+        // The push service is shared, and only its own hosts are added for it.
+        assert_eq!(personal.trouter, TeamsCloud::Worldwide.endpoints().trouter);
+        assert!(personal.ours.contains(&"trouter.teams.microsoft.com"));
         assert!(!personal.media_hosts.contains(&"teams.microsoft.com"));
 
         let gcc = TeamsCloud::GccHigh.endpoints();

@@ -141,6 +141,9 @@ pub struct Incoming {
     /// The sender is a device this client trusts now. False for a device in the group's tree
     /// that has since been revoked, or that this client has no cross-signed record of.
     pub sender_trusted: bool,
+    /// The sender was trusted once and its owner has since removed it: an old message of a
+    /// replaced device. Never true for a device this client has no record of.
+    pub sender_revoked: bool,
     pub epoch: u64,
     pub kind: Kind,
     pub target_id: Option<String>,
@@ -445,10 +448,12 @@ impl Engine {
             }
         };
         let sender_trusted = trust.is_trusted(sender.user, sender.device, &sender.signature_key);
+        let sender_revoked = !sender_trusted && trust.was_revoked(sender.user, sender.device);
         Ok((
             Incoming {
                 sender,
                 sender_trusted,
+                sender_revoked,
                 epoch,
                 kind: claimed.kind,
                 target_id: claimed.target_id.map(str::to_owned),

@@ -659,11 +659,11 @@ fn typing_and_receipts_have_a_local_switch_that_stops_the_frames_here() {
     world.heard(&format!("read receipts=true {}", id(T0 + 1_000, GRACE)));
     let scope = protocol::settings::account_scope(&account());
     let set = |key: &str, value: Option<&str>| Request::Set { scope: scope.clone(), key: key.to_owned(), value: value.map(str::to_owned) };
-    // Receipts off: the chat is read here and nobody is told.
+    // Receipts off: the user's own devices still learn of the read, and the author is not told.
     assert_eq!(world.ask(set(protocol::settings::RECEIPTS, Some("off"))), Response::Ok);
     assert_eq!(world.ask(Request::MarkRead { conversation: key(GRACE), message_id: id(T0 + 2_000, GRACE) }), Response::Ok);
-    sleep(Duration::from_millis(400));
-    assert_eq!(world.calls().iter().filter(|call| call.starts_with("read ")).count(), 1, "a read went out with receipts off");
+    world.heard(&format!("read receipts=false {}", id(T0 + 2_000, GRACE)));
+    assert_eq!(world.calls().iter().filter(|call| call.starts_with("read receipts=true")).count(), 1, "a receipt went out with receipts off");
     // Typing off: the wire is never asked.
     assert_eq!(world.ask(set(protocol::settings::TYPING, Some("off"))), Response::Ok);
     world.ask(Request::Typing { conversation: key(GRACE), activity: protocol::Compose::Typing });
@@ -673,7 +673,7 @@ fn typing_and_receipts_have_a_local_switch_that_stops_the_frames_here() {
     assert_eq!(world.ask(set(protocol::settings::RECEIPTS, None)), Response::Ok);
     assert_eq!(world.ask(set(protocol::settings::TYPING, None)), Response::Ok);
     assert_eq!(world.ask(Request::MarkRead { conversation: key(GRACE), message_id: id(T0 + 3_000, GRACE) }), Response::Ok);
-    world.heard(&format!("read receipts=true {},{}", id(T0 + 2_000, GRACE), id(T0 + 3_000, GRACE)));
+    world.heard(&format!("read receipts=true {}", id(T0 + 3_000, GRACE)));
     // A fresh conversation, so the few-seconds memory of Grace's last one does not eat it.
     world.steer(&format!("incoming alan {} hello", T0 + 4_000));
     world.arrived(ALAN, &id(T0 + 4_000, ALAN));

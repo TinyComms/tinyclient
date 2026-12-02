@@ -1,7 +1,8 @@
 name: pr-gate
 
 # The cheap half of the merge gate: the pull request says what it is, names the e2e scenario that
-# proves it, and the scenario is in the diff. The expensive half is the lab (e2e/README.md), which
+# proves it, the scenario is in the diff, and it has a driver the lab can run that starts the app
+# (not a self-check or a `cargo test`). The expensive half is the lab (e2e/README.md), which
 # records the real app on every platform and posts the `e2e-proof` status. docs/quality-gate.md
 # has the whole picture.
 #

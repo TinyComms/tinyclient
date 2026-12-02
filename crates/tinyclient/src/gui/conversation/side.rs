@@ -243,7 +243,7 @@ fn apply_search_query(page: &mut SearchPage, scope: Scope, words: &str) {
 fn asked_words(code: protocol::ErrorCode, detail: &str) -> String {
     if detail.contains("does not understand") {
         crate::client::OTHER_ANSWER.to_owned()
-    } else if detail == "the network did not answer" {
+    } else if detail.starts_with("the network did not answer") {
         "The network did not answer. Try again.".to_owned()
     } else if let Some(network) = detail.strip_suffix(" is not signed in") {
         format!("{network} isn't signed in.")

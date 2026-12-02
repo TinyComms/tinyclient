@@ -8,13 +8,12 @@
 use super::kit::{card, empty, input, now, note};
 use super::section;
 use crate::client::ask;
-use crate::gui::components::{button, button_disabled, tip, ButtonKind};
+use crate::gui::components::{button, button_disabled, glyph, tip, ButtonKind};
 use crate::gui::input::{InputEvent, InputKey, TextInput};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use crate::gui::tiny::channel::chip;
-use crate::gui::tiny::model;
-use crate::gui::tiny::Modal;
+use crate::gui::tiny::{model, Modal, Page};
 use gpui::{div, prelude::*, px, Context, Div, Entity, Focusable, Window};
 use protocol::tiny_words::{LAST_PASSKEY, OLDER};
 use protocol::{Request, Response, TinyPasskey, TinyPasskeys};
@@ -38,6 +37,8 @@ pub(in crate::gui::tiny) struct Held {
     pub note: Option<String>,
     /// The passkey being renamed, by id, and the field its new name is typed in.
     pub renaming: Option<(String, Entity<TextInput>)>,
+    /// The user dismissed the in-app passkey migration banner for this visit.
+    pub banner_dismissed: bool,
     /// Counts reads, so only the newest one's answer is taken.
     read_epoch: u64,
 }
@@ -149,6 +150,73 @@ pub(in crate::gui::tiny) enum LinkFrom {
     Setup,
     /// Sign-in's "Add a passkey".
     SignIn,
+    /// The in-app migration banner on a server moving to built-in passkeys.
+    Banner,
+}
+
+/// True when the signed-in member has no built-in passkey yet on a server that accepts or
+/// requires passkeys, and has not dismissed the banner for this visit.
+pub(in crate::gui::tiny) fn should_prompt_passkey(sign_in_methods: &str, held: &Held) -> bool {
+    matches!(sign_in_methods, "any" | "passkey")
+        && !held.older
+        && !held.banner_dismissed
+        && held.list.as_ref().is_some_and(|list| list.passkeys.is_empty())
+}
+
+/// One-click migration banner shown at the top of a Tiny server when the member is signed in
+/// without a built-in passkey on a server that accepts or requires passkeys.
+pub(in crate::gui::tiny) fn migration_banner(shell: &Shell, page: &Page, cx: &mut Context<Shell>) -> Option<Div> {
+    let mode = page.community.server.as_ref().map(|server| server.sign_in_methods.as_str()).unwrap_or("");
+    let held = &shell.tiny_state.passkeys;
+    if !should_prompt_passkey(mode, held) {
+        return None;
+    }
+    let copy = if let Some(detail) = &held.error {
+        detail.clone()
+    } else if let Some(words) = &held.note {
+        words.clone()
+    } else if mode == "passkey" {
+        "This server uses built-in passkeys. Set yours up now so you stay signed in when this session ends.".to_owned()
+    } else {
+        "This server is moving to built-in passkeys. Set yours up now in one click so you can sign in directly.".to_owned()
+    };
+    let mut actions = div().flex_none().flex().items_center().gap(px(6.));
+    if held.busy {
+        actions = actions.child(button_disabled("Opening…"));
+    } else if held.note.is_some() {
+        actions = actions
+            .child(
+                button("tiny-passkey-banner-check", ButtonKind::Primary, "Check again").on_click(cx.listener(|this, _, _, cx| {
+                    this.tiny_state.passkeys.note = None;
+                    this.tiny_passkeys_read(cx);
+                })),
+            )
+            .child(button("tiny-passkey-banner-open", ButtonKind::Secondary, "Open again").on_click(cx.listener(|this, _, _, cx| this.tiny_passkey_link(LinkFrom::Banner, cx))));
+    } else {
+        actions = actions.child(button("tiny-passkey-banner-setup", ButtonKind::Primary, "Set up passkey").on_click(cx.listener(|this, _, _, cx| this.tiny_passkey_link(LinkFrom::Banner, cx))));
+    }
+    actions = actions.child(
+        button("tiny-passkey-banner-dismiss", ButtonKind::Ghost, "Dismiss").on_click(cx.listener(|this, _, _, cx| {
+            this.tiny_state.passkeys.banner_dismissed = true;
+            cx.notify();
+        })),
+    );
+    let tint = if held.error.is_some() { theme::danger() } else { theme::accent_text() };
+    Some(
+        div()
+            .flex_none()
+            .px(px(theme::PANE_PAD))
+            .py(px(10.))
+            .bg(theme::raised())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(div().flex_none().child(glyph("icons/key.svg", 16., tint)))
+            .child(div().flex_1().min_w_0().whitespace_normal().type_small().text_color(if held.error.is_some() { theme::danger() } else { theme::text() }).child(copy))
+            .child(actions),
+    )
 }
 
 /// The Passkeys section, between Provider and Sessions; `None` until the first read answers, and
@@ -298,8 +366,8 @@ impl Shell {
                 state.setup.linking = true;
                 state.setup.link_note = None;
             }
-            LinkFrom::SignIn if state.passkeys.busy => return,
-            LinkFrom::SignIn => {
+            LinkFrom::SignIn | LinkFrom::Banner if state.passkeys.busy => return,
+            LinkFrom::SignIn | LinkFrom::Banner => {
                 state.passkeys.busy = true;
                 state.passkeys.note = None;
                 state.passkeys.error = None;
@@ -318,7 +386,7 @@ impl Shell {
                     setup.linking = false;
                     setup.link_note = Some(failed.unwrap_or_else(|| LINK_OPENED.to_owned()));
                 }
-                LinkFrom::SignIn => {
+                LinkFrom::SignIn | LinkFrom::Banner => {
                     this.tiny_state.passkeys.busy = false;
                     match failed {
                         None => {
@@ -534,5 +602,23 @@ mod tests {
         assert_eq!((codes_left(1), codes_left(7)), ("1 recovery code left.".to_owned(), "7 recovery codes left.".to_owned()));
         assert_eq!(none_yet("Pocket ID"), "No passkeys yet. Add one to sign in without Pocket ID.");
         assert_eq!(none_yet(""), "No passkeys yet. Add one to sign in with it.");
+    }
+
+    #[test]
+    fn migration_banner_prompts_only_members_without_a_passkey_when_passkeys_are_on() {
+        let mut held = Held::default();
+        // Before passkeys have been read, do not flash the banner.
+        assert!(!should_prompt_passkey("any", &held));
+        held.take_read(Ok(Response::TinyPasskeys { passkeys: TinyPasskeys { passkeys: vec![], recovery_codes_left: 0 } }));
+        assert!(should_prompt_passkey("any", &held));
+        assert!(should_prompt_passkey("passkey", &held));
+        assert!(!should_prompt_passkey("provider", &held));
+        assert!(!should_prompt_passkey("", &held));
+        held.banner_dismissed = true;
+        assert!(!should_prompt_passkey("any", &held));
+        held.banner_dismissed = false;
+        held.take_read(Ok(Response::TinyPasskeys { passkeys: TinyPasskeys { passkeys: vec![passkey("a")], recovery_codes_left: 10 } }));
+        assert!(!should_prompt_passkey("any", &held));
+        assert!(!should_prompt_passkey("passkey", &held));
     }
 }

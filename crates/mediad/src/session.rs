@@ -864,10 +864,12 @@ impl Call {
             .iter()
             .filter_map(|byte| byte.as_u64().and_then(|b| u8::try_from(b).ok()))
             .collect();
-        let (Some(seal), Some(open)) = (Cipher::new(mode, &key), Cipher::new(mode, &key)) else {
+        let Some(seal) = Cipher::new(mode, &key) else {
             tracing::warn!("mediad: the voice server chose {mode:?} with a {} byte key", key.len());
             return Err(End::Fatal(CallFailure::Encryption, NO_CIPHER.to_owned()));
         };
+        // One key, one nonce counter: the receiving side also seals keyframe requests.
+        let open = seal.clone();
         let version = number(&d["dave_protocol_version"]).unwrap_or(0) as u16;
         if version == 0 && self.join.dave.required {
             return Err(End::Fatal(CallFailure::Encryption, NOT_ENCRYPTED.to_owned()));
@@ -1222,6 +1224,7 @@ impl Call {
         let leg = discord_video::Leg {
             socket: transport.socket,
             opener,
+            ssrc: transport.ssrc,
             dave: self.dave.clone(),
             controls: self.controls.clone(),
             report: self.reports.clone(),

@@ -33,6 +33,9 @@ pub const KEEP_MESSAGES: u32 = 2_000;
 /// Retention: older messages go, unless the conversation was opened within this many days. The
 /// default of Settings › Privacy › Keep messages (P4), which may shorten it.
 pub const KEEP_DAYS: i64 = 90;
+/// Retention deletes only what its network serves again. Signal's servers keep no history,
+/// so the rows here are this computer's only copy and stay until the user clears them.
+const SERVED_AGAIN: &str = "network != 'signal'";
 /// Most sizes one file is registered in.
 pub const VARIANTS: usize = 6;
 /// Most characters of a conversation's topic kept.
@@ -323,10 +326,12 @@ const CONVERSATION: &str = "
            c.read_only, c.private, c.draft,
            c.folders, c.archived, c.pin, c.hidden, c.followed, c.bot, c.meeting, c.special, c.mark,
            c.opted_out, c.preview_from, c.preview_mine,
-           (c.preview_mine AND c.seen_to != '' AND (length(c.seen_to), c.seen_to) >= (length(c.preview_id), c.preview_id)),
+           (c.preview_mine AND c.seen_to != '' AND (length(c.seen_to), c.seen_to) >= (length(c.preview_id), c.preview_id)
+            AND (c.seen_to = c.preview_id OR c.seen_to NOT GLOB '????????-????-????-????-????????????')),
            (c.updated > 0 AND c.updated < CAST(strftime('%s', 'now') AS INTEGER) - 2592000 AND c.unread = 0 AND c.mentions = 0
             AND NOT c.starred AND c.draft = ''),
-           (c.preview_mine AND c.delivered_to != '' AND (length(c.delivered_to), c.delivered_to) >= (length(c.preview_id), c.preview_id)),
+           (c.preview_mine AND c.delivered_to != '' AND (length(c.delivered_to), c.delivered_to) >= (length(c.preview_id), c.preview_id)
+            AND (c.delivered_to = c.preview_id OR c.delivered_to NOT GLOB '????????-????-????-????-????????????')),
            (c.preview_mine AND EXISTS (SELECT 1 FROM message f WHERE f.network = c.network AND f.account = c.account
                                          AND f.conversation = c.id AND f.id = c.preview_id AND f.pending = 1)),
            c.voice_limit, c.encryption, c.icon, c.max_file_bytes, c.read_only_reason, c.spam, c.rights, c.disappearing, c.moderate, c.can_pin, c.joined, c.call_video,
@@ -688,6 +693,66 @@ fn network_of(word: &str) -> Option<protocol::Network> {
 fn from_word<T: DeserializeOwned>(word: String) -> rusqlite::Result<T> {
     serde_json::from_value(serde_json::Value::String(word))
         .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
+}
+
+/// The files (and thumbnails, previews, transcripts, and variants) of the attachments of the
+/// messages `filter` picks, as `(network, account, id)`. Asked before those messages go, for
+/// [`unname_files`].
+fn attachment_files(db: &Connection, filter: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<(String, String, String)>> {
+    db.prepare(&format!(
+        "SELECT DISTINCT message.network, message.account, json_extract(j.value, part.path)
+           FROM message, json_each(message.body, '$.attachments') j,
+                (SELECT '$.file.id' AS path
+                 UNION ALL SELECT '$.thumb.id'
+                 UNION ALL SELECT '$.preview.id'
+                 UNION ALL SELECT '$.transcript.file.id') part
+          WHERE {filter} AND json_extract(j.value, part.path) IS NOT NULL
+         UNION
+         SELECT DISTINCT message.network, message.account, json_extract(v.value, '$.id')
+           FROM message, json_each(message.body, '$.attachments') j,
+                json_each(j.value, '$.variants') v
+          WHERE {filter} AND json_extract(v.value, '$.id') IS NOT NULL"
+    ))?
+    .query_map(args, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+    .collect()
+}
+
+/// A message that is gone takes its decrypted attachments with it: of `files`, those no
+/// message left in the account names lose their place on disk. Returns the paths to delete
+/// once the change is written.
+fn unname_files(db: &Connection, files: &[(String, String, String)]) -> rusqlite::Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for (network, account, id) in files {
+        // The body is the protocol's JSON, so a file is named in exactly this form.
+        let naming = format!("\"id\":{}", serde_json::to_string(id).map_err(broken)?);
+        let named: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message WHERE network = ?1 AND account = ?2 AND instr(body, ?3) > 0)",
+            params![network, account, naming],
+            |row| row.get(0),
+        )?;
+        if named {
+            continue;
+        }
+        let key = params![network, account, id];
+        let path: Option<String> = db.query_row("SELECT path FROM media WHERE network = ?1 AND account = ?2 AND id = ?3", key, |row| row.get(0)).optional()?.flatten();
+        db.execute("UPDATE media SET path = NULL WHERE network = ?1 AND account = ?2 AND id = ?3", key)?;
+        paths.extend(path);
+    }
+    Ok(paths)
+}
+
+/// Deletes what [`unname_files`] returned. Only the media cache's own files: a file the user
+/// sent from their own folder stays where it is. Also removes any hard-linked copy created by
+/// the GUI under `support_dir/open/<fnv(path)>/` so opened attachments do not outlive the message.
+fn delete_cached(paths: Vec<String>, cache: &Path) {
+    let open_dir = protocol::support_dir().join("open");
+    for path in paths.iter().filter(|path| Path::new(path).starts_with(cache)) {
+        let _ = std::fs::remove_file(path);
+        let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let _ = std::fs::remove_dir_all(open_dir.join(format!("{hash:016x}")));
+    }
 }
 
 fn broken(err: serde_json::Error) -> rusqlite::Error {
@@ -1111,6 +1176,21 @@ const REMINDERS_TABLE: &str = "
     CREATE INDEX IF NOT EXISTS reminder_due ON reminder (due);
 ";
 
+/// What an unsent message carries besides its text (`protocol::Outgoing`): the mentions, a
+/// poll, silent, the sending line, a subject. The message row holds only what is drawn, so
+/// the offline queue and Retry read this to send what the first try did. Created on every
+/// open; a row goes with its message (`prune`).
+const OUTBOX_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS outbox (
+        network      TEXT NOT NULL,
+        account      TEXT NOT NULL,
+        conversation TEXT NOT NULL,
+        client_id    TEXT NOT NULL,
+        sent_with    TEXT NOT NULL,
+        PRIMARY KEY (network, account, conversation, client_id)
+    ) WITHOUT ROWID;
+";
+
 /// The shape of the settings rows. A migration from an older one runs in `migrate_settings`.
 const SETTINGS_VERSION: u32 = 1;
 
@@ -1267,6 +1347,7 @@ impl Store {
         let mut store = Store { db };
         store.migrate_settings()?;
         store.migrate_reminders()?;
+        store.db.execute_batch(OUTBOX_TABLE)?;
         // The revision table is new and must not wipe a cache that is already at this schema.
         store.ensure_revisions()?;
         if !column(&store.db, "conversation", "rights")? {
@@ -1476,11 +1557,13 @@ impl Store {
     pub fn prunable(&self, now: i64, days: u32) -> rusqlite::Result<(u64, u64)> {
         let cutoff = now - i64::from(days) * 86_400;
         self.db.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + LENGTH(body) + 64), 0) FROM message
-              WHERE pending = 0 AND sent < ?1 AND NOT EXISTS
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + LENGTH(body) + 64), 0) FROM message
+              WHERE pending = 0 AND sent < ?1 AND {SERVED_AGAIN} AND NOT EXISTS
                  (SELECT 1 FROM conversation c
                    WHERE c.network = message.network AND c.account = message.account
-                     AND c.id = message.conversation AND c.opened >= ?1)",
+                     AND c.id = message.conversation AND c.opened >= ?1)"
+            ),
             params![cutoff],
             |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
         )
@@ -1916,10 +1999,14 @@ impl Store {
     pub fn remove_conversation(&mut self, conversation: &Key) -> rusqlite::Result<()> {
         let tx = self.db.transaction()?;
         let key = params![word(&conversation.network), conversation.account, conversation.id];
+        let files = attachment_files(&tx, "message.network = ?1 AND message.account = ?2 AND message.conversation = ?3", key)?;
         tx.execute("DELETE FROM message WHERE network = ?1 AND account = ?2 AND conversation = ?3", key)?;
         tx.execute("DELETE FROM conversation WHERE network = ?1 AND account = ?2 AND id = ?3", key)?;
         drop_orphan_threads(&tx, &conversation.account())?;
-        tx.commit()
+        let paths = unname_files(&tx, &files)?;
+        tx.commit()?;
+        delete_cached(paths, &protocol::support_dir().join("media"));
+        Ok(())
     }
 
     /// Drops all cached messages sent by `sender_id` in `conversation` (and any of its forum topic
@@ -1956,7 +2043,13 @@ impl Store {
         }
         drop(stmt);
         let mut affected: Vec<String> = Vec::new();
+        let mut files: Vec<(String, String, String)> = Vec::new();
         for (conv, id) in to_delete {
+            files.extend(attachment_files(
+                &tx,
+                "message.network = ?1 AND message.account = ?2 AND message.conversation = ?3 AND message.id = ?4",
+                params![net, conversation.account, conv, id],
+            )?);
             tx.execute(
                 "DELETE FROM message WHERE network = ?1 AND account = ?2 AND conversation = ?3 AND id = ?4",
                 params![net, conversation.account, conv, id],
@@ -1965,7 +2058,9 @@ impl Store {
                 affected.push(conv);
             }
         }
+        let paths = unname_files(&tx, &files)?;
         tx.commit()?;
+        delete_cached(paths, &protocol::support_dir().join("media"));
         Ok(affected)
     }
 
@@ -1973,14 +2068,42 @@ impl Store {
     pub fn clear_messages(&mut self, conversation: &Key) -> rusqlite::Result<bool> {
         let tx = self.db.transaction()?;
         let key = params![word(&conversation.network), conversation.account, conversation.id];
+        let files = attachment_files(&tx, "message.network = ?1 AND message.account = ?2 AND message.conversation = ?3", key)?;
         tx.execute("DELETE FROM message WHERE network = ?1 AND account = ?2 AND conversation = ?3", key)?;
         let changed = tx.execute(
             "UPDATE conversation SET unread = 0, mentions = 0, preview = '', preview_from = '', preview_mine = 0, preview_id = ''
               WHERE network = ?1 AND account = ?2 AND id = ?3",
             key,
         )?;
+        let paths = unname_files(&tx, &files)?;
         tx.commit()?;
+        delete_cached(paths, &protocol::support_dir().join("media"));
         Ok(changed > 0)
+    }
+
+    /// A newest page whose oldest message was sent at `oldest` is about to be stored, and the
+    /// network holds older messages than it. `covered_to` is when the newest message of the
+    /// last such page was sent; without one, the newest stored message stands in. A page that
+    /// starts after that leaves a stretch between that was never fetched, so the stored
+    /// messages under the page go. They go as cache, not as deletions: no tombstone is left
+    /// and no reply is marked, and scrolling up asks the network. Unsent messages stay.
+    /// Returns how many went.
+    pub fn close_gap(&mut self, conversation: &Key, covered_to: Option<i64>, oldest: i64) -> rusqlite::Result<usize> {
+        let stored: Option<i64> = self.db.query_row(
+            "SELECT MAX(sent) FROM message WHERE network = ?1 AND account = ?2 AND conversation = ?3 AND pending = 0",
+            params![word(&conversation.network), conversation.account, conversation.id],
+            |row| row.get(0),
+        )?;
+        let Some(covered_to) = covered_to.or(stored) else {
+            return Ok(0);
+        };
+        if oldest <= covered_to {
+            return Ok(0);
+        }
+        self.db.execute(
+            "DELETE FROM message WHERE network = ?1 AND account = ?2 AND conversation = ?3 AND pending = 0 AND sent < ?4",
+            params![word(&conversation.network), conversation.account, conversation.id, oldest],
+        )
     }
 
     pub fn conversation(&self, conversation: &Key) -> rusqlite::Result<Option<Conversation>> {
@@ -2858,12 +2981,13 @@ impl Store {
     }
 
     /// The other side has read my messages up to `message_id`. True if the row changed.
+    /// UUID ids have no order of their own: of those, the receipt heard last stands.
     pub fn set_seen(&mut self, conversation: &Key, message_id: &str) -> rusqlite::Result<bool> {
         let changed = self.db.execute(
             "UPDATE conversation SET seen_to = ?4
-              WHERE network = ?1 AND account = ?2 AND id = ?3
-                AND (seen_to = '' OR (length(seen_to), seen_to) < (length(?4), ?4))",
-            params![word(&conversation.network), conversation.account, conversation.id, message_id],
+              WHERE network = ?1 AND account = ?2 AND id = ?3 AND seen_to != ?4
+                AND (seen_to = '' OR ?5 OR (length(seen_to), seen_to) < (length(?4), ?4))",
+            params![word(&conversation.network), conversation.account, conversation.id, message_id, is_uuid(message_id)],
         )?;
         Ok(changed == 1)
     }
@@ -2872,9 +2996,9 @@ impl Store {
     pub fn set_delivered(&mut self, conversation: &Key, message_id: &str) -> rusqlite::Result<bool> {
         let changed = self.db.execute(
             "UPDATE conversation SET delivered_to = ?4
-              WHERE network = ?1 AND account = ?2 AND id = ?3
-                AND (delivered_to = '' OR (length(delivered_to), delivered_to) < (length(?4), ?4))",
-            params![word(&conversation.network), conversation.account, conversation.id, message_id],
+              WHERE network = ?1 AND account = ?2 AND id = ?3 AND delivered_to != ?4
+                AND (delivered_to = '' OR ?5 OR (length(delivered_to), delivered_to) < (length(?4), ?4))",
+            params![word(&conversation.network), conversation.account, conversation.id, message_id, is_uuid(message_id)],
         )?;
         Ok(changed == 1)
     }
@@ -3649,11 +3773,13 @@ impl Store {
         let Some((preview, last_read, kind)) = have else {
             return Ok(false);
         };
+        let key = params![word(&conversation.network), conversation.account, conversation.id];
+        let files = attachment_files(&tx, "message.network = ?1 AND message.account = ?2 AND message.conversation = ?3", key)?;
         tx.execute(
             "DELETE FROM message WHERE network = ?1 AND account = ?2 AND conversation = ?3",
-            params![word(&conversation.network), conversation.account, conversation.id],
+            key,
         )?;
-        let marker = if last_read.is_empty() || id_is_ahead(&preview, &last_read) { preview } else { last_read };
+        let marker = if last_read.is_empty() || is_uuid(&preview) || id_is_ahead(&preview, &last_read) { preview } else { last_read };
         let hide = kind == "direct" || kind == "group";
         tx.execute(
             "UPDATE conversation SET unread = 0, mentions = 0, preview = '', preview_from = '', preview_mine = 0,
@@ -3662,7 +3788,9 @@ impl Store {
               WHERE network = ?1 AND account = ?2 AND id = ?3",
             params![word(&conversation.network), conversation.account, conversation.id, marker, hide],
         )?;
+        let paths = unname_files(&tx, &files)?;
         tx.commit()?;
+        delete_cached(paths, &protocol::support_dir().join("media"));
         Ok(true)
     }
 
@@ -3952,8 +4080,8 @@ impl Store {
                          preview = CASE WHEN ?15 THEN ?4 ELSE preview END,
                          preview_expires = CASE WHEN ?15 THEN ?14 ELSE preview_expires END,
                          updated = max(updated, ?5),
-                         hidden = CASE WHEN ?12 AND last_read != ''
-                             AND (length(last_read), last_read) < (length(?6), ?6) THEN 0 ELSE hidden END
+                         hidden = CASE WHEN ?12 AND (?16 OR (last_read != ''
+                             AND (length(last_read), last_read) < (length(?6), ?6))) THEN 0 ELSE hidden END
                       WHERE network = ?1 AND account = ?2 AND id = ?3",
                     params![
                         network,
@@ -3971,6 +4099,8 @@ impl Store {
                         incoming.outgoing,
                         incoming.expires_at,
                         replace_preview,
+                        // A UUID says nothing about time: any live message brings the row back.
+                        is_uuid(&incoming.id),
                     ],
                 )?;
             }
@@ -4366,6 +4496,8 @@ impl Store {
         };
         // A deleted message takes its earlier wordings with it.
         self.forget_revisions(conversation, id)?;
+        let one = "message.network = ?1 AND message.account = ?2 AND message.conversation = ?3 AND message.id = ?4";
+        let files = attachment_files(&self.db, one, params![word(&conversation.network), conversation.account, conversation.id, id])?;
         if message.thread.is_some() && message.state == SendState::Sent {
             if message.deleted {
                 return Ok(false);
@@ -4378,6 +4510,7 @@ impl Store {
                 params![word(&conversation.network), conversation.account, conversation.id, id],
             )?;
         }
+        delete_cached(unname_files(&self.db, &files)?, &protocol::support_dir().join("media"));
         // The body is the protocol's JSON, so a reply names its original in exactly this form.
         let naming = format!("\"reply_to\":{{\"id\":{}", serde_json::to_string(id).map_err(broken)?);
         let replies: Vec<String> = self
@@ -4411,9 +4544,12 @@ impl Store {
         if message.deleted && message.moderated {
             return Ok(false);
         }
+        let one = "message.network = ?1 AND message.account = ?2 AND message.conversation = ?3 AND message.id = ?4";
+        let files = attachment_files(&self.db, one, params![word(&conversation.network), conversation.account, conversation.id, id])?;
         message.tombstone();
         message.moderated = true;
         self.ingest(conversation, &message, false)?;
+        delete_cached(unname_files(&self.db, &files)?, &protocol::support_dir().join("media"));
         let naming = format!("\"reply_to\":{{\"id\":{}", serde_json::to_string(id).map_err(broken)?);
         let replies: Vec<String> = self
             .db
@@ -4902,6 +5038,8 @@ impl Store {
     }
 
     /// Text this account wrote while it was offline, oldest first.
+    /// A row dated in the future is a scheduled send, held by its adapter or by the phone until
+    /// then. It is not waiting for a connection, so it is not listed.
     pub fn queued(&self, account: &AccountKey) -> rusqlite::Result<Vec<(Key, Message)>> {
         let rows: Vec<(Key, String)> = self
             .db
@@ -4909,6 +5047,7 @@ impl Store {
                 "SELECT network, account, conversation, id FROM message
                   WHERE pending = 1 AND network = ?1 AND account = ?2
                     AND json_extract(body, '$.waiting') = 1
+                    AND sent <= CAST(strftime('%s', 'now') AS INTEGER)
                   ORDER BY sent, id",
             )?
             .query_map(params![word(&account.network), account.account], |row| Ok((key_at(row)?, row.get(3)?)))?
@@ -4920,6 +5059,34 @@ impl Store {
             }
         }
         Ok(queued)
+    }
+
+    /// Keeps what the unsent message `client_id` carries besides its text. Plain text keeps
+    /// nothing, and takes back what an earlier try of the same id kept.
+    pub fn keep_options(&self, conversation: &Key, client_id: &str, with: &protocol::Outgoing) -> rusqlite::Result<()> {
+        if with.is_plain() {
+            self.db.execute(
+                "DELETE FROM outbox WHERE network = ?1 AND account = ?2 AND conversation = ?3 AND client_id = ?4",
+                params![word(&conversation.network), conversation.account, conversation.id, client_id],
+            )?;
+            return Ok(());
+        }
+        let json = serde_json::to_string(with).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO outbox (network, account, conversation, client_id, sent_with) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![word(&conversation.network), conversation.account, conversation.id, client_id, json],
+        )?;
+        Ok(())
+    }
+
+    /// What the unsent message `client_id` was first sent with. Plain text when nothing was kept.
+    pub fn options(&self, conversation: &Key, client_id: &str) -> protocol::Outgoing {
+        let kept: rusqlite::Result<String> = self.db.query_row(
+            "SELECT sent_with FROM outbox WHERE network = ?1 AND account = ?2 AND conversation = ?3 AND client_id = ?4",
+            params![word(&conversation.network), conversation.account, conversation.id, client_id],
+            |row| row.get(0),
+        );
+        kept.ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
     }
 
     /// How many offline-queue rows this account has, aside from one the shell is sending again.
@@ -5368,17 +5535,19 @@ impl Store {
         let cutoff = now - i64::from(days) * 86_400;
         let tx = self.db.transaction()?;
         let mut gone = tx.execute(
-            "DELETE FROM message WHERE pending = 0 AND sent < ?1 AND NOT EXISTS
+            &format!(
+                "DELETE FROM message WHERE pending = 0 AND sent < ?1 AND {SERVED_AGAIN} AND NOT EXISTS
                  (SELECT 1 FROM conversation c
                    WHERE c.network = message.network AND c.account = message.account
-                     AND c.id = message.conversation AND c.opened >= ?1)",
+                     AND c.id = message.conversation AND c.opened >= ?1)"
+            ),
             params![cutoff],
         )?;
         let crowded: Vec<Key> = tx
-            .prepare(
-                "SELECT network, account, conversation FROM message
-                  GROUP BY network, account, conversation HAVING COUNT(*) > ?1",
-            )?
+            .prepare(&format!(
+                "SELECT network, account, conversation FROM message WHERE {SERVED_AGAIN}
+                  GROUP BY network, account, conversation HAVING COUNT(*) > ?1"
+            ))?
             .query_map(params![KEEP_MESSAGES], key_at)?
             .collect::<rusqlite::Result<_>>()?;
         for conversation in crowded {
@@ -5422,6 +5591,14 @@ impl Store {
             [],
         )?;
         tx.execute(&format!("DELETE FROM conversation AS t WHERE {orphaned}"), [])?;
+        // What a send carried is kept only while its message is unsent.
+        tx.execute(
+            "DELETE FROM outbox WHERE NOT EXISTS
+                 (SELECT 1 FROM message m
+                   WHERE m.network = outbox.network AND m.account = outbox.account
+                     AND m.conversation = outbox.conversation AND m.id = outbox.client_id AND m.pending != 0)",
+            [],
+        )?;
         tx.commit()?;
         Ok(gone)
     }
@@ -5464,7 +5641,9 @@ impl Store {
             .prepare("SELECT network, account, id FROM conversation WHERE preview_expires IS NOT NULL AND preview_expires <= ?1")?
             .query_map(params![now], key_at)?
             .collect::<rusqlite::Result<_>>()?;
+        let files = attachment_files(&tx, "message.expires IS NOT NULL AND message.expires <= ?1", params![now])?;
         tx.execute("DELETE FROM message WHERE expires IS NOT NULL AND expires <= ?1", params![now])?;
+        let paths = unname_files(&tx, &files)?;
         for conversation in previews {
             let newest = tx
                 .query_row(
@@ -5494,6 +5673,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        delete_cached(paths, &protocol::support_dir().join("media"));
         Ok(gone)
     }
 }
@@ -5510,6 +5690,7 @@ mod tests {
         store.db.execute_batch(TABLES).unwrap();
         store.db.execute_batch(SETTINGS).unwrap();
         store.db.execute_batch(REMINDERS_TABLE).unwrap();
+        store.db.execute_batch(OUTBOX_TABLE).unwrap();
         let account = AccountKey { network: Network::Discord, account: "me".into() };
         let row = ConversationRow::new("general", ConversationKind::Channel, "#general");
         store.upsert_conversation(&account, &row).unwrap();
@@ -5679,6 +5860,39 @@ mod tests {
         assert_eq!(store.remind(&key, "extra", Some(NOW + 999)).unwrap(), RemindOutcome::Full);
         // Replacing a reminder the account already holds is not a new one.
         assert_eq!(store.remind(&key, "m0", Some(NOW + 5)).unwrap(), RemindOutcome::Set);
+    }
+
+    #[test]
+    fn a_message_that_runs_out_takes_its_cached_files_unless_another_names_them() {
+        let (mut store, key) = store();
+        let account = key.account();
+        let dir = std::env::temp_dir().join(format!("tinyclient-store-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, file, expires) in [("1", "only", Some(NOW + 1)), ("2", "shared", Some(NOW + 1)), ("3", "shared", None)] {
+            let mut message = Message::plain(id, "mara", "look", NOW, false);
+            message.expires_at = expires;
+            message.attachments.push(protocol::Attachment::new("a.jpg", MediaFile::new(file, protocol::MediaKind::Image)));
+            store.ingest(&key, &message, false).unwrap();
+        }
+        for file in ["only", "shared"] {
+            let path = dir.join(file);
+            std::fs::write(&path, b"x").unwrap();
+            store.register_media(&account, &[(MediaFile::new(file, protocol::MediaKind::Image), String::new())]).unwrap();
+            store.media_landed(&account, file, &path.to_string_lossy(), 1, NOW).unwrap().unwrap();
+        }
+        let files = attachment_files(&store.db, "message.expires <= ?1", params![NOW + 1]).unwrap();
+        assert_eq!(files.len(), 2);
+        store.db.execute("DELETE FROM message WHERE expires <= ?1", params![NOW + 1]).unwrap();
+        let paths = unname_files(&store.db, &files).unwrap();
+        assert_eq!(paths, [dir.join("only").to_string_lossy().into_owned()]);
+        // A path outside the cache is not the store's to delete.
+        delete_cached(paths.clone(), &dir.join("elsewhere"));
+        assert!(dir.join("only").exists());
+        delete_cached(paths, &dir);
+        assert!(!dir.join("only").exists() && dir.join("shared").exists());
+        let on_disk = store.media_on_disk(Some(&account), 10).unwrap();
+        assert_eq!(on_disk.iter().map(|file| file.id.as_str()).collect::<Vec<_>>(), ["shared"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6267,6 +6481,27 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_direct_with_uuid_ids_comes_back_and_its_read_tick_follows_the_last_receipt() {
+        let (mut store, key) = store();
+        let account = key.account();
+        let dm = Key::new(&account, "dm");
+        store.upsert_conversation(&account, &ConversationRow::new("dm", ConversationKind::Direct, "Mara")).unwrap();
+        let (high, low) = ("ffffffff-ffff-4fff-8fff-ffffffffffff", "00000000-0000-4000-8000-000000000000");
+        store.ingest(&dm, &said(high, "hello", 10), true).unwrap();
+        assert!(store.mark_read(&dm, "").unwrap());
+        assert!(store.forget_conversation(&dm).unwrap());
+        assert!(store.conversation(&dm).unwrap().unwrap().hidden);
+        // The later message has the smaller id.
+        store.ingest(&dm, &said(low, "are you there?", 20), true).unwrap();
+        assert!(!store.conversation(&dm).unwrap().unwrap().hidden);
+
+
+        assert!(store.set_seen(&dm, high).unwrap());
+        assert!(store.set_seen(&dm, low).unwrap(), "the newer receipt names the smaller id");
+        assert!(!store.set_seen(&dm, low).unwrap());
+    }
+
+    #[test]
     fn unread_marks_of_one_space_do_not_name_another_spaces_rows() {
         let (mut store, key) = store();
         let account = key.account();
@@ -6779,6 +7014,60 @@ mod tests {
     }
 
     #[test]
+    fn a_newest_page_that_does_not_reach_the_cache_drops_what_is_under_it() {
+        let (mut store, key) = store();
+        for id in 1..=10 {
+            store.ingest(&key, &said(&id.to_string(), "old", NOW + id), false).unwrap();
+        }
+        // The last newest page ended at 10. A page that starts there loses nothing.
+        assert_eq!(store.close_gap(&key, Some(NOW + 10), NOW + 10).unwrap(), 0);
+        // A live message stored since does not hide the hole between 10 and a page from 151.
+        let mut root = said("5", "has a thread", NOW + 5);
+        root.thread = Some(protocol::ThreadSummary { id: "5".into(), replies: 1, last: 0, participants: Vec::new(), unread: 0 });
+        store.ingest(&key, &root, false).unwrap();
+        store.ingest(&key, &said("200", "live", NOW + 200), false).unwrap();
+        assert_eq!(store.close_gap(&key, Some(NOW + 10), NOW + 151).unwrap(), 10);
+        // Gone, with no tombstone left for the message that had a thread; the live one stays.
+        assert!(store.message(&key, "5").unwrap().is_none());
+        assert!(store.message(&key, "200").unwrap().is_some());
+        // With nothing recorded yet, the newest stored message stands in.
+        assert_eq!(store.close_gap(&key, None, NOW + 150).unwrap(), 0);
+        assert_eq!(store.close_gap(&key, None, NOW + 300).unwrap(), 1);
+    }
+
+    #[test]
+    fn pruning_leaves_history_only_this_computer_holds() {
+        let (mut store, _) = store();
+        assert_eq!(word(&Network::Signal), "signal");
+        let account = AccountKey { network: Network::Signal, account: "me".into() };
+        let key = Key::new(&account, "mara");
+        store.upsert_conversation(&account, &ConversationRow::new("mara", ConversationKind::Direct, "Mara")).unwrap();
+        store.ingest(&key, &said("1", "a year old", NOW - 365 * 86_400), false).unwrap();
+        assert_eq!(store.prunable(NOW, 7).unwrap().0, 0);
+        assert_eq!(store.prune(NOW, 7).unwrap(), 0);
+        assert!(store.message(&key, "1").unwrap().is_some());
+    }
+
+    #[test]
+    fn what_a_send_carried_is_kept_while_it_is_unsent() {
+        let (mut store, key) = store();
+        let with = protocol::Outgoing { silent: true, send_as: Some("sim2".into()), ..protocol::Outgoing::default() };
+        let mut pending = said("c1", "hello", NOW);
+        pending.state = SendState::Pending;
+        store.ingest(&key, &pending, true).unwrap();
+        store.keep_options(&key, "c1", &with).unwrap();
+        assert_eq!(store.options(&key, "c1"), with);
+        // Nothing kept reads as plain text, and a row goes once its message is no longer unsent.
+        assert!(store.options(&key, "other").is_plain());
+        store.prune(NOW, 90).unwrap();
+        assert_eq!(store.options(&key, "c1"), with);
+        pending.state = SendState::Sent;
+        store.ingest(&key, &pending, false).unwrap();
+        store.prune(NOW, 90).unwrap();
+        assert!(store.options(&key, "c1").is_plain());
+    }
+
+    #[test]
     fn a_shorter_retention_is_counted_first_and_then_deletes_just_that() {
         let (mut store, key) = store();
         store.ingest(&key, &said("1", "five weeks old", NOW - 35 * 86_400), false).unwrap();
@@ -7122,5 +7411,24 @@ mod tests {
 
         let failed = store.message(&key, "msg-2").unwrap().unwrap();
         assert!(matches!(failed.state, SendState::Failed { .. }));
+    }
+
+    #[test]
+    fn a_send_dated_in_the_future_is_scheduled_and_is_not_handed_off_on_connect() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let account = AccountKey { network: Network::Messages, account: "phone".into() };
+        store.upsert_conversation(&account, &ConversationRow::new("c1", ConversationKind::Direct, "Ada")).unwrap();
+        let key = Key::new(&account, "c1");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        for (id, sent) in [("offline", now - 30), ("tomorrow", now + 86_400)] {
+            let mut waiting = said(id, "text", sent);
+            waiting.outgoing = true;
+            waiting.state = SendState::Pending;
+            waiting.waiting = true;
+            waiting.client_id = Some(id.into());
+            store.ingest(&key, &waiting, true).unwrap();
+        }
+        let queued: Vec<String> = store.queued(&account).unwrap().into_iter().map(|(_, message)| message.id).collect();
+        assert_eq!(queued, ["offline"]);
     }
 }

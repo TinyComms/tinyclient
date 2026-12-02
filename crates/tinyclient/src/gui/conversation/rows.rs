@@ -79,6 +79,8 @@ fn continues(before: &Message, message: &Message, same_day: fn(i64, i64) -> bool
         && !message.pinned
         && !message.starred
         && message.via.is_none()
+        // A message that is not end-to-end encrypted does not sit under an encrypted one's header.
+        && before.seal.is_plain() == message.seal.is_plain()
         // Empty ids used to mean "Saved message" for every unauthenticated sealed row; treating
         // them as equal collapsed a whole back-and-forth under one header.
         && !before.sender.id.is_empty()

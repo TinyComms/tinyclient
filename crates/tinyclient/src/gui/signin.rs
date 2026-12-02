@@ -1893,15 +1893,20 @@ impl Sheet {
 
 /// A line of words that acts: accent text, underlined under the pointer.
 fn link(id: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
+    let words = words.into();
     div()
         .id(id)
+        .role(gpui::Role::Link)
+        .aria_label(words.clone())
+        .tab_index(0)
+        .focus_visible(|style| style.shadow(theme::focus_ring()))
         .flex_none()
         .type_ui()
         .text_color(theme::accent_text())
         .cursor_pointer()
         .hover(|style| style.underline())
         .when(phone::active(), page::touch_link)
-        .child(words.into())
+        .child(words)
 }
 
 /// Where someone with no server and no code finds out how to run one.

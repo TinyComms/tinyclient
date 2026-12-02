@@ -163,7 +163,8 @@ impl ClearAfter {
             ClearAfter::Minutes30 => Some(now + 30 * 60),
             ClearAfter::Hour1 => Some(now + 3600),
             ClearAfter::Hours4 => Some(now + 4 * 3600),
-            ClearAfter::Today => Some(now + 24 * 3600 - (now.rem_euclid(24 * 3600))),
+            // The user's midnight, not the one in UTC.
+            ClearAfter::Today => Some(now + crate::gui::time::until_midnight(now) as i64),
             ClearAfter::ThisWeek => Some(now + 7 * 24 * 3600),
         }
     }

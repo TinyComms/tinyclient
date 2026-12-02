@@ -350,8 +350,9 @@ impl Slack {
     /// Hands Slack a message to send at `at` (unix seconds). Nothing here runs a timer.
     ///
     /// CONTRACT: there is no state for a scheduled message, so it ends as sent, dated when it
-    /// will go, under Slack's id for the schedule. When Slack posts it, the socket brings it
-    /// under its own timestamp, which is a second row until the scheduled one ages out.
+    /// will go, under Slack's id for the schedule. Deleting that row cancels the schedule. When
+    /// Slack posts it, the socket brings it under its own timestamp and the row goes
+    /// (`scheduled_posted`).
     fn schedule(&self, conversation: &str, text: &str, at: i64, suppress: bool, spans: &[protocol::Span], broadcast: bool) -> Result<Message, String> {
         let now = crate::hub::now();
         if at <= now || at > now + SCHEDULE_AHEAD {
@@ -428,10 +429,12 @@ impl Slack {
     pub(super) fn cancel_scheduled(&self, conversation: &str, scheduled_id: &str) -> Result<(), super::Fault> {
         let channel = thread_of(conversation).map_or(conversation, |(c, _)| c);
         let raw_id = scheduled_id.strip_prefix("scheduled:").unwrap_or(scheduled_id);
-        self.api(
-            "chat.deleteScheduledMessage",
-            &[("channel", channel), ("scheduled_message_id", raw_id)],
-        )?;
+        match self.api("chat.deleteScheduledMessage", &[("channel", channel), ("scheduled_message_id", raw_id)]) {
+            // Slack no longer holds it (it was posted, or cancelled elsewhere): only the row is left to drop.
+            Ok(_) => {}
+            Err(super::Fault::Slack(error)) if error == "invalid_scheduled_message_id" => {}
+            Err(fault) => return Err(fault),
+        }
         let placeholder = format!("scheduled:{raw_id}");
         let _ = self.ctx.deleted(conversation, &placeholder);
         if conversation != channel {

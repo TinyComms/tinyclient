@@ -155,6 +155,12 @@ impl Assembler {
             return None;
         }
         self.buf.extend_from_slice(body);
+        if self.buf.len() > crate::h264::MAX_UNIT_BYTES {
+            self.buf = Vec::new();
+            self.started = false;
+            self.broken = true;
+            return None;
+        }
         if marker {
             let frame = std::mem::take(&mut self.buf);
             self.started = false;

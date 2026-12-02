@@ -362,6 +362,9 @@ where
                 }
                 let mut row = div()
                     .id(SharedString::from(format!("slash-cmd-{ix}")))
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_label(format!("/{} {}", cmd.name, cmd.description))
+                    .aria_selected(selected)
                     .px(px(8.))
                     .py(px(6.))
                     .rounded(px(theme::R_CONTROL))
@@ -404,6 +407,9 @@ where
                 panel = panel.child(
                     div()
                         .id(SharedString::from(format!("slash-choice-{ix}")))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_label(choice.name.clone())
+                        .aria_selected(selected)
                         .px(px(8.))
                         .py(px(5.))
                         .rounded(px(theme::R_CONTROL))
@@ -424,7 +430,17 @@ where
             }
         }
     }
-    panel.id("composer-app-slash-scroll").max_h(px(260.)).overflow_y_scroll().into_any_element()
+    // Focus stays in the field, so the suggestion Up and Down move to is said from here.
+    let said = match &list.mode {
+        Mode::Commands(commands) => commands.get(list.selected).map(|cmd| format!("/{}", cmd.name)),
+        Mode::Choices { choices, .. } => choices.get(list.selected).map(|choice| choice.name.clone()),
+    };
+    panel
+        .child(crate::gui::components::live_status("completion-status", said.unwrap_or_default()))
+        .id("composer-app-slash-scroll")
+        .max_h(px(260.))
+        .overflow_y_scroll()
+        .into_any_element()
 }
 
 #[cfg(test)]

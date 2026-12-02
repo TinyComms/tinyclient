@@ -108,6 +108,7 @@ fn a_past_epoch_sender_is_not_relabelled_when_its_leaf_is_reused() {
     let incoming = world.open(a, &ciphertext, b).unwrap();
     assert_eq!(incoming.sender, old_sender);
     assert!(!incoming.sender_trusted, "the old device was revoked");
+    assert!(incoming.sender_revoked, "and is remembered as once trusted");
     assert_eq!(incoming.envelope.text, "sent before removal");
 }
 

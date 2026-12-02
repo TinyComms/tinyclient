@@ -36,6 +36,9 @@ const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// LAN connections handled at once while waiting: a flood on the LAN cannot take every thread.
 const MAX_CANDIDATES: usize = 8;
+/// Wrong PINs one shown code allows. After that the PIN is gone for this code; the code itself
+/// (scanned or pasted) still pairs, and a new code brings a new PIN.
+const MAX_WRONG_PINS: usize = 5;
 /// One bulk frame's payload.
 const BULK_CHUNK: usize = 64 * 1024;
 
@@ -359,6 +362,7 @@ fn accept_loop(session: &Arc<Session>, listener: TcpListener, pending: &Arc<Pend
         return;
     }
     let busy = Arc::new(AtomicUsize::new(0));
+    let wrong = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::SeqCst) && !session.stopped() && !pending.pending.is_expired() {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -366,9 +370,9 @@ fn accept_loop(session: &Arc<Session>, listener: TcpListener, pending: &Arc<Pend
                     continue;
                 }
                 busy.fetch_add(1, Ordering::SeqCst);
-                let (session, pending, stop, tell, busy) = (session.clone(), pending.clone(), stop.clone(), tell.clone(), busy.clone());
+                let (session, pending, stop, tell, busy, wrong) = (session.clone(), pending.clone(), stop.clone(), tell.clone(), busy.clone(), wrong.clone());
                 spawn("transfer-candidate", move || {
-                    if let Err(why) = candidate(&session, stream, &pending, role, &stop, &tell) {
+                    if let Err(why) = candidate(&session, stream, &pending, role, &stop, &tell, &wrong) {
                         tracing::debug!("chatd: transfer: a LAN connection was dropped: {why}");
                     }
                     busy.fetch_sub(1, Ordering::SeqCst);
@@ -381,7 +385,7 @@ fn accept_loop(session: &Arc<Session>, listener: TcpListener, pending: &Arc<Pend
 }
 
 /// One LAN connection to the device that shows the code: a code handshake, or a PIN pairing.
-fn candidate(session: &Arc<Session>, stream: TcpStream, pending: &Pending, role: TransferRole, stop: &AtomicBool, tell: &SyncSender<Won>) -> Result<(), String> {
+fn candidate(session: &Arc<Session>, stream: TcpStream, pending: &Pending, role: TransferRole, stop: &AtomicBool, tell: &SyncSender<Won>, wrong: &AtomicUsize) -> Result<(), String> {
     let mut link = LanLink::new(stream)?;
     let first = link.handshake(HANDSHAKE_WAIT)?;
     let mut channel = match first.len() {
@@ -404,8 +408,14 @@ fn candidate(session: &Arc<Session>, stream: TcpStream, pending: &Pending, role:
             match confirm.verify(&theirs) {
                 Ok(channel) => channel,
                 Err(_) => {
-                    // One try per PIN: a wrong one (or someone in the middle) gets a new PIN shown.
-                    rotate_pin(session);
+                    // One try per PIN: a wrong one (or someone in the middle) gets a new PIN shown,
+                    // a few times. Then no PIN pairs with this code any more.
+                    if pin_survives(wrong.fetch_add(1, Ordering::SeqCst) + 1) {
+                        rotate_pin(session);
+                    } else {
+                        session.inner().pin = None;
+                        session.show(|view| view.pin.clear());
+                    }
                     return Err("a PIN pairing failed".to_owned());
                 }
             }
@@ -438,6 +448,11 @@ fn candidate(session: &Arc<Session>, stream: TcpStream, pending: &Pending, role:
     }
     let _ = tell.send(Won { link: Box::new(link), channel, first, hello_sent });
     Ok(())
+}
+
+/// Whether another PIN is shown after `wrong` failed pairings.
+fn pin_survives(wrong: usize) -> bool {
+    wrong < MAX_WRONG_PINS
 }
 
 fn rotate_pin(session: &Session) {

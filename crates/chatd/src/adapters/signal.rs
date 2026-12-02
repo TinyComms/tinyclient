@@ -2983,12 +2983,15 @@ fn apply_storage_sync(account: &Account, snapshot: wire::StorageSnapshot) {
 }
 
 fn ensure_stories_row(account: &Account) {
-    if matches!(account.ctx.known(STORIES_CONVERSATION), Ok(Some(_))) {
+    if matches!(account.ctx.known(STORIES_CONVERSATION), Ok(Some(row)) if row.read_only) {
         return;
     }
     let mut row = ConversationRow::new(STORIES_CONVERSATION.to_owned(), ConversationKind::Channel, "Stories");
     row.listed = true;
     row.private = true;
+    // Nothing typed here would reach a story or its author, so no composer is offered.
+    row.read_only = true;
+    row.read_only_reason = "Stories are read here. Reply to one from your phone.".to_owned();
     row.topic = "Active Signal stories expire after 24 hours".to_owned();
     let _ = account.ctx.conversation(&row);
 }
@@ -3233,7 +3236,8 @@ fn incoming_call(
             opaque,
             pending_ice: Vec::new(),
         });
-        if fresh_call(sent) {
+        // No Accept is offered for a call that cannot be answered here; its missed-call line still is.
+        if fresh_call(sent) && call_offer(ConversationKind::Direct) == protocol::CallOffer::Native {
             account.ctx.ring(&conversation, &caller);
         }
     }
@@ -3295,6 +3299,10 @@ fn signal_relays(account: &Account) -> Vec<SignalRelay> {
 
 /// Starts an outgoing 1:1 Signal call or answers an incoming ring, or starts/joins a Signal group call (`Command::CallJoin`).
 fn call_join(account: &Account, conversation_id: &str) {
+    if call_offer(ConversationKind::Direct) != protocol::CallOffer::Native {
+        account.ctx.call_failed(conversation_id, CallFailure::Refused, "Signal calls aren't supported here yet. Use your phone.");
+        return;
+    }
     let Ok(target_peer) = peer(conversation_id) else {
         account.ctx.call_failed(conversation_id, CallFailure::Refused, "That Signal conversation can't be called.");
         return;
@@ -4495,20 +4503,17 @@ fn search_people(account: &Account, query: &str) {
     account.ctx.searched(query);
 }
 
-/// The lab's signal-wave19 driver: proves Signal 1:1 voice/video calling (#716) and Signal
-/// group calls (#719) capabilities, relay policy, wire encoding/decoding, and parity table.
+/// The lab's signal-wave19 driver: proves that a linked Signal account claims no call it
+/// cannot place (#716, #719), and the relay policy, wire encoding/decoding and parity table.
 pub fn prove_signal_wave19() -> Result<(), String> {
-    use protocol::{CallOffer, CallSupport, MediaRequest, MediaResponse, Network, Participant, SignalAccept, SignalOffer, SignalRelay};
+    use protocol::{CallOffer, MediaRequest, MediaResponse, Network, Participant, SignalAccept, SignalOffer, SignalRelay};
 
-    if call_offer(ConversationKind::Direct) != CallOffer::Native
-        || call_offer(ConversationKind::Direct).support() != CallSupport::Native
-    {
-        return Err("Signal direct calls must advertise CallSupport::Native".to_owned());
-    }
-    if call_offer(ConversationKind::Group) != CallOffer::Native
-        || call_offer(ConversationKind::Group).support() != CallSupport::Native
-    {
-        return Err("Signal group calls must advertise CallSupport::Native".to_owned());
+    // Only the scripted wire carries a call. A linked account's would never reach Signal's own apps.
+    let claimed = if scripted() { CallOffer::Native } else { CallOffer::Missing };
+    for kind in [ConversationKind::Direct, ConversationKind::Group] {
+        if call_offer(kind) != claimed || call_offer(kind).support() != claimed.support() {
+            return Err(format!("Signal {kind:?} calls must advertise {claimed:?}"));
+        }
     }
     if !protocol::call_pictures(Network::Signal) {
         return Err("protocol::call_pictures(Network::Signal) must be true".to_owned());
@@ -4604,8 +4609,8 @@ pub fn prove_signal_wave19() -> Result<(), String> {
             .ok_or_else(|| format!("missing parity row {label}"))?;
         let cols: Vec<&str> = row.split('|').map(str::trim).filter(|c| !c.is_empty()).collect();
         // Order: label(0), Discord(1), Slack(2), Telegram(3), Teams(4), Signal(5), Messages(6), Tiny(7)
-        if cols.get(5).copied() != Some("N") {
-            return Err(format!("Signal parity row {label} expected N, got {:?}", cols.get(5)));
+        if (cols.get(5).copied() == Some("N")) != scripted() {
+            return Err(format!("Signal parity row {label} must be N only for a scripted wire, got {:?}", cols.get(5)));
         }
     }
     Ok(())
@@ -4682,16 +4687,19 @@ pub fn reaction_rules() -> protocol::ReactionRules {
     protocol::ReactionRules { mine: 1, replaces: true, ..protocol::ReactionRules::default() }
 }
 
-/// The ceiling: link previews on, which is what a linked account is asked for.
+/// The ceiling: link previews on, which is what a linked account is asked for. Pinning and
+/// archiving a chat, and calls, are counted only for what a linked account really does.
 pub(crate) fn capability_ceiling() -> protocol::Capabilities {
     capabilities(true)
 }
 
-/// Signal direct 1:1 calls and group calls run natively through `mediad` (pure-Rust `str0m`
-/// Opus + H.264). Signal has no voice rooms (`Voice` is absent).
+/// Signal's own apps call over RingRTC, which this client does not speak: a call placed or
+/// answered here would never connect to them, so a linked account offers none. Only the
+/// scripted wire carries the SDP calls `mediad` runs. Signal has no voice rooms (`Voice` is absent).
 pub(crate) fn call_offer(kind: ConversationKind) -> protocol::CallOffer {
     match kind {
-        ConversationKind::Direct | ConversationKind::Group => protocol::CallOffer::Native,
+        ConversationKind::Direct | ConversationKind::Group if scripted() => protocol::CallOffer::Native,
+        ConversationKind::Direct | ConversationKind::Group => protocol::CallOffer::Missing,
         _ => protocol::CallOffer::Absent,
     }
 }
@@ -4712,6 +4720,7 @@ fn capabilities(link_previews: bool) -> protocol::Capabilities {
         reply: true,
         edit: true,
         delete: true,
+        delete_for_me: true,
         pins: true,
         forward: false,
         suppress_embeds: link_previews,
@@ -4728,8 +4737,9 @@ fn capabilities(link_previews: bool) -> protocol::Capabilities {
         view_once: false,
         profile_name: true,
         profile_about: true,
-        pin_chats: 4,
-        archive: true,
+        // Pin and archive live in Signal's account storage, which only the scripted wire writes.
+        pin_chats: if scripted() { 4 } else { 0 },
+        archive: scripted(),
         groups: 1_000,
         blocks: true,
         ..protocol::Capabilities::default()
@@ -4888,8 +4898,15 @@ fn serve(account: &Arc<Account>, command: Command) {
             let answer = match scope {
                 protocol::DeleteScope::Everyone => delete(account, &conversation_id, &message_id).map_err(refused),
                 protocol::DeleteScope::Me => {
-                    let _ = account.ctx.deleted(&conversation_id, &message_id);
-                    Ok(())
+                    // The user's other devices drop it too. A line Signal never sent (a system
+                    // line) has no id to name there, and is only removed here.
+                    let synced = match (peer(&conversation_id), target(&message_id)) {
+                        (Ok(to), Ok((sent, author))) => account.wire.send(&to, Body::DeleteForMe { author, target: sent }).map(drop),
+                        _ => Ok(()),
+                    };
+                    synced.map_err(refused).map(|()| {
+                        let _ = account.ctx.deleted(&conversation_id, &message_id);
+                    })
                 }
             };
             let _ = reply.send(answer);
@@ -4991,6 +5008,21 @@ fn serve(account: &Arc<Account>, command: Command) {
         }
         Command::ConversationUpdate { conversation_id, title, topic, description, reply } => {
             let _ = reply.send(group_update(account, &conversation_id, title, topic.or(description)));
+        }
+        Command::SetAdmin { conversation_id, person, rights, reply } => {
+            // Signal has one admin role: any right asked for makes an admin, none takes it away.
+            let admin = (protocol::AdminRights { rank: String::new(), ..rights }) != protocol::AdminRights::default();
+            let _ = reply.send(members_remove(account, &conversation_id, &group_admin_command(&person, admin)));
+        }
+        Command::HandleJoinRequest { conversation_id, user_id, approved, reply, .. } => {
+            let outcome = match user_id {
+                Some(person) => members_remove(account, &conversation_id, &group_join_request_command(&person, approved)),
+                None => Err(Refusal::Refused("Signal reviews one join request at a time.".into())),
+            };
+            let _ = reply.send(outcome);
+        }
+        Command::UpdateChatSettings { conversation_id, settings, reply } => {
+            let _ = reply.send(group_settings(account, &conversation_id, &settings));
         }
         Command::ConversationPicture { conversation_id, path, reply } => {
             let _ = reply.send(group_picture(account, &conversation_id, &path));
@@ -5169,14 +5201,14 @@ fn serve(account: &Arc<Account>, command: Command) {
                     return;
                 }
             }
-            let next_version = {
-                let mut live = account.live();
-                let current = live.timer_of(&conversation_id);
-                let version = current.version.saturating_add(1);
-                live.note_timer(&conversation_id, seconds, version);
-                version
-            };
-            let _ = next_version;
+            let version = account.live().timer_of(&conversation_id).version.saturating_add(1);
+            if let Some(to @ Peer::Direct(_)) = Peer::parse(&conversation_id) {
+                if let Err(fault) = account.wire.send(&to, Body::Timer { timer: wire::Timer { seconds, version } }) {
+                    let _ = reply.send(Err(refused(fault)));
+                    return;
+                }
+            }
+            account.live().note_timer(&conversation_id, seconds, version);
             let _ = ctx.disappearing(&conversation_id, (seconds > 0).then_some(seconds));
             let line = if seconds == 0 {
                 "Disappearing messages are off".to_owned()
@@ -5407,6 +5439,8 @@ fn group_rights(group: &wire::GroupInfo, me: &str) -> ConversationRights {
         manage_members: is_admin,
         add_members: can_add,
         remove_members: is_admin,
+        promote_admins: is_admin,
+        manage_settings: is_admin,
         rename: can_edit,
         edit_topic: can_edit,
         edit_picture: can_edit,
@@ -5664,6 +5698,32 @@ fn group_update(account: &Account, conversation_id: &str, title: Option<String>,
     }
     let edit = wire::GroupEdit { title, description, ..wire::GroupEdit::default() };
     account.wire.group_update(&group_id, edit).map_err(refused)
+}
+
+/// The description text that carries `settings` to `group_update`: the invite link first, then
+/// who may add members, edit the group, and send. None when it names nothing a Signal group has.
+fn group_settings_commands(settings: &protocol::ChatSettings) -> Vec<String> {
+    let link = settings
+        .invite_link
+        .map(|link| match link {
+            protocol::InviteLink::Off => "off",
+            protocol::InviteLink::On => "on",
+            protocol::InviteLink::Approval => "approval",
+            protocol::InviteLink::Reset => "reset",
+        })
+        .or(settings.join_request.map(|approve| if approve { "approval" } else { "on" }));
+    let announcements = settings.default_send_rules.as_ref().map(|rules| !rules.send_messages);
+    let permissions = (settings.add_members_admins_only.is_some() || settings.edit_info_admins_only.is_some() || announcements.is_some())
+        .then(|| group_permissions_command(settings.add_members_admins_only, settings.edit_info_admins_only, announcements));
+    link.map(group_link_command).into_iter().chain(permissions).collect()
+}
+
+fn group_settings(account: &Account, conversation_id: &str, settings: &protocol::ChatSettings) -> Result<(), Refusal> {
+    let commands = group_settings_commands(settings);
+    if commands.is_empty() {
+        return Err(Refusal::Unsupported);
+    }
+    commands.into_iter().try_for_each(|command| group_update(account, conversation_id, None, Some(command)))
 }
 
 fn group_picture(account: &Account, conversation_id: &str, path: &str) -> Result<(), Refusal> {
@@ -6880,6 +6940,8 @@ fn mark_read(account: &Account, conversation: &str, message_id: &str) {
         }
         (read, live.read_receipts, to_expire)
     };
+    // This device's own switch withholds the receipt, never the sync to the user's devices.
+    let receipts = receipts && account.ctx.hub.settings().receipts(&account.ctx.account);
     // Unread from before chatd started is not remembered: the message read stands for it.
     if read.is_empty() && author != account.me {
         let mid = wire::message_id(upto, &author);
@@ -7425,6 +7487,33 @@ pub fn prove_signal_send_file() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_group_settings_become_the_link_and_permission_edits() {
+        use protocol::{ChatSettings, InviteLink, SendRules};
+        let reset = ChatSettings { invite_link: Some(InviteLink::Reset), ..ChatSettings::default() };
+        assert_eq!(group_settings_commands(&reset), vec![group_link_command("reset")]);
+        let admins_send = ChatSettings {
+            add_members_admins_only: Some(true),
+            default_send_rules: Some(SendRules { send_messages: false, ..SendRules::default() }),
+            ..ChatSettings::default()
+        };
+        let commands = group_settings_commands(&admins_send);
+        assert_eq!(commands, vec![group_permissions_command(Some(true), None, Some(true))]);
+        let edit = parse_group_permissions(&commands[0]).unwrap();
+        assert_eq!((edit.member_access, edit.announcements_only), (Some(wire::GroupAccess::Administrator), Some(true)));
+        // A setting no Signal group has is refused, not dropped.
+        assert!(group_settings_commands(&ChatSettings { slowmode_seconds: Some(30), ..ChatSettings::default() }).is_empty());
+    }
+
+    #[test]
+    fn a_linked_account_claims_no_calls_and_no_chat_filing() {
+        // No scripted wire here: this is what a linked account is told it can do.
+        assert_eq!(call_offer(ConversationKind::Direct), protocol::CallOffer::Missing);
+        assert_eq!(call_offer(ConversationKind::Group).support(), protocol::CallSupport::None);
+        let can = capability_ceiling();
+        assert!(can.pin_chats == 0 && !can.archive);
+    }
 
     #[test]
     fn a_poll_vote_is_not_an_edit() {

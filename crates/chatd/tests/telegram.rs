@@ -3356,7 +3356,7 @@ fn fetch_path(world: &World, id: &str) -> Option<String> {
 }
 
 #[test]
-fn a_cdn_file_is_decrypted_and_its_checksum_matches() {
+fn a_cdn_served_file_is_asked_of_the_ordinary_data_centres() {
     let world = World::signed_in();
     world.connected();
     world.watch(Watching { conversation: Some(key("u7002")), ..Watching::default() });
@@ -3371,13 +3371,9 @@ fn a_cdn_file_is_decrypted_and_its_checksum_matches() {
     assert_eq!(bytes, plain);
     let calls = world.calls();
     let at = |name: &str| calls.iter().position(|call| call == name).unwrap_or_else(|| panic!("{name} missing in {calls:#?}"));
-    let asked = at("GetFile document 9300 at 0");
-    let hashes = at("GetCdnFileHashes");
-    let again = at("CdnReuploadNeeded");
-    let reupload = at("ReuploadCdnFile");
-    assert!(asked < hashes && hashes < again && again < reupload, "{calls:#?}");
-    assert_eq!(calls.iter().filter(|call| *call == "GetCdnFile").count(), 2, "{calls:#?}");
-    assert_eq!(world.called("ExportAuthorization 5"), 0, "{calls:#?}");
+    at("GetFile document 9300 at 0");
+    // No CDN redirect is asked for, so no CDN data centre (which cannot be reached) is called.
+    assert_eq!(calls.iter().filter(|call| call.contains("Cdn")).count(), 0, "{calls:#?}");
 }
 
 #[test]
@@ -3396,6 +3392,21 @@ fn a_dropped_large_file_resumes_from_the_part() {
     assert_eq!(bytes, expected);
     assert_eq!(world.called("GetFile document 9400 at 0"), 1, "{:#?}", world.calls());
     assert!(world.called("GetFile document 9400 at 1048576") >= 1, "{:#?}", world.calls());
+}
+
+#[test]
+fn a_link_preview_telegram_finishes_later_reaches_the_message() {
+    let world = World::signed_in();
+    world.connected();
+    world.watch(Watching { conversation: Some(key("u7002")), ..Watching::default() });
+    world.until("history", || world.message("u7002", "12"));
+    world.steer("link-pending");
+    assert!(world.arrived("u7002", "33").previews.is_empty());
+    world.steer("link-ready");
+    let card = world.until("the finished preview on the message", || {
+        world.message("u7002", "33").and_then(|message| message.previews.first().cloned())
+    });
+    assert_eq!((card.url.as_str(), card.title.as_str()), ("https://example.org/pass", "Pass"));
 }
 
 #[test]
@@ -5740,6 +5751,15 @@ fn active_sessions_list_and_end_non_current() {
     };
     assert_eq!(after.len(), 2);
     assert!(!after.iter().any(|s| s.id == "91001"));
+
+    // "all" ends every other session at once and keeps this one.
+    let all = world.ask(Request::EndSession { account: account(), session_id: "all".into() });
+    assert!(matches!(all, Response::Ok), "expected Ok ending all other sessions, got {all:?}");
+    assert!(world.calls().iter().any(|c| c == "ResetAuthorizations"));
+    let Response::ActiveSessions { sessions: left } = world.ask(Request::ActiveSessions { account: account() }) else {
+        panic!("expected ActiveSessions");
+    };
+    assert!(left.len() == 1 && left[0].current, "only this device is left: {left:?}");
 }
 
 #[test]
@@ -7469,7 +7489,9 @@ fn wave16b2_recording_volume_camera_share_limits_and_rtmp_streams() {
         "30",
         &[
             ("TINYCLIENT_TELEGRAM_CHECK_MS", "2500"),
-            ("TINYCLIENT_TELEGRAM_GAIN_DEBOUNCE_MS", "60"),
+            // Each volume change is a saved setting first, and a save can take tens of
+            // milliseconds on a loaded Linux runner: the window must outlast one.
+            ("TINYCLIENT_TELEGRAM_GAIN_DEBOUNCE_MS", "500"),
             ("TINYCLIENT_TELEGRAM_RTMP_POLL_MS", "60"),
             ("TINYCLIENT_MEDIAD_AUDIO", "null"),
             ("TINYCLIENT_TELEGRAM_ADMIN", "1"),
@@ -7948,12 +7970,13 @@ fn encrypted_conference_call_link_upgrade_emoji_update_and_fail_closed() {
         panic!("expected ConferenceInfo");
     };
     assert_eq!(info.slug, "ridge-sync");
-    assert!(info.e2ee);
+    assert!(!info.e2ee, "a conference is never advertised as end-to-end encrypted");
     assert_eq!(info.participants_count, 2);
     assert!(calls_log_contains(&world, "GetGroupCall slug=ridge-sync"));
     assert!(current_call(&world).is_none(), "resolve must not auto-join");
 
-    // 3. Join the conference -> verifies chain blocks, joins, broadcasts, and shows 4 verification emoji.
+    // 3. Join the conference -> verifies chain blocks, joins, broadcasts. It is reported as
+    // encrypted to the server only: no end-to-end badge, no verification emoji.
     assert!(matches!(
         world.ask(Request::ConferenceJoin {
             account: account.clone(),
@@ -7964,28 +7987,26 @@ fn encrypted_conference_call_link_upgrade_emoji_update_and_fail_closed() {
         }),
         Response::Status { .. }
     ));
-    let joined = world.until("conference joined with 4 E2EE emojis", || {
+    let joined = world.until("conference joined, not claimed end-to-end", || {
         let call = current_call(&world)?;
         let sec = call.security.as_ref()?;
         (call.state == protocol::CallState::Joined
-            && sec.mode == protocol::SecurityMode::EndToEnd
-            && sec.emojis.len() == 4)
+            && sec.mode == protocol::SecurityMode::Transport
+            && sec.emojis.is_empty())
             .then_some(call)
     });
-    let emojis_before = joined.security.as_ref().unwrap().emojis.clone();
+    let epoch_before = joined.security.as_ref().unwrap().epoch;
     assert_eq!(joined.invite_link.as_deref(), Some("https://t.me/call/ridge-sync"));
     assert!(calls_log_contains(&world, "GetGroupCallChainBlocks"));
     assert!(calls_log_contains(&world, "SendConferenceCallBroadcast"));
 
-    // 4. Membership change (`updateGroupCallChainBlocks`) MUST update the 4 verification emoji.
+    // 4. Membership change (`updateGroupCallChainBlocks`) moves the epoch.
     world.steer("conf-member-join");
-    let updated = world.until("4 emojis updated on membership change", || {
+    world.until("epoch moved on membership change", || {
         let call = current_call(&world)?;
         let sec = call.security.as_ref()?;
-        (sec.mode == protocol::SecurityMode::EndToEnd && sec.emojis.len() == 4 && sec.emojis != emojis_before)
-            .then_some(call)
+        (sec.mode == protocol::SecurityMode::Transport && sec.epoch > epoch_before).then_some(call)
     });
-    assert_ne!(updated.security.as_ref().unwrap().emojis, emojis_before);
 
     // 5. Removing a participant sends `phone.deleteConferenceCallParticipants`.
     assert!(matches!(
@@ -8040,8 +8061,8 @@ fn encrypted_conference_call_link_upgrade_emoji_update_and_fail_closed() {
         let sec = call.security.as_ref()?;
         (call.conversation.id.starts_with("conf:")
             && call.state == protocol::CallState::Joined
-            && sec.mode == protocol::SecurityMode::EndToEnd
-            && sec.emojis.len() == 4
+            && sec.mode == protocol::SecurityMode::Transport
+            && sec.emojis.is_empty()
             && call.invite_link.is_some())
             .then_some(call)
     });

@@ -444,6 +444,9 @@ struct Seat {
     /// not hear the seat go, so `ready` without us in it means take it again.
     wanted: Option<String>,
     described: bool,
+    /// The status text this person last set or was heard with. Every `presence.set` states the
+    /// text again, so a change of state alone sends this one back.
+    my_status: String,
     /// The media session of our seat, from `call.answer`. `call.slots` for any other is stale.
     call_id: Option<String>,
     /// Who is speaking in our room's call, from `call.speaking`.
@@ -629,6 +632,7 @@ pub(super) fn keep_live(ctx: &Context, saved: &Saved, live: &Live, timing: &Timi
         calls: BTreeMap::new(),
         wanted: None,
         described: false,
+        my_status: String::new(),
         call_id: None,
         speaking: Vec::new(),
         last: None,
@@ -1247,9 +1251,13 @@ fn serve(
                         json!({"type": "typing", "conversation_id": conversation_id}).to_string(),
                     ),
                     Ask::SetPresence { presence, status, clear_at, reply } => {
-                        let frame = presence_set_frame(presence, status.as_deref(), clear_at);
+                        // The server clears a text the frame leaves out. A change of state alone
+                        // keeps the text the person has.
+                        let status = status.unwrap_or_else(|| seat.my_status.clone());
+                        let frame = presence_set_frame(presence, Some(&status), clear_at);
                         match wire.send(frame.to_string()) {
                             Ok(()) => {
+                                seat.my_status = status;
                                 let _ = reply.send(Ok(()));
                                 Ok(())
                             }
@@ -1786,12 +1794,13 @@ fn presence_to_str(presence: Presence) -> &'static str {
         Presence::Online | Presence::Unknown => "online",
         Presence::Idle => "idle",
         Presence::Dnd | Presence::Busy => "dnd",
-        Presence::Offline => "invisible",
+        // The server's word for "show me as away from here". It knows no `invisible`.
+        Presence::Offline => "offline",
     }
 }
 
-/// Build the `presence.set` live frame. `status: None` omits `"text"` so the server leaves it
-/// untouched; `Some("")` sends `"text": ""` to clear it.
+/// Build the `presence.set` live frame. The server takes every frame as both the state and the
+/// text: one with no `"text"`, or an empty one, clears the text.
 pub(crate) fn presence_set_frame(presence: Presence, status: Option<&str>, clear_at: Option<i64>) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("type".to_owned(), Value::String("presence.set".to_owned()));
@@ -1811,10 +1820,12 @@ pub(crate) fn parse_presence_frame(frame: &Value) -> Option<(&str, Presence, &st
     let user = text(frame, "user_id")?;
     let state = text(frame, "state");
     let online = frame.get("online").and_then(Value::as_bool);
+    // `online` is whether a socket of theirs is open. The frame that says they left still names
+    // the state they had set, so it is read first.
     let presence = match (state, online) {
+        (_, Some(false)) => Presence::Offline,
         (Some(s), _) if !s.is_empty() => presence_from_str(s),
         (_, Some(true)) => Presence::Online,
-        (_, Some(false)) => Presence::Offline,
         _ => return None,
     };
     let status = text(frame, "text").unwrap_or("");
@@ -1944,6 +1955,9 @@ fn heard_frame(
         "pong" => {}
         "presence" => {
             if let Some((user, presence, status)) = parse_presence_frame(frame) {
+                if user == seat.me {
+                    seat.my_status = status.to_owned();
+                }
                 ctx.presence(user, presence, status, true);
             }
         }
@@ -2192,6 +2206,7 @@ fn ready_heard(ctx: &Context, saved: &Saved, live: &Live, seat: &mut Seat, heard
         }
         if entry.user_id == seat.me {
             me_listed = true;
+            seat.my_status = entry.text.clone();
         }
         let state = if entry.state.is_empty() { Presence::Online } else { presence_from_str(&entry.state) };
         ctx.presence(&entry.user_id, state, &entry.text, true);
@@ -3930,8 +3945,9 @@ mod presence_tests {
             json!({"type": "presence.set", "state": "idle", "text": "grabbing coffee", "clear_at": 1_700_000_000})
         );
 
+        // "Invisible" goes as the one word the server has for it.
         let cleared = presence_set_frame(Presence::Offline, Some(""), None);
-        assert_eq!(cleared, json!({"type": "presence.set", "state": "invisible", "text": ""}));
+        assert_eq!(cleared, json!({"type": "presence.set", "state": "offline", "text": ""}));
     }
 
     #[test]
@@ -3945,8 +3961,12 @@ mod presence_tests {
         let legacy_off = json!({"type": "presence", "user_id": "u2", "online": false});
         assert_eq!(parse_presence_frame(&legacy_off), Some(("u2", Presence::Offline, "")));
 
-        let invisible = json!({"type": "presence", "user_id": "u3", "state": "invisible"});
+        let invisible = json!({"type": "presence", "user_id": "u3", "online": true, "state": "offline"});
         assert_eq!(parse_presence_frame(&invisible), Some(("u3", Presence::Offline, "")));
+
+        // Someone who left is offline, whatever state they had set before.
+        let left = json!({"type": "presence", "user_id": "u4", "online": false, "state": "dnd", "text": "back at 3"});
+        assert_eq!(parse_presence_frame(&left), Some(("u4", Presence::Offline, "back at 3")));
     }
 }
 

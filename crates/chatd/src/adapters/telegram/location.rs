@@ -665,7 +665,7 @@ pub(super) fn recover_on_reconnect(account: &Account) {
     persist_and_publish(account);
 }
 
-fn fetch_message(account: &Account, who: Who, msg_id: i32) -> Result<Option<tl::enums::Message>, Fault> {
+pub(super) fn fetch_message(account: &Account, who: Who, msg_id: i32) -> Result<Option<tl::enums::Message>, Fault> {
     let ids = vec![tl::types::InputMessageId { id: msg_id }.into()];
     let resp = match who {
         Who::Channel(_) => {
