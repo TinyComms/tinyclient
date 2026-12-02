@@ -69,45 +69,62 @@ Set-Content -Path $Out -Value $lines
 }
 
 $setup = Join-Path $root "dist\$name-setup.exe"
-$log = Join-Path $env:RUNNER_TEMP "tinyclient-setup.log"
-$p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=`"$log`"" -Wait -PassThru
-if ($p.ExitCode -ne 0) { Get-Content $log; throw "setup exited $($p.ExitCode)" }
-
-# Per user: no administrator, so it lands under %LOCALAPPDATA%\Programs.
+$selfHosted = $env:RUNNER_ENVIRONMENT -and $env:RUNNER_ENVIRONMENT -ne "github-hosted"
 $app = Join-Path $env:LOCALAPPDATA "Programs\tinyclient"
-Assert-Answers $app
-Assert-Windowed $app
-if ($Arch -eq "aarch64") {
-    $runtime = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-    # WebView2 registers in the machine's 32-bit view or the current user's view.
-    $keys = "HKLM:\SOFTWARE\WOW6432Node\$runtime", "HKCU:\SOFTWARE\$runtime"
-    $versions = Get-ItemPropertyValue -LiteralPath $keys -Name pv -ErrorAction SilentlyContinue
-    if (-not ($versions | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' -and [version]$_ -gt [version]'0.0.0.0' })) {
-        throw "WebView2 Runtime is missing on the Arm64 smoke runner"
-    }
-    & python (Join-Path $root "packaging/ci/microphone-smoke.py") (Join-Path $app "mediad.exe")
-    if ($LASTEXITCODE) { throw "microphone smoke failed ($LASTEXITCODE)" }
-}
-$shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\tinyclient.lnk"
-if (-not (Test-Path $shortcut)) { throw "no Start menu entry at $shortcut" }
-$target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
-if ($target -ne (Join-Path $app "tinyclient.exe")) { throw "the Start menu entry opens $target" }
-$key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8C1B5E0A-4F3D-4C1E-9B7A-2D6E5F1A7C3B}_is1"
-$entry = Get-ItemProperty $key
-Write-Host "Apps & features: $($entry.DisplayName) $($entry.DisplayVersion), $($entry.UninstallString)"
-if ($entry.DisplayVersion -ne $Version) { throw "Apps & features lists version $($entry.DisplayVersion)" }
+$hasLiveInstall = Test-Path $app
 
-# The uninstaller copies itself to a temporary folder and returns at once, so wait for the files to go.
-$p = Start-Process -FilePath (Join-Path $app "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
-if ($p.ExitCode -ne 0) { throw "uninstall exited $($p.ExitCode)" }
-for ($i = 0; $i -lt 60 -and (Test-Path $app); $i++) { Start-Sleep -Seconds 1 }
-if (Test-Path $app) { Get-ChildItem -Recurse $app; throw "$app is still there after uninstalling" }
-if (Test-Path $shortcut) { throw "the Start menu entry is still there after uninstalling" }
-if (Test-Path $key) { throw "the Apps & features entry is still there after uninstalling" }
-Write-Host "installer: installed, ran and uninstalled"
+if ($selfHosted -or $hasLiveInstall) {
+    # Never overwrite or uninstall a live user installation on a self-hosted runner.
+    if (-not (Test-Path $setup)) { throw "missing installer $setup" }
+    $bytes = [System.IO.File]::ReadAllBytes($setup)
+    if ($bytes.Length -lt 65536) { throw "$setup is unexpectedly small ($($bytes.Length) bytes)" }
+    $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550) { throw "$setup is not a valid PE installer" }
+    Write-Host "installer: verified PE executable ($([math]::Round($bytes.Length / 1MB, 1)) MB); skipped live install/uninstall (selfHosted=$selfHosted, hasLiveInstall=$hasLiveInstall)"
+} else {
+    $log = Join-Path $env:RUNNER_TEMP "tinyclient-setup.log"
+    $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=`"$log`"" -Wait -PassThru
+    if ($p.ExitCode -ne 0) { Get-Content $log; throw "setup exited $($p.ExitCode)" }
+
+    # Per user: no administrator, so it lands under %LOCALAPPDATA%\Programs.
+    Assert-Answers $app
+    Assert-Windowed $app
+    if ($Arch -eq "aarch64") {
+        $runtime = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+        # WebView2 registers in the machine's 32-bit view or the current user's view.
+        $keys = "HKLM:\SOFTWARE\WOW6432Node\$runtime", "HKCU:\SOFTWARE\$runtime"
+        $versions = Get-ItemPropertyValue -LiteralPath $keys -Name pv -ErrorAction SilentlyContinue
+        if (-not ($versions | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' -and [version]$_ -gt [version]'0.0.0.0' })) {
+            throw "WebView2 Runtime is missing on the Arm64 smoke runner"
+        }
+        & python (Join-Path $root "packaging/ci/microphone-smoke.py") (Join-Path $app "mediad.exe")
+        if ($LASTEXITCODE) { throw "microphone smoke failed ($LASTEXITCODE)" }
+    }
+    $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\tinyclient.lnk"
+    if (-not (Test-Path $shortcut)) { throw "no Start menu entry at $shortcut" }
+    $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
+    if ($target -ne (Join-Path $app "tinyclient.exe")) { throw "the Start menu entry opens $target" }
+    $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8C1B5E0A-4F3D-4C1E-9B7A-2D6E5F1A7C3B}_is1"
+    $entry = Get-ItemProperty $key
+    Write-Host "Apps & features: $($entry.DisplayName) $($entry.DisplayVersion), $($entry.UninstallString)"
+    if ($entry.DisplayVersion -ne $Version) { throw "Apps & features lists version $($entry.DisplayVersion)" }
+
+    # The uninstaller copies itself to a temporary folder and returns at once, so wait for the files to go.
+    $p = Start-Process -FilePath (Join-Path $app "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "uninstall exited $($p.ExitCode)" }
+    for ($i = 0; $i -lt 60 -and (Test-Path $app); $i++) { Start-Sleep -Seconds 1 }
+    if (Test-Path $app) { Get-ChildItem -Recurse $app; throw "$app is still there after uninstalling" }
+    if (Test-Path $shortcut) { throw "the Start menu entry is still there after uninstalling" }
+    if (Test-Path $key) { throw "the Apps & features entry is still there after uninstalling" }
+    Write-Host "installer: installed, ran and uninstalled"
+}
 
 # The portable zip: the four programs, run where they are unpacked.
 $portable = Join-Path $env:RUNNER_TEMP "tinyclient-portable"
+if (Test-Path $portable) { Remove-Item -Recurse -Force $portable }
 Expand-Archive -Force (Join-Path $root "dist\$name.zip") $portable
 Assert-Answers $portable
+if ($selfHosted -or $hasLiveInstall) {
+    Assert-Windowed $portable
+}
 Write-Host "zip: ran"
