@@ -17,7 +17,7 @@ use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -700,6 +700,45 @@ fn from_word<T: DeserializeOwned>(word: String) -> rusqlite::Result<T> {
         .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
 }
 
+/// SQL `IN (...)` list of the networks this build knows, derived from [`Network::ALL`].
+/// Used in cross-network queries so rows left behind by a newer build never starve `LIMIT`s,
+/// fail row mapping, inflate counts, or get deleted by retention/expiry sweeps.
+fn known_networks_sql() -> &'static str {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SQL.get_or_init(|| {
+        let words: Vec<String> = Network::ALL
+            .iter()
+            .map(|network| {
+                let name = network.word();
+                debug_assert!(name.bytes().all(|byte| byte.is_ascii_lowercase()));
+                format!("'{name}'")
+            })
+            .collect();
+        format!("({})", words.join(", "))
+    })
+}
+
+/// A network this build does not know, from a row a newer build stored. The row is left out of
+/// what is read, and logged once per name (up to a cap), so it cannot take the other networks down
+/// with it.
+fn known_network(mut word: String) -> Option<Network> {
+    const LOGGED_CAP: usize = 64;
+    const NAME_CAP: usize = 32;
+    static LOGGED: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    let known = network_of(&word);
+    if known.is_none() {
+        clip(&mut word, NAME_CAP);
+        let mut logged = LOGGED
+            .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if logged.len() < LOGGED_CAP && logged.insert(word.clone()) {
+            tracing::warn!("chatd: the store holds rows of a network this build does not know ({word}); they are left out");
+        }
+    }
+    known
+}
+
 /// The files (and thumbnails, previews, transcripts, and variants) of the attachments of the
 /// messages `filter` picks, as `(network, account, id)`. Asked before those messages go, for
 /// [`unname_files`].
@@ -829,6 +868,14 @@ fn key_at(row: &Row) -> rusqlite::Result<Key> {
         account: row.get(1)?,
         id: row.get(2)?,
     })
+}
+
+/// `key_at` for a read that spans networks: None for a row of a network this build does not know.
+fn known_key_at(row: &Row) -> rusqlite::Result<Option<Key>> {
+    let Some(network) = known_network(row.get(0)?) else {
+        return Ok(None);
+    };
+    Ok(Some(Key { network, account: row.get(1)?, id: row.get(2)? }))
 }
 
 fn conversation_from(row: &Row) -> rusqlite::Result<Conversation> {
@@ -1472,22 +1519,23 @@ impl Store {
     /// On-disk media attributed to a conversation through its cached messages.
     /// A chat with nothing on disk is omitted. The same file in one chat counts once.
     pub fn chat_cache(&self, limit: u32) -> rusqlite::Result<Vec<protocol::ChatCache>> {
-        let mut query = self.db.prepare(
+        let known = known_networks_sql();
+        let mut query = self.db.prepare(&format!(
             "SELECT network, account, conversation, MAX(title), SUM(bytes) FROM (
                 SELECT DISTINCT r.network AS network, r.account AS account, r.conversation AS conversation,
                        c.title AS title, r.fid AS fid, media.bytes AS bytes
                   FROM (
                     SELECT network, account, conversation, json_extract(j.value, '$.file.id') AS fid
                       FROM message, json_each(message.body, '$.attachments') j
-                     WHERE json_extract(j.value, '$.file.id') IS NOT NULL
+                     WHERE message.network IN {known} AND json_extract(j.value, '$.file.id') IS NOT NULL
                     UNION
                     SELECT network, account, conversation, json_extract(j.value, '$.thumb.id')
                       FROM message, json_each(message.body, '$.attachments') j
-                     WHERE json_extract(j.value, '$.thumb.id') IS NOT NULL
+                     WHERE message.network IN {known} AND json_extract(j.value, '$.thumb.id') IS NOT NULL
                     UNION
                     SELECT network, account, conversation, json_extract(j.value, '$.preview.id')
                       FROM message, json_each(message.body, '$.attachments') j
-                     WHERE json_extract(j.value, '$.preview.id') IS NOT NULL
+                     WHERE message.network IN {known} AND json_extract(j.value, '$.preview.id') IS NOT NULL
                   ) r
                   JOIN media ON media.network = r.network AND media.account = r.account AND media.id = r.fid
                    AND media.path IS NOT NULL
@@ -1496,17 +1544,20 @@ impl Store {
              GROUP BY network, account, conversation
              HAVING SUM(bytes) > 0
              ORDER BY SUM(bytes) DESC
-             LIMIT ?1",
-        )?;
+             LIMIT ?1"
+        ))?;
         let rows = query.query_map(params![limit], |row| {
             let bytes: i64 = row.get(4)?;
-            Ok(protocol::ChatCache {
-                conversation: Key { network: from_word(row.get(0)?)?, account: row.get(1)?, id: row.get(2)? },
+            let Some(network) = known_network(row.get(0)?) else {
+                return Ok(None);
+            };
+            Ok(Some(protocol::ChatCache {
+                conversation: Key { network, account: row.get(1)?, id: row.get(2)? },
                 title: row.get(3)?,
                 bytes: bytes.max(0) as u64,
-            })
+            }))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// Every stored setting, the version row included.
@@ -1560,11 +1611,12 @@ impl Store {
     /// What `prune` with `days` would delete by age now: messages, and about how many bytes
     /// their rows hold.
     pub fn prunable(&self, now: i64, days: u32) -> rusqlite::Result<(u64, u64)> {
+        let known = known_networks_sql();
         let cutoff = now - i64::from(days) * 86_400;
         self.db.query_row(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + LENGTH(body) + 64), 0) FROM message
-              WHERE pending = 0 AND sent < ?1 AND {SERVED_AGAIN} AND NOT EXISTS
+              WHERE pending = 0 AND sent < ?1 AND {SERVED_AGAIN} AND message.network IN {known} AND NOT EXISTS
                  (SELECT 1 FROM conversation c
                    WHERE c.network = message.network AND c.account = message.account
                      AND c.id = message.conversation AND c.opened >= ?1)"
@@ -1603,19 +1655,19 @@ impl Store {
              ORDER BY a.network, a.name, a.id"
         ))?;
         let rows = query.query_map([], |row| {
-            Ok(AccountRow {
-                key: AccountKey {
-                    network: from_word(row.get(0)?)?,
-                    account: row.get(1)?,
-                },
+            let Some(network) = known_network(row.get(0)?) else {
+                return Ok(None);
+            };
+            Ok(Some(AccountRow {
+                key: AccountKey { network, account: row.get(1)? },
                 name: row.get(2)?,
                 me: row.get(3)?,
                 attention: row.get(4)?,
                 unread: row.get(5)?,
                 avatar: file_at(row, 6)?,
-            })
+            }))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// Forgets everything stored for an account, for sign-out. The files themselves are the media
@@ -1692,8 +1744,11 @@ impl Store {
         ))?;
         let rows = query.query_map(params![network.map(|network| word(&network))], |row| {
             let rights_bits: u32 = row.get(20)?;
-            Ok(Space {
-                key: key_at(row)?,
+            let Some(key) = known_key_at(row)? else {
+                return Ok(None);
+            };
+            Ok(Some(Space {
+                key,
                 name: row.get(3)?,
                 position: row.get(4)?,
                 attention: row.get(5)?,
@@ -1709,9 +1764,9 @@ impl Store {
                 can_manage_webhooks: row.get(21)?,
                 can_manage_guild: row.get(22)?,
                 can_manage_expressions: row.get(23)?,
-            })
+            }))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// One Space's groups and conversations, all of them. What is no longer in it goes; unread
@@ -2152,6 +2207,8 @@ impl Store {
         if let Some(net) = network {
             values.push(Value::Text(word(&net)));
             clauses.push(format!("c.network = ?{}", values.len()));
+        } else {
+            clauses.push(format!("c.network IN {}", known_networks_sql()));
         }
         if let Some(sp) = space {
             values.push(Value::Text(word(&sp.network)));
@@ -2228,8 +2285,9 @@ impl Store {
                 rows.collect()
             }
             protocol::ExportScope::All => {
+                let known = known_networks_sql();
                 let mut stmt = self.db.prepare(&format!(
-                    "{CONVERSATION} ORDER BY c.network, c.account, c.updated DESC, c.id"
+                    "{CONVERSATION} WHERE c.network IN {known} ORDER BY c.network, c.account, c.updated DESC, c.id"
                 ))?;
                 let rows = stmt.query_map([], conversation_from)?;
                 rows.collect()
@@ -2536,7 +2594,11 @@ impl Store {
             InboxFilter::Activity => IS_ACTIVITY,
             InboxFilter::Directs => "c.kind IN ('direct', 'group')",
         };
-        let belongs = format!("{IN_INBOX} AND (?1 IS NULL OR c.network = ?1) AND {narrowed}{}", not_these(hidden));
+        let known = known_networks_sql();
+        let belongs = format!(
+            "{IN_INBOX} AND c.network IN {known} AND (?1 IS NULL OR c.network = ?1) AND {narrowed}{}",
+            not_these(hidden)
+        );
         let first = match filter {
             InboxFilter::Unread | InboxFilter::Mentions | InboxFilter::Activity => "c.mentions > 0",
             InboxFilter::All | InboxFilter::Directs => "c.starred",
@@ -2561,11 +2623,12 @@ impl Store {
 
     /// How many rows each Inbox filter holds, in one pass.
     pub fn inbox_counts(&self, network: Option<Network>, hidden: &[AccountKey]) -> rusqlite::Result<InboxCounts> {
+        let known = known_networks_sql();
         self.db.query_row(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM({IS_UNREAD}), 0), COALESCE(SUM({IS_MENTION}), 0),
                         COALESCE(SUM({IS_APP}), 0), COALESCE(SUM({IS_ACTIVITY_BADGE}), 0)
-                   FROM conversation c WHERE {IN_INBOX} AND (?1 IS NULL OR c.network = ?1){}",
+                   FROM conversation c WHERE {IN_INBOX} AND c.network IN {known} AND (?1 IS NULL OR c.network = ?1){}",
                 not_these(hidden)
             ),
             params![network.map(|network| word(&network))],
@@ -2885,16 +2948,20 @@ impl Store {
                   ORDER BY f.network, f.account, f.position, f.id"
             ))?
             .query_map(params![network.map(|network| word(&network))], |row| {
-                Ok(Folder {
-                    key: key_at(row)?,
+                let Some(key) = known_key_at(row)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Folder {
+                    key,
                     name: row.get(3)?,
                     position: row.get(4)?,
                     color: row.get(5)?,
                     spaces: from_id_list(&row.get::<_, String>(6)?),
                     unread: row.get(7)?,
                     mentions: row.get(8)?,
-                })
+                }))
             })?
+            .filter_map(Result::transpose)
             .collect()
     }
 
@@ -3024,10 +3091,11 @@ impl Store {
 
     /// Conversations whose title contains `query`, most recently active first.
     pub fn find(&self, network: Option<Network>, query: &str, limit: u32) -> rusqlite::Result<Vec<Conversation>> {
+        let known = known_networks_sql();
         let pattern = format!("%{}", like_prefix(query));
         self.db
             .prepare(&format!(
-                "{CONVERSATION} WHERE (?1 IS NULL OR c.network = ?1) AND c.title LIKE ?2 ESCAPE '\\'
+                "{CONVERSATION} WHERE c.network IN {known} AND (?1 IS NULL OR c.network = ?1) AND c.title LIKE ?2 ESCAPE '\\'
                  ORDER BY c.updated DESC, c.network, c.account, c.id LIMIT ?3"
             ))?
             .query_map(params![network.map(|network| word(&network)), pattern, limit], conversation_from)?
@@ -3167,6 +3235,7 @@ impl Store {
         query: &str,
         limit: u32,
     ) -> rusqlite::Result<Vec<MessageHit>> {
+        let known = known_networks_sql();
         let pattern = format!("%{}%", like_prefix(query));
         self.db
             .prepare(&format!(
@@ -3176,7 +3245,7 @@ impl Store {
                    JOIN conversation c ON c.network = m.network AND c.account = m.account
                       AND c.id = m.conversation
                    LEFT JOIN space s ON s.network = c.network AND s.account = c.account AND s.id = c.space
-                   WHERE m.pending = 0 AND m.text LIKE ?8 ESCAPE '\\'
+                   WHERE m.pending = 0 AND m.network IN {known} AND m.text LIKE ?8 ESCAPE '\\'
                      AND (?1 IS NULL OR m.network = ?1)
                      AND (?2 IS NULL OR (m.network = ?2 AND m.account = ?3 AND m.conversation = ?4))
                      AND (?5 IS NULL OR (c.network = ?5 AND c.account = ?6 AND c.space = ?7))
@@ -3482,23 +3551,32 @@ impl Store {
     /// left the cache (signed out) holds nothing back here: its reminders wait until it is
     /// back. At most [`DUE_SWEEP`] at once; the rest come with the next wake.
     pub fn due_reminders(&self, now: i64) -> rusqlite::Result<Vec<(Key, String, String)>> {
-        let mut query = self.db.prepare(
+        let known = known_networks_sql();
+        let mut query = self.db.prepare(&format!(
             "SELECT r.network, r.account, r.conversation, r.message_id, COALESCE(m.text, '')
               FROM reminder r
               JOIN conversation c ON c.network = r.network AND c.account = r.account AND c.id = r.conversation
               LEFT JOIN message m ON m.network = r.network AND m.account = r.account AND m.conversation = r.conversation AND m.id = r.message_id
-              WHERE r.due <= ?1 ORDER BY r.due LIMIT ?2",
-        )?;
+              WHERE r.network IN {known} AND r.due <= ?1 ORDER BY r.due LIMIT ?2"
+        ))?;
         let rows = query.query_map(params![now, DUE_SWEEP as i64], |row| {
-            let account = AccountKey { network: from_word(row.get(0)?)?, account: row.get(1)? };
-            Ok((Key::new(&account, row.get::<_, String>(2)?), row.get(3)?, row.get(4)?))
+            let Some(network) = known_network(row.get(0)?) else {
+                return Ok(None);
+            };
+            let account = AccountKey { network, account: row.get(1)? };
+            Ok(Some((Key::new(&account, row.get::<_, String>(2)?), row.get(3)?, row.get(4)?)))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// When the next reminder still waiting is due, if one is.
     pub fn next_reminder_due(&self) -> rusqlite::Result<Option<i64>> {
-        self.db.query_row("SELECT min(due) FROM reminder", [], |row| row.get::<_, Option<i64>>(0))
+        let known = known_networks_sql();
+        self.db.query_row(
+            &format!("SELECT min(due) FROM reminder WHERE network IN {known}"),
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
     }
 
     /// The user read the conversation up to `message_id`. An empty id means the newest message
@@ -3884,15 +3962,14 @@ impl Store {
         let rows = stmt.query_map(
             params![network, space_id, space_network, space_account, folder_id, folder_network, folder_account],
             |row| {
-                let key = Key {
-                    network: from_word(row.get(0)?)?,
-                    account: row.get(1)?,
-                    id: row.get(2)?,
+                let Some(network) = known_network(row.get(0)?) else {
+                    return Ok(None);
                 };
-                Ok((key, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)? == "request"))
+                let key = Key { network, account: row.get(1)?, id: row.get(2)? };
+                Ok(Some((key, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)? == "request")))
             },
         )?;
-        let rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<_> = rows.filter_map(Result::transpose).collect::<rusqlite::Result<_>>()?;
         drop(stmt);
         // The statement has to finish before cursor checks read message times.
         Ok(rows
@@ -5035,7 +5112,13 @@ impl Store {
                   WHERE pending = 1 AND sent < ?1
                     AND coalesce(json_extract(body, '$.waiting'), 0) = 0",
             )?
-            .query_map(params![before], |row| Ok((key_at(row)?, row.get(3)?, row.get(4)?)))?
+            .query_map(params![before], |row| {
+                let Some(key) = known_key_at(row)? else {
+                    return Ok(None);
+                };
+                Ok(Some((key, row.get(3)?, row.get(4)?)))
+            })?
+            .filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()?;
         let mut touched = Vec::new();
         for (conversation, id, client_id) in stuck {
@@ -5067,7 +5150,13 @@ impl Store {
                 "SELECT network, account, conversation, id FROM message
                   WHERE pending = 1 AND sent < ?1 AND json_extract(body, '$.waiting') = 1",
             )?
-            .query_map(params![before], |row| Ok((key_at(row)?, row.get(3)?)))?
+            .query_map(params![before], |row| {
+                let Some(key) = known_key_at(row)? else {
+                    return Ok(None);
+                };
+                Ok(Some((key, row.get(3)?)))
+            })?
+            .filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()?;
         let mut touched = Vec::new();
         for (conversation, id) in stuck {
@@ -5224,12 +5313,15 @@ impl Store {
         offset: u32,
         limit: u32,
     ) -> rusqlite::Result<(Vec<Person>, u32)> {
-        let matching = "(?1 IS NULL OR p.network = ?1) AND NOT p.bot
+        let known = known_networks_sql();
+        let matching = format!(
+            "p.network IN {known} AND (?1 IS NULL OR p.network = ?1) AND NOT p.bot
              AND CASE WHEN ?2 IS NOT NULL THEN p.relation = ?2
                       WHEN ?3 IS NULL THEN p.relation NOT IN ('none', 'blocked')
                       ELSE 1 END
              AND (?3 IS NULL OR p.name LIKE ?3 ESCAPE '\\' OR p.handle LIKE ?3 ESCAPE '\\'
-                  OR LTRIM(p.handle, '@') LIKE ?3 ESCAPE '\\')";
+                  OR LTRIM(p.handle, '@') LIKE ?3 ESCAPE '\\')"
+        );
         let network = network.map(|network| word(&network));
         let relation = relation.map(|relation| word(&relation));
         let pattern = query.map(like_prefix);
@@ -5267,9 +5359,10 @@ impl Store {
     /// People on the lists the user owns (friends, contacts), bots never, A to Z, at most
     /// `limit`: who could be around.
     pub fn owned(&self, network: Option<Network>, limit: u32) -> rusqlite::Result<Vec<Person>> {
+        let known = known_networks_sql();
         self.db
             .prepare(&format!(
-                "{PERSON} WHERE (?1 IS NULL OR p.network = ?1) AND NOT p.bot AND p.relation IN ('friend', 'contact')
+                "{PERSON} WHERE p.network IN {known} AND (?1 IS NULL OR p.network = ?1) AND NOT p.bot AND p.relation IN ('friend', 'contact')
                  ORDER BY p.name COLLATE NOCASE, p.network, p.account, p.id LIMIT ?2"
             ))?
             .query_map(params![network.map(|network| word(&network)), limit], person_from)?
@@ -5278,9 +5371,10 @@ impl Store {
 
     /// The people of direct conversations with a message since `since`, bots never, A to Z.
     pub fn talked_to(&self, network: Option<Network>, since: i64, limit: u32) -> rusqlite::Result<Vec<Person>> {
+        let known = known_networks_sql();
         self.db
             .prepare(&format!(
-                "{PERSON} WHERE (?1 IS NULL OR p.network = ?1) AND NOT p.bot AND EXISTS
+                "{PERSON} WHERE p.network IN {known} AND (?1 IS NULL OR p.network = ?1) AND NOT p.bot AND EXISTS
                      (SELECT 1 FROM conversation c
                        WHERE c.network = p.network AND c.account = p.account AND c.peer = p.id
                          AND c.kind = 'direct' AND c.updated >= ?2 AND NOT c.bot)
@@ -5292,8 +5386,9 @@ impl Store {
 
     /// Requests from others waiting on me.
     pub fn incoming(&self, network: Option<Network>) -> rusqlite::Result<u32> {
+        let known = known_networks_sql();
         self.db.query_row(
-            "SELECT COUNT(*) FROM person p WHERE (?1 IS NULL OR p.network = ?1) AND p.relation = 'incoming'",
+            &format!("SELECT COUNT(*) FROM person p WHERE p.network IN {known} AND (?1 IS NULL OR p.network = ?1) AND p.relation = 'incoming'"),
             params![network.map(|network| word(&network))],
             |row| row.get(0),
         )
@@ -5403,9 +5498,12 @@ impl Store {
     /// or a try at an address only the adapter can fetch. A file is not left unfetched for
     /// them. Answers how many were forgotten.
     pub fn media_forgive(&mut self, passing: impl Fn(&str, &str) -> bool) -> rusqlite::Result<usize> {
+        let known = known_networks_sql();
         let tx = self.db.transaction()?;
         let failed: Vec<(String, String, String, String, String)> = tx
-            .prepare("SELECT network, account, id, failed, url FROM media WHERE failed IS NOT NULL")?
+            .prepare(&format!(
+                "SELECT network, account, id, failed, url FROM media WHERE network IN {known} AND failed IS NOT NULL"
+            ))?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut forgiven = 0;
@@ -5519,25 +5617,26 @@ impl Store {
 
     /// Files on disk, least recently used first. With an account: that account's only.
     pub fn media_on_disk(&self, account: Option<&AccountKey>, limit: u32) -> rusqlite::Result<Vec<OnDisk>> {
+        let known = known_networks_sql();
         let network = account.map(|account| word(&account.network));
         let id = account.map(|account| account.account.as_str());
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare(&format!(
             "SELECT network, account, id, path, bytes FROM media
-              WHERE path IS NOT NULL AND (?1 IS NULL OR (network = ?1 AND account = ?2))
-              ORDER BY used LIMIT ?3",
-        )?;
+              WHERE path IS NOT NULL AND network IN {known} AND (?1 IS NULL OR (network = ?1 AND account = ?2))
+              ORDER BY used LIMIT ?3"
+        ))?;
         let rows = query.query_map(params![network, id, limit], |row| {
-            Ok(OnDisk {
-                account: AccountKey {
-                    network: from_word(row.get(0)?)?,
-                    account: row.get(1)?,
-                },
+            let Some(network) = known_network(row.get(0)?) else {
+                return Ok(None);
+            };
+            Ok(Some(OnDisk {
+                account: AccountKey { network, account: row.get(1)? },
                 id: row.get(2)?,
                 path: row.get(3)?,
                 bytes: row.get::<_, i64>(4)? as u64,
-            })
+            }))
         })?;
-        rows.collect()
+        rows.filter_map(Result::transpose).collect()
     }
 
     /// The file was deleted from disk. The row stays so it can be fetched again.
@@ -5578,11 +5677,12 @@ impl Store {
     /// and when P4 changes. Unsent messages are the user's and are never pruned.
     /// Returns how many rows went.
     pub fn prune(&mut self, now: i64, days: u32) -> rusqlite::Result<usize> {
+        let known = known_networks_sql();
         let cutoff = now - i64::from(days) * 86_400;
         let tx = self.db.transaction()?;
         let mut gone = tx.execute(
             &format!(
-                "DELETE FROM message WHERE pending = 0 AND sent < ?1 AND {SERVED_AGAIN} AND NOT EXISTS
+                "DELETE FROM message WHERE pending = 0 AND sent < ?1 AND {SERVED_AGAIN} AND message.network IN {known} AND NOT EXISTS
                  (SELECT 1 FROM conversation c
                    WHERE c.network = message.network AND c.account = message.account
                      AND c.id = message.conversation AND c.opened >= ?1)"
@@ -5591,7 +5691,7 @@ impl Store {
         )?;
         let crowded: Vec<Key> = tx
             .prepare(&format!(
-                "SELECT network, account, conversation FROM message WHERE {SERVED_AGAIN}
+                "SELECT network, account, conversation FROM message WHERE {SERVED_AGAIN} AND network IN {known}
                   GROUP BY network, account, conversation HAVING COUNT(*) > ?1"
             ))?
             .query_map(params![KEEP_MESSAGES], key_at)?
@@ -5609,10 +5709,12 @@ impl Store {
             )?;
         }
         // A thread goes with its first message, unless the user opened it lately.
-        let aged = "t.parent != '' AND t.root != '' AND t.opened < ?1 AND NOT EXISTS
+        let aged = format!(
+            "t.network IN {known} AND t.parent != '' AND t.root != '' AND t.opened < ?1 AND NOT EXISTS
                 (SELECT 1 FROM message r
                   WHERE r.network = t.network AND r.account = t.account
-                    AND r.conversation = t.parent AND r.id = t.root)";
+                    AND r.conversation = t.parent AND r.id = t.root)"
+        );
         gone += tx.execute(
             &format!(
                 "DELETE FROM message WHERE EXISTS
@@ -5624,9 +5726,11 @@ impl Store {
         )?;
         tx.execute(&format!("DELETE FROM conversation AS t WHERE {aged}"), params![cutoff])?;
         // And one whose parent is gone altogether goes whatever its age.
-        let orphaned = "t.parent != '' AND NOT EXISTS
+        let orphaned = format!(
+            "t.network IN {known} AND t.parent != '' AND NOT EXISTS
                 (SELECT 1 FROM conversation p
-                  WHERE p.network = t.network AND p.account = t.account AND p.id = t.parent)";
+                  WHERE p.network = t.network AND p.account = t.account AND p.id = t.parent)"
+        );
         gone += tx.execute(
             &format!(
                 "DELETE FROM message WHERE EXISTS
@@ -5639,10 +5743,12 @@ impl Store {
         tx.execute(&format!("DELETE FROM conversation AS t WHERE {orphaned}"), [])?;
         // What a send carried is kept only while its message is unsent.
         tx.execute(
-            "DELETE FROM outbox WHERE NOT EXISTS
-                 (SELECT 1 FROM message m
-                   WHERE m.network = outbox.network AND m.account = outbox.account
-                     AND m.conversation = outbox.conversation AND m.id = outbox.client_id AND m.pending != 0)",
+            &format!(
+                "DELETE FROM outbox WHERE network IN {known} AND NOT EXISTS
+                     (SELECT 1 FROM message m
+                       WHERE m.network = outbox.network AND m.account = outbox.account
+                         AND m.conversation = outbox.conversation AND m.id = outbox.client_id AND m.pending != 0)"
+            ),
             [],
         )?;
         tx.commit()?;
@@ -5652,14 +5758,17 @@ impl Store {
     /// How long until the next message's own timer runs out, when one is running: the retention
     /// thread sleeps no longer than that, so a message leaves at its moment even offline.
     pub fn until_expiry(&self, now: i64) -> rusqlite::Result<Option<Duration>> {
+        let known = known_networks_sql();
         // MIN answers one row even when nothing matches: NULL when no timer is running.
         let at: Option<i64> = self
             .db
             .query_row(
-                "SELECT MIN(at) FROM (
-                    SELECT MIN(expires) AS at FROM message WHERE expires IS NOT NULL
-                    UNION ALL
-                    SELECT MIN(preview_expires) AS at FROM conversation WHERE preview_expires IS NOT NULL)",
+                &format!(
+                    "SELECT MIN(at) FROM (
+                        SELECT MIN(expires) AS at FROM message WHERE network IN {known} AND expires IS NOT NULL
+                        UNION ALL
+                        SELECT MIN(preview_expires) AS at FROM conversation WHERE network IN {known} AND preview_expires IS NOT NULL)"
+                ),
                 [],
                 |row| row.get::<_, Option<i64>>(0),
             )?;
@@ -5670,10 +5779,13 @@ impl Store {
     /// the socket, waking sooner when a message with a timer arrived. Returns the conversations
     /// something went from, to be read again.
     pub fn expire(&mut self, now: i64) -> rusqlite::Result<Vec<Key>> {
+        let known = known_networks_sql();
         let tx = self.db.transaction()?;
         let gone: Vec<Key> = tx
-            .prepare("SELECT network, account, conversation FROM message WHERE expires IS NOT NULL AND expires <= ?1
-                UNION SELECT network, account, id FROM conversation WHERE preview_expires IS NOT NULL AND preview_expires <= ?1")?
+            .prepare(&format!(
+                "SELECT network, account, conversation FROM message WHERE network IN {known} AND expires IS NOT NULL AND expires <= ?1
+                 UNION SELECT network, account, id FROM conversation WHERE network IN {known} AND preview_expires IS NOT NULL AND preview_expires <= ?1"
+            ))?
             .query_map(params![now], key_at)?
             .collect::<rusqlite::Result<_>>()?;
         // Nothing to expire: no write at all, for the pass runs every minute.
@@ -5684,11 +5796,17 @@ impl Store {
         // The sidebar keeps its own copy and timer, even when its message belongs to a
         // different topic or was never fetched. IDs alone cannot identify those messages.
         let previews: Vec<Key> = tx
-            .prepare("SELECT network, account, id FROM conversation WHERE preview_expires IS NOT NULL AND preview_expires <= ?1")?
+            .prepare(&format!(
+                "SELECT network, account, id FROM conversation WHERE network IN {known} AND preview_expires IS NOT NULL AND preview_expires <= ?1"
+            ))?
             .query_map(params![now], key_at)?
             .collect::<rusqlite::Result<_>>()?;
-        let files = attachment_files(&tx, "message.expires IS NOT NULL AND message.expires <= ?1", params![now])?;
-        tx.execute("DELETE FROM message WHERE expires IS NOT NULL AND expires <= ?1", params![now])?;
+        let filter = format!("message.network IN {known} AND message.expires IS NOT NULL AND message.expires <= ?1");
+        let files = attachment_files(&tx, &filter, params![now])?;
+        tx.execute(
+            &format!("DELETE FROM message WHERE network IN {known} AND expires IS NOT NULL AND expires <= ?1"),
+            params![now],
+        )?;
         let paths = unname_files(&tx, &files)?;
         for conversation in previews {
             let newest = tx
@@ -6699,6 +6817,277 @@ mod tests {
         let counts = store.inbox_counts(None, &[]).unwrap();
         assert_eq!((counts.all, counts.unread, counts.mentions), (3, 2, 1));
         assert_eq!(store.inbox(Some(Network::Slack), InboxFilter::All, 0, 10, &[]).unwrap().1, 0);
+    }
+
+    #[test]
+    fn a_row_of_a_network_this_build_does_not_know_leaves_the_others_readable() {
+        let (mut store, key) = store();
+        store.set_account(&key.account(), "me", "42").unwrap();
+        // What a newer build left behind: an account and its media of a network added since.
+        store.db.execute("INSERT INTO account (network, id, name, me) VALUES ('newchat', 'a', 'Elsewhere', 'x')", []).unwrap();
+        store
+            .db
+            .execute("INSERT INTO media (network, account, id, kind, path, bytes, used) VALUES ('newchat', 'a', 'f', 'image', '/tmp/f', 5, 1)", [])
+            .unwrap();
+        let accounts = store.accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].key, key.account());
+        assert!(store.media_on_disk(None, 10).unwrap().is_empty());
+        assert!(store.chat_cache(10).unwrap().is_empty());
+        assert!(store.due_reminders(i64::MAX).unwrap().is_empty());
+        store.db.execute("INSERT INTO space (network, account, id, name) VALUES ('newchat', 'a', 's', 'Server')", []).unwrap();
+        assert!(store.spaces(None).unwrap().is_empty());
+        assert!(store.folders(None).unwrap().is_empty());
+
+        // A send a newer build left pending or queued for that network must not stop the sweeps
+        // marking this build's own stuck sends failed. The unknown one stays pending for next time.
+        let mut stuck = said("m-stuck", "dropped", NOW - 120);
+        stuck.outgoing = true;
+        stuck.state = SendState::Pending;
+        stuck.client_id = Some("m-stuck".into());
+        store.ingest(&key, &stuck, true).unwrap();
+        let mut queued = said("m-queued", "waiting", NOW - 120);
+        queued.outgoing = true;
+        queued.state = SendState::Pending;
+        queued.waiting = true;
+        store.ingest(&key, &queued, true).unwrap();
+        for (id, body) in [("n-stuck", "{}"), ("n-queued", "{\"waiting\":1}")] {
+            store
+                .db
+                .execute(
+                    "INSERT INTO message (network, account, conversation, id, sent, text, pending, body) VALUES ('newchat', 'a', 'c', ?1, ?2, '', 1, ?3)",
+                    params![id, NOW - 120, body],
+                )
+                .unwrap();
+        }
+        assert_eq!(store.fail_pending_excluding(NOW - 60, "no answer", |_, _| false).unwrap(), vec![key.clone()]);
+        assert_eq!(store.fail_queued(NOW - 60, "no answer").unwrap(), vec![key.clone()]);
+        assert!(matches!(store.message(&key, "m-stuck").unwrap().unwrap().state, SendState::Failed { .. }));
+        assert!(matches!(store.message(&key, "m-queued").unwrap().unwrap().state, SendState::Failed { .. }));
+        let left: i64 = store.db.query_row("SELECT COUNT(*) FROM message WHERE network = 'newchat' AND pending = 1", [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 2);
+    }
+
+    #[test]
+    fn known_networks_sql_matches_network_serde() {
+        let sql = known_networks_sql();
+        for net in Network::ALL {
+            assert_eq!(net.word(), word(&net));
+            assert_eq!(network_of(net.word()), Some(net));
+            assert_eq!(known_network(net.word().to_owned()), Some(net));
+            assert!(sql.contains(&format!("'{}'", net.word())));
+        }
+        assert_eq!(known_network("🚀".repeat(40)), None);
+    }
+
+    #[test]
+    fn unknown_network_rows_do_not_starve_limit_queries_or_reminders() {
+        let (mut store, key) = store();
+        let account = key.account();
+
+        // media_on_disk: older unknown-network files must not crowd out known files under LIMIT.
+        for i in 1..=5 {
+            store
+                .db
+                .execute(
+                    "INSERT INTO media (network, account, id, kind, path, bytes, used) VALUES ('newchat', 'a', ?1, 'image', ?2, 100, ?3)",
+                    params![format!("u{i}"), format!("/tmp/u{i}"), i],
+                )
+                .unwrap();
+        }
+        store
+            .db
+            .execute(
+                "INSERT INTO media (network, account, id, kind, path, bytes, used) VALUES ('discord', 'me', 'k1', 'image', '/tmp/k1', 50, 10)",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO media (network, account, id, kind, path, bytes, used) VALUES ('discord', 'me', 'k2', 'image', '/tmp/k2', 60, 11)",
+                [],
+            )
+            .unwrap();
+        let on_disk = store.media_on_disk(None, 2).unwrap();
+        let disk_ids: Vec<&str> = on_disk.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(disk_ids, ["k1", "k2"]);
+
+        // chat_cache: a larger unknown-network chat must not truncate known chats under LIMIT.
+        store
+            .db
+            .execute(
+                "INSERT INTO conversation (network, account, id, kind, title, updated) VALUES ('newchat', 'a', 'c1', 'direct', 'Big Unknown', ?1)",
+                params![NOW],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO message (network, account, conversation, id, sent, text, body) VALUES ('newchat', 'a', 'c1', 'm1', ?1, '', ?2)",
+                params![NOW, r#"{"attachments":[{"file":{"id":"u1"}}]}"#],
+            )
+            .unwrap();
+        let mut with_att = said("m-att", "pic", NOW);
+        with_att.attachments.push(protocol::Attachment::new("k1.png", MediaFile::new("k1", MediaKind::Image)));
+        store.ingest(&key, &with_att, false).unwrap();
+        let cached = store.chat_cache(1).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].conversation, key);
+        assert_eq!(cached[0].bytes, 50);
+
+        // due_reminders & next_reminder_due: > DUE_SWEEP overdue unknown-network reminders must not
+        // starve known-network reminders or hijack next_reminder_due().
+        for i in 1..=(DUE_SWEEP as i64 + 5) {
+            store
+                .db
+                .execute(
+                    "INSERT INTO reminder (network, account, conversation, message_id, due, created) VALUES ('newchat', 'a', 'c1', ?1, ?2, 1)",
+                    params![format!("um{i}"), i],
+                )
+                .unwrap();
+        }
+        store.ingest(&key, &said("r-due", "remember now", NOW), false).unwrap();
+        store.ingest(&key, &said("r-later", "remember later", NOW + 1), false).unwrap();
+        assert_eq!(store.remind(&key, "r-due", Some(100)).unwrap(), RemindOutcome::Set);
+        assert_eq!(store.remind(&key, "r-later", Some(500)).unwrap(), RemindOutcome::Set);
+        let due = store.due_reminders(200).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, key);
+        assert_eq!(due[0].1, "r-due");
+        assert_eq!(store.next_reminder_due().unwrap(), Some(100));
+        assert_eq!(store.remind(&key, "r-due", None).unwrap(), RemindOutcome::Cleared);
+        assert_eq!(store.next_reminder_due().unwrap(), Some(500));
+        let _ = account;
+    }
+
+    #[test]
+    fn unknown_network_rows_do_not_break_expire_inbox_prune_search_or_people() {
+        let (mut store, key) = store();
+        let account = key.account();
+        let now = crate::hub::now();
+
+        // Unknown-network expired message and preview must not fail expire() or spin until_expiry(),
+        // and must stay untouched in the database.
+        store
+            .db
+            .execute(
+                "INSERT INTO conversation (network, account, id, kind, title, unread, mentions, updated, preview_expires)
+                 VALUES ('newchat', 'a', 'c-exp', 'direct', 'Alpha Unknown', 5, 2, ?1, ?2)",
+                params![now, now - 100],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO message (network, account, conversation, id, sent, text, body, expires)
+                 VALUES ('newchat', 'a', 'c-exp', 'm-exp', ?1, 'needle', '{}', ?2)",
+                params![now - 365 * 86_400, now - 100],
+            )
+            .unwrap();
+
+        let dm = Key::new(&account, "dm-known");
+        store.upsert_conversation(&account, &ConversationRow::new("dm-known", ConversationKind::Direct, "Alpha Known")).unwrap();
+        let mut expiring = said("k-exp", "gone soon", now - 20);
+        expiring.expires_at = Some(now - 10);
+        store.ingest(&dm, &expiring, false).unwrap();
+        let mut future = said("k-fut", "needle later", now - 5);
+        future.expires_at = Some(now + 60);
+        store.ingest(&dm, &future, true).unwrap();
+
+        assert_eq!(store.expire(now).unwrap(), vec![dm.clone()]);
+        assert!(store.message(&dm, "k-exp").unwrap().is_none());
+        assert!(store.message(&dm, "k-fut").unwrap().is_some());
+        assert_eq!(store.until_expiry(now).unwrap(), Some(Duration::from_secs(60)));
+        let unknown_exp: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM message WHERE network = 'newchat' AND id = 'm-exp'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(unknown_exp, 1);
+
+        // inbox(None, ...) and inbox_counts(None, ...) ignore unknown-network rows.
+        let (inbox_rows, inbox_total) = store.inbox(None, InboxFilter::All, 0, 10, &[]).unwrap();
+        assert_eq!(inbox_total, 1);
+        assert_eq!(inbox_rows.len(), 1);
+        assert_eq!(inbox_rows[0].key, dm);
+        let counts = store.inbox_counts(None, &[]).unwrap();
+        assert_eq!((counts.all, counts.unread, counts.mentions), (1, 1, 0));
+
+        // unread_conversations, export_conversations(All), find, search_messages ignore unknown rows.
+        let unreads = store.unread_conversations(None, None, None, 10).unwrap();
+        assert_eq!(unreads.len(), 1);
+        assert_eq!(unreads[0].key, dm);
+        let exported = store.export_conversations(&protocol::ExportScope::All).unwrap();
+        assert!(exported.iter().any(|c| c.key == dm));
+        assert!(exported.iter().all(|c| Network::ALL.contains(&c.key.network)));
+        let found = store.find(None, "Alpha", 1).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, dm);
+        let hits = store.search_messages(None, None, None, "needle", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].conversation, dm);
+
+        // people, owned, talked_to, incoming ignore unknown-network rows even when they sort first.
+        store
+            .db
+            .execute(
+                "INSERT INTO person (network, account, id, name, relation) VALUES ('newchat', 'a', 'p1', 'AAA Friend', 'friend')",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO person (network, account, id, name, relation) VALUES ('newchat', 'a', 'p2', 'AAA Incoming', 'incoming')",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE conversation SET peer = 'p1' WHERE network = 'newchat' AND account = 'a' AND id = 'c-exp'",
+                [],
+            )
+            .unwrap();
+        store
+            .upsert_people(
+                &account,
+                &[
+                    PersonRow { id: "z1".into(), name: "Zoe Friend".into(), handle: "@zoe".into(), avatar: None, bot: false, status: String::new(), link: String::new() },
+                    PersonRow { id: "z2".into(), name: "Zed Incoming".into(), handle: "@zed".into(), avatar: None, bot: false, status: String::new(), link: String::new() },
+                ],
+            )
+            .unwrap();
+        store.set_relation(&Key::new(&account, "z1"), Relation::Friend).unwrap();
+        store.set_relation(&Key::new(&account, "z2"), Relation::Incoming).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE conversation SET peer = 'z1' WHERE network = 'discord' AND account = 'me' AND id = 'dm-known'",
+                [],
+            )
+            .unwrap();
+        let (people_rows, people_total) = store.people(None, None, None, 0, 10).unwrap();
+        assert_eq!(people_total, 2);
+        assert_eq!(people_rows.len(), 2);
+        let owned = store.owned(None, 1).unwrap();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].key, Key::new(&account, "z1"));
+        let talked = store.talked_to(None, now - 60, 1).unwrap();
+        assert_eq!(talked.len(), 1);
+        assert_eq!(talked[0].key, Key::new(&account, "z1"));
+        assert_eq!(store.incoming(None).unwrap(), 1);
+
+        // prune and prunable ignore unknown-network rows and leave them untouched.
+        store.ingest(&key, &said("k-old", "ancient", now - 365 * 86_400), false).unwrap();
+        assert_eq!(store.prunable(now, 90).unwrap().0, 1);
+        assert_eq!(store.prune(now, 90).unwrap(), 1);
+        assert!(store.message(&key, "k-old").unwrap().is_none());
+        let unknown_still: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM message WHERE network = 'newchat' AND id = 'm-exp'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(unknown_still, 1);
     }
 
     #[test]

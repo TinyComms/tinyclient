@@ -155,6 +155,20 @@ impl Network {
         Network::Mattermost,
     ];
 
+    /// The lowercase word stored in JSON, scopes, and the local store.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Network::Telegram => "telegram",
+            Network::Discord => "discord",
+            Network::Slack => "slack",
+            Network::Teams => "teams",
+            Network::Signal => "signal",
+            Network::Messages => "messages",
+            Network::Tiny => "tiny",
+            Network::Mattermost => "mattermost",
+        }
+    }
+
     /// The label the shell shows on a row. The network is a label, never a different layout.
     pub fn label(self) -> &'static str {
         match self {
