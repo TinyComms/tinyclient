@@ -6,6 +6,7 @@
 //! the pictures). A thread is a second, dense `Pane` in the right pane.
 
 mod actions;
+mod busy;
 pub(super) mod draw;
 mod forum;
 mod emoji;
@@ -405,6 +406,11 @@ pub struct Pane {
     history_miss: Option<HistoryMiss>,
     /// Refreshes on their way. A change that arrives meanwhile is read once they land.
     refreshing: u32,
+    /// Files the pane asked chatd for that are not on disk yet, and not known to have failed.
+    fetching: HashSet<String>,
+    busy: busy::Busy,
+    /// A redraw is already waiting to re-check [`Self::busy`].
+    busy_timer: bool,
     /// Replacing reads started since this pane opened. An earlier answer does not land over a later one.
     page_epoch: u64,
     stale: bool,
@@ -668,6 +674,9 @@ impl Pane {
             older_failed: None,
             history_miss: None,
             refreshing: 0,
+            fetching: HashSet::new(),
+            busy: busy::Busy::default(),
+            busy_timer: false,
             page_epoch: 0,
             stale: false,
             away: false,
@@ -1197,6 +1206,7 @@ impl Pane {
         self.older_failed = None;
         self.history_miss = None;
         self.refreshing = 0;
+        self.fetching.clear();
         self.page_epoch = 0;
         self.stale = false;
         self.away = false;
@@ -1897,6 +1907,9 @@ impl Pane {
     /// chatd says where a file is, or why it is not. `fresh` when it has only now been written:
     /// a larger size lands at the same path, so what was decoded from the old bytes is stale.
     fn landed(&mut self, file: &MediaFile, fresh: bool, cx: &mut Context<Self>) {
+        if file.path.is_some() || file.failed.is_some() {
+            self.fetching.remove(&file.id);
+        }
         if let Some(path) = &file.path {
             if fresh && self.known.get(&file.id) == Some(path) {
                 self.replaced.push(path.clone());
@@ -2016,10 +2029,18 @@ impl Pane {
         let Some(account) = self.key().map(Key::account) else {
             return;
         };
+        self.fetching.extend(ids.iter().cloned());
+        let asked = ids.clone();
         let request = Request::Fetch { retry, size, span: None, account: account.clone(), ids };
         cx.spawn(async move |this, cx| {
             let answer = ask_async(request).await;
             let Ok(Response::Media { files }) = answer else {
+                let _ = this.update(cx, |this, cx| {
+                    for id in &asked {
+                        this.fetching.remove(id);
+                    }
+                    cx.notify();
+                });
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -3981,9 +4002,28 @@ impl Render for Pane {
         )
         .absolute()
         .size_0();
+        let showing_app_tab = self.is_slack_app() && self.app_tab != AppTab::Messages;
+        // chatd answers a page from what it has stored and fetches the rest from the network
+        // behind that answer, so a conversation opened for the first time is answered at once,
+        // empty, with no request left in flight. Blank is the one sign the pane has that its
+        // first messages are on their way.
+        let awaiting_first = !showing_app_tab && !self.is_thread() && self.window.messages.is_empty() && self.older_failed.is_none();
+        let waiting = self.loading_older || self.loading_newer || self.refreshing > 0 || !self.fetching.is_empty() || awaiting_first;
+        let verdict = self.busy.observe(waiting, Instant::now());
+        if let (Some(wake), false) = (verdict.wake, self.busy_timer) {
+            self.busy_timer = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wake).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.busy_timer = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let busy_mark = verdict.visible.then(busy::mark);
         let app_bar = self.app_tabs_bar(cx);
         let pin_bar = self.pin_bar(cx);
-        let showing_app_tab = self.is_slack_app() && self.app_tab != AppTab::Messages;
         let ephemeral_strip = (!self.ephemeral.is_empty() && !showing_app_tab).then(|| {
             let mut list = div()
                 .flex_none()
@@ -4103,6 +4143,7 @@ impl Render for Pane {
                     .children(self.unread_jump_buttons(cx))
                     .children(self.away.then(|| self.jump_button(cx)))
                     .children(self.selection_bar(cx))
+                    .children(busy_mark)
                     .into_any_element()
             })
             .children((!showing_app_tab).then(|| self.live_call_row(cx)).flatten())
