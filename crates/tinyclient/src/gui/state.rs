@@ -344,7 +344,7 @@ impl Shell {
                 call_dock: Some(call::dock),
                 search: Some(Self::open_message_search),
             },
-            layout_state: layout::State::default(),
+            layout_state: layout::State::new(cx.focus_handle()),
             sidebar_state: sidebar::State::new(cx),
             phone_state: super::phone::State::default(),
             conversation_state: conversation::State::default(),

@@ -1,0 +1,12 @@
+{
+  "id": "rail-workspace-switcher",
+  "title": "Hover a network rail icon to switch workspaces or servers",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "Phone layouts have no hover input; the rail quick switcher is desktop-only.",
+    "ios": "Phone layouts have no hover input; the rail quick switcher is desktop-only."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

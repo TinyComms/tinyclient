@@ -75,10 +75,12 @@ impl Shell {
         let flies = !phone
             && matches!(mode, Mode::Network(net @ (Network::Slack | Network::Mattermost | Network::Discord))
                 if self.spaces.iter().filter(|s| s.key.network == net).count() >= if net == Network::Discord { 1 } else { 2 });
+        let flyout_open = matches!(mode, Mode::Network(network) if self.layout_state.flyout.as_ref().is_some_and(|flyout| flyout.network == network));
         div()
             .id(id)
             .role(gpui::Role::Button)
             .aria_label(label.clone())
+            .aria_expanded(flyout_open)
             .when(lit, |row| row.aria_description("Current place"))
             .tab_index(0)
             .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
@@ -96,7 +98,14 @@ impl Shell {
             .when(!flies, |button| button.tooltip(tip(label, KEYS.get(place).copied())))
             .when_some(flies.then_some(mode.clone()), |button, mode| {
                 let Mode::Network(network) = mode else { return button };
-                button.on_hover(cx.listener(move |this, over: &bool, window, cx| this.rail_hover(network, *over, window, cx)))
+                button
+                    .on_hover(cx.listener(move |this, over: &bool, window, cx| this.rail_hover(network, *over, window, cx)))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "down" {
+                            cx.stop_propagation();
+                            this.rail_keyboard_open(network, window, cx);
+                        }
+                    }))
             })
             .on_click(cx.listener(move |this, _, window, cx| this.visit(mode.clone(), window, cx)))
             .child(div().when(faint, |content| content.opacity(0.4)).child(content))
@@ -114,6 +123,16 @@ impl Shell {
                         .border_color(theme::rail()),
                 )
             })
+    }
+
+    /// Open the flyout from the keyboard when its rail button is focused. Centering the anchor in
+    /// the rail keeps it visible even when the focused button is in a scrolled server list.
+    fn rail_keyboard_open(&mut self, network: Network, window: &mut Window, cx: &mut Context<Self>) {
+        let y = f32::from(window.viewport_size().height) / 2. - 22.;
+        let at = super::components::place::anchor(0., y.max(0.), super::layout::RAIL_WIDTH, 44.);
+        self.layout_state.flyout = Some(Flyout { network, at, button: true, list: false, shown: true });
+        window.focus(&self.layout_state.flyout_focus, cx);
+        cx.notify();
     }
 
     /// The pointer came to rest on a network's rail icon, or left it: after a beat the list of
@@ -141,16 +160,16 @@ impl Shell {
             if let Some(flyout) = self.layout_state.flyout.as_mut().filter(|f| f.network == network) {
                 flyout.button = false;
             }
-            self.rail_flyout_lapse(GRACE, cx);
+            self.rail_flyout_lapse(network, GRACE, cx);
         }
     }
 
     /// After a grace, drop the flyout if the pointer is on neither the icon nor the list.
-    fn rail_flyout_lapse(&mut self, grace: Duration, cx: &mut Context<Self>) {
+    fn rail_flyout_lapse(&mut self, network: Network, grace: Duration, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(grace).await;
             let _ = this.update(cx, |this, cx| {
-                if this.layout_state.flyout.as_ref().is_some_and(|f| !f.button && !f.list) {
+                if this.layout_state.flyout.as_ref().is_some_and(|f| f.network == network && !f.button && !f.list) {
                     this.layout_state.flyout = None;
                     cx.notify();
                 }
@@ -178,10 +197,16 @@ impl Shell {
         let more = here.len().saturating_sub(FLYOUT_SHOWN);
         for (ix, space) in here.iter().take(FLYOUT_SHOWN).enumerate() {
             let key = space.key.clone();
+            let click_key = key.clone();
+            let keyboard_key = key.clone();
             let icon = self.media_path(&space.key, space.icon.as_ref());
             menu = menu.child(
                 div()
                     .id(("rail-flyout-row", ix))
+                    .role(gpui::Role::MenuItem)
+                    .aria_label(space.name.clone())
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                     .h(px(28.))
                     .px(px(8.))
                     .mx(px(4.))
@@ -193,13 +218,12 @@ impl Shell {
                     .when(current.as_ref() == Some(&space.key), |row| row.bg(theme::selected()))
                     .hover(|style| style.bg(theme::hover()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.layout_state.flyout = None;
-                        if network == Network::Discord {
-                            this.visit(Mode::Space(key.clone()), window, cx);
-                        } else {
-                            this.sidebar_state.slack = Some(key.clone());
-                            this.visit(Mode::Network(network), window, cx);
-                            this.show_mode(cx);
+                        this.choose_rail_space(network, click_key.clone(), window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            this.choose_rail_space(network, keyboard_key.clone(), window, cx);
                         }
                     }))
                     .child(Avatar::new(&space.key, &space.name, 20.).shape(Shape::Place).image_at(icon).build())
@@ -211,6 +235,10 @@ impl Shell {
             menu = menu.child(
                 div()
                     .id("rail-flyout-more")
+                    .role(gpui::Role::MenuItem)
+                    .aria_label(format!("Show all {}", network.label()))
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                     .h(px(28.))
                     .px(px(8.))
                     .mx(px(4.))
@@ -221,23 +249,67 @@ impl Shell {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::hover()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.layout_state.flyout = None;
-                        this.visit(Mode::Network(network), window, cx);
+                        this.show_all_rail_spaces(network, window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            this.show_all_rail_spaces(network, window, cx);
+                        }
                     }))
                     .child(div().size(px(20.)).flex_none().flex().items_center().justify_center().child(glyph("icons/ellipsis.svg", 14., theme::text_faint())))
                     .child(div().flex_1().min_w_0().type_ui().text_color(theme::text_soft()).child(format!("{more} more")))
                     .child(glyph("icons/chevron-right.svg", 12., theme::text_faint())),
             );
         }
-        let menu = menu.id("rail-flyout-list").on_hover(cx.listener(move |this, over: &bool, _, cx| {
-            if let Some(flyout) = this.layout_state.flyout.as_mut() {
+        let menu = menu
+            .id("rail-flyout-list")
+            .role(gpui::Role::Menu)
+            .aria_label(format!("{} {}", network.label(), if network == Network::Slack { "workspaces" } else { "servers" }))
+            .tab_index(0)
+            .track_focus(&self.layout_state.flyout_focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "down" => window.focus_next(cx),
+                    "up" => window.focus_prev(cx),
+                    "escape" => {
+                        this.layout_state.flyout = None;
+                        cx.notify();
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+            if let Some(flyout) = this.layout_state.flyout.as_mut().filter(|flyout| flyout.network == network) {
                 flyout.list = *over;
             }
             if !*over {
-                this.rail_flyout_lapse(Duration::from_millis(200), cx);
+                this.rail_flyout_lapse(network, Duration::from_millis(200), cx);
             }
         }));
         Some(super::components::placed("rail-flyout", super::components::Place::Beside(flyout.at), super::components::Layer::Popover, window, menu))
+    }
+
+    fn choose_rail_space(&mut self, network: Network, key: protocol::Key, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout_state.flyout = None;
+        if network == Network::Discord {
+            self.visit(Mode::Space(key), window, cx);
+        } else {
+            match network {
+                Network::Slack => self.sidebar_state.slack = Some(key),
+                Network::Mattermost => self.sidebar_state.mattermost = Some(key),
+                _ => return,
+            }
+            self.visit(Mode::Network(network), window, cx);
+            self.show_mode(cx);
+        }
+    }
+
+    fn show_all_rail_spaces(&mut self, network: Network, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout_state.flyout = None;
+        self.visit(Mode::Network(network), window, cx);
     }
 
     /// A rail click: the place opens in the sidebar. In a window too narrow to keep the

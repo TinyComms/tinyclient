@@ -159,6 +159,8 @@ pub struct State {
     pub menu: Option<Menu>,
     /// The list of servers or workspaces that hangs off a rail icon while the pointer rests on it.
     pub flyout: Option<super::rail::Flyout>,
+    /// Keyboard focus while the rail's workspace/server menu is open.
+    pub flyout_focus: gpui::FocusHandle,
     pub right: Option<RightPane>,
     /// The row of the first-launch card that has the keyboard.
     pub first_run: usize,
@@ -177,8 +179,8 @@ pub struct State {
     main_top: Rc<std::cell::Cell<f32>>,
 }
 
-impl Default for State {
-    fn default() -> Self {
+impl State {
+    pub(super) fn new(flyout_focus: gpui::FocusHandle) -> Self {
         State {
             sidebar_width: SIDEBAR_WIDTH,
             right_width: RIGHT_WIDTH,
@@ -187,6 +189,7 @@ impl Default for State {
             resizing: None,
             menu: None,
             flyout: None,
+            flyout_focus,
             right: None,
             first_run: 0,
             details_channels: false,
