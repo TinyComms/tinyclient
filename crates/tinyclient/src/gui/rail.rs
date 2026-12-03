@@ -38,6 +38,8 @@ pub struct Flyout {
     pub button: bool,
     pub list: bool,
     pub shown: bool,
+    pub keyboard: bool,
+    pub opener: Option<gpui::FocusHandle>,
 }
 
 /// One button of the rail.
@@ -99,6 +101,7 @@ impl Shell {
             .when_some(flies.then_some(mode.clone()), |button, mode| {
                 let Mode::Network(network) = mode else { return button };
                 button
+                    .track_focus(self.layout_state.rail_focus.get(&network).expect("eligible network has a rail focus handle"))
                     .on_hover(cx.listener(move |this, over: &bool, window, cx| this.rail_hover(network, *over, window, cx)))
                     .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                         if event.keystroke.key == "down" {
@@ -130,8 +133,10 @@ impl Shell {
     fn rail_keyboard_open(&mut self, network: Network, window: &mut Window, cx: &mut Context<Self>) {
         let y = f32::from(window.viewport_size().height) / 2. - 22.;
         let at = super::components::place::anchor(0., y.max(0.), super::layout::RAIL_WIDTH, 44.);
-        self.layout_state.flyout = Some(Flyout { network, at, button: true, list: false, shown: true });
+        let opener = self.layout_state.rail_focus.get(&network).cloned();
+        self.layout_state.flyout = Some(Flyout { network, at, button: false, list: false, shown: true, keyboard: true, opener });
         window.focus(&self.layout_state.flyout_focus, cx);
+        self.rail_flyout_lapse(network, window.window_handle(), Duration::from_millis(200), cx);
         cx.notify();
     }
 
@@ -145,7 +150,7 @@ impl Shell {
             let y = f32::from(window.mouse_position().y) - 22.;
             let at = super::components::place::anchor(0., y.max(0.), super::layout::RAIL_WIDTH, 44.);
             let shown = self.layout_state.flyout.as_ref().is_some_and(|f| f.shown);
-            self.layout_state.flyout = Some(Flyout { network, at, button: true, list: false, shown });
+            self.layout_state.flyout = Some(Flyout { network, at, button: true, list: false, shown, keyboard: false, opener: None });
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(if shown { Duration::ZERO } else { WAIT }).await;
                 let _ = this.update(cx, |this, cx| {
@@ -160,19 +165,25 @@ impl Shell {
             if let Some(flyout) = self.layout_state.flyout.as_mut().filter(|f| f.network == network) {
                 flyout.button = false;
             }
-            self.rail_flyout_lapse(network, GRACE, cx);
+            self.rail_flyout_lapse(network, window.window_handle(), GRACE, cx);
         }
     }
 
     /// After a grace, drop the flyout if the pointer is on neither the icon nor the list.
-    fn rail_flyout_lapse(&mut self, network: Network, grace: Duration, cx: &mut Context<Self>) {
+    fn rail_flyout_lapse(&mut self, network: Network, window: gpui::AnyWindowHandle, grace: Duration, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(grace).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.layout_state.flyout.as_ref().is_some_and(|f| f.network == network && !f.button && !f.list) {
-                    this.layout_state.flyout = None;
-                    cx.notify();
-                }
+            let _ = cx.update_window(window, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(flyout) = this.layout_state.flyout.as_ref().filter(|f| f.network == network && !f.button && !f.list) {
+                        if flyout.keyboard && this.layout_state.flyout_focus.contains_focused(window, cx) {
+                            this.rail_flyout_lapse(network, window.window_handle(), Duration::from_millis(200), cx);
+                            return;
+                        }
+                        this.layout_state.flyout = None;
+                        cx.notify();
+                    }
+                });
             });
         })
         .detach();
@@ -273,7 +284,10 @@ impl Shell {
                     "down" => window.focus_next(cx),
                     "up" => window.focus_prev(cx),
                     "escape" => {
-                        this.layout_state.flyout = None;
+                        let opener = this.layout_state.flyout.take().and_then(|flyout| flyout.opener);
+                        if let Some(opener) = opener.as_ref() {
+                            window.focus(opener, cx);
+                        }
                         cx.notify();
                     }
                     _ => return,
@@ -281,19 +295,26 @@ impl Shell {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+            .on_hover(cx.listener(move |this, over: &bool, window, cx| {
             if let Some(flyout) = this.layout_state.flyout.as_mut().filter(|flyout| flyout.network == network) {
                 flyout.list = *over;
             }
             if !*over {
-                this.rail_flyout_lapse(network, Duration::from_millis(200), cx);
+                this.rail_flyout_lapse(network, window.window_handle(), Duration::from_millis(200), cx);
             }
         }));
         Some(super::components::placed("rail-flyout", super::components::Place::Beside(flyout.at), super::components::Layer::Popover, window, menu))
     }
 
+    fn close_rail_flyout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opener = self.layout_state.flyout.take().and_then(|flyout| flyout.keyboard.then_some(flyout.opener).flatten());
+        if let Some(opener) = opener.as_ref() {
+            window.focus(opener, cx);
+        }
+    }
+
     fn choose_rail_space(&mut self, network: Network, key: protocol::Key, window: &mut Window, cx: &mut Context<Self>) {
-        self.layout_state.flyout = None;
+        self.close_rail_flyout(window, cx);
         if network == Network::Discord {
             self.visit(Mode::Space(key), window, cx);
         } else {
@@ -308,7 +329,7 @@ impl Shell {
     }
 
     fn show_all_rail_spaces(&mut self, network: Network, window: &mut Window, cx: &mut Context<Self>) {
-        self.layout_state.flyout = None;
+        self.close_rail_flyout(window, cx);
         self.visit(Mode::Network(network), window, cx);
     }
 

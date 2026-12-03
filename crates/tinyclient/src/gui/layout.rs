@@ -17,6 +17,7 @@ use gpui::{
     Rgba, SharedString, Window, WindowControlArea,
 };
 use protocol::{CallState, Conversation, Key, Link, Network, Notify, Presence};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -161,6 +162,7 @@ pub struct State {
     pub flyout: Option<super::rail::Flyout>,
     /// Keyboard focus while the rail's workspace/server menu is open.
     pub flyout_focus: gpui::FocusHandle,
+    pub rail_focus: HashMap<Network, gpui::FocusHandle>,
     pub right: Option<RightPane>,
     /// The row of the first-launch card that has the keyboard.
     pub first_run: usize,
@@ -180,7 +182,7 @@ pub struct State {
 }
 
 impl State {
-    pub(super) fn new(flyout_focus: gpui::FocusHandle) -> Self {
+    pub(super) fn new(flyout_focus: gpui::FocusHandle, rail_focus: HashMap<Network, gpui::FocusHandle>) -> Self {
         State {
             sidebar_width: SIDEBAR_WIDTH,
             right_width: RIGHT_WIDTH,
@@ -190,6 +192,7 @@ impl State {
             menu: None,
             flyout: None,
             flyout_focus,
+            rail_focus,
             right: None,
             first_run: 0,
             details_channels: false,
