@@ -1,0 +1,13 @@
+{
+  "id": "rail-divider",
+  "title": "The macOS rail divider begins below the window controls",
+  "platforms": ["macos"],
+  "not_applicable": {
+    "windows": "Windows has no macOS traffic lights; its rail divider remains full height.",
+    "linux": "Linux has no macOS traffic lights; its rail divider remains full height.",
+    "android": "The phone layout has no macOS window controls.",
+    "ios": "The phone layout has no macOS window controls."
+  },
+  "needs": [],
+  "release": false
+}
