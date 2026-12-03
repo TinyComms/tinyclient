@@ -17,6 +17,7 @@ use gpui::{
     Rgba, SharedString, Window, WindowControlArea,
 };
 use protocol::{CallState, Conversation, Key, Link, Network, Notify, Presence};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -157,6 +158,11 @@ pub struct State {
     pub floating: bool,
     pub resizing: Option<Edge>,
     pub menu: Option<Menu>,
+    /// The list of servers or workspaces that hangs off a rail icon while the pointer rests on it.
+    pub flyout: Option<super::rail::Flyout>,
+    /// Keyboard focus while the rail's workspace/server menu is open.
+    pub flyout_focus: gpui::FocusHandle,
+    pub rail_focus: HashMap<Network, gpui::FocusHandle>,
     pub right: Option<RightPane>,
     /// The row of the first-launch card that has the keyboard.
     pub first_run: usize,
@@ -175,8 +181,8 @@ pub struct State {
     main_top: Rc<std::cell::Cell<f32>>,
 }
 
-impl Default for State {
-    fn default() -> Self {
+impl State {
+    pub(super) fn new(flyout_focus: gpui::FocusHandle, rail_focus: HashMap<Network, gpui::FocusHandle>) -> Self {
         State {
             sidebar_width: SIDEBAR_WIDTH,
             right_width: RIGHT_WIDTH,
@@ -184,6 +190,9 @@ impl Default for State {
             floating: false,
             resizing: None,
             menu: None,
+            flyout: None,
+            flyout_focus,
+            rail_focus,
             right: None,
             first_run: 0,
             details_channels: false,
@@ -2554,6 +2563,7 @@ impl Render for Shell {
             // With no sidebar dock in view (collapsed, hidden, or narrow Tiny page), float incoming calls here.
             .children(self.call_incoming_overlay(snapshot, cx))
             .children(self.menu_layer(snapshot, actual_sidebar_width, overview, top_offset, window, cx).map(super::components::focus_scope))
+            .children(self.rail_flyout_layer(window, cx))
             .children(self.meeting_layer(window, cx))
             .children(self.story_viewer_layer(window, cx))
             .children(self.toast_layer(width, cx))
