@@ -182,7 +182,7 @@ Caption: "Text size is also ⌘+, ⌘− and ⌘0. Reduce Motion and Increase Co
 | | "Keep messages on this Mac for" (P4) | Segmented: "7 days" / "30 days" / "90 days" | |
 | Calls | "Only join end-to-end encrypted calls" (PE) | Switch | Caption: "When a server turns a call's encryption off, the call stops until you choose to carry on unencrypted. With this on you can't: you leave instead, and a Tiny server that cannot encrypt calls is not joined. Always the case on Incognito servers and in rooms that require it. Takes effect the next time you join." |
 
-Captions. Under the read group: "Discord and Slack have no read receipts." If no signed-in account has receipts, the group is just that caption under the label. Under P4: "Older messages are deleted here, never on the networks. Each conversation also keeps at most its newest 2,000."
+Captions. Under the read group: "Discord and Slack have no read receipts." If no signed-in account has receipts, the group is just that caption under the label. Under P4: "Older messages are deleted here, never on the networks. Each conversation also keeps at most its newest 2,000. Signal messages are kept until you clear them: Signal does not send them again."
 
 **Shortening P4 asks first**, because it deletes. Modal (01, 440): "Delete messages older than 7 days?" / "41,210 messages, about 12 MB, are removed from this Mac. They stay on Slack, Discord and the others." / "Cancel" · danger "Delete". Unknown counts are dropped from the sentence, as in 08 §6. Lengthening applies without a question.
 
