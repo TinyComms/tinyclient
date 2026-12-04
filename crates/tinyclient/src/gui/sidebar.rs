@@ -59,6 +59,13 @@ struct MovedSlackSection {
     id: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct MovedMattermostGroup {
+    space: Key,
+    id: String,
+    name: String,
+}
+
 /// The id to ask before on the next mention page. `None` when this page is the last.
 /// A page that was filtered down to nothing still moves on, using the raw page's last id.
 fn mention_cursor(items: &[protocol::MentionHit], more: bool, cursor: Option<String>) -> Option<String> {
@@ -193,6 +200,8 @@ pub struct State {
     /// Groups the user opened or closed against how they start, and what they revealed.
     opened: HashSet<String>,
     closed: HashSet<String>,
+    /// Mattermost's displayed team groups have no server-side reorder API.
+    mattermost_group_order: HashMap<Key, Vec<String>>,
     quiet_shown: HashSet<String>,
     threads_shown: HashSet<Key>,
     muted_shown: HashSet<Key>,
@@ -511,6 +520,7 @@ impl State {
             spaces_loaded: false,
             opened: HashSet::new(),
             closed: HashSet::new(),
+            mattermost_group_order: HashMap::new(),
             quiet_shown: HashSet::new(),
             threads_shown: HashSet::new(),
             muted_shown: HashSet::new(),
@@ -969,7 +979,23 @@ impl Shell {
                     threads_shown: Some(&state.threads_shown),
                     unread: state.home_unread && matches!(space.network, Network::Slack | Network::Mattermost),
                 };
-                tree::flatten(space, &tree.groups, &tree.conversations, self.open.as_ref(), depth, &rules)
+                if space.network == Network::Mattermost {
+                    let mut groups = tree.groups.clone();
+                    if let Some(order) = state.mattermost_group_order.get(space) {
+                        groups.sort_by_key(|group| {
+                            (
+                                order.iter().position(|id| id == &group.id).unwrap_or(usize::MAX),
+                                group.position,
+                            )
+                        });
+                        for (position, group) in groups.iter_mut().enumerate() {
+                            group.position = position as i32;
+                        }
+                    }
+                    tree::flatten(space, &groups, &tree.conversations, self.open.as_ref(), depth, &rules)
+                } else {
+                    tree::flatten(space, &tree.groups, &tree.conversations, self.open.as_ref(), depth, &rules)
+                }
             }
             None => vec![Row::Loading { depth }; 6],
         };
@@ -2134,12 +2160,20 @@ impl Shell {
                 let menu_id = id.clone();
                 let menu_name = name.clone();
                 let menu_muted = *muted;
+                let phone = super::phone::active();
                 let discord = space.network == Network::Discord;
-                let slack = space.network == Network::Slack && *kind == GroupKind::Section && id != tree::APPS_GROUP;
+                let slack = !phone
+                    && space.network == Network::Slack
+                    && *kind == GroupKind::Section
+                    && id != tree::APPS_GROUP
+                    && id != protocol::STARS_SECTION;
                 let moved_section = MovedSlackSection { space: space.clone(), id: id.clone() };
+                let mattermost = !phone && space.network == Network::Mattermost;
+                let moved_mattermost_group = MovedMattermostGroup { space: space.clone(), id: id.clone(), name: name.clone() };
                 let drop_space = space.clone();
                 let drop_id = id.clone();
-                let phone = super::phone::active();
+                let mattermost_drop_space = space.clone();
+                let mattermost_drop_id = id.clone();
                 let add_btn = can_create.then(|| {
                     div()
                         .id((gpui::ElementId::from("group-add"), id.clone()))
@@ -2201,6 +2235,14 @@ impl Shell {
                         .on_drop(cx.listener(move |this, dragged: &MovedSlackSection, _, cx| {
                             if dragged.space == drop_space {
                                 this.move_slack_section(drop_space.clone(), dragged.id.clone(), drop_id.clone(), cx);
+                            }
+                        })))
+                    .when(mattermost, |row| row
+                        .on_drag(moved_mattermost_group, |dragged, _, _, cx| cx.new(|_| home_view::MoveGhost(SharedString::from(dragged.name.clone()))))
+                        .drag_over::<MovedMattermostGroup>(|style, _, _, _| style.bg(theme::accent_soft()))
+                        .on_drop(cx.listener(move |this, dragged: &MovedMattermostGroup, _, cx| {
+                            if dragged.space == mattermost_drop_space {
+                                this.move_mattermost_group(mattermost_drop_space.clone(), dragged.id.clone(), mattermost_drop_id.clone(), cx);
                             }
                         })))
             }
@@ -3173,7 +3215,15 @@ impl Shell {
         };
         let mut groups: Vec<_> = tree.groups.iter().filter(|group| group.kind == GroupKind::Section).collect();
         groups.sort_by_key(|group| group.position);
-        let mut section_ids: Vec<String> = groups.into_iter().map(|group| group.id.clone()).collect();
+        let stars_present = groups.iter().any(|group| group.id == protocol::STARS_SECTION);
+        let mut section_ids: Vec<String> = groups
+            .into_iter()
+            .filter(|group| group.id != protocol::STARS_SECTION)
+            .map(|group| group.id.clone())
+            .collect();
+        if stars_present {
+            section_ids.insert(0, protocol::STARS_SECTION.to_owned());
+        }
         let (Some(from), Some(to)) = (
             section_ids.iter().position(|id| id == &moved),
             section_ids.iter().position(|id| id == &target),
@@ -3191,6 +3241,32 @@ impl Shell {
                 }
             },
         );
+    }
+
+    /// Reorders the synthetic team groups in Mattermost's workspace locally.
+    fn move_mattermost_group(&mut self, space: Key, moved: String, target: String, cx: &mut Context<Self>) {
+        if moved == target {
+            return;
+        }
+        let Some(tree) = self.trees.get(&space) else {
+            return;
+        };
+        let mut order = self.sidebar_state.mattermost_group_order.get(&space).cloned().unwrap_or_else(|| {
+            let mut groups: Vec<_> = tree.groups.iter().collect();
+            groups.sort_by_key(|group| group.position);
+            groups.into_iter().map(|group| group.id.clone()).collect()
+        });
+        for group in &tree.groups {
+            if !order.contains(&group.id) {
+                order.push(group.id.clone());
+            }
+        }
+        let (Some(from), Some(to)) = (order.iter().position(|id| id == &moved), order.iter().position(|id| id == &target)) else {
+            return;
+        };
+        order.swap(from, to);
+        self.sidebar_state.mattermost_group_order.insert(space, order);
+        self.rebuild_rows(cx);
     }
 
     /// The Slack or Mattermost header's menu on a phone: the same rows as a bottom sheet over the screen.
