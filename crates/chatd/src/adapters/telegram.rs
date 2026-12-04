@@ -804,6 +804,13 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                                 .spawn(move || deliver_cancel(&account, &conversation_id));
                         }
                     }
+                    // Off `telegram-commands`, like a send's cancel: a history fetch held there
+                    // must not hold the stop too.
+                    Command::CancelDownload { id } => {
+                        if let Some(account) = account() {
+                            account.files.cancel(&id);
+                        }
+                    }
                     Command::Previews(ids) => {
                         let _ = preview_tx.send(ids);
                     }

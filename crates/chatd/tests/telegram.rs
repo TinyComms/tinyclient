@@ -3394,6 +3394,74 @@ fn a_dropped_large_file_resumes_from_the_part() {
     assert!(world.called("GetFile document 9400 at 1048576") >= 1, "{:#?}", world.calls());
 }
 
+/// Where the download of a Telegram file is kept while it is on its way.
+fn part_path(world: &World, id: &str) -> PathBuf {
+    chatd::blobs::path_of(&world.dir.join("media"), &account(), id).with_extension("part")
+}
+
+/// Asks chatd to stop a download, in the wire's own words: a chatd from before the request
+/// answers `Unsupported`, and the download runs on.
+fn stop_download(world: &World, id: &str) -> Response {
+    let mut stream = ChatStream::connect(&world.dir.join("chat.sock")).unwrap();
+    write_frame(&mut stream, &serde_json::json!({"op": "cancel_download", "account": account(), "id": id})).unwrap();
+    read_frame(&mut stream).unwrap()
+}
+
+#[test]
+fn a_stopped_download_ends_at_its_next_piece_and_leaves_no_part() {
+    let world = World::with(Some(SESSION), "30", &[("TINYCLIENT_TELEGRAM_FILE_HOLD", "1")]);
+    world.connected();
+    world.watch(Watching { conversation: Some(key("u7002")), ..Watching::default() });
+    world.until("history", || world.message("u7002", "12"));
+    world.steer("big-file");
+    assert_eq!(world.arrived("u7002", "31").attachments[0].file.id, "d9400");
+    // The user opened it: Telegram is asked for the first piece, which the wire holds.
+    assert_eq!(fetch_path(&world, "d9400"), None);
+    world.until("the first piece asked for", || (world.called("GetFile document 9400 at 0") > 0).then_some(()));
+    world.until("the part file", || part_path(&world, "d9400").exists().then_some(()));
+    assert_eq!(stop_download(&world, "d9400"), Response::Ok);
+    world.steer("file-go");
+    // The piece on its way was the last: nothing more is asked for, and nothing is kept.
+    world.until("the part file gone", || (!part_path(&world, "d9400").exists()).then_some(()));
+    assert_eq!(world.called("GetFile document 9400 at 1048576"), 0, "{:#?}", world.calls());
+    // Nothing landed. (The store lists a Telegram file only once it lands, so there is no row
+    // of it to ask for.)
+    assert!(!part_path(&world, "d9400").exists(), "the part file is gone");
+    assert!(!chatd::blobs::path_of(&world.dir.join("media"), &account(), "d9400").exists(), "nothing landed");
+    // Asked for again, it is fetched from the start and lands whole.
+    let landed = world.until("the file on disk", || fetch_path(&world, "d9400"));
+    let expected: Vec<u8> = (0..(1024 * 1024 + 64)).map(|at| (at % 251) as u8).collect();
+    assert_eq!(std::fs::read(&landed).unwrap(), expected);
+    assert_eq!(world.called("GetFile document 9400 at 0"), 2, "{:#?}", world.calls());
+}
+
+#[test]
+fn a_download_stopped_while_it_waits_its_turn_is_never_asked_for() {
+    let world = World::with(Some(SESSION), "30", &[("TINYCLIENT_TELEGRAM_FILE_HOLD", "1")]);
+    world.connected();
+    world.watch(Watching { conversation: Some(key("u7002")), ..Watching::default() });
+    world.until("history", || world.message("u7002", "12"));
+    // The big file is opened first, and the wire holds its first piece.
+    world.steer("big-file");
+    world.arrived("u7002", "31");
+    assert_eq!(fetch_path(&world, "d9400"), None);
+    world.until("the first piece asked for", || (world.called("GetFile document 9400 at 0") > 0).then_some(()));
+    // A photo comes while the chat is open, so its thumbnail waits behind the big file. The
+    // line after it is on screen: that proves the thumbnail was queued before the stop.
+    world.steer("photo");
+    world.steer("incoming");
+    world.arrived("u7002", "13");
+    assert_eq!(stop_download(&world, "p6014m"), Response::Ok);
+    world.steer("file-go");
+    world.until("the big file asked to its end", || (world.called("GetFile document 9400 at 1048576") > 0).then_some(()));
+    sleep(Duration::from_millis(1_500));
+    assert_eq!(world.called("GetFile photo 6014 m"), 0, "{:#?}", world.calls());
+    // Asked for again, it is fetched as any picture is.
+    let thumb = world.until("the thumbnail on disk", || fetch_path(&world, "p6014m"));
+    assert_eq!(std::fs::read(&thumb).unwrap(), (0..FILE_BYTES).map(|at| (at % 251) as u8).collect::<Vec<u8>>());
+    assert_eq!(world.called("GetFile photo 6014 m at 0"), 1, "{:#?}", world.calls());
+}
+
 #[test]
 fn a_link_preview_telegram_finishes_later_reaches_the_message() {
     let world = World::signed_in();

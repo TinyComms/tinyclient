@@ -3270,6 +3270,15 @@ pub enum Request {
         span: Option<(u64, u64)>,
     },
 
+    /// Stops fetching this file. The piece on its way is the last, nothing is kept of it on
+    /// disk, and a file already on disk stays. Nothing is announced: asking for the file again
+    /// (`Fetch`) fetches it from the start. Answers `Ok` at once. Only a network that fetches
+    /// files over its own session (Telegram) has a download to stop; the others do nothing.
+    CancelDownload {
+        account: AccountKey,
+        id: String,
+    },
+
     /// Fetches at most `max_bytes` (clamped to [`TEXT_PREVIEW_MAX_BYTES`]) from the head of
     /// registered file attachments via a ranged HTTP request through chatd's media cache, for
     /// inline text/code previews. Returned [`MediaFile`] ids carry a `"head:"` prefix so full

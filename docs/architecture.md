@@ -65,6 +65,7 @@ Seven adapters ship, one per `Network::ALL`, started from `adapters::start`: Dis
 | `Reactions {conversation}` | `Reactions {conversation, rules}` (kept 5 min) | `Command::ReactionRules` |
 | `Edit {.., text}`, `Delete {..}` | `Ok` once the network accepted | `Command::Edit` / `Delete`. Discord, Telegram and Tiny do this. An adapter that does not answers `Unsupported`. |
 | `Fetch {account, ids, size, retry}` | `Media {files}` | store (size, retry); `blobs` |
+| `CancelDownload {account, id}` | `Ok` | `Command::CancelDownload`. Telegram stops the download at the piece on its way and keeps no part file of it; the others do nothing. |
 | `SignIn {network, at}`, `SignOut {account}` | `Status` | server |
 | `CallStart`, `CallAccept`, `CallDecline`, `CallEnd`, `CallSet`, `Media(..)` | `Status` | `media::Calls`; `Command::Call*` |
 | `Play(Start {account, file, path, conversation, message, title, at, rate, output} \| Pause \| Seek {at} \| Rate {rate} \| Stop)` | `Ok`; then `Change::Playback` | `playback::Player`; `mediad --play` |

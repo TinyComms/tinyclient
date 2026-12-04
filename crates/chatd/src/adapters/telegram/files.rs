@@ -12,8 +12,10 @@
 //! at its front. So a channel opened after another does not wait behind the first one's
 //! pictures, nor behind its own that are not on screen yet. A picture the shell asks for before
 //! a page has named it here goes ahead once a page does. A picker's tiles keep their turn: a
-//! picker asks for a whole tab at once. The file being fetched is never cut short, and the
-//! line never holds more than [`WAITING`]: past it, the last a page named is let go first.
+//! picker asks for a whole tab at once. The file being fetched is never cut short for another,
+//! and the line never holds more than [`WAITING`]: past it, the last a page named is let go
+//! first. What the user stopped ([`Files::cancel`]) is the one exception: the piece of it on
+//! its way is the last.
 //!
 // CONTRACT: an adapter has no way to hand the media cache a file. This does what the cache does
 // when one lands (`Store::register_media`, `Store::media_landed`, `Change::Media`) and nothing
@@ -93,6 +95,8 @@ enum Job {
     Seen(Box<Want>, Instant),
     /// What is on screen changed: rows that came back put their pictures back in line.
     Look,
+    /// The user stopped the download of this file ([`Files::cancel`]).
+    Cancel(String),
 }
 
 pub struct Files {
@@ -100,6 +104,9 @@ pub struct Files {
     jobs: Sender<Job>,
     waiting: Arc<AtomicUsize>,
     held: Mutex<Held>,
+    /// The files whose download the user stopped, until the fetching thread looked at it: the
+    /// file being fetched ends at its next piece, and one waiting its turn is let go.
+    stops: Arc<Mutex<HashSet<String>>>,
 }
 
 /// What the shell may ask for by id, and what it asked for before it was known here.
@@ -312,6 +319,16 @@ impl Line {
         }
         gone
     }
+
+    /// The user stopped the download: out of the line, wherever it waited its turn. The
+    /// player's byte windows are not downloads and stay. Answers how many places it had.
+    fn forget(&mut self, id: &str) -> usize {
+        let before = self.len();
+        self.first.retain(|held| held.file.id != id);
+        self.seen.retain(|(_, held)| held.file.id != id);
+        self.rest.retain(|held| held.file.id != id);
+        before - self.len()
+    }
 }
 
 impl Files {
@@ -319,8 +336,9 @@ impl Files {
     pub fn start(ctx: &Context) -> Files {
         let (jobs, inbox) = channel::<Job>();
         let waiting = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(Mutex::new(HashSet::new()));
         let keeper = ctx.clone();
-        let (ctx, counted) = (ctx.clone(), waiting.clone());
+        let (ctx, counted, halts) = (ctx.clone(), waiting.clone(), stops.clone());
         let spawned = std::thread::Builder::new().name("telegram-files".into()).spawn(move || {
             let mut account = Weak::new();
             // Datacenters this connection's sign-in has been carried to.
@@ -383,6 +401,16 @@ impl Files {
                             }
                         }
                         Job::Look => rows_back(&account, &mut parked, &mut line.rest, &counted),
+                        Job::Cancel(id) => {
+                            // Nothing is fetched while a job is handled, so this stop was for
+                            // what waits its turn: that lets go of its place, and the stop is
+                            // spent.
+                            let in_line = line.forget(&id);
+                            let before = parked.len();
+                            parked.retain(|(_, held)| held.file.id != id);
+                            counted.fetch_sub(in_line + before - parked.len(), Ordering::Relaxed);
+                            crate::hub::lock(&halts).remove(&id);
+                        }
                     }
                     // What the shell asks for is never refused at the door, so the line keeps
                     // its own limit, parked pictures counted.
@@ -425,7 +453,15 @@ impl Files {
                             continue;
                         }
                         counted.fetch_sub(1, Ordering::Relaxed);
-                        if let Err(fault) = fetch(&account, &want, &mut carried) {
+                        let outcome = fetch(&account, &want, &mut carried);
+                        // A stop that came as the last piece landed stopped nothing: it is not
+                        // kept for the next ask.
+                        crate::hub::lock(&halts).remove(&want.file.id);
+                        if let Err(fault) = outcome {
+                            // The user stopped it: nothing went wrong, and nothing is kept.
+                            if fault == cancelled() {
+                                continue;
+                            }
                             // A reference that ran out is renewed by the next page that names the file.
                             if !fault.is("FILE_REFERENCE_EXPIRED") {
                                 tracing::warn!("chatd: Telegram: file {}: {fault}", want.file.id);
@@ -445,7 +481,7 @@ impl Files {
         if let Err(err) = spawned {
             tracing::warn!("chatd: Telegram: files: {err}");
         }
-        Files { ctx: keeper, jobs, waiting, held: Mutex::default() }
+        Files { ctx: keeper, jobs, waiting, held: Mutex::default(), stops }
     }
 
     pub fn attach(&self, account: &Arc<Account>) {
@@ -478,7 +514,7 @@ impl Files {
         let (inline, wants): (Vec<Want>, Vec<Want>) = wants.into_iter().partition(|want| want.inline.is_some() && !want.original);
         for want in inline {
             let bytes = want.inline.as_deref().unwrap_or_default();
-            if let Err(fault) = keep(&self.ctx, &want, |out, _| write_inline(out, bytes)) {
+            if let Err(fault) = keep(&self.ctx, &want, &|| false, |out, _| write_inline(out, bytes)) {
                 tracing::warn!("chatd: Telegram: file {}: {fault}", want.file.id);
             }
         }
@@ -511,6 +547,22 @@ impl Files {
         let count = jobs.len();
         self.ahead(jobs);
         count
+    }
+
+    /// The user stopped the download of this file. One waiting its turn lets go of its place at
+    /// once, and so does an ask no page has answered yet; the piece being fetched now is the
+    /// last, and nothing is kept of the file on disk. A file already on disk stays, and asking
+    /// for the file again fetches it from the start.
+    pub fn cancel(&self, id: &str) {
+        crate::hub::lock(&self.held).early.remove(id);
+        crate::hub::lock(&self.stops).insert(id.to_owned());
+        let _ = self.jobs.send(Job::Cancel(id.to_owned()));
+    }
+
+    /// Whether the user stopped the download of this file and the fetching thread did not look
+    /// at it yet.
+    fn stopped(&self, id: &str) -> bool {
+        crate::hub::lock(&self.stops).contains(id)
     }
 
     /// Sends what the shell asked for: never refused here, however many wait. The fetching
@@ -856,7 +908,8 @@ fn fetch_span(
 
 /// One file, from Telegram to the cache's directory.
 fn fetch(account: &Account, want: &Want, carried: &mut HashSet<i32>) -> Result<(), Fault> {
-    let written = keep(&account.ctx, want, |out, start| match &want.inline {
+    let stopped = || account.files.stopped(&want.file.id);
+    let written = keep(&account.ctx, want, &stopped, |out, start| match &want.inline {
         Some(bytes) => write_inline(out, bytes),
         None => download(account, want, carried, start, out),
     })?;
@@ -876,8 +929,9 @@ fn write_inline(out: &mut std::fs::File, bytes: &[u8]) -> Result<u64, Fault> {
 }
 
 /// One file into the cache's directory, written by `write`, and recorded as the cache records
-/// a file that landed. `false` when it was on disk already and nothing was written.
-fn keep(ctx: &Context, want: &Want, write: impl FnOnce(&mut std::fs::File, u64) -> Result<u64, Fault>) -> Result<bool, Fault> {
+/// a file that landed. `false` when it was on disk already and nothing was written. While
+/// `stopped` says so the user stopped the download: nothing is kept of it then.
+fn keep(ctx: &Context, want: &Want, stopped: &dyn Fn() -> bool, write: impl FnOnce(&mut std::fs::File, u64) -> Result<u64, Fault>) -> Result<bool, Fault> {
     let id = std::slice::from_ref(&want.file.id);
     let on_disk = |ctx: &Context| {
         let known = ctx.hub.store().media(&ctx.account, id).unwrap_or_default();
@@ -915,6 +969,11 @@ fn keep(ctx: &Context, want: &Want, write: impl FnOnce(&mut std::fs::File, u64) 
     };
     let written = write(&mut out, start);
     drop(out);
+    // The user stopped the download, however its last piece ended: nothing is kept of it.
+    if want.inline.is_none() && stopped() {
+        let _ = std::fs::remove_file(&part);
+        return Err(cancelled());
+    }
     let bytes = match written {
         Ok(bytes) => bytes,
         Err(fault) => {
@@ -1006,6 +1065,11 @@ fn mismatched() -> Fault {
     Fault::Net("Telegram's copy of this file did not match.".to_owned())
 }
 
+/// The user stopped this download (`Command::CancelDownload`): nothing went wrong with it.
+fn cancelled() -> Fault {
+    Fault::Net("stopped by the user".to_owned())
+}
+
 type AesCtr = Ctr128BE<Aes256>;
 
 /// The counter Telegram's CDN uses: the redirect's IV plus `offset / 16`, big-endian.
@@ -1070,6 +1134,10 @@ fn download(account: &Account, want: &Want, carried: &mut HashSet<i32>, start: u
         if account.ctx.pause(PACE) {
             return Err(Fault::Net("stopped".to_owned()));
         }
+        // The user stopped it meanwhile: no piece is asked for after that.
+        if account.files.stopped(&want.file.id) {
+            return Err(cancelled());
+        }
         let request = tl::functions::upload::GetFile {
             precise: false,
             // A CDN redirect names a data centre the library cannot reach or key, so the file
@@ -1084,6 +1152,10 @@ fn download(account: &Account, want: &Want, carried: &mut HashSet<i32>, start: u
             // A flood wait is honored in full here as everywhere.
             Err(fault) => match fault.flood() {
                 Some(seconds) if seconds <= wire::PATIENCE && !pause(std::time::Duration::from_secs(seconds)) => {
+                    // The wait may have been long, and the user may have stopped it meanwhile.
+                    if account.files.stopped(&want.file.id) {
+                        return Err(cancelled());
+                    }
                     wire::call_in(wire, dc, &request)?
                 }
                 _ => return Err(fault),
@@ -1162,6 +1234,10 @@ fn download_cdn(
     loop {
         if account.ctx.pause(PACE) {
             return Err(Fault::Net("stopped".to_owned()));
+        }
+        // The user stopped it meanwhile: no piece is asked for after that.
+        if account.files.stopped(&want.file.id) {
+            return Err(cancelled());
         }
         let request = tl::functions::upload::GetCdnFile {
             file_token: redirect.file_token.clone(),
@@ -1391,6 +1467,27 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_download_leaves_the_line_wherever_it_waits_but_not_the_players_windows() {
+        let mut line = Line::default();
+        let at = Instant::now();
+        assert!(!line.first(file("original", MediaKind::File, true, 1)));
+        assert!(!line.seen(thumb("a1"), at));
+        assert!(!line.fetch(thumb("a2")));
+        // The player's window of a file that also waits whole is not a download.
+        assert!(!line.span(file("video", MediaKind::Video, false, 1), (0, 1)));
+        assert!(!line.first(file("video", MediaKind::Video, true, 1)));
+        assert_eq!(line.forget("original"), 1, "the viewer's original");
+        assert_eq!(line.forget("a1"), 1, "a picture on screen");
+        assert_eq!(line.forget("a2"), 1, "a picture a page named");
+        assert_eq!(line.forget("original"), 0, "it is gone already");
+        assert_eq!(line.forget("nowhere"), 0, "nothing waits under that name");
+        assert_eq!(line.forget("video"), 1, "the whole file goes, its window does not");
+        assert_eq!(line.len(), 1);
+        assert!(line.pop_work().is_some_and(|work| matches!(work, NextWork::Span(_, (0, 1)))));
+        assert!(line.is_empty());
+    }
+
+    #[test]
     fn what_is_remembered_keeps_the_latest_half_and_a_name_read_again_stays() {
         let mut recent = Recent::new(2);
         let held = |recent: &Recent<u8>| ["a", "b", "c", "d", "e"].into_iter().filter(|id| recent.get(id).is_some()).collect::<Vec<_>>();
@@ -1422,6 +1519,7 @@ mod tests {
             Job::Seen(want, _) => ("seen", want.file.id),
             Job::Attach(_) => ("attach", String::new()),
             Job::Look => ("look", String::new()),
+            Job::Cancel(id) => ("cancel", id),
         }).collect()
     }
 
