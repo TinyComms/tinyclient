@@ -11,7 +11,8 @@ use protocol::{
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,8 @@ fn account() -> AccountKey {
 struct World {
     child: Child,
     dir: PathBuf,
+    /// Whether the phone scripts a conversation of 100 messages.
+    many: bool,
 }
 
 impl World {
@@ -83,49 +86,16 @@ impl World {
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let log = std::fs::File::create(dir.join("stderr.log")).unwrap();
-        // `CHATD_TEST_BIN` names a copy of the binary, for a target directory other builds also write to.
-        let mut command = Command::new(
-            std::env::var("CHATD_TEST_BIN")
-                .unwrap_or_else(|_| env!("CARGO_BIN_EXE_chatd").to_owned()),
-        );
-        command
-            .env("TINYCLIENT_DIR", &dir)
-            .env_remove("TINYCLIENT_MESSAGES_FAKE")
-            .env_remove("TINYCLIENT_MESSAGES_RELAY")
-            .env_remove("TINYCLIENT_MESSAGES_QR_TTL_MS")
-            .env_remove("TINYCLIENT_SESSION_DISCORD")
-            .env_remove("TINYCLIENT_SESSION_SLACK")
-            .env_remove("TINYCLIENT_SESSION_TELEGRAM")
-            .env_remove("TINYCLIENT_SESSION_TEAMS")
-            .env_remove("TINYCLIENT_SESSION_SIGNAL")
-            .env_remove("TINYCLIENT_SESSION_MESSAGES")
-            .env_remove("TINYCLIENT_MESSAGES_OFFLINE")
-            .stderr(Stdio::from(log));
-        if let Some((url, qr_ttl_ms)) = relay {
-            command.env("TINYCLIENT_MESSAGES_RELAY", url);
-            if let Some(ms) = qr_ttl_ms {
-                command.env("TINYCLIENT_MESSAGES_QR_TTL_MS", ms.to_string());
-            }
-        } else {
-            command.env("TINYCLIENT_MESSAGES_FAKE", "1");
-        }
-        if offline {
-            command.env("TINYCLIENT_MESSAGES_OFFLINE", "1");
-        }
-        if let Some(session) = session {
-            command.env("TINYCLIENT_SESSION_MESSAGES", session);
-        }
-        if many {
-            command.env("TINYCLIENT_MESSAGES_MANY", "100");
-        }
-        let child = command.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while ChatStream::connect(&dir.join("chat.sock")).is_err() {
-            assert!(Instant::now() < deadline, "chatd did not open its socket");
-            sleep(Duration::from_millis(10));
-        }
-        World { child, dir }
+        let child = launch(&dir, session, many, offline, relay);
+        World { child, dir, many }
+    }
+
+    /// chatd started again on the same directory: a later connection to the same phone, which
+    /// finds everything the last connection stored.
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = launch(&self.dir, Some(SESSION), self.many, false, None);
     }
 
     fn ask(&self, request: Request) -> Response {
@@ -157,6 +127,14 @@ impl World {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// How many pages of `chat` the phone was asked for.
+    fn asked(&self, chat: &str) -> usize {
+        self.calls()
+            .iter()
+            .filter(|call| call.starts_with(&format!("history {chat}")))
+            .count()
     }
 
     fn heard(&self, line: &str) {
@@ -357,6 +335,59 @@ impl Drop for World {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+/// Starts chatd on `dir` with the scripted phone and waits for its socket.
+fn launch(
+    dir: &std::path::Path,
+    session: Option<&str>,
+    many: bool,
+    offline: bool,
+    relay: Option<(&str, Option<u64>)>,
+) -> Child {
+    let log = std::fs::File::create(dir.join("stderr.log")).unwrap();
+    // `CHATD_TEST_BIN` names a copy of the binary, for a target directory other builds also write to.
+    let mut command = Command::new(
+        std::env::var("CHATD_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_chatd").to_owned()),
+    );
+    command
+        .env("TINYCLIENT_DIR", dir)
+        .env_remove("TINYCLIENT_MESSAGES_FAKE")
+        .env_remove("TINYCLIENT_MESSAGES_RELAY")
+        .env_remove("TINYCLIENT_MESSAGES_QR_TTL_MS")
+        .env_remove("TINYCLIENT_SESSION_DISCORD")
+        .env_remove("TINYCLIENT_SESSION_SLACK")
+        .env_remove("TINYCLIENT_SESSION_TELEGRAM")
+        .env_remove("TINYCLIENT_SESSION_TEAMS")
+        .env_remove("TINYCLIENT_SESSION_SIGNAL")
+        .env_remove("TINYCLIENT_SESSION_MESSAGES")
+        .env_remove("TINYCLIENT_MESSAGES_OFFLINE")
+        .stderr(Stdio::from(log));
+    if let Some((url, qr_ttl_ms)) = relay {
+        command.env("TINYCLIENT_MESSAGES_RELAY", url);
+        if let Some(ms) = qr_ttl_ms {
+            command.env("TINYCLIENT_MESSAGES_QR_TTL_MS", ms.to_string());
+        }
+    } else {
+        command.env("TINYCLIENT_MESSAGES_FAKE", "1");
+    }
+    if offline {
+        command.env("TINYCLIENT_MESSAGES_OFFLINE", "1");
+    }
+    if let Some(session) = session {
+        command.env("TINYCLIENT_SESSION_MESSAGES", session);
+    }
+    if many {
+        command.env("TINYCLIENT_MESSAGES_MANY", "100");
+    }
+    let child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ChatStream::connect(&dir.join("chat.sock")).is_err() {
+        assert!(Instant::now() < deadline, "chatd did not open its socket");
+        sleep(Duration::from_millis(10));
+    }
+    child
 }
 
 #[test]
@@ -1210,22 +1241,14 @@ fn scrolling_back_reads_every_message_and_then_stops_asking() {
         calls.iter().any(|call| call == "history phone-grace m-0021"),
         "the last page did not start after the second: {calls:?}"
     );
-    let asked = world
-        .calls()
-        .iter()
-        .filter(|call| call.starts_with("history phone-grace"))
-        .count();
+    let asked = world.asked(GRACE);
     let _ = world.before(&oldest(&all));
     world.ask(Request::Typing {
         conversation: key(GRACE),
         activity: protocol::Compose::Typing,
     });
     world.heard(&format!("typing {GRACE}"));
-    let after = world
-        .calls()
-        .iter()
-        .filter(|call| call.starts_with("history phone-grace"))
-        .count();
+    let after = world.asked(GRACE);
     assert_eq!(
         after, asked,
         "a third scroll asked the phone again: {:?}",
@@ -2020,36 +2043,72 @@ fn create_group_starts_a_named_group_conversation_with_multiple_numbers() {
     }
 }
 
-#[test]
-fn link_previews_unfurl_for_known_contacts_and_skip_unknown_numbers_and_spam() {
-    use std::io::Read;
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_bg = hits.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            hits_bg.fetch_add(1, Ordering::SeqCst);
-            let mut stream = stream;
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            let body = r#"<!doctype html><html><head>
+/// The page the loopback page server shows for a link.
+const PAGE: &str = r#"<!doctype html><html><head>
                 <meta property="og:title" content="Bridge Schedule">
                 <meta property="og:site_name" content="Club News">
                 <meta property="og:description" content="Tuesday at seven.">
             </head><body>ok</body></html>"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes());
+
+/// A page server on loopback that chatd may look links up at, as a scratch directory lets it.
+struct Pages {
+    addr: std::net::SocketAddr,
+    hits: Arc<AtomicUsize>,
+    /// The most requests that were open at one time.
+    peak: Arc<AtomicUsize>,
+}
+
+/// Starts one. It counts its hits, holds every answer for `hold`, answers 404 to a link with
+/// `dead` in its path and [`PAGE`] to anything else.
+fn pages(hold: Duration) -> Pages {
+    use std::io::Read;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(AtomicUsize::new(0));
+    let (counted, highest, busy) = (hits.clone(), peak.clone(), open.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (counted, highest, busy) = (counted.clone(), highest.clone(), busy.clone());
+            std::thread::spawn(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                highest.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let mut stream = stream;
+                let mut asked = Vec::new();
+                let mut buf = [0u8; 1024];
+                // The request line says which page is asked for.
+                while !asked.contains(&b'\n') {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => asked.extend_from_slice(&buf[..n]),
+                    }
+                }
+                std::thread::sleep(hold);
+                // Counted out before the answer: a client that comes back at once is never two.
+                busy.fetch_sub(1, Ordering::SeqCst);
+                let (status, body) = if asked.starts_with(b"GET /dead") {
+                    ("404 Not Found", "")
+                } else {
+                    ("200 OK", PAGE)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
         }
     });
+    Pages { addr, hits, peak }
+}
+
+#[test]
+fn link_previews_unfurl_for_known_contacts_and_skip_unknown_numbers_and_spam() {
+    let server = pages(Duration::ZERO);
+    let addr = server.addr;
+    let hits = &server.hits;
 
     let world = World::linked();
     world.connected();
@@ -2089,6 +2148,94 @@ fn link_previews_unfurl_for_known_contacts_and_skip_unknown_numbers_and_spam() {
     world.arrived(GRACE, &format!("Win {spam_url}"));
     sleep(Duration::from_millis(250));
     assert_eq!(hits.load(Ordering::SeqCst), hits_after_known, "spam conversation must never unfurl links");
+}
+
+#[test]
+fn a_link_with_no_preview_is_not_fetched_again_after_a_restart() {
+    let server = pages(Duration::ZERO);
+    let hits = &server.hits;
+    let mut world = World::linked();
+    world.connected();
+    let dead = format!("See http://{}/dead", server.addr);
+    let good = format!("Look at http://{}/good", server.addr);
+
+    // Links are looked up first asked first answered, so the one with no page is done
+    // once the other shows its preview.
+    world.steer(&format!("incoming grace {dead}"));
+    world.steer(&format!("incoming grace {good}"));
+    let kept = world.until("link preview card", || {
+        world
+            .messages(GRACE)
+            .into_iter()
+            .find(|m| m.text == good && !m.previews.is_empty())
+    });
+    assert_eq!(kept.previews[0].title, "Bridge Schedule");
+    assert!(world.arrived(GRACE, &dead).previews.is_empty());
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "each link was looked up once");
+
+    // chatd is started again: what it looked up is still known, so neither page is asked for.
+    world.restart();
+    world.connected();
+    world.steer(&format!("incoming grace {dead}"));
+    sleep(Duration::from_millis(500));
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "a link that had no preview was fetched again after a restart");
+    world.steer(&format!("incoming grace {good}"));
+    sleep(Duration::from_millis(500));
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "a kept preview was fetched again after a restart");
+    assert_eq!(world.arrived(GRACE, &good).previews.len(), 1, "the preview did not survive the restart");
+}
+
+#[test]
+fn links_are_looked_up_one_at_a_time_not_a_thread_each() {
+    // Every answer waits, so links fetched together are open at the page server together.
+    let server = pages(Duration::from_secs(1));
+    let hits = &server.hits;
+    let world = World::linked();
+    world.connected();
+
+    // The scripted phone names a message after the length of its text, so each text differs.
+    let links: Vec<String> = (0..6)
+        .map(|n| format!("{}{n} http://{}/slow/{n}", "#".repeat(n), server.addr))
+        .collect();
+    for link in &links {
+        world.steer(&format!("incoming grace {link}"));
+    }
+    world.until("six previews", || {
+        let shown = world
+            .messages(GRACE)
+            .into_iter()
+            .filter(|m| !m.previews.is_empty())
+            .count();
+        (shown == 6).then_some(())
+    });
+    for link in &links {
+        assert_eq!(world.arrived(GRACE, link).previews[0].title, "Bridge Schedule");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 6, "each link was looked up once");
+    assert_eq!(server.peak.load(Ordering::SeqCst), 1, "a page of links was fetched by a thread each");
+}
+
+#[test]
+fn a_chat_read_to_its_start_is_not_asked_for_again_on_a_later_connection() {
+    let mut world = World::many();
+    world.connected();
+    world.until("all one hundred", || {
+        let lines = world.lines();
+        (lines.len() == 100).then_some(lines)
+    });
+    world.heard("history phone-club");
+    let (grace, club) = (world.asked(GRACE), world.asked(CLUB));
+    assert!(grace >= 3, "a hundred lines of forty take three pages to read: {grace}");
+
+    // chatd connects again. The phone's list says the newest line is still the newest message
+    // of the chat, so Grace's chat is left alone. The chat with nothing stored is asked for
+    // its newest page, which says the background read has had its turn over the chats.
+    world.restart();
+    world.connected();
+    world.until("the chat with nothing stored is asked for its newest page", || (world.asked(CLUB) > club).then_some(()));
+    sleep(Duration::from_millis(600));
+    assert_eq!(world.asked(GRACE), grace, "a chat nothing arrived in was asked for its newest page again: {:?}", world.calls());
+    assert_eq!(world.lines().len(), 100, "the lines did not survive the restart");
 }
 
 #[test]

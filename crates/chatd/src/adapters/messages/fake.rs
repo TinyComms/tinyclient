@@ -103,7 +103,7 @@ impl Fake {
                 mine: ME.into(),
                 peer: GRACE_PARTICIPANT.into(),
                 carrier: 0,
-                updated: 0,
+                updated: scripted_updated(GRACE),
                 phones: false,
                 status: 1,
                 read_only: false,
@@ -135,7 +135,7 @@ impl Fake {
                 mine: ME.into(),
                 peer: String::new(),
                 carrier: 0,
-                updated: 0,
+                updated: scripted_updated(CLUB),
                 phones: false,
                 status: 1,
                 read_only: false,
@@ -297,14 +297,35 @@ impl Fake {
     }
 }
 
+/// True while `TINYCLIENT_MESSAGES_MANY=100` scripts one conversation of 100 messages.
+fn many() -> bool {
+    std::env::var("TINYCLIENT_MESSAGES_MANY").ok().as_deref() == Some("100")
+}
+
+/// When the phone's chat list says the newest message of `conversation` was sent. chatd compares
+/// it with the newest message it stored, and asks nothing of a chat nothing arrived in. 0: this
+/// phone holds nothing for it.
+fn scripted_updated(conversation: &str) -> i64 {
+    if conversation == GRACE && many() {
+        SCRIPTED_AT + SCRIPTED_LINES
+    } else {
+        0
+    }
+}
+
+/// When the scripted lines were sent: line `n` at `SCRIPTED_AT + n` seconds, so the newest
+/// line is the newest message the phone holds for Grace's chat.
+const SCRIPTED_AT: i64 = 1_700_000_000;
+const SCRIPTED_LINES: i64 = 100;
+
 /// `TINYCLIENT_MESSAGES_MANY=100` is one conversation of 100 messages, newest page first.
 /// A cursor id `m-NNNN` is exclusive: the next page ends at the message before it.
 fn scripted_page(conversation: &str, before: Option<&str>) -> Vec<Note> {
-    if conversation != GRACE || std::env::var("TINYCLIENT_MESSAGES_MANY").ok().as_deref() != Some("100") {
+    if conversation != GRACE || !many() {
         return Vec::new();
     }
     let end = match before {
-        None => 100,
+        None => SCRIPTED_LINES,
         Some(id) => {
             let Some(n) = id.strip_prefix("m-").and_then(|n| n.parse::<i64>().ok()) else {
                 return Vec::new();
@@ -319,7 +340,7 @@ fn scripted_page(conversation: &str, before: Option<&str>) -> Vec<Note> {
     (start..=end)
         .map(|n| {
             let mut line = note(GRACE, "Grace Ombra", GRACE, &format!("m-{n:04}"), &format!("line {n}"), false, Vec::new(), Vec::new());
-            line.sent = 1_700_000_000 + n;
+            line.sent = SCRIPTED_AT + n;
             // The 90th-newest line. A photo here is older than the first page, so a shared
             // search that only saw that page would miss it.
             if n == 11 {
