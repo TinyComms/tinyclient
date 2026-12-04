@@ -68,6 +68,7 @@ pub enum Act {
 /// A section of the Discord home the user can fold and move.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
+    Voice,
     Dms,
     Servers,
 }
@@ -75,6 +76,7 @@ pub enum Section {
 impl Section {
     pub fn label(self) -> &'static str {
         match self {
+            Section::Voice => "In voice",
             Section::Dms => "Direct messages",
             Section::Servers => "Servers",
         }
@@ -115,7 +117,7 @@ pub fn collapse_call_entries(entries: &[protocol::CallLogEntry]) -> Vec<Collapse
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
     Header { label: &'static str, first: bool },
-    /// A section header that folds its rows and can be dragged above or below the other.
+    /// A section header that folds its rows and can be reordered with the other sections.
     Section { which: Section, open: bool, first: bool },
     Chat(Rc<Conversation>),
     /// A voice channel or DM call with friends in it.
@@ -218,10 +220,12 @@ pub struct Home {
     // The user's folds, for this session.
     pub dms_all: bool,
     pub voice_all: bool,
-    /// The user folded a section of the Discord home away, or put DMs above the servers.
+    /// The user folded a section of the Discord home away.
+    pub voice_folded: bool,
     pub servers_folded: bool,
     pub dms_folded: bool,
-    pub dms_first: bool,
+    /// The order of the Discord home sections, for this session.
+    pub section_order: Vec<Section>,
     pub chats_all: bool,
     pub meetings_open: bool,
     pub opened: HashSet<String>,
@@ -258,7 +262,30 @@ impl Home {
     }
 
     pub fn for_network(network: Network) -> Home {
-        Home { network: Some(network), ..Home::default() }
+        let section_order = if network == Network::Discord {
+            vec![Section::Voice, Section::Servers, Section::Dms]
+        } else {
+            Vec::new()
+        };
+        Home { network: Some(network), section_order, ..Home::default() }
+    }
+
+    /// Move a Discord home section into the other section's place.
+    pub fn move_section(&mut self, moved: Section, target: Section) {
+        if moved == target {
+            return;
+        }
+        for section in [Section::Voice, Section::Servers, Section::Dms] {
+            if !self.section_order.contains(&section) {
+                self.section_order.push(section);
+            }
+        }
+        if let (Some(from), Some(to)) = (
+            self.section_order.iter().position(|section| *section == moved),
+            self.section_order.iter().position(|section| *section == target),
+        ) {
+            self.section_order.swap(from, to);
+        }
     }
 }
 
@@ -270,9 +297,9 @@ fn header(out: &mut Vec<Item>, label: &'static str) {
     out.push(Item::Header { label, first: out.is_empty() });
 }
 
-/// The Discord home, top to bottom: Friends, Message requests, In voice, DMs, servers by the
-/// user's order with folders. `open_space`: the Space of the open conversation. `unread`: the
-/// Unread segment, which keeps only what has news.
+/// The Discord home: Friends and Message requests, then In voice, DMs and servers in the user's
+/// section order. `open_space`: the Space of the open conversation. `unread`: the Unread segment,
+/// which keeps only what has news.
 pub fn discord(home: &Home, spaces: &[Space], open_space: Option<&str>, unread: bool) -> Vec<Item> {
     // Spaces arrive separately. Showing them before chats inserts DMs above visible rows.
     if !home.loaded_once {
@@ -289,12 +316,16 @@ pub fn discord(home: &Home, spaces: &[Space], open_space: Option<&str>, unread: 
     if home.requests > 0 && !unread {
         out.push(Item::Action { act: Act::Requests, icon: "icons/mail.svg", words: "Message requests".into(), after: home.requests.to_string(), dot: None });
     }
+    let mut voice_rows = Vec::new();
     if !home.in_voice.is_empty() && !unread {
-        header(&mut out, "In voice");
-        let shown = if home.voice_all { home.in_voice.len() } else { VOICE_SHOWN.min(home.in_voice.len()) };
-        out.extend(home.in_voice.iter().take(shown).cloned().map(Item::Voice));
-        if home.in_voice.len() > shown {
-            out.push(Item::Action { act: Act::MoreVoice, icon: "icons/chevron-down.svg", words: format!("{} more", home.in_voice.len() - shown), after: String::new(), dot: None });
+        let open = !home.voice_folded;
+        voice_rows.push(Item::Section { which: Section::Voice, open, first: false });
+        if open {
+            let shown = if home.voice_all { home.in_voice.len() } else { VOICE_SHOWN.min(home.in_voice.len()) };
+            voice_rows.extend(home.in_voice.iter().take(shown).cloned().map(Item::Voice));
+            if home.in_voice.len() > shown {
+                voice_rows.push(Item::Action { act: Act::MoreVoice, icon: "icons/chevron-down.svg", words: format!("{} more", home.in_voice.len() - shown), after: String::new(), dot: None });
+            }
         }
     }
     let mut dm_rows = Vec::new();
@@ -318,12 +349,24 @@ pub fn discord(home: &Home, spaces: &[Space], open_space: Option<&str>, unread: 
             server_rows.extend(servers);
         }
     }
-    let (above, below) = if home.dms_first { (dm_rows, server_rows) } else { (server_rows, dm_rows) };
-    for mut item in above.into_iter().chain(below) {
-        if let Item::Section { first, .. } = &mut item {
-            *first = out.is_empty();
+    let mut order = home.section_order.clone();
+    for section in [Section::Voice, Section::Servers, Section::Dms] {
+        if !order.contains(&section) {
+            order.push(section);
         }
-        out.push(item);
+    }
+    for section in order {
+        let rows = match section {
+            Section::Voice => &voice_rows,
+            Section::Servers => &server_rows,
+            Section::Dms => &dm_rows,
+        };
+        for mut item in rows.iter().cloned() {
+            if let Item::Section { first, .. } = &mut item {
+                *first = out.is_empty();
+            }
+            out.push(item);
+        }
     }
     out
 }
@@ -712,8 +755,31 @@ mod tests {
         let at = |home: &Home| shape(&discord(home, &spaces, None, false), &spaces);
         home.dms_folded = true;
         assert_eq!(at(&home), ["<Friends>", "<Discover>", "[Servers]", "moss", "[Direct messages+]"]);
-        home.dms_first = true;
+        home.move_section(Section::Dms, Section::Servers);
         assert_eq!(at(&home), ["<Friends>", "<Discover>", "[Direct messages+]", "[Servers]", "moss"]);
+    }
+
+    #[test]
+    fn discord_voice_folds_and_swaps_with_the_other_home_sections() {
+        let spaces = [space("moss", None, 0, false)];
+        let mut home = Home {
+            chats: vec![chat("ines", 1)],
+            in_voice: (0..4).map(|n| chat(&format!("v{n}"), 0)).collect(),
+            loaded: true,
+            loaded_once: true,
+            ..Home::for_network(Network::Discord)
+        };
+        let at = |home: &Home| shape(&discord(home, &spaces, None, false), &spaces);
+        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[In voice]", "v0", "v1", "v2", "<1 more>", "[Servers]", "moss", "[Direct messages]", "ines"]);
+
+        home.voice_folded = true;
+        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[In voice+]", "[Servers]", "moss", "[Direct messages]", "ines"]);
+
+        home.voice_folded = false;
+        home.move_section(Section::Voice, Section::Dms);
+        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[Direct messages]", "ines", "[Servers]", "moss", "[In voice]", "v0", "v1", "v2", "<1 more>"]);
+        home.move_section(Section::Voice, Section::Servers);
+        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[Direct messages]", "ines", "[In voice]", "v0", "v1", "v2", "<1 more>", "[Servers]", "moss"]);
     }
 
     #[test]
@@ -725,7 +791,8 @@ mod tests {
 
     #[test]
     fn discord_servers_arriving_after_chats_append_below_them_when_dms_come_first() {
-        let home = Home { loaded: true, loaded_once: true, dms_first: true, chats: vec![chat("ines", 0)], ..Home::for_network(Network::Discord) };
+        let mut home = Home { loaded: true, loaded_once: true, chats: vec![chat("ines", 0)], ..Home::for_network(Network::Discord) };
+        home.move_section(Section::Dms, Section::Servers);
         let chats = shape(&discord(&home, &[], None, false), &[]);
         let spaces = [space("moss", None, 0, false)];
         let complete = shape(&discord(&home, &spaces, None, false), &spaces);

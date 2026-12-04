@@ -1,6 +1,6 @@
 {
   "id": "network-home-sections",
-  "title": "A Discord member folds and reorders the Servers and Direct messages sections",
+  "title": "A Discord member folds and reorders the In voice, Servers, and Direct messages sections",
   "platforms": ["windows", "macos", "linux"],
   "not_applicable": {
     "android": "The Android home does not render the desktop Discord sidebar sections or support dragging them.",

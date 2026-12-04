@@ -16,6 +16,7 @@ import tempfile
 import time
 
 import pyautogui
+from PIL import Image, ImageChops
 
 OUT = Path(os.environ["E2E_OUT"])
 T0 = float(os.environ.get("E2E_T0") or time.time())
@@ -87,6 +88,29 @@ def click_phrase(name, phrase):
     time.sleep(0.8)
 
 
+def toggle_section(name, phrase):
+    before, lines = screen(name + "-before")
+    point = locate(lines, phrase)
+    step(name + " header is visible", point is not None, before)
+    if point is None:
+        raise RuntimeError("could not locate " + phrase)
+    width, height = pyautogui.size()
+    away = (round(width * 0.9), round(height * 0.9))
+    pyautogui.moveTo(*away)
+    time.sleep(0.2)
+    before, _ = screen(name + "-before-clean")
+    pyautogui.click(*point)
+    time.sleep(0.8)
+    pyautogui.moveTo(*away)
+    after, lines = screen(name + "-after")
+    with Image.open(before) as original, Image.open(after) as changed:
+        y = point[1]
+        box = (0, max(0, y - 16), min(500, original.width), min(original.height, y + 16))
+        visually_changed = ImageChops.difference(original.crop(box), changed.crop(box)).getbbox() is not None
+    step(name + " toggles the section", visually_changed, after)
+    return lines
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "steps.jsonl").write_text("", encoding="utf-8")
@@ -114,27 +138,30 @@ def main():
                     shot = OUT / "01-discord-home.png"
                     while time.monotonic() < deadline and app.poll() is None:
                         shot, lines = screen("01-discord-home")
+                        voice = locate(lines, "In voice")
                         servers = locate(lines, "Servers")
                         dms = locate(lines, "Direct messages")
-                        if servers and dms:
-                            initial = (shot, lines, servers, dms)
+                        if voice and servers and dms:
+                            initial = (shot, lines, voice, servers, dms)
                             break
                         time.sleep(0.5)
-                    step("Discord home shows Servers above Direct messages",
-                         initial is not None and initial[2][1] < initial[3][1],
+                    step("Discord home shows In voice, Servers, then Direct messages",
+                         initial is not None and initial[2][1] < initial[3][1] < initial[4][1],
                          initial[0] if initial else shot)
                     if initial is None:
                         raise RuntimeError("Discord home sections did not appear")
 
-                    click_phrase("02-fold-direct-messages", "Direct messages")
-                    wait_for("03-direct-messages-folded", "Ines Marchetti", present=False)
-                    wait_for("04-servers-remain-visible", "Moss & Lichen")
-                    click_phrase("05-reopen-direct-messages", "Direct messages")
-                    lines = wait_for("06-direct-messages-reopened", "Ines Marchetti")
+                    toggle_section("02-fold-in-voice", "In voice")
+                    toggle_section("03-reopen-in-voice", "In voice")
+                    click_phrase("04-fold-direct-messages", "Direct messages")
+                    wait_for("05-direct-messages-folded", "Ines Marchetti", present=False)
+                    wait_for("06-servers-remain-visible", "Moss & Lichen")
+                    click_phrase("07-reopen-direct-messages", "Direct messages")
+                    lines = wait_for("08-direct-messages-reopened", "Ines Marchetti")
                     source = locate(lines, "Direct messages")
                     target = locate(lines, "Servers")
                     step("both section headers are visible for reordering", source is not None and target is not None,
-                         screen("07-before-reorder")[0])
+                         screen("09-before-reorder")[0])
                     pyautogui.moveTo(*source)
                     pyautogui.mouseDown()
                     time.sleep(0.6)
@@ -142,15 +169,35 @@ def main():
                     time.sleep(0.4)
                     pyautogui.mouseUp()
                     time.sleep(1.2)
-                    shot, lines = screen("08-reordered")
+                    shot, lines = screen("10-reordered-dms")
                     servers = locate(lines, "Servers")
                     dms = locate(lines, "Direct messages")
                     step("Direct messages now appears above Servers",
                          servers is not None and dms is not None and dms[1] < servers[1], shot)
 
-                    click_phrase("09-fold-servers", "Servers")
-                    wait_for("10-servers-folded", "Moss & Lichen", present=False)
-                    wait_for("11-direct-messages-remain-visible", "Ines Marchetti")
+                    source = locate(lines, "In voice")
+                    target = locate(lines, "Direct messages")
+                    step("In voice and Direct messages are visible for reordering",
+                         source is not None and target is not None,
+                         screen("11-before-reorder-voice")[0])
+                    pyautogui.moveTo(*source)
+                    pyautogui.mouseDown()
+                    time.sleep(0.6)
+                    pyautogui.moveTo(*target, duration=0.8)
+                    time.sleep(0.4)
+                    pyautogui.mouseUp()
+                    time.sleep(1.2)
+                    shot, lines = screen("12-reordered-voice")
+                    dms = locate(lines, "Direct messages")
+                    voice = locate(lines, "In voice")
+                    servers = locate(lines, "Servers")
+                    step("In voice now appears between Direct messages and Servers",
+                         dms is not None and voice is not None and servers is not None
+                         and dms[1] < voice[1] < servers[1], shot)
+
+                    click_phrase("13-fold-servers", "Servers")
+                    wait_for("14-servers-folded", "Moss & Lichen", present=False)
+                    wait_for("15-direct-messages-remain-visible", "Ines Marchetti")
             finally:
                 if app is not None and app.poll() is None:
                     app.terminate()

@@ -39,7 +39,7 @@ use gpui::{
 use history::History;
 use pages::Pages;
 use protocol::{
-    AccountKey, Badge, CallSupport, Conversation, ConversationKind, InboxCounts, InboxFilter, Key, Link, Network,
+    AccountKey, Badge, CallSupport, Conversation, ConversationKind, GroupKind, InboxCounts, InboxFilter, Key, Link, Network,
     Occupants, Request, Response, PAGE_LIMIT,
 };
 use std::collections::{HashMap, HashSet};
@@ -52,6 +52,12 @@ use tree::Row;
 const WATCH: &str = "sidebar";
 /// Drafts remembered ahead of their rows being read again.
 const DRAFTS_HELD: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct MovedSlackSection {
+    space: Key,
+    id: String,
+}
 
 /// The id to ask before on the next mention page. `None` when this page is the last.
 /// A page that was filtered down to nothing still moves on, using the raw page's last id.
@@ -2117,7 +2123,7 @@ impl Shell {
                     .when(can_moderate && channel.rights.voice_move && !phone, |row| row
                         .on_drag(drag, |drag, _, _, cx| cx.new(|_| VoiceMovePreview(drag.name.clone().into()))))
             }
-            Row::Group { space, id, name, collapsed, muted, rollup, depth, .. } => {
+            Row::Group { space, id, name, kind, collapsed, muted, rollup, depth, .. } => {
                 let lit = *collapsed && (rollup.attention > 0 || rollup.unread);
                 let dot = rollup_badge(rollup.attention, rollup.unread).filter(|_| *collapsed);
                 let chevron = if *collapsed { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" };
@@ -2129,6 +2135,10 @@ impl Shell {
                 let menu_name = name.clone();
                 let menu_muted = *muted;
                 let discord = space.network == Network::Discord;
+                let slack = space.network == Network::Slack && *kind == GroupKind::Section && id != tree::APPS_GROUP;
+                let moved_section = MovedSlackSection { space: space.clone(), id: id.clone() };
+                let drop_space = space.clone();
+                let drop_id = id.clone();
                 let phone = super::phone::active();
                 let add_btn = can_create.then(|| {
                     div()
@@ -2185,6 +2195,14 @@ impl Shell {
                             }),
                         )
                     })
+                    .when(slack, |row| row
+                        .on_drag(moved_section, |dragged, _, _, cx| cx.new(|_| home_view::MoveGhost(SharedString::from(dragged.id.clone()))))
+                        .drag_over::<MovedSlackSection>(|style, _, _, _| style.bg(theme::accent_soft()))
+                        .on_drop(cx.listener(move |this, dragged: &MovedSlackSection, _, cx| {
+                            if dragged.space == drop_space {
+                                this.move_slack_section(drop_space.clone(), dragged.id.clone(), drop_id.clone(), cx);
+                            }
+                        })))
             }
             Row::Conversation { conversation: c, depth } => self.place_row(c, *depth, focused, cx),
         }
@@ -3134,6 +3152,36 @@ impl Shell {
             from_section,
             to_section,
         };
+        self.off_thread(
+            cx,
+            move || crate::client::ask(&request),
+            |this, answer, cx| {
+                if let Some(why) = refused(&answer) {
+                    this.toast(None, why, cx);
+                }
+            },
+        );
+    }
+
+    /// Reorders Slack's custom sidebar sections (`Request::SectionReorder`).
+    fn move_slack_section(&mut self, space: Key, moved: String, target: String, cx: &mut Context<Self>) {
+        if moved == target {
+            return;
+        }
+        let Some(tree) = self.trees.get(&space) else {
+            return;
+        };
+        let mut groups: Vec<_> = tree.groups.iter().filter(|group| group.kind == GroupKind::Section).collect();
+        groups.sort_by_key(|group| group.position);
+        let mut section_ids: Vec<String> = groups.into_iter().map(|group| group.id.clone()).collect();
+        let (Some(from), Some(to)) = (
+            section_ids.iter().position(|id| id == &moved),
+            section_ids.iter().position(|id| id == &target),
+        ) else {
+            return;
+        };
+        section_ids.swap(from, to);
+        let request = Request::SectionReorder { space, section_ids };
         self.off_thread(
             cx,
             move || crate::client::ask(&request),

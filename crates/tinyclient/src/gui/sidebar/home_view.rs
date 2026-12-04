@@ -25,7 +25,7 @@ pub(super) struct MovedSpace {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct MovedSection(Section);
 
-struct MoveGhost(SharedString);
+pub(super) struct MoveGhost(pub(super) SharedString);
 
 impl Render for MoveGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -656,6 +656,7 @@ impl Shell {
             Item::Header { .. } => return,
             Item::Section { which, .. } => {
                 match which {
+                    Section::Voice => home.voice_folded = !home.voice_folded,
                     Section::Dms => home.dms_folded = !home.dms_folded,
                     Section::Servers => home.servers_folded = !home.servers_folded,
                 }
@@ -949,7 +950,7 @@ impl Shell {
                     .drag_over::<MovedSection>(|style, _, _, _| style.bg(theme::accent_soft()))
                     .on_drop(cx.listener(move |this, dragged: &MovedSection, _, cx| {
                         if dragged.0 != which {
-                            this.sidebar_state.home.dms_first = dragged.0 == Section::Dms;
+                            this.sidebar_state.home.move_section(dragged.0, which);
                             this.rebuild_home(cx);
                         }
                     }));
