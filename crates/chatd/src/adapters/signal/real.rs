@@ -14,7 +14,8 @@ use super::wire::{
     GifEntry, GroupAccess, GroupCallCredentials, GroupCallInfo, GroupCallSignal, GroupEdit, GroupInfo, GroupMember,
     GroupMembers, HangupKind, HistoryTransfer, IdentityState, InviteLinkMode, LinkPreview, Linked, Linker,
     MessageRequestAction, OwnCard, Peer, PersonProfile, Pointer, Quote, QuotedAttachment, SafetyNumber, Sticker,
-    StickerEntry, StickerPackInfo, StorageAccount, StorageContact, StorageGroup, StorageSnapshot, StoryContext,
+    StickerEntry, StickerPackInfo, StorageAccount, StorageContact, StorageGroup, StorageSnapshot, StorageStickerPack,
+    StoryContext,
     StoryDistributionList, StoryMessageData, StoryText, Text, TransferOutcome, TransferProgress, TurnServer, Wire,
 };
 use super::{group_delta, GroupRevisions, GroupSnap, MemberSnap, Saved};
@@ -39,8 +40,8 @@ use presage::proto::{
     body_range::{AssociatedValue, Style as RangeStyle},
     call_message, chat_folder_record, contact_record, conversation_identifier, data_message, receipt_message, recipient,
     storage_record, sync_message, typing_message, verified, AddressableMessage, BodyRange, CallMessage,
-    ConversationIdentifier, DataMessage, EditMessage, GroupContextV2, ReceiptMessage, SyncMessage, TypingMessage,
-    Verified,
+    ConversationIdentifier, DataMessage, EditMessage, GroupContextV2, ReadOperation, ReceiptMessage, StorageItem,
+    StorageItems, SyncMessage, TypingMessage, Verified,
 };
 use presage::store::{ContentsStore, StateStore};
 use presage::Manager;
@@ -1047,23 +1048,30 @@ impl Session {
         None
     }
 
-    /// Reads Signal's encrypted Storage Service manifest and items (contact, group, account, folder records)
-    /// in read-only mode to seed contacts, groups, pins, archive, mutes, nicknames, notes, and settings.
+    /// Reads Signal's encrypted Storage Service manifest and items (contact, group, account, folder and
+    /// sticker pack records) in read-only mode to seed contacts, groups, pins, archive, mutes, nicknames,
+    /// notes, settings, and the sticker packs the other devices installed.
     async fn sync_storage(&mut self) {
         let Some(storage_key) = self.storage_key().await else {
             return;
         };
+        let storage_key_bytes = storage_key.inner;
         let Ok(credentials) = self.credentials() else {
             return;
         };
-        let push = PushService::new(SignalServers::Production, Some(credentials), "tinyclient");
+        let push = PushService::new(SignalServers::Production, Some(credentials.clone()), "tinyclient");
         let Ok(storage) = StorageService::new(push, storage_key).await else {
             return;
         };
         let Ok(manifest) = storage.manifest().await else {
             return;
         };
-        let keys: Vec<Vec<u8>> = manifest.identifiers.into_iter().map(|id| id.raw).collect();
+        // A sticker pack record is not one of the library's record types, so its identifiers are
+        // read apart from the rest.
+        let (packs, others): (Vec<_>, Vec<_>) =
+            manifest.identifiers.into_iter().partition(|id| id.r#type == STICKER_PACK_RECORD_TYPE);
+        let pack_ids: Vec<Vec<u8>> = packs.into_iter().map(|id| id.raw).collect();
+        let keys: Vec<Vec<u8>> = others.into_iter().map(|id| id.raw).collect();
         if keys.is_empty() {
             return;
         }
@@ -1071,6 +1079,14 @@ impl Session {
         let Ok(records) = storage.read_items(keys, ikm).await else {
             return;
         };
+        let mut sticker_packs = Vec::new();
+        if !pack_ids.is_empty() {
+            // Read sealed, as the server sends them, and opened here (`sticker_packs_in_items`).
+            let reader = PushService::new(SignalServers::Production, Some(credentials), "tinyclient");
+            if let Ok(items) = sealed_storage_items(&reader, pack_ids).await {
+                sticker_packs = sticker_packs_in_items(&storage_key_bytes, &items, ikm);
+            }
+        }
         self.blocked_known = true;
         let join_name = |given: &str, family: &str| -> String {
             [given.trim(), family.trim()]
@@ -1272,12 +1288,18 @@ impl Session {
                 _ => {}
             }
         }
-        if !contacts.is_empty() || !groups.is_empty() || account_record.is_some() || !distribution_lists.is_empty() {
+        if !contacts.is_empty()
+            || !groups.is_empty()
+            || account_record.is_some()
+            || !distribution_lists.is_empty()
+            || !sticker_packs.is_empty()
+        {
             self.tell(Event::StorageSync(StorageSnapshot {
                 contacts,
                 groups,
                 account: account_record,
                 distribution_lists,
+                sticker_packs,
             }));
         }
         if !folders.is_empty() {
@@ -4104,6 +4126,144 @@ async fn fetch_picture(
     }
 }
 
+/// `ManifestRecord.Identifier.Type.STICKER_PACK`: an installed sticker pack in the Storage Service.
+const STICKER_PACK_RECORD_TYPE: i32 = 6;
+
+/// The most this adapter reads of the sealed items behind the sticker pack records in one answer.
+/// A record is under 200 bytes, so this holds every pack an account could install and stops
+/// anything larger.
+const MAX_STICKER_RECORD_BYTES: usize = 256 * 1024;
+
+/// An `InstalledStickerPackRecord` of the Storage Service (`StorageService.proto`). The pinned
+/// libsignal-service predates it: its `StorageRecord` has no sticker pack field, so its reader
+/// decodes each item into the record types it knows and drops this one.
+#[derive(prost::Message)]
+struct StickerPackRecord {
+    /// 16 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pack_id: Vec<u8>,
+    /// 32 bytes; unset on a record that only says the pack was removed.
+    #[prost(bytes = "vec", tag = "2")]
+    pack_key: Vec<u8>,
+    /// Where the other devices show the pack in their picker.
+    #[prost(uint32, tag = "3")]
+    position: u32,
+    /// Non-zero when another device removed the pack.
+    #[prost(uint64, tag = "4")]
+    deleted_at_timestamp: u64,
+}
+
+/// The key of one Storage Service item, named by its identifier in the manifest: from the
+/// manifest's key (`record_ikm`) on accounts since 2024-08, and before that from the account's
+/// storage key. libsignal-service keeps its own a private function. `None` when it cannot be made.
+fn storage_item_key(storage_key: &[u8; 32], raw_id: &[u8], record_ikm: Option<&[u8]>) -> Option<[u8; 32]> {
+    use hmac::{Hmac, Mac};
+
+    const ITEM_KEY_INFO_PREFIX: &[u8] = b"20240801_SIGNAL_STORAGE_SERVICE_ITEM_";
+    let mut key = [0u8; 32];
+    match record_ikm {
+        Some(ikm) if !ikm.is_empty() => {
+            hkdf::Hkdf::<sha2::Sha256>::new(None, ikm).expand(&[ITEM_KEY_INFO_PREFIX, raw_id].concat(), &mut key).ok()?;
+        }
+        _ => {
+            let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(storage_key).ok()?;
+            mac.update(b"Item_");
+            mac.update(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw_id).as_bytes());
+            key = mac.finalize().into_bytes().into();
+        }
+    }
+    Some(key)
+}
+
+/// Opens one sealed Storage Service item to the bytes before decoding, which is where the
+/// library's reader loses a sticker pack. `None` when the item does not open.
+fn open_storage_item(storage_key: &[u8; 32], item: &StorageItem, record_ikm: Option<&[u8]>) -> Option<Vec<u8>> {
+    use aes_gcm::aead::Aead;
+    use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+
+    let key = storage_item_key(storage_key, &item.key, record_ikm)?;
+    // The item is `iv (12 bytes) || ciphertext || tag` under AES-256-GCM.
+    let (iv, sealed) = item.value.split_at_checked(12)?;
+    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..])).decrypt(Nonce::from_slice(iv), sealed).ok()
+}
+
+/// Reads the sealed Storage Service items behind `ids` as the server sends them, without decoding
+/// them: the library's own reader answers only the records it has decoded. An answer larger than
+/// [`MAX_STICKER_RECORD_BYTES`] is refused.
+async fn sealed_storage_items(push: &PushService, ids: Vec<Vec<u8>>) -> Result<Vec<StorageItem>, Fault> {
+    use presage::libsignal_service::configuration::Endpoint;
+    use presage::libsignal_service::push_service::{HttpAuth, HttpAuthOverride};
+
+    // The Storage Service takes a login of its own, fetched with the account's.
+    #[derive(serde::Deserialize)]
+    struct StorageAuth {
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        password: String,
+    }
+    let refused = |err: reqwest::Error| Fault::Net(err.to_string());
+    let resp = push
+        .request(reqwest::Method::GET, Endpoint::service("/v1/storage/auth"), HttpAuthOverride::NoOverride)
+        .map_err(|err| Fault::Net(err.to_string()))?
+        .send()
+        .await
+        .map_err(refused)?;
+    if !resp.status().is_success() {
+        return Err(Fault::Net(format!("storage auth: {}", resp.status())));
+    }
+    let auth: StorageAuth = resp.json().await.map_err(refused)?;
+    let resp = push
+        .request(
+            reqwest::Method::PUT,
+            Endpoint::storage("/v1/storage/read"),
+            HttpAuthOverride::Identified(HttpAuth { username: auth.username, password: auth.password }),
+        )
+        .map_err(|err| Fault::Net(err.to_string()))?
+        .header("Content-Type", "application/x-protobuf")
+        .body(prost::Message::encode_to_vec(&ReadOperation { read_key: ids }))
+        .send()
+        .await
+        .map_err(refused)?;
+    if !resp.status().is_success() {
+        return Err(Fault::Net(format!("storage read: {}", resp.status())));
+    }
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(refused)?;
+        if bytes.len() + chunk.len() > MAX_STICKER_RECORD_BYTES {
+            return Err(Fault::Refused("Signal's sticker pack records are larger than expected.".to_owned()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let items: StorageItems = prost::Message::decode(bytes.as_slice()).map_err(|err| Fault::Net(err.to_string()))?;
+    Ok(items.items)
+}
+
+/// The sticker pack records among `items`, in the order the other devices show them: by
+/// `position`, then by pack id. A record that does not open, or that names no pack this client
+/// can fetch, is left out. That is the rule Signal's own apps keep: an id of 16 bytes, and a key
+/// of 32 unless the pack was removed.
+fn sticker_packs_in_items(storage_key: &[u8; 32], items: &[StorageItem], record_ikm: Option<&[u8]>) -> Vec<StorageStickerPack> {
+    let mut packs: Vec<(u32, StorageStickerPack)> = items
+        .iter()
+        .filter_map(|item| {
+            let opened = open_storage_item(storage_key, item, record_ikm)?;
+            let record: StickerPackRecord = prost::Message::decode(opened.as_slice()).ok()?;
+            let removed = record.deleted_at_timestamp != 0;
+            if record.pack_id.len() != 16 || (!removed && record.pack_key.len() != 32) {
+                return None;
+            }
+            // A removal keeps no key, whatever it was sealed with.
+            let key = if removed { String::new() } else { hex(&record.pack_key) };
+            Some((record.position, StorageStickerPack { id: hex(&record.pack_id), key, removed }))
+        })
+        .collect();
+    packs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    packs.into_iter().map(|(_, pack)| pack).collect()
+}
+
 async fn preview_sticker_pack_with(
     vault: &Vault,
     pack_id: &str,
@@ -4962,5 +5122,94 @@ mod tests {
         closed.store(true, Ordering::Release);
         drop(rx);
         assert!(reply.is_closed());
+    }
+
+    /// Seals `plain` the way the Storage Service keeps an item: `iv (12 bytes) || ciphertext || tag`.
+    fn sealed(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::{Aes256Gcm, Key, Nonce};
+
+        let iv = [7u8; 12];
+        let ciphertext = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..]))
+            .encrypt(Nonce::from_slice(&iv[..]), plain)
+            .expect("AES-256-GCM seals");
+        let mut value = iv.to_vec();
+        value.extend_from_slice(&ciphertext);
+        value
+    }
+
+    #[test]
+    fn a_storage_item_opens_as_the_library_sealed_it() {
+        use presage::proto::{storage_record, GroupV2Record, StorageRecord};
+
+        // The library derives an item's key itself and keeps that private. An item it seals has to
+        // open here to the same record, on an account with a manifest key and on an older one.
+        let storage_key = StorageServiceKey { inner: [9u8; 32] };
+        let ikm = [4u8; 32];
+        let record = StorageRecord {
+            record: Some(storage_record::Record::GroupV2(GroupV2Record { master_key: vec![5; 32], ..Default::default() })),
+        };
+        for ikm in [None, Some(ikm.as_slice())] {
+            let item = StorageService::encrypt_item(&storage_key, vec![0xab; 16], &record, ikm);
+            let opened = open_storage_item(&storage_key.inner, &item, ikm).expect("the sealed item opens");
+            let decoded: StorageRecord = <StorageRecord as prost::Message>::decode(opened.as_slice()).unwrap();
+            assert!(decoded == record, "another record came out");
+
+            // Another item's identifier does not open it. On an account with no manifest key the
+            // item is keyed by the account's storage key, so another account's does not open it.
+            let mut renamed = item.clone();
+            renamed.key = vec![0xac; 16];
+            assert!(open_storage_item(&storage_key.inner, &renamed, ikm).is_none());
+            if ikm.is_none() {
+                let stranger = StorageServiceKey { inner: [8u8; 32] };
+                assert!(open_storage_item(&stranger.inner, &item, ikm).is_none());
+            }
+        }
+        // An item shorter than its iv is not opened.
+        let item = StorageService::encrypt_item(&storage_key, vec![0xab; 16], &record, None);
+        for cut in 0..12 {
+            let mut short = item.clone();
+            short.value.truncate(cut);
+            assert!(open_storage_item(&storage_key.inner, &short, None).is_none());
+        }
+    }
+
+    #[test]
+    fn sticker_pack_records_are_read_in_the_pickers_order_and_bad_ones_are_left_out() {
+        let record = |pack_id: Vec<u8>, pack_key: Vec<u8>, position: u32, deleted_at_timestamp: u64| StickerPackRecord {
+            pack_id,
+            pack_key,
+            position,
+            deleted_at_timestamp,
+        };
+        let cats = record(vec![1; 16], vec![2; 32], 1, 0);
+        let dogs = record(vec![3; 16], vec![4; 32], 0, 0);
+        let removed = record(vec![5; 16], vec![6; 32], 0, 1_700_000_000_000);
+        let short_id = record(vec![6; 8], vec![4; 32], 0, 0);
+        let keyless = record(vec![7; 16], Vec::new(), 0, 0);
+
+        // An older account names each item in an HMAC of the storage key.
+        let storage_key = [9u8; 32];
+        let mut items: Vec<StorageItem> = [cats, dogs, removed, short_id, keyless]
+            .iter()
+            .enumerate()
+            .map(|(at, record)| {
+                let raw_id = [6u8, at as u8];
+                let key = storage_item_key(&storage_key, &raw_id, None).expect("an item key");
+                StorageItem { key: raw_id.to_vec(), value: sealed(&key, &prost::Message::encode_to_vec(record)) }
+            })
+            .collect();
+        items.push(StorageItem { key: vec![6, 9], value: vec![1, 2, 3] });
+
+        // By position, then by id. A removed pack keeps its id and no key. An id of the wrong
+        // length, a pack with no key and bytes that do not open are left out.
+        assert_eq!(
+            sticker_packs_in_items(&storage_key, &items, None),
+            vec![
+                StorageStickerPack { id: hex(&[3; 16]), key: hex(&[4; 32]), removed: false },
+                StorageStickerPack { id: hex(&[5; 16]), key: String::new(), removed: true },
+                StorageStickerPack { id: hex(&[1; 16]), key: hex(&[2; 32]), removed: false },
+            ]
+        );
     }
 }

@@ -500,6 +500,20 @@ pub fn resolve_story_recipients(
     out
 }
 
+/// One sticker pack record decrypted from Signal's Storage Service (`InstalledStickerPackRecord`).
+/// The record names a pack; its stickers are fetched from Signal's CDN as for any install.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StorageStickerPack {
+    /// 16-byte pack id, lowercase hex (32 chars).
+    pub id: String,
+    /// 32-byte pack key, lowercase hex (64 chars). Empty on a removal.
+    #[serde(default)]
+    pub key: String,
+    /// Another device removed the pack; the record only says so.
+    #[serde(default)]
+    pub removed: bool,
+}
+
 /// Full read-only snapshot decrypted from Signal's Storage Service manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StorageSnapshot {
@@ -511,6 +525,9 @@ pub struct StorageSnapshot {
     pub account: Option<StorageAccount>,
     #[serde(default)]
     pub distribution_lists: Vec<StoryDistributionList>,
+    /// The installed sticker packs, in the order the other devices show them.
+    #[serde(default)]
+    pub sticker_packs: Vec<StorageStickerPack>,
 }
 
 /// One Signal chat folder from the storage service (`ChatFolderRecord`).

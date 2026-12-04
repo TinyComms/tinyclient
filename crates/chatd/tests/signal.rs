@@ -2284,6 +2284,65 @@ fn storage_service_manifest_seeds_contacts_groups_pins_archive_and_mutes_on_firs
 }
 
 #[test]
+fn sticker_packs_the_storage_service_holds_fill_the_picker_and_a_removal_takes_one_out() {
+    // Both packs were installed on the phone before this device was linked: it never hears the
+    // sync message that announced them, only what the Storage Service keeps, an id and a key.
+    let pack_id = "0123456789abcdef0123456789abcdef";
+    let pack_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let other_id = "fedcba9876543210fedcba9876543210";
+    let other_key = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let installed = |id: &str, key: &str| format!(r#"{{"id":"{id}","key":"{key}"}}"#);
+    let previews = |world: &World, id: &str| world.calls().iter().filter(|call| **call == format!("sticker-pack-preview {id}")).count();
+    let mut world = World::start_with_setup(Some(SESSION), |dir| {
+        let manifest = format!(r#"{{"sticker_packs":[{},{}]}}"#, installed(pack_id, pack_key), installed(other_id, other_key));
+        std::fs::write(dir.join("signal.storage.json"), &manifest).unwrap();
+    });
+    world.connected();
+
+    let stickers = |world: &World| -> Vec<protocol::CatalogItem> {
+        match world.ask(Request::Catalog {
+            account: account(),
+            space: None,
+            kind: protocol::CatalogKind::Stickers,
+            query: String::new(),
+            cursor: None,
+        }) {
+            Response::Catalog { items, .. } => items,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Each pack's manifest is fetched as for any install, so the picker holds the pack's stickers.
+    let items = world.until("both packs from the storage are in the picker", || {
+        let items = stickers(&world);
+        (items.len() == 4).then_some(items)
+    });
+    let mut ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    ids.sort();
+    assert_eq!(ids, [format!("{pack_id}:0"), format!("{pack_id}:1"), format!("{other_id}:0"), format!("{other_id}:1")]);
+    assert!(items.iter().all(|item| item.pack == "Signal Cats"), "{items:?}");
+    assert_eq!(previews(&world, pack_id), 1);
+    assert_eq!(previews(&world, other_id), 1);
+
+    // A pack removed on the phone leaves the picker. The storage is read on every change, so a
+    // pack this device already holds is not fetched from Signal again.
+    let updated = format!(r#"{{"sticker_packs":[{{"id":"{pack_id}","removed":true}},{}]}}"#, installed(other_id, other_key));
+    world.steer(&format!("storage-manifest {updated}"));
+    world.until("the removed pack is out of the picker and the other stays", || {
+        let items = stickers(&world);
+        (items.len() == 2 && items.iter().all(|item| item.id.starts_with(other_id))).then_some(())
+    });
+    assert_eq!(previews(&world, other_id), 1, "a held pack was fetched again");
+
+    // The same after a restart: the held pack is read from this device's list, not fetched anew.
+    std::fs::write(world.dir.join("signal.storage.json"), &updated).unwrap();
+    world.restart();
+    world.connected();
+    world.until("the held pack is in the picker after the restart", || (!stickers(&world).is_empty()).then_some(()));
+    assert!(stickers(&world).iter().all(|item| item.id.starts_with(other_id)));
+    assert_eq!(previews(&world, other_id), 1, "the held pack was fetched again after the restart");
+}
+
+#[test]
 fn safety_number_change_writes_system_rows_and_blocks_verified_send_until_approved() {
     let world = World::linked();
     world.connected();
