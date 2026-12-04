@@ -65,6 +65,22 @@ pub enum Act {
     JoinFound(String),
 }
 
+/// A section of the Discord home the user can fold and move.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    Dms,
+    Servers,
+}
+
+impl Section {
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Dms => "Direct messages",
+            Section::Servers => "Servers",
+        }
+    }
+}
+
 /// Consecutive calls with the same person collapsed into one row with a count.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CollapsedCall {
@@ -99,6 +115,8 @@ pub fn collapse_call_entries(entries: &[protocol::CallLogEntry]) -> Vec<Collapse
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
     Header { label: &'static str, first: bool },
+    /// A section header that folds its rows and can be dragged above or below the other.
+    Section { which: Section, open: bool, first: bool },
     Chat(Rc<Conversation>),
     /// A voice channel or DM call with friends in it.
     Voice(Rc<Conversation>),
@@ -126,6 +144,8 @@ impl Item {
         match self {
             Item::Header { first: true, .. } => crate::gui::theme::SECTION_FIRST,
             Item::Header { first: false, .. } => crate::gui::theme::SECTION,
+            Item::Section { first: true, .. } => crate::gui::theme::SECTION_FIRST,
+            Item::Section { first: false, .. } => crate::gui::theme::SECTION,
             Item::UnreadGroupHeader(_) => crate::gui::theme::row_height(32.),
             Item::UnreadMessage { .. } => crate::gui::theme::row_height(44.),
             Item::Chat(_) | Item::Voice(_) | Item::Call(_) | Item::Meeting(_) => {
@@ -153,6 +173,7 @@ impl Item {
             Item::Meeting(event) => Some(format!("m/{}", event.id)),
             Item::Folder { key, .. } => Some(format!("f/{}", key.id)),
             Item::Header { label, .. } => Some(format!("h/{label}")),
+            Item::Section { which, .. } => Some(format!("h/{}", which.label())),
             _ => None,
         }
     }
@@ -197,6 +218,10 @@ pub struct Home {
     // The user's folds, for this session.
     pub dms_all: bool,
     pub voice_all: bool,
+    /// The user folded a section of the Discord home away, or put DMs above the servers.
+    pub servers_folded: bool,
+    pub dms_folded: bool,
+    pub dms_first: bool,
     pub chats_all: bool,
     pub meetings_open: bool,
     pub opened: HashSet<String>,
@@ -272,18 +297,33 @@ pub fn discord(home: &Home, spaces: &[Space], open_space: Option<&str>, unread: 
             out.push(Item::Action { act: Act::MoreVoice, icon: "icons/chevron-down.svg", words: format!("{} more", home.in_voice.len() - shown), after: String::new(), dot: None });
         }
     }
+    let mut dm_rows = Vec::new();
     let dms = shown_dms(&home.chats, home.dms_all, unread);
     if !dms.0.is_empty() {
-        header(&mut out, "Direct messages");
-        out.extend(dms.0.into_iter().map(Item::Chat));
-        if dms.1 > 0 {
-            out.push(Item::Action { act: Act::MoreDms, icon: "icons/chevron-down.svg", words: format!("Show {} more", dms.1), after: String::new(), dot: None });
+        let open = !home.dms_folded || unread;
+        dm_rows.push(Item::Section { which: Section::Dms, open, first: false });
+        if open {
+            dm_rows.extend(dms.0.into_iter().map(Item::Chat));
+            if dms.1 > 0 {
+                dm_rows.push(Item::Action { act: Act::MoreDms, icon: "icons/chevron-down.svg", words: format!("Show {} more", dms.1), after: String::new(), dot: None });
+            }
         }
     }
+    let mut server_rows = Vec::new();
     let servers = servers(spaces, &home.folders, &home.opened, open_space, unread);
     if !servers.is_empty() {
-        header(&mut out, "Servers");
-        out.extend(servers);
+        let open = !home.servers_folded || unread;
+        server_rows.push(Item::Section { which: Section::Servers, open, first: false });
+        if open {
+            server_rows.extend(servers);
+        }
+    }
+    let (above, below) = if home.dms_first { (dm_rows, server_rows) } else { (server_rows, dm_rows) };
+    for mut item in above.into_iter().chain(below) {
+        if let Item::Section { first, .. } = &mut item {
+            *first = out.is_empty();
+        }
+        out.push(item);
     }
     out
 }
@@ -531,6 +571,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 Item::Header { label, .. } => format!("[{label}]"),
+            Item::Section { which, open, .. } => format!("[{}{}]", which.label(), if *open { "" } else { "+" }),
                 Item::Chat(c) | Item::Voice(c) | Item::Channel(c) => c.key.id.clone(),
                 Item::Action { words, .. } => format!("<{words}>"),
                 Item::Space { index, child, .. } => format!("{}{}", if child.is_some() { "." } else { "" }, spaces[*index].name),
@@ -630,7 +671,7 @@ mod tests {
             ..Home::for_network(Network::Discord)
         };
         let got = shape(&discord(&home, &spaces, None, false), &spaces);
-        assert_eq!(got, ["<Friends>", "<Discover>", "<Message requests>", "[In voice]", "v0", "v1", "v2", "<2 more>", "[Direct messages]", "ines", "kofi", "[Servers]", "moss"]);
+        assert_eq!(got, ["<Friends>", "<Discover>", "<Message requests>", "[In voice]", "v0", "v1", "v2", "<2 more>", "[Servers]", "moss", "[Direct messages]", "ines", "kofi"]);
         assert_eq!(shape(&discord(&home, &spaces, None, true), &spaces), ["[Direct messages]", "ines"]);
     }
 
@@ -645,11 +686,34 @@ mod tests {
         home.loaded = true;
         home.loaded_once = true;
         let ready = shape(&discord(&home, &spaces, None, false), &spaces);
-        assert_eq!(ready, ["<Friends>", "<Discover>", "[Direct messages]", "ines", "[Servers]", "moss"]);
+        assert_eq!(ready, ["<Friends>", "<Discover>", "[Servers]", "moss", "[Direct messages]", "ines"]);
         // Refreshes and sublist loading keep the cached home ready.
         home.epoch += 1;
         home.loaded = false;
         assert_eq!(shape(&discord(&home, &spaces, None, false), &spaces), ready);
+    }
+
+    #[test]
+    fn the_servers_fold_away_and_say_how_many_they_hold() {
+        let spaces = [space("moss", None, 0, false), space("fern", None, 0, false)];
+        let mut home = Home { loaded: true, loaded_once: true, ..Home::for_network(Network::Discord) };
+        assert_eq!(shape(&discord(&home, &spaces, None, false), &spaces), ["<Friends>", "<Discover>", "[Servers]", "moss", "fern"]);
+        home.servers_folded = true;
+        assert_eq!(shape(&discord(&home, &spaces, None, false), &spaces), ["<Friends>", "<Discover>", "[Servers+]"]);
+        // The Unread segment lists only what has news, folded or not.
+        let news = [space("moss", None, 3, false)];
+        assert_eq!(shape(&discord(&home, &news, None, true), &news), ["[Servers]", "moss"]);
+    }
+
+    #[test]
+    fn dms_fold_and_can_go_above_the_servers() {
+        let spaces = [space("moss", None, 0, false)];
+        let mut home = Home { chats: vec![chat("ines", 1)], loaded: true, loaded_once: true, ..Home::for_network(Network::Discord) };
+        let at = |home: &Home| shape(&discord(home, &spaces, None, false), &spaces);
+        home.dms_folded = true;
+        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[Servers]", "moss", "[Direct messages+]"]);
+        home.dms_first = true;
+        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[Direct messages+]", "[Servers]", "moss"]);
     }
 
     #[test]
@@ -660,8 +724,8 @@ mod tests {
     }
 
     #[test]
-    fn discord_servers_arriving_after_chats_append_below_them() {
-        let home = Home { loaded: true, loaded_once: true, chats: vec![chat("ines", 0)], ..Home::for_network(Network::Discord) };
+    fn discord_servers_arriving_after_chats_append_below_them_when_dms_come_first() {
+        let home = Home { loaded: true, loaded_once: true, dms_first: true, chats: vec![chat("ines", 0)], ..Home::for_network(Network::Discord) };
         let chats = shape(&discord(&home, &[], None, false), &[]);
         let spaces = [space("moss", None, 0, false)];
         let complete = shape(&discord(&home, &spaces, None, false), &spaces);

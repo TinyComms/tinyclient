@@ -1,7 +1,7 @@
 //! Reading and drawing the network homes and the lists they drill into.
 
 use super::chat::Look;
-use super::home::{self, Act, Drill, Item};
+use super::home::{self, Act, Drill, Item, Section};
 use super::super::layout::Menu;
 use super::{joins_from_list, on_screen, respliced, Mode};
 use crate::client::ask;
@@ -20,6 +20,10 @@ pub(super) struct MovedSpace {
     pub(super) key: Key,
     pub(super) name: String,
 }
+
+/// A Discord home section being dragged above or below the other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MovedSection(Section);
 
 struct MoveGhost(SharedString);
 
@@ -650,6 +654,12 @@ impl Shell {
                 return;
             }
             Item::Header { .. } => return,
+            Item::Section { which, .. } => {
+                match which {
+                    Section::Dms => home.dms_folded = !home.dms_folded,
+                    Section::Servers => home.servers_folded = !home.servers_folded,
+                }
+            }
             Item::Action { act, .. } => match act {
                 Act::Friends => {
                     self.go(Mode::People, cx);
@@ -909,6 +919,41 @@ impl Shell {
                     }
                 }
                 row.into_any_element()
+            }
+            Item::Section { which, open, first } => {
+                let chevron = if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" };
+                let mut row = section_header(which.label(), first)
+                    .id(("home-section", ix))
+                    .pr(px(theme::PANE_PAD))
+                    .cursor_pointer()
+                    .child(glyph(chevron, 12., theme::text_faint()))
+                    .child(div().flex_1());
+                if which == Section::Dms && network == Some(Network::Discord) {
+                    let can_group = self.snapshot.as_ref().is_some_and(|s| {
+                        s.accounts
+                            .iter()
+                            .any(|a| a.key.network == Network::Discord && a.link == protocol::Link::Connected && a.can.groups > 0)
+                    });
+                    if can_group {
+                        row = row.child(
+                            icon_button("discord-new-group", "icons/plus.svg", false)
+                                .size(px(20.))
+                                .tooltip(tip("New group DM", None))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, window, cx| this.open_switcher("@", window, cx))),
+                        );
+                    }
+                }
+                let row = row
+                    .on_drag(MovedSection(which), |dragged, _, _, cx| cx.new(|_| MoveGhost(SharedString::from(dragged.0.label()))))
+                    .drag_over::<MovedSection>(|style, _, _, _| style.bg(theme::accent_soft()))
+                    .on_drop(cx.listener(move |this, dragged: &MovedSection, _, cx| {
+                        if dragged.0 != which {
+                            this.sidebar_state.home.dms_first = dragged.0 == Section::Dms;
+                            this.rebuild_home(cx);
+                        }
+                    }));
+                click(row, cx).into_any_element()
             }
             Item::Chat(c) => {
                 let look = match network {
