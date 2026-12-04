@@ -2044,7 +2044,7 @@ fn apply(account: &Account, event: Event) {
                 let peer = Peer::Group(group.id.clone());
                 let conv = peer.conversation();
                 let rights = group_rights(&group, &account.me);
-                let is_admin = group.admins.iter().any(|id| id == &account.me);
+                let lock = send_lock(&group, &account.me);
                 {
                     let mut live = account.live();
                     live.groups.insert(conv.clone(), group.member_ids.clone());
@@ -2058,9 +2058,9 @@ fn apply(account: &Account, event: Event) {
                 }
                 let mut row = row(&peer, &group.title);
                 row.topic = group.description.chars().take(300).collect();
-                row.read_only = !group.member || (group.announcements_only && !is_admin);
-                if group.member && group.announcements_only && !is_admin {
-                    row.read_only_reason = "Only admins can send messages".to_owned();
+                row.read_only = !group.member || !lock.is_empty();
+                if group.member {
+                    row.read_only_reason = lock.to_owned();
                 }
                 row.rights = rights;
                 row.avatar = ctx.avatar_of(&row.id);
@@ -2077,19 +2077,28 @@ fn apply(account: &Account, event: Event) {
                 let title = title.unwrap_or_else(|| known.as_ref().map(|row| row.title.clone()).unwrap_or_default());
                 let mut row = row(&peer, &title);
                 row.topic = description.unwrap_or_else(|| known.as_ref().map(|row| row.topic.clone()).unwrap_or_default()).chars().take(300).collect();
-                // A later rename does not put a removed member back, while re-adding clears read-only.
+                // A later rename does not put a removed member back, and leaving stays read-only.
+                // Being added back follows the group as it last stood: one where only admins send
+                // is still read-only for anyone who is not an admin.
+                let lock = if rejoined {
+                    account.live().group_info.get(&id).map(|group| send_lock(group, &account.me)).unwrap_or_default()
+                } else {
+                    ""
+                };
                 row.read_only = if left {
                     true
                 } else if rejoined {
-                    false
+                    !lock.is_empty()
                 } else {
                     known.as_ref().is_some_and(|row| row.read_only)
                 };
+                if rejoined {
+                    row.read_only_reason = lock.to_owned();
+                } else if let Some(known) = &known {
+                    row.read_only_reason = known.read_only_reason.clone();
+                }
                 if let Some(known) = &known {
                     row.rights = known.rights;
-                    if !rejoined {
-                        row.read_only_reason = known.read_only_reason.clone();
-                    }
                 }
                 row.avatar = ctx.avatar_of(&row.id);
                 let _ = ctx.conversation(&row);
@@ -5425,6 +5434,16 @@ fn set_own(account: &Account, name: Option<String>, about: Option<String>, emoji
     Ok(())
 }
 
+/// Why this account cannot send in a group as it stands, in the words the composer shows. Empty
+/// when it can: only a group where just the admins send is closed to anyone who is not one.
+fn send_lock(group: &wire::GroupInfo, me: &str) -> &'static str {
+    if group.announcements_only && !group.admins.iter().any(|id| id == me) {
+        "Only admins can send messages"
+    } else {
+        ""
+    }
+}
+
 /// Computes `ConversationRights` for a Signal group from its access control and our role.
 fn group_rights(group: &wire::GroupInfo, me: &str) -> ConversationRights {
     if !group.member {
@@ -7504,6 +7523,18 @@ mod tests {
         assert_eq!((edit.member_access, edit.announcements_only), (Some(wire::GroupAccess::Administrator), Some(true)));
         // A setting no Signal group has is refused, not dropped.
         assert!(group_settings_commands(&ChatSettings { slowmode_seconds: Some(30), ..ChatSettings::default() }).is_empty());
+    }
+
+    #[test]
+    fn only_an_admin_sends_in_a_group_where_only_admins_send() {
+        let admins = "b2b2b2b2-0000-4000-8000-000000000002";
+        let me = "a1a1a1a1-0000-4000-8000-000000000001";
+        let mut group = wire::GroupInfo { announcements_only: true, admins: vec![admins.into()], ..wire::GroupInfo::default() };
+        assert_eq!(send_lock(&group, me), "Only admins can send messages");
+        assert_eq!(send_lock(&group, admins), "");
+        // A group everyone sends in locks nobody, whoever they are.
+        group.announcements_only = false;
+        assert_eq!(send_lock(&group, me), "");
     }
 
     #[test]

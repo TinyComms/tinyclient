@@ -1914,6 +1914,37 @@ fn an_announcement_only_group_is_read_only_for_non_admins() {
     assert_eq!(sent.text, "Admin announcement");
 }
 
+/// A group where only admins send stays read-only for this account while it is not an admin: being
+/// taken out and added back does not open the composer again. The line that says so is written
+/// after the row of that change, so it is the sign the change has landed.
+#[test]
+fn an_announcements_only_group_stays_read_only_for_a_member_who_is_added_back() {
+    let world = World::linked();
+    world.connected();
+    let line = |text: &str| world.messages(CLUB).into_iter().find(|message| message.kind == MessageKind::System && message.text == text);
+
+    world.steer("group-role me member");
+    world.steer("group-access announcements=on");
+    let row = world.until("read-only for a member who is not an admin", || {
+        let row = world.conversation(CLUB)?;
+        row.read_only.then_some(row)
+    });
+    assert_eq!(row.read_only_reason, "Only admins can send messages");
+
+    // Out of the group, then added back by an admin: the group is as it was, and so is the row.
+    world.steer("group-leave");
+    world.until("the line that says we are out", || line("You are no longer in this group"));
+    world.steer("group-rejoin");
+    world.until("the line that says we are back", || line("You joined the group"));
+    let row = world.conversation(CLUB).unwrap();
+    assert!(row.read_only, "being added back to a group where only admins send must not open the composer: {row:?}");
+    assert_eq!(row.read_only_reason, "Only admins can send messages");
+
+    // Made an admin, the composer opens.
+    world.steer("group-role me admin");
+    world.until("an admin may send", || (!world.conversation(CLUB)?.read_only).then_some(()));
+}
+
 #[test]
 fn editing_group_name_description_avatar_and_permissions() {
     let world = World::linked();
