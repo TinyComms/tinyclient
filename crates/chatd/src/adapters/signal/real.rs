@@ -1013,15 +1013,27 @@ impl Session {
         let _ = self.events.send(event);
     }
 
-    /// Once per link: ask the phone for the contacts and the settings it shares with devices.
+    /// At every connect: ask the phone for the settings it shares with devices. What was kept of
+    /// its last answer (`adapters/signal.rs`) holds until this one arrives, and a link whose
+    /// first answer never came is not left without. The contacts are asked for once per link:
+    /// the phone answers with the whole list.
     async fn first_run(&mut self) {
         self.emit_sticker_packs().await;
         if self.vault.flag("asked") {
             self.tell(Event::Contacts(self.contacts().await));
+            self.ask_settings().await;
             self.sync_storage().await;
             return;
         }
         let _ = self.manager.request_contacts().await;
+        self.ask_settings().await;
+        self.vault.set_flag("asked");
+        self.sync_storage().await;
+    }
+
+    /// Asks the phone for the account's settings: read receipts, typing, link previews. Its
+    /// answer is a configuration sync, which becomes `Event::Settings`.
+    async fn ask_settings(&mut self) {
         let configuration = SyncMessage {
             request: Some(sync_message::Request { r#type: Some(sync_message::request::Type::Configuration.into()) }),
             ..SyncMessage::with_padding(&mut rand::rng())
@@ -1029,8 +1041,6 @@ impl Session {
         if let Ok(me) = Uuid::parse_str(&self.me) {
             let _ = self.manager.send_message(Aci::from(me), configuration, now_ms()).await;
         }
-        self.vault.set_flag("asked");
-        self.sync_storage().await;
     }
 
     /// Derives the account's read-only Storage Service key from the stored master key or account entropy pool.

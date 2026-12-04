@@ -409,6 +409,10 @@ the control is not shown on that platform.
   choices, a Teams admin's policy) is honoured live from the network's events and shown as a
   fixed row or caption, never stored as a tinyclient value. Signal's P1 and P2 switches are a
   local stop on top of that, stricter than the account, never the account's value itself.
+- Signal's receipt and typing choices are honoured from the phone's last word, and the Signal
+  adapter keeps that word in its own file (`signal/<account>.settings`) so a restart does not
+  turn them off until the phone answers again, which it is asked to at every connect (#738). It
+  stays the network's value, never a tinyclient one.
 - No setting is written to a network, except the mute that already exists (N12) and is the
   network's own.
 - No import from the official apps, browsers or other Macs. No export, no sync, no backup.

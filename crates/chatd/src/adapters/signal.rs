@@ -32,8 +32,9 @@
 //! # What the user did, and only that
 //!
 //! Read receipts go out when the shell says a message was read and the user's own Signal settings
-//! send them; typing likewise. Both stay off until the phone has said what those settings are.
-//! Nothing else is sent unasked: no reaction, edit, delete or profile change.
+//! send them; typing likewise. Both stay off until the phone has said what those settings are,
+//! and what it said is kept from one start to the next until it says otherwise. Nothing else is
+//! sent unasked: no reaction, edit, delete or profile change.
 
 mod fake;
 mod files;
@@ -92,6 +93,9 @@ const REACTIONS_KEPT: usize = 4_096;
 /// Largest reaction record file read on startup. `REACTIONS_KEPT` rows sit well below this;
 /// anything larger is skipped so an oversized or corrupt file is not parsed under the lock.
 const REACTIONS_FILE_LIMIT: u64 = 2 * 1024 * 1024;
+/// Largest kept-settings file read at a start. The three switches sit far below this in JSON;
+/// anything larger is not the file this adapter wrote, and is skipped.
+const SETTINGS_FILE_LIMIT: u64 = 4 * 1024;
 /// Ballots remembered on one poll. Older ones drop off the list; the choice counts stay.
 const BALLOTS_KEPT: usize = 1_024;
 /// Signal's poll limits, from its desktop schema: a question and each choice are at most this
@@ -772,9 +776,13 @@ struct Live {
     group_calls: HashMap<String, GroupCallTrack>,
     /// Pending incoming Signal group-call ring (`conversation_id`, `group_id`, `era_id`, `caller_aci`, `ring_id`).
     group_ring: Option<IncomingGroupRing>,
-    /// The user's own Signal settings. Off until the phone says.
+    /// The user's own Signal settings, as the phone last shared them: off until it says, and
+    /// what it said is kept at `settings_path` for the next start.
     read_receipts: bool,
     typing: bool,
+    /// `{support}/signal/{aci}.settings`: what the phone last said of those settings. Empty when
+    /// nothing is kept on disk.
+    settings_path: PathBuf,
     /// File sends, by the time Signal gave them, so the phone's copy does not replace the file.
     echoed: VecDeque<u64>,
     /// Disappearing-messages timer per conversation id.
@@ -946,6 +954,38 @@ struct ActiveGroupCall {
 }
 
 impl Live {
+    /// A new memory on what the adapter keeps for this account. The settings are the phone's
+    /// last word, so they hold from the first moment until the phone says otherwise. A start
+    /// with nothing kept, or a kept file that does not read, is off.
+    fn kept(aci: &str) -> Live {
+        let settings_path = settings_path(aci);
+        let said = read_settings(&settings_path).unwrap_or_default();
+        Live {
+            reactions_path: reactions_path(aci),
+            pins_path: pins_path(aci),
+            stickers_path: stickers_path(aci),
+            attachments_path: transfer::attachments_path(aci),
+            settings_path,
+            read_receipts: said.read_receipts,
+            typing: said.typing,
+            link_previews: said.link_previews.unwrap_or(false),
+            ..Live::default()
+        }
+    }
+
+    /// Takes what the phone said of the account's settings and keeps it for the next start.
+    /// The phone saying nothing of link previews leaves what is held, here and in the file.
+    fn note_settings(&mut self, said: &KeptSettings) {
+        self.read_receipts = said.read_receipts;
+        self.typing = said.typing;
+        if let Some(previews) = said.link_previews {
+            self.link_previews = previews;
+        }
+        // What is kept is what holds now, so a start from the file is as this moment is.
+        let held = KeptSettings { read_receipts: self.read_receipts, typing: self.typing, link_previews: Some(self.link_previews) };
+        write_settings(&self.settings_path, &held);
+    }
+
     fn name(&self, id: &str) -> String {
         if let Some(nick) = self.nicknames.get(id).filter(|s| !s.is_empty()) {
             return nick.clone();
@@ -1392,6 +1432,59 @@ fn write_reactions(path: &Path, order: &VecDeque<(String, String)>, book: &HashM
     }
 }
 
+/// What the phone last said of the account's own settings, as `Event::Settings` carries them.
+/// The file is this, in JSON, owned by this adapter and not by the message store. What it does
+/// not say is off: unknown never sends a receipt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct KeptSettings {
+    #[serde(default)]
+    read_receipts: bool,
+    #[serde(default)]
+    typing: bool,
+    /// None when the phone said nothing of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_previews: Option<bool>,
+}
+
+fn settings_path(aci: &str) -> PathBuf {
+    protocol::support_dir().join("signal").join(format!("{aci}.settings"))
+}
+
+/// `None` when nothing is kept or what is there does not read.
+fn read_settings(path: &Path) -> Option<KeptSettings> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return None;
+    };
+    if meta.len() > SETTINGS_FILE_LIMIT {
+        return None;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return None;
+    };
+    serde_json::from_slice::<KeptSettings>(&bytes).ok()
+}
+
+fn write_settings(path: &Path, said: &KeptSettings) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let Ok(bytes) = serde_json::to_vec(said) else {
+        return;
+    };
+    let tmp = path.with_extension("settings.tmp");
+    if std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// The lab's signal-wave13 driver: proves mobile companion linking (#735) and linked-device
 /// message history transfer (#724) end-to-end against a scratch SQLite store.
 pub fn prove_signal_wave13() -> Result<(), String> {
@@ -1527,15 +1620,10 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
     if !supported() {
         return Err(unsupported_reason());
     }
-    // What is learned (names, settings, unread) outlives one connection. Reactions outlive the
-    // process: the file is what a later reaction replaces, once this memory is gone.
-    let live = Arc::new(Mutex::new(Live {
-        reactions_path: reactions_path(&saved.aci),
-        pins_path: pins_path(&saved.aci),
-        stickers_path: stickers_path(&saved.aci),
-        attachments_path: transfer::attachments_path(&saved.aci),
-        ..Live::default()
-    }));
+    // What is learned (names, unread) outlives one connection. The kept files outlive the
+    // process: a later reaction replaces against the reaction record once this memory is gone,
+    // and the settings are the phone's last word until it says otherwise.
+    let live = Arc::new(Mutex::new(Live::kept(&saved.aci)));
     let current: Arc<Mutex<Option<Arc<Account>>>> = Arc::default();
     let (socket_ctx, held, socket_saved, socket_live) = (ctx.clone(), current.clone(), saved.clone(), live.clone());
     std::thread::Builder::new()
@@ -2358,19 +2446,11 @@ fn apply(account: &Account, event: Event) {
             }
         }
         Event::Settings { read_receipts, typing, link_previews } => {
-            let updated_lp = {
-                let mut live = account.live();
-                live.read_receipts = read_receipts;
-                live.typing = typing;
-                if let Some(lp) = link_previews {
-                    live.link_previews = lp;
-                    Some(lp)
-                } else {
-                    None
-                }
-            };
-            if let Some(lp) = updated_lp {
-                ctx.capabilities(capabilities(lp));
+            // Kept as it is taken, so the next start has the phone's word before it answers again.
+            let said = KeptSettings { read_receipts, typing, link_previews };
+            account.live().note_settings(&said);
+            if let Some(previews) = said.link_previews {
+                ctx.capabilities(capabilities(previews));
             }
         }
         Event::TimerChanged { peer, seconds, version } => {
@@ -7562,6 +7642,47 @@ mod tests {
         let oversized = vec![b' '; (REACTIONS_FILE_LIMIT as usize) + 1];
         std::fs::write(&path, oversized).unwrap();
         assert!(read_reactions(&path).is_empty());
+    }
+
+    #[test]
+    fn kept_settings_round_trip_and_nothing_unknown_reads_as_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acct.settings");
+        // Nothing kept, a file that is not the settings, one too large: none of them reads, so
+        // a start from them is off.
+        assert_eq!(read_settings(&path), None);
+        assert_eq!(read_settings(std::path::Path::new("")), None);
+        std::fs::write(&path, br#"{"read_receipts":"yes"}"#).unwrap();
+        assert_eq!(read_settings(&path), None);
+        std::fs::write(&path, vec![b' '; (SETTINGS_FILE_LIMIT as usize) + 1]).unwrap();
+        assert_eq!(read_settings(&path), None);
+
+        // The phone's word is kept as it was said, and nothing else is in the file.
+        let said = KeptSettings { read_receipts: true, typing: false, link_previews: Some(false) };
+        write_settings(&path, &said);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"read_receipts":true,"typing":false,"link_previews":false}"#);
+        assert_eq!(read_settings(&path), Some(said));
+        assert!(!path.with_extension("settings.tmp").exists(), "the temporary file was renamed away");
+
+        // A file that does not say every switch, or says one this build does not know, still
+        // reads; what it does not say is off.
+        std::fs::write(&path, br#"{"typing":true,"later":1}"#).unwrap();
+        assert_eq!(read_settings(&path), Some(KeptSettings { read_receipts: false, typing: true, link_previews: None }));
+
+        // Taking the phone's word keeps it. The phone saying nothing of link previews leaves
+        // what is held, here and in the file, so the next start holds it too.
+        let mut live = Live { settings_path: path.clone(), ..Live::default() };
+        live.note_settings(&KeptSettings { read_receipts: true, typing: true, link_previews: Some(true) });
+        assert!(live.read_receipts && live.typing && live.link_previews);
+        let off = KeptSettings { read_receipts: false, typing: true, link_previews: None };
+        live.note_settings(&off);
+        assert!(!live.read_receipts && live.typing && live.link_previews);
+        assert_eq!(read_settings(&path), Some(KeptSettings { read_receipts: false, typing: true, link_previews: Some(true) }));
+
+        // A memory with no file to keep to still takes the word, and writes nothing.
+        let mut nowhere = Live::default();
+        nowhere.note_settings(&said);
+        assert!(nowhere.read_receipts && !nowhere.typing && !nowhere.link_previews);
     }
 
     #[test]
