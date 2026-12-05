@@ -44,7 +44,7 @@ The order is an estimate of daily use, not measured data.
 | 20 | Spoilers | P1 | Hidden until clicked. |
 | 21 | Pins | P2 | |
 | 22 | Polls, location, contacts, tables, headings | P2 | Placeholder line until then. |
-| — | Slash commands, bot buttons and forms, canvases, scheduled send, edit history, read receipts per message | cut | The GIF and sticker picker is in. Buttons are `MessageKind::Unsupported` plus "Open in {network}". |
+| — | Bot buttons and forms, canvases, scheduled send, edit history, read receipts per message | cut | The GIF and sticker picker is in. Slash commands are out of this list: on Slack a command typed by hand runs and is never posted as text (`polish/09-composer-sending.md`, story 23), and Discord's app commands run from the composer. Buttons are `MessageKind::Unsupported` plus "Open in {network}". |
 
 ## Stories
 
