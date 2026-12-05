@@ -3303,6 +3303,8 @@ pub enum Request {
     /// Forgets the account's session and everything stored for it. Waits up to 5 s for the
     /// network to end the session first. A Tiny server's encrypted history stays on this device
     /// (sealed, its key in the keychain) for a later sign-in there, unless `erase` is set.
+    /// The account is signed out whatever the network said; when it could not be told, the
+    /// answer's `notice` says so.
     SignOut {
         account: AccountKey,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4962,6 +4964,11 @@ pub enum Response {
         /// Shared by the window, chatd, and mediad for this run. Empty on an older chatd.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session: String,
+        /// Something the person should know about the request this answers, in words. A sign-out
+        /// sets it when the network could not be told to end the session, so it may still list
+        /// this device. Empty on every other answer.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        notice: String,
     },
     Changes {
         /// Pass this to the next `Wait`.
@@ -5800,6 +5807,18 @@ mod tests {
         let pending: super::Response = serde_json::from_value(value).unwrap();
         assert!(matches!(pending, super::Response::Members { pending: true, .. }));
         assert_eq!(serde_json::to_value(pending).unwrap()["pending"], true);
+    }
+
+    #[test]
+    fn a_status_notice_is_explicit_and_old_status_answers_still_decode() {
+        let mut value = serde_json::json!({"op": "status", "networks": [], "accounts": [], "media": "stopped", "call": null, "seq": 3});
+        let quiet: super::Response = serde_json::from_value(value.clone()).unwrap();
+        assert!(matches!(quiet, super::Response::Status { ref notice, .. } if notice.is_empty()));
+        assert!(serde_json::to_value(quiet).unwrap().get("notice").is_none());
+        value["notice"] = serde_json::json!("Remove it there.");
+        let said: super::Response = serde_json::from_value(value).unwrap();
+        assert!(matches!(said, super::Response::Status { ref notice, .. } if notice.as_str() == "Remove it there."));
+        assert_eq!(serde_json::to_value(said).unwrap()["notice"], "Remove it there.");
     }
 
     use super::*;

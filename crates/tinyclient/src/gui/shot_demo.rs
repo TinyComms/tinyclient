@@ -1123,6 +1123,7 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
             started: 1,
             // No session: a shot starts nothing that would share it.
             session: String::new(),
+            notice: String::new(),
         },
         // Nothing ever changes: the wait runs out and is asked again, as a quiet chatd's does.
         // The loopback call changes by itself (its picture, its clock): say so a few times a second

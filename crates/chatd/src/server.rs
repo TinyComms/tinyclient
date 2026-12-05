@@ -836,6 +836,11 @@ impl Chat {
     }
 
     fn status(&self) -> Response {
+        self.status_saying("")
+    }
+
+    /// The status, with `notice` as the one thing to tell the person about the request it answers.
+    fn status_saying(&self, notice: &str) -> Response {
         let (call, running) = self.hub.calls.describe();
         let links = self.hub.links();
         let keychain = self.hub.keychain();
@@ -907,6 +912,7 @@ impl Chat {
             keychain,
             started: self.hub.started,
             session: protocol::log_policy::session_id().to_owned(),
+            notice: notice.to_owned(),
         }
     }
 
@@ -4151,11 +4157,16 @@ impl Chat {
         // Taken out of the map first, so nothing else is asked of it; kept until it has had
         // its time to end the session on the network, since dropping it stops its threads.
         let adapter = lock(&self.adapters).remove(&account);
+        // What the network would not do, in words for the person. The account is signed out
+        // either way, so it rides on the answer instead of failing the request.
+        let mut notice = String::new();
         if let Some(adapter) = adapter {
             let (reply, done) = channel();
             adapter.command(Command::SignOut(reply));
             // Answered, or dropped unanswered by an adapter with nothing to end, or too slow.
-            let _ = done.recv_timeout(SIGN_OUT);
+            if let Ok(Err(Refusal::Refused(words))) = done.recv_timeout(SIGN_OUT) {
+                notice = words;
+            }
         }
         let stored = match session::read(account.network) {
             session::Stored::Found(session) => Some(session),
@@ -4188,7 +4199,7 @@ impl Chat {
         self.forget(&account);
         self.hub.set_link(&account, Link::SignedOut, "");
         self.hub.changed(Change::Status);
-        self.status()
+        self.status_saying(&notice)
     }
 
     /// A device transfer moved this account to another device: it is forgotten here without
