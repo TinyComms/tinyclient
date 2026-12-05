@@ -286,9 +286,16 @@ impl Drive for LiveDrive {
     }
 }
 
-/// Said when sign-out cannot reach the phone, so this computer may stay in its paired-device list.
+/// Said when a sign-out could not ask the phone to drop this computer: it cannot reach the
+/// phone, or the pairing has nothing to unpair with.
 pub const STILL_LISTED: &str =
     "This computer may still be listed under Device pairing on your phone. Remove it there.";
+
+/// The answer to a sign-out that could not ask the phone to drop this computer. Why is for the
+/// log: the person is signing out, and the one thing they can do about it is on the phone.
+fn still_listed() -> Refusal {
+    Refusal::Refused(STILL_LISTED.to_owned())
+}
 
 fn parse(session: &str) -> Result<Saved, String> {
     let saved: Saved = serde_json::from_str(session)
@@ -937,7 +944,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                             fake::record(STILL_LISTED);
                         }
                         tracing::warn!("chatd: Messages: {STILL_LISTED}");
-                        let _ = reply.send(Err(Refusal::Refused(STILL_LISTED.to_owned())));
+                        let _ = reply.send(Err(still_listed()));
                     }
                     (None, command) => offline(&ctx, command),
                 },
@@ -2757,11 +2764,14 @@ fn serve(account: &Arc<Account>, command: Command) {
             let _ = reply.send(url.ok_or(Refusal::Unsupported));
         }
         Command::SignOut(reply) => {
-            if let Err(why) = account.drive.unpair() {
+            // Signed out here whatever the phone said. When it could not be asked to drop this
+            // computer, the answer says so for the person: the phone may still list it.
+            let unpaired = account.drive.unpair().map_err(|why| {
                 tracing::warn!("chatd: Messages: {why}");
-            }
+                still_listed()
+            });
             account.drive.close();
-            let _ = reply.send(Ok(()));
+            let _ = reply.send(unpaired);
         }
         Command::SetMute {
             conversation_id,
