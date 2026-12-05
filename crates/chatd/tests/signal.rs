@@ -682,6 +682,59 @@ fn typing_and_receipts_have_a_local_switch_that_stops_the_frames_here() {
 }
 
 #[test]
+fn the_settings_the_phone_shared_are_kept_over_a_restart() {
+    let mut world = World::linked();
+    world.connected();
+    for (at, text) in [(1, "one"), (2, "two")] {
+        world.steer(&format!("incoming grace {} {text}", T0 + at * 1_000));
+    }
+    // The settings were said before either message, so they are taken before the second is stored.
+    world.arrived(GRACE, &id(T0 + 2_000, GRACE));
+    // The phone is away at the next start and says nothing of the settings. What it said before
+    // is all there is, and it said on.
+    std::fs::write(world.dir.join("signal.phone-away"), b"").unwrap();
+    world.restart();
+    world.connected();
+    assert_eq!(world.ask(Request::MarkRead { conversation: key(GRACE), message_id: id(T0 + 1_000, GRACE) }), Response::Ok);
+    world.heard(&format!("read receipts=true {}", id(T0 + 1_000, GRACE)));
+    world.ask(Request::Typing { conversation: key(GRACE), activity: protocol::Compose::Typing });
+    world.heard(&format!("typing {GRACE} started"));
+    world.send(GRACE, "7381", "Tuesday, then", None);
+    // Read back, as the shell does: the answer to the send does not carry the note.
+    let ours = world.until("our message", || world.messages(GRACE).into_iter().find(|message| message.client_id.as_deref() == Some("7381") && message.id != "7381"));
+    assert_eq!(ours.receipt_note, "");
+    // The phone is back with another word. It wins, and it is what is kept from now on.
+    world.steer("receipts off");
+    let kept = || std::fs::read_to_string(world.dir.join("signal").join(format!("{ME}.settings"))).unwrap_or_default();
+    world.until("the phone's last word kept", || kept().contains(r#""read_receipts":false"#).then_some(()));
+    assert_eq!(world.ask(Request::MarkRead { conversation: key(GRACE), message_id: id(T0 + 2_000, GRACE) }), Response::Ok);
+    world.heard(&format!("read receipts=false {}", id(T0 + 2_000, GRACE)));
+}
+
+#[test]
+fn a_phone_that_turned_the_receipts_off_is_still_off_after_a_restart() {
+    let mut world = World::linked();
+    world.connected();
+    for (at, text) in [(1, "one"), (2, "two")] {
+        world.steer(&format!("incoming grace {} {text}", T0 + at * 1_000));
+    }
+    world.arrived(GRACE, &id(T0 + 2_000, GRACE));
+    world.steer("receipts off");
+    let kept = || std::fs::read_to_string(world.dir.join("signal").join(format!("{ME}.settings"))).unwrap_or_default();
+    world.until("the phone's word kept", || kept().contains(r#""read_receipts":false"#).then_some(()));
+    // The phone is away at the next start. What it last said was off, and off it stays: the
+    // failure to avoid is a receipt the account did not agree to.
+    std::fs::write(world.dir.join("signal.phone-away"), b"").unwrap();
+    world.restart();
+    world.connected();
+    assert_eq!(world.ask(Request::MarkRead { conversation: key(GRACE), message_id: id(T0 + 2_000, GRACE) }), Response::Ok);
+    world.heard(&format!("read receipts=false {}", id(T0 + 2_000, GRACE)));
+    world.send(GRACE, "7382", "Quiet", None);
+    let ours = world.until("our message", || world.messages(GRACE).into_iter().find(|message| message.client_id.as_deref() == Some("7382") && message.id != "7382"));
+    assert_eq!(ours.receipt_note, "Read receipts are off");
+}
+
+#[test]
 fn an_unlinked_device_expires_keeps_what_was_read_and_signing_out_unlinks() {
     let world = World::linked();
     world.connected();
