@@ -280,6 +280,90 @@ fn snap_of(group: &Group) -> GroupSnap {
     }
 }
 
+/// One stored group as the contract tells it whole. `announcements_only` is what the vault read
+/// for the group's revision: presage's reading of the group does not say.
+fn info_of(key: &[u8; 32], group: &Group, snap: &GroupSnap, me: &str, announcements_only: bool) -> GroupInfo {
+    let member = snap.members.iter().any(|member| member.id == me);
+    let member_ids = group.members.iter().map(|member| ServiceId::from(member.aci).raw_uuid().to_string()).collect();
+    let admins = group
+        .members
+        .iter()
+        .filter(|member| member.role == Role::Administrator)
+        .map(|member| ServiceId::from(member.aci).raw_uuid().to_string())
+        .collect();
+    let member_access = group.access_control.as_ref().map_or(GroupAccess::Member, |ac| access_of(ac.members));
+    let attributes_access = group.access_control.as_ref().map_or(GroupAccess::Member, |ac| access_of(ac.attributes));
+    let invite_link_access = group.access_control.as_ref().map_or(GroupAccess::Unsatisfiable, |ac| access_of(ac.add_from_invite_link));
+    let invite_link = if !group.invite_link_password.is_empty() && invite_link_access != GroupAccess::Unsatisfiable {
+        format_group_invite_link(key, &group.invite_link_password)
+    } else {
+        String::new()
+    };
+    GroupInfo {
+        id: group_id(key),
+        title: group.title.clone(),
+        description: group.description.clone().unwrap_or_default(),
+        members: group.members.len() as u32,
+        member,
+        member_ids,
+        admins,
+        member_access,
+        attributes_access,
+        invite_link_access,
+        announcements_only,
+        invite_link,
+        timer_secs: snap.timer_secs,
+    }
+}
+
+/// What reading a group from the Groups service answered.
+enum GroupRead {
+    /// The group as it stands. `fetch_group` keeps it whole, so the vault says who may send.
+    Group(Group),
+    /// 403: this account is neither a member nor invited.
+    NotMember,
+    /// The read failed.
+    Failed(Fault),
+}
+
+/// What one message does about who may send in its group.
+#[derive(Debug, PartialEq, Eq)]
+enum SendRuleStep {
+    /// Nothing more: the stored group says who may send, or Signal was asked once and that is that.
+    Settled,
+    /// Read the group now, then decide again with what the read answered.
+    Read,
+    /// Tell the group whole, with who may send as it was just read.
+    Tell,
+    /// The read failed. It is said in the log, and the group stays as it was last told.
+    Failed(Fault),
+}
+
+/// What one message does about who may send in its group. `asked` says whether Signal was already
+/// asked for the group on this connection, `stored` is what the vault says when anything does
+/// (`true`: only the admins), and `read` is what the Groups service answered, or `None` while
+/// nothing was read on this pass.
+///
+/// Once a group is asked on a connection, this decision asks no more, whatever the read answered:
+/// one that Signal fails or refuses costs no websocket, authorization and GET on every message. A
+/// new revision is read apart from this, once, by `note_group_change`. A group that was read is
+/// told whole again, since the telling before the read could not say who may send.
+fn send_rule_step(asked: bool, stored: Option<bool>, read: Option<GroupRead>) -> SendRuleStep {
+    match read {
+        Some(GroupRead::Group(_)) => SendRuleStep::Tell,
+        Some(GroupRead::Failed(fault)) => SendRuleStep::Failed(fault),
+        None if !asked && stored.is_none() => SendRuleStep::Read,
+        _ => SendRuleStep::Settled,
+    }
+}
+
+/// Says in the log that a group could not be read for who may send in it. The group then stays as
+/// it was last told, without the rule, so this line is what explains a composer left open in a
+/// group where only the admins send.
+fn send_rule_unread(id: &str, fault: &Fault) {
+    tracing::warn!("chatd: Signal: who may send in group {id}: {}", super::super::net::redact(&fault.to_string()));
+}
+
 /// Ids whose membership, role, invite or request changed. A rename does not name a person.
 fn people_who_changed(before: &GroupSnap, after: &GroupSnap) -> Vec<String> {
     let was: HashMap<&str, bool> = before.members.iter().map(|member| (member.id.as_str(), member.admin)).collect();
@@ -522,6 +606,7 @@ impl Real {
                         names: HashMap::new(),
                         groups: HashMap::new(),
                         known: GroupRevisions::default(),
+                        send_rule_settled: HashSet::new(),
                         blocked_acis: HashSet::new(),
                         blocked_groups: HashSet::new(),
                         blocked_numbers: HashSet::new(),
@@ -982,6 +1067,10 @@ struct Session {
     groups: HashMap<String, [u8; 32]>,
     /// Last revision applied for a group, and the snapshot behind it. The first one is not announced.
     known: GroupRevisions,
+    /// Groups that are not asked again who may send on this connection: their send rule was known
+    /// when they were told, or they were asked once, whatever that answered. A group is put here
+    /// before it is read, so a read that fails costs no second websocket.
+    send_rule_settled: HashSet<String>,
     /// Currently blocked ACIs and group ids, so a `SyncMessage.blocked` write sends the full list.
     blocked_acis: HashSet<String>,
     blocked_groups: HashSet<String>,
@@ -1355,42 +1444,58 @@ impl Session {
             let id = group_id(&key);
             let revision = group.revision;
             let snap = snap_of(&group);
-            let timer_secs = snap.timer_secs;
-            let member = snap.members.iter().any(|member| member.id == self.me);
-            let member_ids = group.members.iter().map(|member| ServiceId::from(member.aci).raw_uuid().to_string()).collect();
-            let admins = group
-                .members
-                .iter()
-                .filter(|member| member.role == Role::Administrator)
-                .map(|member| ServiceId::from(member.aci).raw_uuid().to_string())
-                .collect();
-            let member_access = group.access_control.as_ref().map_or(GroupAccess::Member, |ac| access_of(ac.members));
-            let attributes_access = group.access_control.as_ref().map_or(GroupAccess::Member, |ac| access_of(ac.attributes));
-            let invite_link_access = group.access_control.as_ref().map_or(GroupAccess::Unsatisfiable, |ac| access_of(ac.add_from_invite_link));
-            let invite_link = if !group.invite_link_password.is_empty() && invite_link_access != GroupAccess::Unsatisfiable {
-                format_group_invite_link(&key, &group.invite_link_password)
-            } else {
-                String::new()
-            };
+            let announcements_only = self.vault.announcements_only(key);
+            let info = info_of(&key, &group, &snap, &self.me, announcements_only.unwrap_or(false));
             self.groups.insert(id.clone(), key);
             self.known.seed(id.clone(), revision, snap);
-            told.push(GroupInfo {
-                id,
-                title: group.title,
-                description: group.description.unwrap_or_default(),
-                members: group.members.len() as u32,
-                member,
-                member_ids,
-                admins,
-                member_access,
-                attributes_access,
-                invite_link_access,
-                announcements_only: false,
-                invite_link,
-                timer_secs,
-            });
+            if announcements_only.is_some() {
+                self.send_rule_settled.insert(id);
+            }
+            told.push(info);
         }
         self.tell(Event::Groups(told));
+    }
+
+    /// One stored group, told whole: what `groups_changed` tells of every group, for the one whose
+    /// revision was just read or applied.
+    async fn group_told(&mut self, id: &str) {
+        let Some(key) = self.groups.get(id).copied() else {
+            return;
+        };
+        let Some(group) = self.vault.group(key).await.ok().flatten() else {
+            return;
+        };
+        let announcements_only = self.vault.announcements_only(key).unwrap_or(false);
+        let info = info_of(&key, &group, &snap_of(&group), &self.me, announcements_only);
+        self.tell(Event::Groups(vec![info]));
+    }
+
+    /// Reads a group once more for the one thing its stored copy does not say: whether only admins
+    /// may send. Presage stores a group without it; `fetch_group` keeps what it reads whole.
+    async fn read_send_rule(&mut self, key: &[u8; 32]) -> GroupRead {
+        match self.fetch_group(key).await {
+            Ok(Some(group)) => GroupRead::Group(group),
+            Ok(None) => GroupRead::NotMember,
+            Err(fault) => GroupRead::Failed(fault),
+        }
+    }
+
+    /// Settles who may send in a group for this connection: Signal is asked at most once, and the
+    /// group is told whole with what was read. Presage stores a group without saying who may send
+    /// in it, so a stored copy that says nothing is read once. The group is marked asked before
+    /// the read, so one that fails costs no second websocket, not on this message and not on the
+    /// next.
+    async fn settle_send_rule(&mut self, id: &str, key: &[u8; 32]) {
+        let asked = !self.send_rule_settled.insert(id.to_owned());
+        if send_rule_step(asked, self.vault.announcements_only(*key), None) != SendRuleStep::Read {
+            return;
+        }
+        let read = self.read_send_rule(key).await;
+        match send_rule_step(asked, self.vault.announcements_only(*key), Some(read)) {
+            SendRuleStep::Tell => self.group_told(id).await,
+            SendRuleStep::Failed(fault) => send_rule_unread(id, &fault),
+            SendRuleStep::Settled | SendRuleStep::Read => {}
+        }
     }
 
     /// Why the messages ended: an unlinked device is told apart from a dropped connection.
@@ -1436,12 +1541,16 @@ impl Session {
                 let id = group_id(&key);
                 if !self.known.contains(&id) {
                     self.groups.insert(id.clone(), key);
+                    // Presage has just stored this group, without saying who may send in it.
+                    self.settle_send_rule(&id, &key).await;
                     self.groups_changed().await;
                     return Peer::Group(id);
                 }
                 if let Some(revision) = group.and_then(|group| group.revision) {
                     self.note_group_change(&id, &key, revision).await;
                 }
+                // A group first told while nothing said who may send in it is read here, once.
+                self.settle_send_rule(&id, &key).await;
                 Peer::Group(id)
             }
             None => Peer::Direct(person.to_owned()),
@@ -1488,25 +1597,40 @@ impl Session {
         let Some(mut group) = self.vault.group_keys().ok().and_then(|groups| groups.into_iter().find(|(stored, _)| stored == key).map(|(_, group)| group)) else {
             return;
         };
-        if group.revision < revision {
+        // The group is read once more when the stored one is behind this message, and when nothing
+        // says who may send in it: presage's reading of a group drops that, so a revision it just
+        // stored does not have it. That is also the ask for who may send: the group is marked
+        // asked first, so the same message asks no second time.
+        let behind = group.revision < revision;
+        if behind || self.vault.announcements_only(*key).is_none() {
+            self.send_rule_settled.insert(id.to_owned());
             // The fetch behind this message failed, which is all a removed member ever gets.
-            // Ask once more: the answer is the new group, or that we are out of it. Any other
-            // failure leaves the revision unapplied, so the next message asks again.
-            match self.fetch_group(key).await {
-                Ok(Some(fresh)) => group = fresh,
-                Ok(None) => {
+            // Ask once more: the answer is the new group, or that we are out of it. A failure with
+            // nothing newer stored leaves the revision unapplied, so the next message asks again.
+            match self.read_send_rule(key).await {
+                // Kept whole by `fetch_group`, with who may send.
+                GroupRead::Group(fresh) => group = fresh,
+                GroupRead::NotMember => {
                     let me = self.me.clone();
                     group.members.retain(|m| ServiceId::from(m.aci).raw_uuid().to_string() != me);
-                    group.revision = revision;
+                    group.revision = group.revision.max(revision);
+                    // Kept, so the same revision is not asked for again.
+                    let _ = self.vault.save_group(*key, group).await;
+                    let Some(kept) = self.vault.group(*key).await.ok().flatten() else {
+                        return;
+                    };
+                    group = kept;
                 }
-                Err(_) => return,
+                GroupRead::Failed(fault) => {
+                    send_rule_unread(id, &fault);
+                    // Behind this message nothing is stored to apply: the revision stays unapplied,
+                    // so the next message asks again. Of this revision, the stored group is applied
+                    // as stored, and only who may send stays unsaid on this connection.
+                    if behind {
+                        return;
+                    }
+                }
             }
-            // Kept, so the same revision is not asked for again.
-            let _ = self.vault.save_group(*key, group).await;
-            let Some(kept) = self.vault.group(*key).await.ok().flatten() else {
-                return;
-            };
-            group = kept;
         }
         let stored_revision = group.revision;
         let after = snap_of(&group);
@@ -1523,18 +1647,22 @@ impl Session {
             names.insert(person, name);
         }
         let delta = group_delta(&before, &after, &me, |person| names.get(person).cloned().unwrap_or_default());
-        if delta.lines.is_empty() {
-            return;
+        // Told whole before the lines: who may send, and what this account may do in the group,
+        // can change with a revision, and no line says so. A member added back to a group where
+        // only admins send is written read-only at once, with the rule as it was just read, and
+        // not open until a telling after the lines closes it.
+        self.group_told(id).await;
+        if !delta.lines.is_empty() {
+            self.tell(Event::GroupChanged {
+                peer: Peer::Group(id.to_owned()),
+                by: String::new(),
+                changes: delta.lines,
+                title: delta.title,
+                description: delta.description,
+                left: delta.left,
+                rejoined: delta.rejoined,
+            });
         }
-        self.tell(Event::GroupChanged {
-            peer: Peer::Group(id.to_owned()),
-            by: String::new(),
-            changes: delta.lines,
-            title: delta.title,
-            description: delta.description,
-            left: delta.left,
-            rejoined: delta.rejoined,
-        });
     }
 
     /// A long text read whole from its attachment. None when it is not one, or the read failed.
@@ -2977,7 +3105,8 @@ impl Session {
         Ok((push, groups_mgr, auth))
     }
 
-    /// Reads a group from the Groups service. `None` when the service says this account is not
+    /// Reads a group from the Groups service and keeps it, with whether only admins may send, which
+    /// presage's own reading of a group drops. `None` when the service says this account is not
     /// in the group: it answers 403 to anyone who is neither a member nor invited.
     async fn fetch_group(&mut self, key: &[u8; 32]) -> Result<Option<presage::model::groups::Group>, Fault> {
         let (push, _, auth) = self.group_session(key).await?;
@@ -2999,7 +3128,10 @@ impl Session {
         }
         let bytes = resp.bytes().await.map_err(|err| Fault::Net(err.to_string()))?;
         let encrypted: presage::proto::Group = prost::Message::decode(bytes).map_err(|err| Fault::Net(err.to_string()))?;
-        presage::libsignal_service::groups_v2::decrypt_group(key, encrypted).map(|group| Some(group.into())).map_err(|err| Fault::Net(err.to_string()))
+        let decrypted: presage::libsignal_service::groups_v2::Group =
+            presage::libsignal_service::groups_v2::decrypt_group(key, encrypted).map_err(|err| Fault::Net(err.to_string()))?;
+        self.vault.keep_decrypted_group(*key, &decrypted).await.map_err(|err| Fault::Net(err.to_string()))?;
+        Ok(Some(decrypted.into()))
     }
 
     async fn patch_group(&mut self, group_id: &str, actions: presage::proto::group_change::Actions) -> Result<(), Fault> {
@@ -3030,7 +3162,7 @@ impl Session {
             if status == reqwest::StatusCode::CONFLICT {
                 if let Ok(encrypted) = groups_mgr.fetch_encrypted_group(&mut rand::rng(), &key).await {
                     if let Ok(decrypted) = presage::libsignal_service::groups_v2::decrypt_group(&key, encrypted) {
-                        let _ = self.vault.save_group(key, decrypted).await;
+                        let _ = self.vault.keep_decrypted_group(key, &decrypted).await;
                         self.groups_changed().await;
                     }
                 }
@@ -3042,7 +3174,7 @@ impl Session {
         if let Ok(encrypted) = groups_mgr.fetch_encrypted_group(&mut rand::rng(), &key).await {
             if let Ok(decrypted) = presage::libsignal_service::groups_v2::decrypt_group(&key, encrypted) {
                 let rev = decrypted.version;
-                let _ = self.vault.save_group(key, decrypted).await;
+                let _ = self.vault.keep_decrypted_group(key, &decrypted).await;
                 let ctx = GroupContextV2 {
                     master_key: Some(key.to_vec()),
                     revision: Some(rev),
@@ -4867,7 +4999,7 @@ impl Linker for RealLinker {
         // Closed before the user saw it finish: undone, never left on the account.
         if cancelled.load(Ordering::Relaxed) {
             let (ready_tx, _) = async_mpsc::unbounded_channel();
-            let mut session = Session { manager, vault: store.clone(), me: aci, events: channel().0, names: HashMap::new(), groups: HashMap::new(), known: GroupRevisions::default(), blocked_acis: HashSet::new(), blocked_groups: HashSet::new(), blocked_numbers: HashSet::new(), blocked_known: false, ready_sends: ready_tx };
+            let mut session = Session { manager, vault: store.clone(), me: aci, events: channel().0, names: HashMap::new(), groups: HashMap::new(), known: GroupRevisions::default(), send_rule_settled: HashSet::new(), blocked_acis: HashSet::new(), blocked_groups: HashSet::new(), blocked_numbers: HashSet::new(), blocked_known: false, ready_sends: ready_tx };
             let _ = local.block_on(&runtime, session.unlink());
             drop(session);
             vault::remove(&pending);
@@ -5123,6 +5255,44 @@ mod tests {
         assert_eq!(ctx.master_key.as_deref(), Some(&target_key[..]));
         assert_eq!(ctx.revision, Some(7));
         vault::remove(&path);
+    }
+
+    /// A group as presage reads it back from the vault.
+    fn stored_group() -> Group {
+        Group {
+            title: "Team".into(),
+            avatar: String::new(),
+            disappearing_messages_timer: None,
+            access_control: None,
+            revision: 7,
+            members: Vec::new(),
+            pending_members: Vec::new(),
+            requesting_members: Vec::new(),
+            invite_link_password: Vec::new(),
+            description: Some("Tuesdays".into()),
+        }
+    }
+
+    #[test]
+    fn a_group_is_asked_once_a_connection_who_may_send_in_it() {
+        use SendRuleStep::{Failed, Read, Settled, Tell};
+        // Nothing stored says who may send, and Signal was not asked for this group: read it once.
+        assert_eq!(send_rule_step(false, None, None), Read);
+        // The stored group says, admins only or open to all: Signal is not asked.
+        assert_eq!(send_rule_step(false, Some(true), None), Settled);
+        assert_eq!(send_rule_step(false, Some(false), None), Settled);
+        // Asked once already, whatever that answered: a group Signal fails or refuses costs no
+        // websocket, authorization and GET on every message after.
+        assert_eq!(send_rule_step(true, None, None), Settled);
+
+        // A group that was read is told whole, with who may send as the vault says since.
+        assert_eq!(send_rule_step(false, Some(true), Some(GroupRead::Group(stored_group()))), Tell);
+        assert_eq!(send_rule_step(false, Some(false), Some(GroupRead::Group(stored_group()))), Tell);
+        // Not a member: nothing new is said of the group.
+        assert_eq!(send_rule_step(false, None, Some(GroupRead::NotMember)), Settled);
+        // A failed read is handed back to be said in the log, not turned into "open to all".
+        let fault = Fault::Net("group fetch: 503".into());
+        assert_eq!(send_rule_step(false, None, Some(GroupRead::Failed(fault.clone()))), Failed(fault));
     }
 
     #[test]
