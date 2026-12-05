@@ -2,25 +2,83 @@
 //! (Google Messages, Tiny servers, etc.).
 //!
 //! Fetches HTML metadata (`og:title`, `og:site_name`, `og:description`, `<title>`,
-//! `<meta name="description">`) with a strict timeout and byte cap, and caches results in memory.
+//! `<meta name="description">`) with a strict timeout and byte cap, and remembers every link it
+//! looked up. Links wait in one queue that one thread reads in turn, so a page of links is
+//! never a thread each.
 
 use protocol::Preview;
-use std::collections::HashMap;
 use std::io::Read;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 /// Maximum HTML bytes read from a page while looking for title/description metadata.
 const MAX_HTML_BYTES: u64 = 256 * 1024;
 /// Network timeout for a single unfurl fetch.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum cached URLs kept in memory.
+/// Most links the cache keeps. Past it the oldest leaves.
 const CACHE_CAP: usize = 256;
+/// Longest link the cache keeps, in bytes. A longer one is looked up each time and not kept.
+const LINK_CAP: usize = 2048;
+/// Most links waiting for their preview. Past it a link is left without one until its message
+/// is read again.
+const QUEUE_CAP: usize = 64;
 
-static GLOBAL_CACHE: OnceLock<Mutex<HashMap<String, Option<Preview>>>> = OnceLock::new();
+/// The links looked up so far, oldest first. `None` is a link that was looked up and has no
+/// preview: it is kept too, so its page is not asked for again.
+#[derive(Default)]
+pub struct Cache {
+    links: Vec<(String, Option<Preview>)>,
+}
 
-fn global_cache() -> &'static Mutex<HashMap<String, Option<Preview>>> {
-    GLOBAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+impl Cache {
+    /// What is kept for `url`: `Some(None)` is a link known to have no preview.
+    pub fn get(&self, url: &str) -> Option<Option<Preview>> {
+        self.links
+            .iter()
+            .find(|(kept, _)| kept.as_str() == url)
+            .map(|(_, preview)| preview.clone())
+    }
+
+    /// Keeps `result` for `url`. True when that added a link without a preview to the cache or
+    /// took one out, which is the part chatd keeps between runs.
+    pub fn insert(&mut self, url: &str, result: Option<Preview>) -> bool {
+        if url.len() > LINK_CAP {
+            return false;
+        }
+        if let Some(kept) = self.links.iter_mut().find(|(kept, _)| kept.as_str() == url) {
+            let changed = kept.1.is_none() != result.is_none();
+            kept.1 = result;
+            return changed;
+        }
+        let mut changed = result.is_none();
+        // A full cache loses its oldest link first.
+        if self.links.len() >= CACHE_CAP {
+            changed |= self.links.remove(0).1.is_none();
+        }
+        self.links.push((url.to_owned(), result));
+        changed
+    }
+
+    /// The links that have no preview, as chatd keeps them between runs. A link with a preview
+    /// keeps it on its message.
+    pub fn kept(&self) -> String {
+        let bare: Vec<&str> = self
+            .links
+            .iter()
+            .filter(|(_, preview)| preview.is_none())
+            .map(|(url, _)| url.as_str())
+            .collect();
+        serde_json::to_string(&bare).unwrap_or_default()
+    }
+
+    /// The cache as an earlier run kept it. One that cannot be read is empty: its links are
+    /// looked up again, which costs a request and is never wrong.
+    pub fn read(kept: &str) -> Cache {
+        let bare: Vec<String> = serde_json::from_str(kept).unwrap_or_default();
+        Cache {
+            links: bare.into_iter().map(|url| (url, None)).collect(),
+        }
+    }
 }
 
 /// Extracts the first `http://` or `https://` URL from message text, trimming trailing
@@ -44,33 +102,65 @@ pub fn extract_url(text: &str) -> Option<String> {
     None
 }
 
-/// Fetches a link preview card for `url`, using the process-wide in-memory cache.
-pub fn fetch(url: &str) -> Option<Preview> {
-    fetch_with_cache(url, global_cache())
+/// Looks `url` up. A link looked up before is answered from `cache`. The second value is true
+/// when a link without a preview was added to the cache or left it, so chatd keeps the cache.
+pub fn fetch_with_cache(url: &str, cache: &Mutex<Cache>) -> (Option<Preview>, bool) {
+    {
+        let cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(kept) = cache.get(url) {
+            return (kept, false);
+        }
+    }
+    // Not held while the page is asked for: a slow page would hold every other link up.
+    let result = fetch_uncached(url);
+    let kept = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(url, result.clone());
+    (result, kept)
 }
 
-/// Fetches a link preview card for `url` using a caller-provided cache (handy for isolated tests).
-pub fn fetch_with_cache(
-    url: &str,
-    cache: &Mutex<HashMap<String, Option<Preview>>>,
-) -> Option<Preview> {
-    {
-        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(hit) = guard.get(url) {
-            return hit.clone();
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Where links wait for their preview. One thread reads them in turn, first asked first
+/// answered, so a page of links never starts a thread each. Dropping the queue ends the thread
+/// once what is in it is done.
+pub struct Queue {
+    send: mpsc::SyncSender<Job>,
+}
+
+impl Queue {
+    /// Starts that thread. It uses nothing while no link waits.
+    pub fn start() -> Queue {
+        let (send, jobs) = mpsc::sync_channel::<Job>(QUEUE_CAP);
+        if let Err(err) = std::thread::Builder::new()
+            .name("messages-unfurl".into())
+            .spawn(move || {
+                for job in jobs {
+                    // One link that panics must not leave the rest without their preview.
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                        tracing::warn!("chatd: looking up a link for a preview failed");
+                    }
+                }
+            })
+        {
+            tracing::warn!("chatd: no thread to look links up, so no link previews: {err}");
         }
+        Queue { send }
     }
-    let result = fetch_uncached(url);
-    {
-        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= CACHE_CAP && !guard.contains_key(url) {
-            if let Some(oldest) = guard.keys().next().cloned() {
-                guard.remove(&oldest);
+
+    /// Adds `job`. False when the queue is full or its thread is gone: the job is dropped, and
+    /// a link that is dropped is looked up the next time its message is read.
+    pub fn add(&self, job: Job) -> bool {
+        match self.send.try_send(job) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                tracing::debug!("chatd: too many links wait for a preview; one is left for the next time its message is read");
+                false
             }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
         }
-        guard.insert(url.to_owned(), result.clone());
     }
-    result
 }
 
 /// Redirects followed for one page. Each one is checked the same way as the first address.
@@ -373,17 +463,100 @@ Connection: close
             }
         });
 
-        let cache = Mutex::new(HashMap::new());
+        let cache = Mutex::new(Cache::default());
         let url = format!("http://{addr}/article");
-        let first = fetch_with_cache(&url, &cache).expect("preview");
+        let (first, kept) = fetch_with_cache(&url, &cache);
+        let first = first.expect("preview");
         assert_eq!(first.title, "Tiny & Fast");
         assert_eq!(first.site, "Example News");
         assert_eq!(first.description, "A short summary.");
+        assert!(!kept, "a link with a preview keeps it on its message, so the note does not change");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Second call hits the in-memory cache without contacting the server again.
-        let second = fetch_with_cache(&url, &cache).expect("cached preview");
-        assert_eq!(second, first);
+        // Second call hits the cache without contacting the server again.
+        let (second, kept) = fetch_with_cache(&url, &cache);
+        assert_eq!(second, Some(first));
+        assert!(!kept);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_link_with_no_preview_is_remembered_between_runs() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+
+        let first = Mutex::new(Cache::default());
+        let url = format!("http://{addr}/gone");
+        let (none, kept) = fetch_with_cache(&url, &first);
+        assert!(none.is_none() && kept, "a link without a preview is what the note keeps");
+
+        // The next run starts from that note and asks for the page again not once.
+        let next = Mutex::new(Cache::read(&first.lock().unwrap().kept()));
+        let (again, kept) = fetch_with_cache(&url, &next);
+        assert!(again.is_none() && !kept);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the page was asked for again after a restart");
+        assert_eq!(next.lock().unwrap().get("/elsewhere"), None, "only a link that was looked up is kept");
+    }
+
+    #[test]
+    fn the_cache_keeps_the_newest_links_and_no_long_one() {
+        let mut cache = Cache::default();
+        for n in 0..CACHE_CAP {
+            assert!(cache.insert(&format!("https://example.com/{n}"), None));
+        }
+        assert!(cache.insert("https://example.com/last", None));
+        assert_eq!(cache.get("https://example.com/0"), None, "the oldest link left the full cache");
+        assert_eq!(cache.get("https://example.com/1"), Some(None), "the rest is still kept");
+
+        // A link this long is looked up each time and never kept.
+        let long = format!("https://example.com/{}", "a".repeat(LINK_CAP));
+        assert!(!cache.insert(&long, None));
+        assert_eq!(cache.get(&long), None);
+
+        // A link that gains a preview leaves the note, and one that loses it comes back.
+        let page = parse_html("https://example.com/1", "<html><head><title>Page</title></head></html>");
+        assert!(cache.insert("https://example.com/1", page.clone()));
+        assert_eq!(cache.get("https://example.com/1"), Some(page));
+        assert!(cache.insert("https://example.com/1", None));
+        assert_eq!(cache.get("https://example.com/1"), Some(None));
+    }
+
+    #[test]
+    fn the_queue_runs_its_jobs_in_turn_and_takes_no_more_than_it_holds() {
+        use std::sync::mpsc;
+        let queue = Queue::start();
+        let (started, began) = mpsc::channel();
+        let (gate, gated) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        assert!(queue.add(Box::new(move || {
+            let _ = started.send(());
+            let _ = gated.recv();
+        })));
+        began.recv().unwrap();
+
+        // The first job waits, so every other one waits in the queue behind it.
+        for n in 0..QUEUE_CAP {
+            let done = done.clone();
+            assert!(queue.add(Box::new(move || {
+                let _ = done.send(n);
+            })));
+        }
+        assert!(!queue.add(Box::new(|| {})), "a full queue takes no more");
+        drop(done);
+        gate.send(()).unwrap();
+
+        // The channel ends once every queued job has run.
+        let order: Vec<usize> = finished.iter().collect();
+        assert_eq!(order, (0..QUEUE_CAP).collect::<Vec<_>>());
     }
 }
