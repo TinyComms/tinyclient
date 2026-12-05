@@ -169,7 +169,11 @@ fn message_rows() -> Vec<(String, Vec<String>)> {
         row("Quote reply", quote),
         row("Threads", |network| flag(ceiling(network).threads)),
         row("Edit own message", |network| flag(ceiling(network).edit)),
-        row("Delete own message", |network| flag(ceiling(network).delete)),
+        // A network that deletes on this side alone (Messages) still deletes an own message.
+        row("Delete own message", |network| {
+            let caps = ceiling(network);
+            flag(caps.delete || caps.delete_for_me)
+        }),
         row("Pins", |network| flag(ceiling(network).pins)),
         row("Search this conversation", |network| flag(ceiling(network).search)),
         row("Search everywhere", |network| flag(ceiling(network).search_global)),
@@ -266,6 +270,17 @@ mod tests {
         assert!(!text.contains("([#"));
         let row = text.lines().find(|line| line.starts_with("| Group audio |")).expect("group audio row");
         assert_eq!(cells(row)[7], "N");
+    }
+
+    #[test]
+    fn a_network_that_deletes_only_for_me_still_lists_deleting_its_own_messages() {
+        // An SMS cannot be unsent, so Messages reports `delete_for_me` alone. The window follows
+        // that and offers "Delete for me", which does remove an own text from this side.
+        let messages = super::super::messages::capability_ceiling();
+        assert!(!messages.delete && messages.delete_for_me);
+        let table = markdown();
+        let row = table.lines().find(|line| line.starts_with("| Delete own message |")).expect("delete own message row");
+        assert_eq!(cells(row)[6], "N");
     }
 
     fn cells(row: &str) -> Vec<&str> {
