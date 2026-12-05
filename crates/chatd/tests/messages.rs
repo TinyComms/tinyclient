@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -2043,7 +2043,10 @@ fn create_group_starts_a_named_group_conversation_with_multiple_numbers() {
     }
 }
 
-/// The page the loopback page server shows for a link.
+/// A page the loopback page server shows that has no title and no description.
+const BARE: &str = r#"<!doctype html><html><head></head><body><p>Nothing to show here.</p></body></html>"#;
+
+/// A page the loopback page server shows that has a title and a description, so it has a preview.
 const PAGE: &str = r#"<!doctype html><html><head>
                 <meta property="og:title" content="Bridge Schedule">
                 <meta property="og:site_name" content="Club News">
@@ -2054,42 +2057,78 @@ const PAGE: &str = r#"<!doctype html><html><head>
 struct Pages {
     addr: std::net::SocketAddr,
     hits: Arc<AtomicUsize>,
+    /// The paths asked for, oldest request first.
+    requests: Arc<Mutex<Vec<String>>>,
     /// The most requests that were open at one time.
     peak: Arc<AtomicUsize>,
 }
 
-/// Starts one. It counts its hits, holds every answer for `hold`, answers 404 to a link with
-/// `dead` in its path and [`PAGE`] to anything else.
-fn pages(hold: Duration) -> Pages {
+impl Pages {
+    /// The paths asked for so far, oldest request first.
+    fn asked(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// Keeps every answer of a page server back until [`Gate::open`] is called. The flag says
+/// whether the gate is open.
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    /// Waits while the gate is shut. Every thread that waited goes on once it is open.
+    fn wait(&self) {
+        let (open, wake) = &*self.0;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = wake.wait(open).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        let (open, wake) = &*self.0;
+        *open.lock().unwrap() = true;
+        wake.notify_all();
+    }
+}
+
+/// Starts one. It counts its hits, holds every answer for as long as `hold` waits, answers 404
+/// to a link with `dead` in its path, [`BARE`] to one with `bare`, and [`PAGE`] to anything else.
+fn pages(hold: impl Fn() + Send + Clone + 'static) -> Pages {
     use std::io::Read;
     use std::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
     let open = Arc::new(AtomicUsize::new(0));
-    let (counted, highest, busy) = (hits.clone(), peak.clone(), open.clone());
+    let (counted, highest, busy, logged) = (hits.clone(), peak.clone(), open.clone(), requests.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (counted, highest, busy) = (counted.clone(), highest.clone(), busy.clone());
+            let (counted, highest, busy, logged, hold) = (counted.clone(), highest.clone(), busy.clone(), logged.clone(), hold.clone());
             std::thread::spawn(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
                 highest.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                 let mut stream = stream;
-                let mut asked = Vec::new();
+                let mut request = Vec::new();
                 let mut buf = [0u8; 1024];
                 // The request line says which page is asked for.
-                while !asked.contains(&b'\n') {
+                while !request.contains(&b'\n') {
                     match stream.read(&mut buf) {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => asked.extend_from_slice(&buf[..n]),
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
                     }
                 }
-                std::thread::sleep(hold);
+                let path = String::from_utf8_lossy(&request).split(' ').nth(1).unwrap_or("").to_owned();
+                logged.lock().unwrap().push(path);
+                hold();
                 // Counted out before the answer: a client that comes back at once is never two.
                 busy.fetch_sub(1, Ordering::SeqCst);
-                let (status, body) = if asked.starts_with(b"GET /dead") {
+                let (status, body) = if request.starts_with(b"GET /dead") {
                     ("404 Not Found", "")
+                } else if request.starts_with(b"GET /bare") {
+                    ("200 OK", BARE)
                 } else {
                     ("200 OK", PAGE)
                 };
@@ -2101,12 +2140,38 @@ fn pages(hold: Duration) -> Pages {
             });
         }
     });
-    Pages { addr, hits, peak }
+    Pages { addr, hits, requests, peak }
+}
+
+/// A page server that answers nothing until the returned `open` is called.
+fn gated() -> (Pages, impl Fn() + Send + 'static) {
+    let gate = Gate::default();
+    let server = pages({
+        let gate = gate.clone();
+        move || gate.wait()
+    });
+    (server, move || gate.open())
+}
+
+/// Asserts that `holds` stays true for a moment, looked at every 30 ms, so that a write which
+/// comes late is caught as well.
+fn still(what: &str, mut holds: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        assert!(holds(), "{what}");
+        sleep(Duration::from_millis(30));
+    }
+}
+
+/// How many notes the store keeps for this account, read from chatd's own file while it runs.
+fn notes(dir: &std::path::Path) -> i64 {
+    let db = rusqlite::Connection::open(dir.join("chat.sqlite")).unwrap();
+    db.query_row("SELECT COUNT(*) FROM name WHERE account = ?1", [ME], |row| row.get(0)).unwrap()
 }
 
 #[test]
 fn link_previews_unfurl_for_known_contacts_and_skip_unknown_numbers_and_spam() {
-    let server = pages(Duration::ZERO);
+    let server = pages(|| {});
     let addr = server.addr;
     let hits = &server.hits;
 
@@ -2151,17 +2216,16 @@ fn link_previews_unfurl_for_known_contacts_and_skip_unknown_numbers_and_spam() {
 }
 
 #[test]
-fn a_link_with_no_preview_is_not_fetched_again_after_a_restart() {
-    let server = pages(Duration::ZERO);
+fn a_page_with_no_preview_is_not_fetched_again_after_a_restart() {
+    let server = pages(|| {});
     let hits = &server.hits;
     let mut world = World::linked();
     world.connected();
-    let dead = format!("See http://{}/dead", server.addr);
+    // A page that answered and has no title and no description. That is kept, so it is not asked for again.
+    let bare = format!("See http://{}/bare", server.addr);
     let good = format!("Look at http://{}/good", server.addr);
 
-    // Links are looked up first asked first answered, so the one with no page is done
-    // once the other shows its preview.
-    world.steer(&format!("incoming grace {dead}"));
+    world.steer(&format!("incoming grace {bare}"));
     world.steer(&format!("incoming grace {good}"));
     let kept = world.until("link preview card", || {
         world
@@ -2170,15 +2234,16 @@ fn a_link_with_no_preview_is_not_fetched_again_after_a_restart() {
             .find(|m| m.text == good && !m.previews.is_empty())
     });
     assert_eq!(kept.previews[0].title, "Bridge Schedule");
-    assert!(world.arrived(GRACE, &dead).previews.is_empty());
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "each link was looked up once");
+    world.until("the page with no preview is looked up too", || (hits.load(Ordering::SeqCst) == 2).then_some(()));
+    assert!(world.arrived(GRACE, &bare).previews.is_empty(), "the page with no preview has none to show: {:?}", server.asked());
 
-    // chatd is started again: what it looked up is still known, so neither page is asked for.
+    // chatd is started again: the page that said it has no preview is still known, and the
+    // other keeps its preview on its message, so neither is asked for.
     world.restart();
     world.connected();
-    world.steer(&format!("incoming grace {dead}"));
+    world.steer(&format!("incoming grace {bare}"));
     sleep(Duration::from_millis(500));
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "a link that had no preview was fetched again after a restart");
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "a page that said it has no preview was fetched again after a restart");
     world.steer(&format!("incoming grace {good}"));
     sleep(Duration::from_millis(500));
     assert_eq!(hits.load(Ordering::SeqCst), 2, "a kept preview was fetched again after a restart");
@@ -2186,9 +2251,152 @@ fn a_link_with_no_preview_is_not_fetched_again_after_a_restart() {
 }
 
 #[test]
+fn a_page_that_could_not_be_got_is_asked_for_again_after_a_restart() {
+    let server = pages(|| {});
+    let hits = &server.hits;
+    let mut world = World::linked();
+    world.connected();
+    // The site is down: the page answers 404. That says nothing about the link, so it is kept
+    // for this connection alone.
+    let dead = format!("Gone http://{}/dead", server.addr);
+    world.steer(&format!("incoming grace {dead}"));
+    world.until("the page is asked for", || (hits.load(Ordering::SeqCst) == 1).then_some(()));
+    assert!(world.arrived(GRACE, &dead).previews.is_empty());
+
+    // On the same connection it is not asked for twice.
+    world.steer(&format!("incoming grace {dead}"));
+    sleep(Duration::from_millis(500));
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "a link was looked up twice on one connection");
+
+    // chatd is started again, and the page is asked for again: the site may be up by now.
+    world.restart();
+    world.connected();
+    world.steer(&format!("incoming grace {dead}"));
+    world.until("the page is asked for again after a restart", || (hits.load(Ordering::SeqCst) == 2).then_some(()));
+    assert!(world.arrived(GRACE, &dead).previews.is_empty(), "a page that is still down has no preview to show");
+}
+
+#[test]
+fn a_lookup_that_is_running_at_sign_out_writes_nothing_afterwards() {
+    // The page has no preview: its link is what the note would keep.
+    let (server, answer) = gated();
+    let world = World::linked();
+    world.connected();
+    let bare = format!("See http://{}/bare", server.addr);
+    world.steer(&format!("incoming grace {bare}"));
+    world.until("the page is asked for", || (server.hits.load(Ordering::SeqCst) == 1).then_some(()));
+
+    // The user signs out while the page is still waited for.
+    match world.ask(Request::SignOut {
+        account: account(),
+        erase: false,
+    }) {
+        Response::Status { accounts, .. } => {
+            assert!(accounts.iter().all(|status| status.key != account() || status.link != Link::Connected), "{accounts:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(notes(&world.dir), 0, "sign-out left a note of the account behind");
+
+    // The answer comes after sign-out deleted the account's rows. Nothing of the lookup may
+    // put them back.
+    answer();
+    still("a lookup that was running at sign-out wrote its note back", || notes(&world.dir) == 0);
+}
+
+#[test]
+fn a_preview_is_not_put_on_a_message_edited_to_a_text_without_its_link() {
+    let (server, answer) = gated();
+    let world = World::linked();
+    world.connected();
+    let link = format!("See http://{}/held", server.addr);
+    world.steer(&format!("incoming grace {link}"));
+    let shown = world.arrived(GRACE, &link);
+    world.until("the page is asked for", || (server.hits.load(Ordering::SeqCst) == 1).then_some(()));
+
+    // The phone says the message was edited meanwhile, to a text without the link.
+    world.steer(&format!("edited grace {} No link here any more", shown.id));
+    world.arrived(GRACE, "No link here any more");
+
+    // The answer to the old link comes. The preview belongs to no message now.
+    answer();
+    let id = shown.id;
+    still("the preview of a link the message no longer has was put on it", || {
+        world
+            .messages(GRACE)
+            .into_iter()
+            .find(|m| m.id == id)
+            .map_or(true, |m| m.previews.is_empty())
+    });
+}
+
+/// The most links that wait for their preview (crates/chatd/src/unfurl.rs, `QUEUE_CAP`).
+const WAITING: usize = 64;
+
+#[test]
+fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_left_out() {
+    let (server, answer) = gated();
+    let hits = &server.hits;
+    let world = World::linked();
+    world.connected();
+    // The scripted phone names a message after the length of its text, so every text here has
+    // a length of its own.
+    let held = format!("{} http://{}/q/held", "h".repeat(80), server.addr);
+    let waiting: Vec<String> = (0..WAITING)
+        .map(|n| format!("{}{n} http://{}/queue/{n}", "#".repeat(n), server.addr))
+        .collect();
+    // Another message with a link that is already waiting.
+    let again = format!("{} http://{}/queue/{}", "a".repeat(79), server.addr, WAITING - 1);
+    let newest = format!("{} http://{}/q/newest", "z".repeat(81), server.addr);
+    let texts: Vec<&str> = std::iter::once(held.as_str())
+        .chain(waiting.iter().map(String::as_str))
+        .chain([again.as_str(), newest.as_str()])
+        .collect();
+    let ids: std::collections::HashSet<String> = texts.iter().map(|text| format!("m-phone-grace-{}", text.len())).collect();
+    assert_eq!(ids.len(), texts.len(), "two texts are as long as each other, so one message would replace the other");
+
+    // The first link's page is held, so the one thread is busy and every other link waits.
+    world.steer(&format!("incoming grace {held}"));
+    world.until("the held page is asked for", || (hits.load(Ordering::SeqCst) == 1).then_some(()));
+    for link in &waiting {
+        world.steer(&format!("incoming grace {link}"));
+    }
+    world.steer(&format!("incoming grace {again}"));
+    // One link more than the queue holds.
+    world.steer(&format!("incoming grace {newest}"));
+
+    // Every page but the oldest waiting one is asked for, the newest first.
+    answer();
+    world.until("every page that is kept is asked for", || (hits.load(Ordering::SeqCst) == WAITING + 1).then_some(()));
+    let asked = server.asked();
+    assert_eq!(asked[..2].to_vec(), ["/q/held", "/q/newest"], "the newest link was not looked up first: {asked:?}");
+    assert!(!asked.iter().any(|path| path == "/queue/0"), "the oldest waiting link was not dropped: {asked:?}");
+    let shared = format!("/queue/{}", WAITING - 1);
+    assert_eq!(asked.iter().filter(|path| **path == shared).count(), 1, "a link that waits twice was asked for twice: {asked:?}");
+
+    // The link that just arrived has its preview, and both messages of the link that waits twice.
+    assert_eq!(world.arrived(GRACE, &newest).previews[0].title, "Bridge Schedule");
+    for link in &waiting[1..] {
+        assert_eq!(world.arrived(GRACE, link).previews[0].title, "Bridge Schedule");
+    }
+    assert_eq!(world.arrived(GRACE, &again).previews[0].title, "Bridge Schedule");
+    // The oldest waiting link was dropped for it, and is looked up once its note comes again.
+    assert!(world.arrived(GRACE, &waiting[0]).previews.is_empty());
+    world.steer(&format!("incoming grace {}", waiting[0]));
+    let late = world.until("the dropped link's preview", || {
+        world
+            .messages(GRACE)
+            .into_iter()
+            .find(|m| m.text == waiting[0] && !m.previews.is_empty())
+    });
+    assert_eq!(late.previews[0].title, "Bridge Schedule");
+    assert_eq!(hits.load(Ordering::SeqCst), WAITING + 2, "and the page server was asked for it once");
+}
+
+#[test]
 fn links_are_looked_up_one_at_a_time_not_a_thread_each() {
     // Every answer waits, so links fetched together are open at the page server together.
-    let server = pages(Duration::from_secs(1));
+    let server = pages(|| sleep(Duration::from_secs(1)));
     let hits = &server.hits;
     let world = World::linked();
     world.connected();

@@ -684,8 +684,9 @@ struct Account {
     send_tx: std::sync::mpsc::Sender<SendWork>,
     /// Dedicated low-priority background crawl / media fetch worker channel.
     bg_tx: std::sync::mpsc::Sender<BgWork>,
-    /// The links looked up for this account, each with its preview or with none. What had no
-    /// preview is kept in the store, so a restart does not ask for it again.
+    /// The links looked up for this account, each with its preview or with none. A page that
+    /// said it has no preview is kept in the store, so a restart does not ask for it again; a
+    /// lookup that failed is not, so a restart asks again.
     unfurls: Arc<Mutex<crate::unfurl::Cache>>,
     /// Where links wait for the one thread that looks them up.
     unfurl_queue: crate::unfurl::Queue,
@@ -1693,11 +1694,12 @@ fn is_known_contact(account: &Account, chat: Option<&Chat>, outgoing: bool) -> b
     true
 }
 
-/// Where the links are kept that an earlier run looked up and found no preview for.
+/// Where the links are kept that an earlier run looked up and whose page said it has no preview.
 const UNFURL_NOTE: &str = "messages-unfurls";
 
-/// The cache as an earlier run left it. Only links without a preview are in it: one with a
-/// preview keeps that on its message.
+/// The cache as an earlier run left it. Only pages without a preview are in it: one with a
+/// preview keeps that on its message, and a lookup that failed is not kept, so the next run
+/// asks for that page again.
 fn load_unfurls(ctx: &Context) -> crate::unfurl::Cache {
     ctx.note(UNFURL_NOTE)
         .map(|kept| crate::unfurl::Cache::read(&kept))
@@ -1727,7 +1729,7 @@ fn maybe_unfurl(account: &Account, conversation: &str, message_id: &str, text: &
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&url)
-        .is_some_and(|kept| kept.is_none())
+        .is_some_and(|found| found.has_no_preview())
     {
         return;
     }
@@ -1735,24 +1737,31 @@ fn maybe_unfurl(account: &Account, conversation: &str, message_id: &str, text: &
     let unfurls = account.unfurls.clone();
     let conversation = conversation.to_owned();
     let message_id = message_id.to_owned();
-    account.unfurl_queue.add(Box::new(move || {
+    // The link is the job's place in the queue, and the job holds it too.
+    let link = url.clone();
+    account.unfurl_queue.add(&url, Box::new(move || {
         // A signed-out account has no message left to show a preview on, so its page is not asked for.
         if ctx.stopped() {
             return;
         }
-        let (preview, changed) = crate::unfurl::fetch_with_cache(&url, &unfurls);
+        let (found, changed) = crate::unfurl::fetch_with_cache(&link, &unfurls);
         if changed {
             let kept = unfurls
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .kept();
-            ctx.set_note(UNFURL_NOTE, &kept);
+            // A page takes its time, and the user may sign out meanwhile. The note goes in
+            // through the write that looks at the stop flag with the store held, so a thread
+            // that wakes after sign-out does not put the account's data back.
+            let _ = ctx.write_while_running(|store| store.set_name(&ctx.account, UNFURL_NOTE, &kept));
         }
-        let Some(preview) = preview else {
-            return;
+        let preview = match found {
+            crate::unfurl::Looked::Preview(preview) => preview,
+            _ => return,
         };
         if let Ok(Some(mut stored)) = ctx.stored_message(&conversation, &message_id) {
-            if stored.previews.is_empty() {
+            // The message may have been edited while the link waited, to a text without it.
+            if stored.previews.is_empty() && stored.text.contains(&link) {
                 stored.previews.push(preview);
                 let _ = ctx.message(&conversation, &stored);
             }
@@ -4645,16 +4654,19 @@ mod tests {
         assert_eq!(load_unfurls(&ctx).get("https://example.com/gone"), None, "nothing was kept yet");
 
         let mut lookups = crate::unfurl::Cache::default();
-        lookups.insert("https://example.com/gone", None);
+        lookups.insert("https://example.com/gone", crate::unfurl::Looked::NoPreview);
         lookups.insert(
             "https://example.com/page",
-            crate::unfurl::parse_html("https://example.com/page", "<title>Page</title>"),
+            crate::unfurl::Looked::Preview(crate::unfurl::parse_html("https://example.com/page", "<title>Page</title>").expect("a preview")),
         );
+        // A page that could not be got is not kept for a later run.
+        lookups.insert("https://example.com/down", crate::unfurl::Looked::Failed);
         ctx.set_note(UNFURL_NOTE, &lookups.kept());
 
         let again = load_unfurls(&ctx);
-        assert_eq!(again.get("https://example.com/gone"), Some(None), "a link without a preview is not asked for again");
+        assert_eq!(again.get("https://example.com/gone"), Some(crate::unfurl::Looked::NoPreview), "a page that said it has no preview is not asked for again");
         assert_eq!(again.get("https://example.com/page"), None, "a link with a preview keeps it on its message");
+        assert_eq!(again.get("https://example.com/down"), None, "a page that could not be got is asked for again on the next run");
     }
 
     #[test]

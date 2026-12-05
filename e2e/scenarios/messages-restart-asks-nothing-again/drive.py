@@ -13,12 +13,23 @@ link again, and looks six links up one at a time. A build from before the fix as
 newest page again, fetches the link without a preview again, and fetches the six at once, so
 this driver fails there.
 
-Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR.
+Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR. E2E_NO_WINDOW=1 skips opening the window, for
+a run with no display.
+
+Over each chatd this build's window is open on chatd's own directory, so the recording shows
+the app. The pages, what chatd asked the phone for and how many it asked at once are in no text
+the app prints, so they are read from the page server's count and from chatd over its socket.
+Two steps are red on the commit before this change because of chatd's code: "a link that had no
+preview is not fetched again after a restart" and "six links are looked up one at a time, not a
+thread each". "an unchanged chat is not asked for a page again" is red there only because that
+commit's scripted phone says of no chat when it changed; "a kept preview is not fetched again
+after a restart" passes there too, and shows nothing new.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -31,6 +42,7 @@ import time
 OUT = os.environ.get("E2E_OUT", "")
 T0 = float(os.environ.get("E2E_T0") or time.time())
 APP = os.environ.get("E2E_APP_DIR", "")
+NO_WINDOW = os.environ.get("E2E_NO_WINDOW") == "1"
 
 ME = "phone-ada"
 GRACE = "phone-grace"
@@ -58,61 +70,92 @@ def step(words, ok):
             handle.write(line + "\n")
 
 
-def app_bin(app_dir):
-    name = "chatd.exe" if sys.platform == "win32" else "chatd"
-    if sys.platform == "darwin" and app_dir.endswith(".app"):
-        return os.path.join(app_dir, "Contents", "MacOS", "chatd")
-    return os.path.join(app_dir, name)
-
-
-def sip13(data):
-    """Rust's `DefaultHasher`: SipHash-1-3 with both keys zero."""
-    mask = (1 << 64) - 1
-    v0, v1, v2, v3 = 0x736F6D6570736575, 0x646F72616E646F6D, 0x6C7967656E657261, 0x7465646279746573
-
-    def turn():
-        nonlocal v0, v1, v2, v3
-        v0 = (v0 + v1) & mask
-        v1 = ((v1 << 13) | (v1 >> 51)) & mask
-        v1 ^= v0
-        v0 = ((v0 << 32) | (v0 >> 32)) & mask
-        v2 = (v2 + v3) & mask
-        v3 = ((v3 << 16) | (v3 >> 48)) & mask
-        v3 ^= v2
-        v0 = (v0 + v3) & mask
-        v3 = ((v3 << 21) | (v3 >> 43)) & mask
-        v3 ^= v0
-        v2 = (v2 + v1) & mask
-        v1 = ((v1 << 17) | (v1 >> 47)) & mask
-        v1 ^= v2
-        v2 = ((v2 << 32) | (v2 >> 32)) & mask
-
-    whole = len(data) - len(data) % 8
-    for at in range(0, whole, 8):
-        word = int.from_bytes(data[at:at + 8], "little")
-        v3 ^= word
-        turn()
-        v0 ^= word
-    last = ((len(data) & 0xFF) << 56) | int.from_bytes(data[whole:], "little")
-    v3 ^= last
-    turn()
-    v0 ^= last
-    v2 ^= 0xFF
-    for _ in range(3):
-        turn()
-    return (v0 ^ v1 ^ v2 ^ v3) & mask
-
-
-def connect(sock_path):
-    """chatd's socket: a file on Unix, a named pipe on Windows. The pipe is named with the
-    hasher's hash of that path (crates/protocol/src/ipc.rs)."""
+def binaries(app_dir):
     if sys.platform == "win32":
-        path = os.fsencode(sock_path)
-        return open("\\\\.\\pipe\\tinyclient-%016x" % sip13(len(path).to_bytes(8, "little") + path), "r+b", buffering=0)
-    stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    stream.settimeout(5)
-    stream.connect(sock_path)
-    return stream
+        return os.path.join(app_dir, "chatd.exe"), os.path.join(app_dir, "tinyclient.exe")
+    if sys.platform == "darwin" and app_dir.endswith(".app"):
+        mac = os.path.join(app_dir, "Contents", "MacOS")
+        return os.path.join(mac, "chatd"), os.path.join(mac, "tinyclient")
+    return os.path.join(app_dir, "chatd"), os.path.join(app_dir, "tinyclient")
+
+
+def chat_pipes():
+    """The chat pipes open on this Windows machine right now: `tinyclient-` and sixteen hex
+    digits, the name chatd hashes out of its `chat.sock` path (`protocol::ipc::socket_path`).
+    The invite pipe has a word between, and is another program's."""
+    chat_pipe = re.compile(r"tinyclient-[0-9a-f]{16}$")
+    return {name for name in os.listdir("\\\\.\\pipe\\") if chat_pipe.match(name)}
+
+
+def served_by(stream):
+    """The process id of the program serving a named pipe, None when Windows will not say."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
+    kernel32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
+    server = wintypes.ULONG()
+    if not kernel32.GetNamedPipeServerProcessId(msvcrt.get_osfhandle(stream.fileno()), ctypes.byref(server)):
+        return None
+    return server.value
+
+
+def connect(data, pid, seen):
+    """chatd's chat socket, opened the way the window opens it. On Unix it is `chat.sock` under
+    the scratch directory. On Windows it is a named pipe chatd names after that path, so the
+    driver lists the machine's chat pipes before chatd starts (`seen`) and again now, opens
+    each one that appeared since, and keeps the one served by the chatd it started: it never
+    writes to another tinyclient. Raises OSError while chatd's pipe is not open yet."""
+    if sys.platform != "win32":
+        stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stream.settimeout(5)
+        stream.connect(os.path.join(data, "chat.sock"))
+        return stream
+    for name in chat_pipes() - seen:
+        try:
+            stream = open("\\\\.\\pipe\\" + name, "r+b", buffering=0)
+        except OSError:
+            # Busy this instant. It is looked at again on the next pass.
+            continue
+        if served_by(stream) == pid:
+            return stream
+        # Another chatd's, started in the same moment.
+        seen.add(name)
+        stream.close()
+    raise OSError("chatd has not opened its pipe yet")
+
+
+def wait_until(limit, predicate):
+    deadline = time.time() + limit
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+
+def open_window(tinyclient, data, env):
+    """This build's window on chatd's own directory and environment, the way a person opens
+    it. Its pid goes to `app.pid`: the Mac's recorder films that process's window and no other."""
+    window = subprocess.Popen([tinyclient], cwd=data, env=env, stdin=subprocess.DEVNULL)
+    with open(os.path.join(OUT, "app.pid"), "w", encoding="utf-8") as handle:
+        handle.write(str(window.pid))
+    return window
+
+
+def window_open(window, data):
+    """True once the window's own log says its window is open and the program is still up."""
+    if window.poll() is not None:
+        return False
+    try:
+        with open(os.path.join(data, "logs", "tinyclient.log"), "rb") as handle:
+            return b"tinyclient: window open" in handle.read()
+    except OSError:
+        return False
+
 
 
 def write_all(stream, data):
@@ -125,8 +168,8 @@ def write_all(stream, data):
 
 
 class Chat:
-    def __init__(self, sock_path):
-        self.stream = connect(sock_path)
+    def __init__(self, data, pid, seen):
+        self.stream = connect(data, pid, seen)
 
     def ask(self, request):
         body = json.dumps(request, separators=(",", ":")).encode()
@@ -172,9 +215,9 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     STEPS = os.path.join(OUT, "steps.jsonl")
     open(STEPS, "w", encoding="utf-8").close()
-    binary = app_bin(APP)
-    if not os.path.isfile(binary):
-        step("chatd is in E2E_APP_DIR", False)
+    chatd_bin, tiny_bin = binaries(APP)
+    if not os.path.isfile(chatd_bin) or not os.path.isfile(tiny_bin):
+        step("chatd and tinyclient are in E2E_APP_DIR", False)
         return 1
 
     server, base = pages()
@@ -184,7 +227,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="tiny-msg-", dir=None if sys.platform == "win32" else "/tmp") as temp:
             profile = os.path.join(temp, "data")
             os.makedirs(profile)
-            drive(binary, profile, base)
+            drive(chatd_bin, tiny_bin, profile, base)
             keep(profile)
     finally:
         server.shutdown()
@@ -260,7 +303,9 @@ def start(binary, data, run):
         kwargs["creationflags"] = 0x08000000
     logs = [open(os.path.join(OUT, "chatd-%d.%s.log" % (run, kind)), "w", encoding="utf-8") for kind in ("out", "err")]
     kwargs["stdout"], kwargs["stderr"] = logs
-    return subprocess.Popen([binary], **kwargs), logs
+    # The chat pipes open before chatd starts are another program's, or another chatd's.
+    seen = chat_pipes() if sys.platform == "win32" else set()
+    return subprocess.Popen([binary], **kwargs), logs, env, seen
 
 
 def stop(process):
@@ -273,7 +318,7 @@ def stop(process):
             process.wait(timeout=5)
 
 
-def running(process, sock_path, what):
+def running(process, data, seen, what):
     """A connection to chatd's socket, once chatd is up and listening."""
     deadline = time.time() + 15
     while time.time() < deadline:
@@ -281,7 +326,7 @@ def running(process, sock_path, what):
             step(what, False)
             return None
         try:
-            chat = Chat(sock_path)
+            chat = Chat(data, process.pid, seen)
             step(what, True)
             return chat
         except OSError:
@@ -356,20 +401,26 @@ def hits(path):
     return HITS.get(path, 0)
 
 
-def drive(binary, data, base):
-    sock_path, control, calls = (os.path.join(data, name) for name in ("chat.sock", "messages.ctl", "messages.calls"))
+def drive(chatd_bin, tiny_bin, data, base):
+    control, calls = (os.path.join(data, name) for name in ("messages.ctl", "messages.calls"))
     dead = "See " + base + "/dead"
     good = "Look at " + base + "/good"
     read = empty = 0
 
     def with_chatd(run, what, act):
         """chatd on the profile for `act` to steer through its socket, and stopped after."""
-        process, logs = start(binary, data, run)
-        chat = running(process, sock_path, what)
+        process, logs, env, seen = start(chatd_bin, data, run)
+        chat = running(process, data, seen, what)
+        window = None
         try:
             if chat is not None:
+                if not NO_WINDOW:
+                    window = open_window(tiny_bin, data, env)
+                    opened = wait_until(30, lambda: window.poll() is not None or window_open(window, data))
+                    step("the window opens on chatd's own directory", opened and window_open(window, data))
                 act(chat)
         finally:
+            stop(window)
             if chat:
                 chat.close()
             stop(process)
