@@ -210,6 +210,13 @@ impl World {
         self.until(&format!("message {id} in {conversation}"), || self.messages(conversation).into_iter().find(|message| message.id == id))
     }
 
+    /// A system line with these words, once the store has it.
+    fn system_line(&self, conversation: &str, text: &str) -> Message {
+        self.until(&format!("the line {text:?} in {conversation}"), || {
+            self.messages(conversation).into_iter().find(|message| message.kind == MessageKind::System && message.text == text)
+        })
+    }
+
     fn send(&self, conversation: &str, client_id: &str, text: &str, reply_to: Option<&str>) -> Message {
         let asked = Request::Send { conversation: key(conversation), client_id: client_id.into(), text: text.into(), reply_to: reply_to.map(str::to_owned), with: Default::default() };
         match self.ask(asked) {
@@ -1227,15 +1234,69 @@ fn a_renamed_group_takes_the_new_name_and_one_system_row() {
     assert_eq!(systems[0].text, "The group name is now Wednesday club");
     assert!(!world.conversation(CLUB).unwrap().read_only);
 
-    // Leaving marks the group read-only, a rename while removed keeps it read-only,
-    // and being re-added clears read-only again.
+    // Leaving marks the group read-only and says why. A snapshot told later, as every change
+    // tells one, keeps that, and so does a rename while removed; being re-added clears both.
     world.steer("group-leave");
     world.until("read-only after leave", || world.conversation(CLUB)?.read_only.then_some(()));
+    assert_eq!(world.conversation(CLUB).unwrap().read_only_reason, "You are no longer in this group");
+    world.system_line(CLUB, "You are no longer in this group");
+    let (_, seq) = world.status();
+    world.steer("group-role grace admin");
+    world.changed(seq, "the group told whole again", |change| match change {
+        Change::Conversation { conversation } if conversation.id == CLUB => Some(()),
+        _ => None,
+    });
+    let later = world.conversation(CLUB).unwrap();
+    assert!(later.read_only);
+    assert_eq!(later.read_only_reason, "You are no longer in this group");
     world.steer("group-title Thursday club");
     world.until("renamed while removed", || (world.conversation(CLUB)?.title == "Thursday club").then_some(()));
-    assert!(world.conversation(CLUB).unwrap().read_only);
+    let renamed = world.conversation(CLUB).unwrap();
+    assert!(renamed.read_only);
+    assert_eq!(renamed.read_only_reason, "You are no longer in this group");
     world.steer("group-rejoin");
     world.until("writable after rejoin", || (!world.conversation(CLUB)?.read_only).then_some(()));
+    assert!(world.conversation(CLUB).unwrap().read_only_reason.is_empty());
+}
+
+/// A change says who made it: who removed someone, who got in through the link or by taking an
+/// invitation, who left by themselves. The stored group is told with every change, so what the
+/// adapter knows of the group follows.
+#[test]
+fn a_group_change_names_who_added_who_removed_and_who_left() {
+    let world = World::linked();
+    world.connected();
+    world.steer("group-left alan grace");
+    world.system_line(CLUB, "Grace Ombra removed Alan Ferro from the group");
+    // In again by himself, through the link.
+    world.steer("group-join alan self");
+    world.system_line(CLUB, "Alan Ferro joined the group using the group link");
+    // This account is removed, which makes the row read-only, and added back.
+    world.steer("group-left me grace");
+    world.system_line(CLUB, "Grace Ombra removed you from the group");
+    world.until("read-only after being removed", || world.conversation(CLUB)?.read_only.then_some(()));
+    assert_eq!(world.conversation(CLUB).unwrap().read_only_reason, "You are no longer in this group");
+    world.steer("group-join me grace");
+    world.system_line(CLUB, "Grace Ombra added you to the group");
+    world.until("writable after being added back", || (!world.conversation(CLUB)?.read_only).then_some(()));
+    // Left by themselves, and in again by taking an invitation (`group-pending` is silent)
+    // rather than through the link.
+    world.steer("group-left alan self");
+    world.system_line(CLUB, "Alan Ferro left the group");
+    world.steer(&format!("group-pending {ALAN} Alan Ferro"));
+    world.steer("group-join alan self");
+    world.system_line(CLUB, "Alan Ferro joined the group");
+
+    // What the adapter knows of the group followed: once everyone else is gone, its only admin
+    // is not asked to choose a new admin first.
+    world.steer("group-role me admin");
+    world.steer("group-left alan");
+    world.steer("group-left grace self");
+    world.system_line(CLUB, "Grace Ombra left the group");
+    world.until("leaving is allowed once everyone else is gone", || {
+        (world.ask(Request::Leave { conversation: key(CLUB), silent: false }) == Response::Ok).then_some(())
+    });
+    world.heard(&format!("leave-group {}", CLUB.strip_prefix("g.").unwrap()));
 }
 
 /// The sentence for a rename, a join, and leaving. The connect snapshot is not a sentence.
@@ -1249,7 +1310,7 @@ fn a_group_delta_names_the_rename_the_join_and_the_leave() {
     let mut members = before.members.clone();
     members.push(chatd::adapters::signal::MemberSnap { id: GRACE.into(), admin: false });
     let after = chatd::adapters::signal::GroupSnap { members, ..chatd::adapters::signal::GroupSnap::default() };
-    let joined = chatd::adapters::signal::group_delta(&before, &after, ME, |id| if id == GRACE { "Grace Ombra".into() } else { String::new() });
+    let joined = chatd::adapters::signal::group_delta(&before, &after, ME, "", |id| if id == GRACE { "Grace Ombra".into() } else { String::new() });
     assert_eq!(joined.lines, ["Grace Ombra joined the group"]);
     assert!(!joined.left);
 }

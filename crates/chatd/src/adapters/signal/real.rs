@@ -18,7 +18,7 @@ use super::wire::{
     StoryContext,
     StoryDistributionList, StoryMessageData, StoryText, Text, TransferOutcome, TransferProgress, TurnServer, Wire,
 };
-use super::{group_delta, GroupRevisions, GroupSnap, MemberSnap, Saved};
+use super::{group_delta, GroupRevisions, GroupSnap, GroupStep, MemberSnap, Saved};
 use futures::StreamExt;
 use presage::libsignal_service::content::ContentBody;
 use presage::libsignal_service::groups_v2::{AccessControl, AccessRequired, Member, Role};
@@ -255,7 +255,7 @@ fn access_of(req: AccessRequired) -> GroupAccess {
     }
 }
 
-/// The stored group, as a change compares it. Presage fetched this; the message's unsigned change is not read.
+/// The stored group, as a change compares it. Presage fetched this; the change on the message is not read.
 fn snap_of(group: &Group) -> GroupSnap {
     let mut members: Vec<MemberSnap> = group
         .members
@@ -1357,6 +1357,8 @@ impl Session {
             let snap = snap_of(&group);
             let timer_secs = snap.timer_secs;
             let member = snap.members.iter().any(|member| member.id == self.me);
+            let waiting = group.pending_members.iter().any(|member| member.uuid.to_string() == self.me)
+                || group.requesting_members.iter().any(|member| member.aci.service_id_string() == self.me);
             let member_ids = group.members.iter().map(|member| ServiceId::from(member.aci).raw_uuid().to_string()).collect();
             let admins = group
                 .members
@@ -1380,6 +1382,7 @@ impl Session {
                 description: group.description.unwrap_or_default(),
                 members: group.members.len() as u32,
                 member,
+                waiting,
                 member_ids,
                 admins,
                 member_access,
@@ -1427,9 +1430,10 @@ impl Session {
         name
     }
 
-    /// Where a data message belongs: its group, or the person.
-    /// A newer revision is read from the stored group. The unsigned change on the message is not trusted.
-    async fn peer(&mut self, group: Option<&GroupContextV2>, person: &str) -> Peer {
+    /// Where a data message belongs: its group, or the person. A newer revision is read from the
+    /// stored group; the change on the message is not (`note_group_change`). `author` is who sent
+    /// it, which for a message from another of our devices is us, not who it went to.
+    async fn peer(&mut self, group: Option<&GroupContextV2>, author: &str, person: &str) -> Peer {
         let key = group.and_then(|group| group.master_key.as_deref()).and_then(|key| <[u8; 32]>::try_from(key).ok());
         match key {
             Some(key) => {
@@ -1440,7 +1444,8 @@ impl Session {
                     return Peer::Group(id);
                 }
                 if let Some(revision) = group.and_then(|group| group.revision) {
-                    self.note_group_change(&id, &key, revision).await;
+                    let announces = group.and_then(|group| group.group_change.as_deref()).is_some_and(|change| !change.is_empty());
+                    self.note_group_change(&id, &key, revision, author, announces).await;
                 }
                 Peer::Group(id)
             }
@@ -1479,15 +1484,27 @@ impl Session {
         out
     }
 
-    /// The stored group moved forward. One system line per change, and the row fields the adapter applies.
-    async fn note_group_change(&mut self, id: &str, key: &[u8; 32], revision: u32) {
+    /// The stored group moved forward. One system line per change, then the stored group whole,
+    /// so the row and what the adapter knows of the group end as the stored group has them.
+    async fn note_group_change(&mut self, id: &str, key: &[u8; 32], revision: u32, author: &str, announces: bool) {
         if !self.known.should_check(id, revision) {
             return;
         }
-        // Presage has already fetched this revision into the vault. The message's group_change bytes are not read.
+        let Some(previous) = self.known.revision(id) else {
+            return;
+        };
+        // The group below is what presage, or `fetch_group`, got from the server. The change on the
+        // message is not read, and nothing here could vouch for it: the libraries pinned in
+        // Cargo.toml do not check the server's signature on it. libsignal-service f449930 drops
+        // `server_signature` in `decrypt_group_change` (groups_v2/operations.rs), presage 9e1f0b8
+        // only fetches the group again (`upsert_group`), and neither of them nor this tree calls
+        // zkgroup's `ServerPublicParams::verify_signature`. So who made the change is taken from
+        // who sent the message, which the Signal protocol names truly.
         let Some(mut group) = self.vault.group_keys().ok().and_then(|groups| groups.into_iter().find(|(stored, _)| stored == key).map(|(_, group)| group)) else {
             return;
         };
+        // False once this account is out of the group and the row was made here from that answer.
+        let mut from_server = true;
         if group.revision < revision {
             // The fetch behind this message failed, which is all a removed member ever gets.
             // Ask once more: the answer is the new group, or that we are out of it. Any other
@@ -1498,6 +1515,7 @@ impl Session {
                     let me = self.me.clone();
                     group.members.retain(|m| ServiceId::from(m.aci).raw_uuid().to_string() != me);
                     group.revision = revision;
+                    from_server = false;
                 }
                 Err(_) => return,
             }
@@ -1508,33 +1526,35 @@ impl Session {
             };
             group = kept;
         }
-        let stored_revision = group.revision;
+        let stored = group.revision;
         let after = snap_of(&group);
-        let Some(before) = self.known.advance(id, stored_revision, after.clone()) else {
+        let Some(before) = self.known.advance(id, stored, after.clone()) else {
             return;
         };
         let me = self.me.clone();
+        let step = GroupStep { author, announces, told: revision, previous, stored, from_server };
+        let by = if step.names_author(&before, &after) { author } else { "" };
         let mut names = HashMap::new();
-        for person in people_who_changed(&before, &after) {
-            if person == me {
+        for person in people_who_changed(&before, &after).into_iter().chain(std::iter::once(by.to_owned())) {
+            if person == me || person.is_empty() {
                 continue;
             }
             let name = self.name_of(&person).await;
             names.insert(person, name);
         }
-        let delta = group_delta(&before, &after, &me, |person| names.get(person).cloned().unwrap_or_default());
-        if delta.lines.is_empty() {
-            return;
+        let delta = group_delta(&before, &after, &me, by, |person| names.get(person).cloned().unwrap_or_default());
+        if !delta.lines.is_empty() {
+            self.tell(Event::GroupChanged {
+                peer: Peer::Group(id.to_owned()),
+                by: by.to_owned(),
+                changes: delta.lines,
+                title: delta.title,
+                description: delta.description,
+                left: delta.left,
+                rejoined: delta.rejoined,
+            });
         }
-        self.tell(Event::GroupChanged {
-            peer: Peer::Group(id.to_owned()),
-            by: String::new(),
-            changes: delta.lines,
-            title: delta.title,
-            description: delta.description,
-            left: delta.left,
-            rejoined: delta.rejoined,
-        });
+        self.groups_changed().await;
     }
 
     /// A long text read whole from its attachment. None when it is not one, or the read failed.
@@ -1823,12 +1843,12 @@ impl Session {
         let sent = content.metadata.timestamp.timestamp_millis().max(0) as u64;
         match content.body {
             ContentBody::DataMessage(message) => {
-                let peer = self.peer(message.group_v2.as_ref(), &sender).await;
+                let peer = self.peer(message.group_v2.as_ref(), &sender, &sender).await;
                 let sent = message.timestamp.unwrap_or(sent);
                 self.data(&message, &sender, peer, sent, false).await;
             }
             ContentBody::EditMessage(EditMessage { target_sent_timestamp, data_message: Some(message) }) => {
-                let peer = self.peer(message.group_v2.as_ref(), &sender).await;
+                let peer = self.peer(message.group_v2.as_ref(), &sender, &sender).await;
                 let styled = self.text(&message, &sender, sent).await;
                 let at = message.timestamp.unwrap_or(sent);
                 self.tell(Event::Edited { peer, author: sender, target: target_sent_timestamp.unwrap_or(0), at, text: styled.text, spans: styled.spans });
@@ -2017,7 +2037,7 @@ impl Session {
             let destination = sent_to(&sent);
             let me = self.me.clone();
             if let Some(message) = &sent.message {
-                let peer = self.peer(message.group_v2.as_ref(), destination.as_deref().unwrap_or(&me)).await;
+                let peer = self.peer(message.group_v2.as_ref(), &me, destination.as_deref().unwrap_or(&me)).await;
                 let at = sent.timestamp.or(message.timestamp).unwrap_or(0);
                 self.data(message, &me, peer, at, true).await;
             }
@@ -2026,7 +2046,7 @@ impl Session {
                 self.story_message(story.clone(), &me, at, true).await;
             }
             if let Some(EditMessage { target_sent_timestamp, data_message: Some(message) }) = &sent.edit_message {
-                let peer = self.peer(message.group_v2.as_ref(), destination.as_deref().unwrap_or(&me)).await;
+                let peer = self.peer(message.group_v2.as_ref(), &me, destination.as_deref().unwrap_or(&me)).await;
                 let styled = self.text(message, &me, 0).await;
                 let at = message.timestamp.or(sent.timestamp).unwrap_or(0);
                 self.tell(Event::Edited { peer, author: me, target: target_sent_timestamp.unwrap_or(0), at, text: styled.text, spans: styled.spans });
@@ -2755,6 +2775,7 @@ impl Session {
             description: String::new(),
             members: member_ids.len() as u32,
             member: true,
+            waiting: false,
             member_ids,
             admins: vec![self.me.clone()],
             member_access: GroupAccess::Member,

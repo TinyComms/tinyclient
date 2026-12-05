@@ -1,0 +1,12 @@
+{
+  "id": "signal-group-change-lines",
+  "title": "A Signal group change says who did what, and a group this account is out of says so",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run desktop chatd. The lines and the read-only reason are the desktop adapter's and its store's.",
+    "ios": "The phone proof build does not run desktop chatd. The lines and the read-only reason are the desktop adapter's and its store's."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

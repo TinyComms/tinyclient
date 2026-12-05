@@ -11,6 +11,7 @@
 //! | `incoming WHO SENT TEXT…` | WHO wrote TEXT to us, sent at SENT (ms) |
 //! | `group WHO SENT TEXT…` | the same, in the group |
 //! | `group-title TITLE…` | the group was renamed to TITLE |
+//! | `group-join WHO [BY]`, `group-left WHO [BY]` | WHO joined or is gone. BY added or removed them, `self` means they did it themselves, and no BY names no one |
 //! | `mention WHO SENT TEXT…` | the same, in the group, naming us |
 //! | `photo WHO SENT` | WHO sent a photo with no caption |
 //! | `payment WHO SENT NOTE…` | WHO sent a payment notification; its note, when words follow |
@@ -40,8 +41,8 @@
 //! | `lookup USERNAME ACI` | a later username search for USERNAME answers ACI |
 //! | `drop`, `unlinked` | the connection ends; the phone removed this device |
 //!
-//! WHO is `grace` or `alan`. Every request it is sent is appended to `signal.calls`, one line
-//! each, so a test can see what the network would have heard.
+//! WHO is `grace` or `alan`; in a group change it is also `me`. Every request it is sent is
+//! appended to `signal.calls`, one line each, so a test can see what the network would have heard.
 //!
 //! The phone answers a device that connects with its contacts, its groups and its settings. A
 //! test keeps it from answering the settings with an empty `signal.phone-away` in the scratch
@@ -49,7 +50,8 @@
 //! go by what it kept of the phone's last word (`adapters/signal.rs`).
 //!
 //! The account: Ada Quill (us); Grace Ombra and Alan Ferro, both contacts; the group "Bridge
-//! club" with all three of us in it.
+//! club" with all three of us in it. A scripted group change tells the lines between what the
+//! group was and what it is, then the stored group whole, as the real wire does.
 
 use super::wire::{
     call_link_room_id, encode_group_call_signal, format_call_link, format_group_invite_link, gift_badge_label,
@@ -61,7 +63,7 @@ use super::wire::{
     Sticker, StickerEntry, StickerPackInfo, StorageSnapshot, StoryContext, StoryDistributionList, StoryMessageData,
     StoryText, Text, TransferOutcome, TransferProgress, TurnServer, Wire, FLAG_GIF, FLAG_VOICE_MESSAGE,
 };
-use super::Saved;
+use super::{group_delta, GroupSnap, MemberSnap, Saved};
 use crate::adapters::script;
 use std::collections::HashMap;
 use std::io::Write;
@@ -89,6 +91,24 @@ fn who(word: &str) -> Option<(&'static str, &'static str)> {
         "grace" => Some((GRACE, "Grace Ombra")),
         "alan" => Some((ALAN, "Alan Ferro")),
         _ => None,
+    }
+}
+
+/// A person a scripted group change can name: us, Grace or Alan.
+fn member(word: &str) -> Option<(&'static str, &'static str)> {
+    match word {
+        "me" => Some((ME, "Ada Quill")),
+        other => who(other),
+    }
+}
+
+/// What a group change's lines call a person: their name, by id (`group_delta` asks by id).
+fn named(id: &str) -> String {
+    match id {
+        ME => "Ada Quill".to_owned(),
+        GRACE => "Grace Ombra".to_owned(),
+        ALAN => "Alan Ferro".to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -128,6 +148,7 @@ impl FakeGroup {
                 description: "Tuesdays, 7 pm".into(),
                 members: 3,
                 member: true,
+                waiting: false,
                 member_ids: vec![ME.into(), GRACE.into(), ALAN.into()],
                 admins: vec![ME.into()],
                 member_access: GroupAccess::Member,
@@ -148,8 +169,33 @@ impl FakeGroup {
     fn sync_info(&mut self) {
         self.info.members = self.members.len() as u32;
         self.info.member = self.members.iter().any(|m| m.id == ME);
+        self.info.waiting = self.pending.iter().any(|m| m.id == ME) || self.requesting.iter().any(|m| m.id == ME);
         self.info.member_ids = self.members.iter().map(|m| m.id.clone()).collect();
         self.info.admins = self.members.iter().filter(|m| m.admin).map(|m| m.id.clone()).collect();
+    }
+
+    /// The group as a change compares it, as the real wire's `snap_of` reads a stored group.
+    fn snap(&self) -> GroupSnap {
+        GroupSnap {
+            title: self.info.title.clone(),
+            description: self.info.description.clone(),
+            timer_secs: self.info.timer_secs,
+            members: self.members.iter().map(|member| MemberSnap { id: member.id.clone(), admin: member.admin }).collect(),
+            pending: self.pending.iter().map(|member| member.id.clone()).collect(),
+            requesting: self.requesting.iter().map(|member| member.id.clone()).collect(),
+            link: self.info.invite_link_access == GroupAccess::Any,
+            ..GroupSnap::default()
+        }
+    }
+
+    /// Puts someone in the group: off the invited and the asking lists, among the members.
+    fn join(&mut self, id: &str) {
+        self.pending.retain(|member| member.id != id);
+        self.requesting.retain(|member| member.id != id);
+        if !self.members.iter().any(|member| member.id == id) {
+            let name = named(id);
+            self.members.push(GroupMember { id: id.to_owned(), name: name.into(), admin: false });
+        }
     }
 }
 
@@ -637,7 +683,7 @@ impl Fake {
                     let _ = events.send(Event::Groups(vec![g.info.clone()]));
                     return true;
                 }
-                for event in steer(line, &identities) {
+                for event in steer(line, &identities, &club) {
                     let _ = events.send(event);
                 }
                 true
@@ -646,8 +692,33 @@ impl Fake {
     }
 }
 
+/// A scripted change to the group, told the way the real wire tells one (`real.rs`,
+/// `note_group_change`): the lines between what the group was and what it is, naming `by` when
+/// that is someone, then the stored group whole.
+fn changed(club: &Mutex<FakeGroup>, by: &str, edit: impl FnOnce(&mut FakeGroup)) -> Vec<Event> {
+    let mut group = club.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let before = group.snap();
+    edit(&mut group);
+    group.sync_info();
+    let delta = group_delta(&before, &group.snap(), ME, by, named);
+    let mut events = Vec::new();
+    if !delta.lines.is_empty() {
+        events.push(Event::GroupChanged {
+            peer: Peer::Group(CLUB.to_owned()),
+            by: by.to_owned(),
+            changes: delta.lines,
+            title: delta.title,
+            description: delta.description,
+            left: delta.left,
+            rejoined: delta.rejoined,
+        });
+    }
+    events.push(Event::Groups(vec![group.info.clone()]));
+    events
+}
+
 /// One line from the test: what Signal then says unasked.
-fn steer(line: &str, identities: &Mutex<HashMap<String, FakeIdentity>>) -> Vec<Event> {
+fn steer(line: &str, identities: &Mutex<HashMap<String, FakeIdentity>>, stored: &Mutex<FakeGroup>) -> Vec<Event> {
     let mut words = line.split_whitespace();
     let command = words.next().unwrap_or("");
     let mut next = || words.next().unwrap_or("");
@@ -974,34 +1045,31 @@ fn steer(line: &str, identities: &Mutex<HashMap<String, FakeIdentity>>) -> Vec<E
             if title.is_empty() {
                 return Vec::new();
             }
-            vec![Event::GroupChanged {
-                peer: club(),
-                by: String::new(),
-                changes: vec![format!("The group name is now {title}")],
-                title: Some(title),
-                description: None,
-                left: false,
-                rejoined: false,
-            }]
+            changed(stored, "", |group| group.info.title = title)
         }
-        "group-leave" => vec![Event::GroupChanged {
-            peer: club(),
-            by: String::new(),
-            changes: vec!["You are no longer in this group".to_owned()],
-            title: None,
-            description: None,
-            left: true,
-            rejoined: false,
-        }],
-        "group-rejoin" => vec![Event::GroupChanged {
-            peer: club(),
-            by: String::new(),
-            changes: vec!["You joined the group".to_owned()],
-            title: None,
-            description: None,
-            left: false,
-            rejoined: true,
-        }],
+        "group-leave" => changed(stored, "", |group| group.members.retain(|member| member.id != ME)),
+        "group-rejoin" => changed(stored, "", |group| group.join(ME)),
+        // BY names who did it, and `self` is WHO: nobody is named when BY is left out.
+        "group-join" | "group-left" => {
+            let Some((id, _)) = member(next()) else {
+                return Vec::new();
+            };
+            let by = match next() {
+                "" => "",
+                "self" => id,
+                word => match member(word) {
+                    Some((by, _)) => by,
+                    None => return Vec::new(),
+                },
+            };
+            changed(stored, by, |group| {
+                if command == "group-join" {
+                    group.join(id);
+                } else {
+                    group.members.retain(|member| member.id != id);
+                }
+            })
+        }
         "chat-state" => {
             let target = next();
             let peer = if target == "club" {
@@ -1197,6 +1265,7 @@ fn steer(line: &str, identities: &Mutex<HashMap<String, FakeIdentity>>) -> Vec<E
                 description: "Tuesdays, 7 pm".into(),
                 members: 3,
                 member: true,
+                waiting: false,
                 member_ids: vec![ME.into(), GRACE.into(), ALAN.into()],
                 admins,
                 member_access: GroupAccess::Member,
@@ -1995,6 +2064,7 @@ impl Wire for Fake {
             description: String::new(),
             members: member_ids.len() as u32,
             member: true,
+            waiting: false,
             member_ids,
             admins: vec![ME.to_owned()],
             member_access: GroupAccess::Member,
@@ -2218,6 +2288,7 @@ impl Wire for Fake {
             description: "Joined via invite link".into(),
             members: 2,
             member: true,
+            waiting: false,
             member_ids: vec![ME.into(), GRACE.into()],
             admins: vec![GRACE.into()],
             member_access: GroupAccess::Member,
