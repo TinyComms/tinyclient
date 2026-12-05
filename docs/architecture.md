@@ -145,7 +145,9 @@ for the network, one account per server, and `TinyLocalServers` reads those orig
   `--at X,Y`. The helper's exit says how it ended: 1 the window was closed (`SignIn`), 3 the page
   could not load (`SignInUnreachable`), 4 the organization blocks it (`SignInBlocked`). `SignOut`
   sends `Command::SignOut(reply)` and waits up to 5 s for the adapter to end the session on the
-  network before it drops the adapter and forgets the account. A session part a network reissues
+  network before it drops the adapter and forgets the account. An adapter that could not end the
+  session answers `Refusal::Refused` with words for the person: the account is forgotten all the
+  same, and the words ride on the answer as `Status.notice`. A session part a network reissues
   while in use (Slack's rotated `d` cookie) is saved with `Context::save_session`.
 - **Tiny server sign-in** is the sheet's (`SignInBegin`, `SignInAnswer`), and it ends in the
   system browser, not in `tinyclient-login`: chatd reads the server's provider

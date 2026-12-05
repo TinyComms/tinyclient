@@ -10,12 +10,12 @@
 //! `revoke`, `revoke-offline`, `auth`.
 //! `archive` files the chat as archived. `spam` files it as spam. `again` repeats the
 //! chat with a new title and no status, which must keep the folder it already had.
-//! `silent` makes the phone stop answering sends, history, and files. `answer` clears that
-//! and tells the adapter the phone is back.
+//! `silent` makes the phone stop answering sends, history, files and an unpair. `answer` clears
+//! that and tells the adapter the phone is back.
 //! `hold` pauses a file upload until `go`, so a cancel can land while it is still unsent.
 //! WHO is `grace` or `alan`. `status` reports that code on the last text this computer sent.
 
-use super::{Drive, Event, Saved};
+use super::{Drive, Event, Saved, STILL_LISTED};
 use crate::adapters::messages::bugle::{Chat, ContactEntry, Mark, MediaPart, Note, Participant, Piece, MESSAGE_PAGE, PHONE_QUIET, UNPAIRED};
 use crate::adapters::script;
 use std::io::Write;
@@ -71,10 +71,12 @@ pub struct Fake {
     last: Arc<Mutex<Option<SentCopy>>>,
     /// A scripted upload waits while this is set (`hold` / `go` on `messages.ctl`).
     hold: Arc<AtomicBool>,
+    /// The saved session's pairing attempt, empty for a QR pairing.
+    pairing_id: String,
 }
 
 impl Fake {
-    pub fn open(_saved: &Saved) -> Fake {
+    pub fn open(saved: &Saved) -> Fake {
         let revoked = protocol::support_dir().join("messages.revoked");
         if revoked.is_file() {
             let _ = std::fs::remove_file(&revoked);
@@ -90,6 +92,7 @@ impl Fake {
                 sent: AtomicU32::new(0),
                 last: Arc::default(),
                 hold: Arc::default(),
+                pairing_id: saved.pairing_id.clone(),
             };
         }
         let (events, heard) = channel();
@@ -177,6 +180,7 @@ impl Fake {
             sent: AtomicU32::new(0),
             last: Arc::default(),
             hold: Arc::default(),
+            pairing_id: saved.pairing_id.clone(),
         };
         let (events, closed, refuse, quiet, last, hold) = (
             fake.events.clone(),
@@ -1377,7 +1381,12 @@ impl Drive for Fake {
         record(&format!("delete-chat {conversation}"));
         Ok(())
     }
+    /// The real drive's rule: a QR pairing has no attempt to revoke, so nothing is asked.
     fn unpair(&self) -> Result<(), String> {
+        if self.pairing_id.is_empty() {
+            return Err(STILL_LISTED.to_owned());
+        }
+        self.unanswered()?;
         record("unpair");
         Ok(())
     }

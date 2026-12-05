@@ -213,6 +213,9 @@ pub struct Shell {
     pub(super) signing_in: Option<Network>,
     /// What chatd said about the last sign-in that did not finish.
     pub(super) sign_in_failed: Option<(Network, String)>,
+    /// What chatd said when an account of a network was signed out: the network could not be
+    /// told to end the session (08 §6). One line a network, kept until dismissed.
+    pub(super) sign_out_said: Vec<(Network, String)>,
     pub(super) open: Option<Key>,
     /// The window is the one the user is working in. Only then is what is open read.
     pub(super) active: bool,
@@ -323,6 +326,7 @@ impl Shell {
             refused: None,
             signing_in: None,
             sign_in_failed: None,
+            sign_out_said: Vec::new(),
             open: None,
             active: window.is_window_active(),
             spaces: Vec::new(),
@@ -1291,11 +1295,32 @@ impl Shell {
             }
             self.sync_popout_composers(cx);
         }
+        let network = account.network;
         let request = Request::SignOut { account, erase };
-        self.off_thread(cx, move || ask(&request), |this, _, cx| {
+        self.off_thread(cx, move || ask(&request), move |this, answer, cx| {
+            // Signed out either way; the status read below shows that.
+            if let Some(words) = sign_out_notice(&answer) {
+                this.sign_out_said.retain(|(at, _)| *at != network);
+                this.sign_out_said.push((network, words.to_owned()));
+            }
             this.load_status(cx);
             this.reload_all(cx);
         });
+    }
+
+    /// Puts away what chatd said about a sign-out of `network`.
+    pub(super) fn dismiss_sign_out_said(&mut self, network: Network, cx: &mut Context<Self>) {
+        self.sign_out_said.retain(|(at, _)| *at != network);
+        cx.notify();
+    }
+}
+
+/// What a sign-out's answer has to tell the person: the notice chatd wrote, when it wrote one.
+/// chatd alone knows whether the network could be told to end the session; the window shows it.
+fn sign_out_notice(answer: &io::Result<Response>) -> Option<&str> {
+    match answer {
+        Ok(Response::Status { notice, .. }) if !notice.is_empty() => Some(notice),
+        _ => None,
     }
 }
 
@@ -1351,6 +1376,32 @@ mod tests {
         // Nothing open: nothing to follow.
         let mut none: Option<Conversation> = None;
         assert!(!following(&mut none, &channel, &two));
+    }
+
+    #[test]
+    fn only_a_sign_out_that_chatd_wrote_a_notice_for_has_something_to_say() {
+        let status = |notice: &str| -> io::Result<Response> {
+            Ok(Response::Status {
+                networks: Vec::new(),
+                accounts: Vec::new(),
+                media: protocol::Media::Stopped,
+                call: None,
+                ring: None,
+                seq: 1,
+                keychain: protocol::Keychain::default(),
+                started: 1,
+                session: String::new(),
+                notice: notice.to_owned(),
+            })
+        };
+        // The phone took the unpair: nothing to say.
+        assert_eq!(sign_out_notice(&status("")), None);
+        // It could not be asked: chatd's words, and nothing of the window's own.
+        assert_eq!(sign_out_notice(&status("Remove it there.")), Some("Remove it there."));
+        let other = Ok(Response::Ok);
+        assert_eq!(sign_out_notice(&other), None);
+        let failed: io::Result<Response> = Err(io::Error::other("down"));
+        assert_eq!(sign_out_notice(&failed), None);
     }
 
     #[test]

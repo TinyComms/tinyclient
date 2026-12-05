@@ -241,7 +241,7 @@ impl SettingsWindow {
         };
         let shell = shell.read(cx);
         let accounts = shell.snapshot.as_ref().map(|s| s.accounts.clone()).unwrap_or_default();
-        let (signing_in, failed) = (shell.signing_in, shell.sign_in_failed.clone());
+        let (signing_in, failed, said) = (shell.signing_in, shell.sign_in_failed.clone(), shell.sign_out_said.clone());
         let mut tiny_line = None;
         let mut pane = div().flex().flex_col().gap(px(20.)).child(self.devices_card(cx));
         for network in NETWORK_ORDER {
@@ -359,6 +359,18 @@ impl SettingsWindow {
                     .child(group)
                     .children(failed.as_ref().filter(|(at, _)| *at == network).map(|(_, words)| {
                         div().pt(px(6.)).px(px(super::controls::side())).type_small().text_color(theme::danger()).child(words.clone())
+                    }))
+                    // The account is gone, but the network could not be told: chatd's words stay
+                    // here until dismissed (08 §6).
+                    .children(said.iter().find(|(at, _)| *at == network).map(|(_, words)| {
+                        div()
+                            .pt(px(6.))
+                            .px(px(super::controls::side()))
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().type_small().text_color(theme::text()).child(words.clone()))
+                            .child(button(("sign-out-said", network as usize), ButtonKind::Ghost, "Dismiss").on_click(cx.listener(move |this, _, _, cx| this.dismiss_sign_out_said(network, cx))))
                     }))
                     .children(tiny_line.take()),
             );
@@ -1546,6 +1558,12 @@ impl SettingsWindow {
 
     pub(super) fn sign_out(&mut self, account: protocol::AccountKey, cx: &mut Context<Self>) {
         let _ = self.shell.update(cx, |shell, cx| shell.sign_out(account, false, cx));
+        cx.notify();
+    }
+
+    /// Puts away the line a sign-out left under `network`.
+    fn dismiss_sign_out_said(&mut self, network: Network, cx: &mut Context<Self>) {
+        let _ = self.shell.update(cx, |shell, cx| shell.dismiss_sign_out_said(network, cx));
         cx.notify();
     }
 
