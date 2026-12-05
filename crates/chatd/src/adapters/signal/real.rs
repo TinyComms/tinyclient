@@ -315,6 +315,54 @@ fn info_of(key: &[u8; 32], group: &Group, snap: &GroupSnap, me: &str, announceme
     }
 }
 
+/// What reading a group from the Groups service answered.
+enum GroupRead {
+    /// The group as it stands. `fetch_group` keeps it whole, so the vault says who may send.
+    Group(Group),
+    /// 403: this account is neither a member nor invited.
+    NotMember,
+    /// The read failed.
+    Failed(Fault),
+}
+
+/// What one message does about who may send in its group.
+#[derive(Debug, PartialEq, Eq)]
+enum SendRuleStep {
+    /// Nothing more: the stored group says who may send, or Signal was asked once and that is that.
+    Settled,
+    /// Read the group now, then decide again with what the read answered.
+    Read,
+    /// Tell the group whole, with who may send as it was just read.
+    Tell,
+    /// The read failed. It is said in the log, and the group stays as it was last told.
+    Failed(Fault),
+}
+
+/// What one message does about who may send in its group. `asked` says whether Signal was already
+/// asked for the group on this connection, `stored` is what the vault says when anything does
+/// (`true`: only the admins), and `read` is what the Groups service answered, or `None` while
+/// nothing was read on this pass.
+///
+/// Once a group is asked on a connection, this decision asks no more, whatever the read answered:
+/// one that Signal fails or refuses costs no websocket, authorization and GET on every message. A
+/// new revision is read apart from this, once, by `note_group_change`. A group that was read is
+/// told whole again, since the telling before the read could not say who may send.
+fn send_rule_step(asked: bool, stored: Option<bool>, read: Option<GroupRead>) -> SendRuleStep {
+    match read {
+        Some(GroupRead::Group(_)) => SendRuleStep::Tell,
+        Some(GroupRead::Failed(fault)) => SendRuleStep::Failed(fault),
+        None if !asked && stored.is_none() => SendRuleStep::Read,
+        _ => SendRuleStep::Settled,
+    }
+}
+
+/// Says in the log that a group could not be read for who may send in it. The group then stays as
+/// it was last told, without the rule, so this line is what explains a composer left open in a
+/// group where only the admins send.
+fn send_rule_unread(id: &str, fault: &Fault) {
+    tracing::warn!("chatd: Signal: who may send in group {id}: {}", super::super::net::redact(&fault.to_string()));
+}
+
 /// Ids whose membership, role, invite or request changed. A rename does not name a person.
 fn people_who_changed(before: &GroupSnap, after: &GroupSnap) -> Vec<String> {
     let was: HashMap<&str, bool> = before.members.iter().map(|member| (member.id.as_str(), member.admin)).collect();
@@ -1018,8 +1066,9 @@ struct Session {
     groups: HashMap<String, [u8; 32]>,
     /// Last revision applied for a group, and the snapshot behind it. The first one is not announced.
     known: GroupRevisions,
-    /// Groups that need not be asked who may send on this connection: their send rule was known
-    /// when they were told, or Signal was asked once and did not say.
+    /// Groups that are not asked again who may send on this connection: their send rule was known
+    /// when they were told, or they were asked once, whatever that answered. A group is put here
+    /// before it is read, so a read that fails costs no second websocket.
     send_rule_settled: HashSet<String>,
     /// Currently blocked ACIs and group ids, so a `SyncMessage.blocked` write sends the full list.
     blocked_acis: HashSet<String>,
@@ -1390,9 +1439,31 @@ impl Session {
     }
 
     /// Reads a group once more for the one thing its stored copy does not say: whether only admins
-    /// may send. Presage stores a group without it. `true` when the group was read.
-    async fn read_send_rule(&mut self, key: &[u8; 32]) -> bool {
-        matches!(self.fetch_group(key).await, Ok(Some(_)))
+    /// may send. Presage stores a group without it; `fetch_group` keeps what it reads whole.
+    async fn read_send_rule(&mut self, key: &[u8; 32]) -> GroupRead {
+        match self.fetch_group(key).await {
+            Ok(Some(group)) => GroupRead::Group(group),
+            Ok(None) => GroupRead::NotMember,
+            Err(fault) => GroupRead::Failed(fault),
+        }
+    }
+
+    /// Settles who may send in a group for this connection: Signal is asked at most once, and the
+    /// group is told whole with what was read. Presage stores a group without saying who may send
+    /// in it, so a stored copy that says nothing is read once. The group is marked asked before
+    /// the read, so one that fails costs no second websocket, not on this message and not on the
+    /// next.
+    async fn settle_send_rule(&mut self, id: &str, key: &[u8; 32]) {
+        let asked = !self.send_rule_settled.insert(id.to_owned());
+        if send_rule_step(asked, self.vault.announcements_only(*key), None) != SendRuleStep::Read {
+            return;
+        }
+        let read = self.read_send_rule(key).await;
+        match send_rule_step(asked, self.vault.announcements_only(*key), Some(read)) {
+            SendRuleStep::Tell => self.group_told(id).await,
+            SendRuleStep::Failed(fault) => send_rule_unread(id, &fault),
+            SendRuleStep::Settled | SendRuleStep::Read => {}
+        }
     }
 
     /// Why the messages ended: an unlinked device is told apart from a dropped connection.
@@ -1439,19 +1510,15 @@ impl Session {
                 if !self.known.contains(&id) {
                     self.groups.insert(id.clone(), key);
                     // Presage has just stored this group, without saying who may send in it.
-                    self.read_send_rule(&key).await;
+                    self.settle_send_rule(&id, &key).await;
                     self.groups_changed().await;
                     return Peer::Group(id);
                 }
                 if let Some(revision) = group.and_then(|group| group.revision) {
                     self.note_group_change(&id, &key, revision).await;
                 }
-                // A group told while nothing said who may send in it: one stored before that was
-                // read here, or one whose read failed since. Asked once a connection, so a group
-                // Signal will not answer for costs no request on every message.
-                if self.send_rule_settled.insert(id.clone()) && self.vault.announcements_only(key).is_none() && self.read_send_rule(&key).await {
-                    self.group_told(&id).await;
-                }
+                // A group first told while nothing said who may send in it is read here, once.
+                self.settle_send_rule(&id, &key).await;
                 Peer::Group(id)
             }
             None => Peer::Direct(person.to_owned()),
@@ -1500,26 +1567,38 @@ impl Session {
         };
         // The group is read once more when the stored one is behind this message, and when nothing
         // says who may send in it: presage's reading of a group drops that, so a revision it just
-        // stored does not have it.
-        if group.revision < revision || self.vault.announcements_only(*key).is_none() {
+        // stored does not have it. That is also the ask for who may send: the group is marked
+        // asked first, so the same message asks no second time.
+        let behind = group.revision < revision;
+        if behind || self.vault.announcements_only(*key).is_none() {
+            self.send_rule_settled.insert(id.to_owned());
             // The fetch behind this message failed, which is all a removed member ever gets.
-            // Ask once more: the answer is the new group, or that we are out of it. Any other
-            // failure leaves the revision unapplied, so the next message asks again.
-            match self.fetch_group(key).await {
-                Ok(Some(fresh)) => group = fresh,
-                Ok(None) => {
+            // Ask once more: the answer is the new group, or that we are out of it. A failure with
+            // nothing newer stored leaves the revision unapplied, so the next message asks again.
+            match self.read_send_rule(key).await {
+                // Kept whole by `fetch_group`, with who may send.
+                GroupRead::Group(fresh) => group = fresh,
+                GroupRead::NotMember => {
                     let me = self.me.clone();
                     group.members.retain(|m| ServiceId::from(m.aci).raw_uuid().to_string() != me);
                     group.revision = group.revision.max(revision);
+                    // Kept, so the same revision is not asked for again.
+                    let _ = self.vault.save_group(*key, group).await;
+                    let Some(kept) = self.vault.group(*key).await.ok().flatten() else {
+                        return;
+                    };
+                    group = kept;
                 }
-                Err(_) => return,
+                GroupRead::Failed(fault) => {
+                    send_rule_unread(id, &fault);
+                    // Behind this message nothing is stored to apply: the revision stays unapplied,
+                    // so the next message asks again. Of this revision, the stored group is applied
+                    // as stored, and only who may send stays unsaid on this connection.
+                    if behind {
+                        return;
+                    }
+                }
             }
-            // Kept, so the same revision is not asked for again.
-            let _ = self.vault.save_group(*key, group).await;
-            let Some(kept) = self.vault.group(*key).await.ok().flatten() else {
-                return;
-            };
-            group = kept;
         }
         let stored_revision = group.revision;
         let after = snap_of(&group);
@@ -1536,6 +1615,11 @@ impl Session {
             names.insert(person, name);
         }
         let delta = group_delta(&before, &after, &me, |person| names.get(person).cloned().unwrap_or_default());
+        // Told whole before the lines: who may send, and what this account may do in the group,
+        // can change with a revision, and no line says so. A member added back to a group where
+        // only admins send is written read-only at once, with the rule as it was just read, and
+        // not open until a telling after the lines closes it.
+        self.group_told(id).await;
         if !delta.lines.is_empty() {
             self.tell(Event::GroupChanged {
                 peer: Peer::Group(id.to_owned()),
@@ -1547,9 +1631,6 @@ impl Session {
                 rejoined: delta.rejoined,
             });
         }
-        // Told whole after the lines: who may send, and what this account may do in the group,
-        // can change with a revision, and no line says so.
-        self.group_told(id).await;
     }
 
     /// A long text read whole from its attachment. None when it is not one, or the read failed.
@@ -5006,10 +5087,9 @@ mod tests {
         vault::remove(&path);
     }
 
-    #[test]
-    fn a_group_is_told_with_who_may_send_as_it_was_read() {
-        let key = [0x42u8; 32];
-        let group = Group {
+    /// A group as presage reads it back from the vault.
+    fn stored_group() -> Group {
+        Group {
             title: "Team".into(),
             avatar: String::new(),
             disappearing_messages_timer: None,
@@ -5020,12 +5100,29 @@ mod tests {
             requesting_members: Vec::new(),
             invite_link_password: Vec::new(),
             description: Some("Tuesdays".into()),
-        };
-        let admins_only = info_of(&key, &group, &snap_of(&group), "me", true);
-        assert!(admins_only.announcements_only && !admins_only.member);
-        assert_eq!((admins_only.title.as_str(), admins_only.description.as_str(), admins_only.id.len()), ("Team", "Tuesdays", 64));
-        // What was read is what is told: a group read as open to everyone is not told as admins-only.
-        assert!(!info_of(&key, &group, &snap_of(&group), "me", false).announcements_only);
+        }
+    }
+
+    #[test]
+    fn a_group_is_asked_once_a_connection_who_may_send_in_it() {
+        use SendRuleStep::{Failed, Read, Settled, Tell};
+        // Nothing stored says who may send, and Signal was not asked for this group: read it once.
+        assert_eq!(send_rule_step(false, None, None), Read);
+        // The stored group says, admins only or open to all: Signal is not asked.
+        assert_eq!(send_rule_step(false, Some(true), None), Settled);
+        assert_eq!(send_rule_step(false, Some(false), None), Settled);
+        // Asked once already, whatever that answered: a group Signal fails or refuses costs no
+        // websocket, authorization and GET on every message after.
+        assert_eq!(send_rule_step(true, None, None), Settled);
+
+        // A group that was read is told whole, with who may send as the vault says since.
+        assert_eq!(send_rule_step(false, Some(true), Some(GroupRead::Group(stored_group()))), Tell);
+        assert_eq!(send_rule_step(false, Some(false), Some(GroupRead::Group(stored_group()))), Tell);
+        // Not a member: nothing new is said of the group.
+        assert_eq!(send_rule_step(false, None, Some(GroupRead::NotMember)), Settled);
+        // A failed read is handed back to be said in the log, not turned into "open to all".
+        let fault = Fault::Net("group fetch: 503".into());
+        assert_eq!(send_rule_step(false, None, Some(GroupRead::Failed(fault.clone()))), Failed(fault));
     }
 
     #[test]

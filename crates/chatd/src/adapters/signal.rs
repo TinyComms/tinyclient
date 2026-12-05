@@ -2078,8 +2078,10 @@ fn apply(account: &Account, event: Event) {
                 let mut row = row(&peer, &title);
                 row.topic = description.unwrap_or_else(|| known.as_ref().map(|row| row.topic.clone()).unwrap_or_default()).chars().take(300).collect();
                 // A later rename does not put a removed member back, and leaving stays read-only.
-                // Being added back follows the group as it last stood: one where only admins send
-                // is still read-only for anyone who is not an admin.
+                // Being added back follows the group as it was last told whole: one where only admins
+                // send is still read-only for anyone who is not an admin. The real wire tells the
+                // group whole before a change, with the rule as just read, so that is the group as
+                // the change left it.
                 let lock = if rejoined {
                     account.live().group_info.get(&id).map(|group| send_lock(group, &account.me)).unwrap_or_default()
                 } else {
