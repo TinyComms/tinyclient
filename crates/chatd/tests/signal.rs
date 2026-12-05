@@ -682,6 +682,59 @@ fn typing_and_receipts_have_a_local_switch_that_stops_the_frames_here() {
 }
 
 #[test]
+fn the_settings_the_phone_shared_are_kept_over_a_restart() {
+    let mut world = World::linked();
+    world.connected();
+    for (at, text) in [(1, "one"), (2, "two")] {
+        world.steer(&format!("incoming grace {} {text}", T0 + at * 1_000));
+    }
+    // The settings were said before either message, so they are taken before the second is stored.
+    world.arrived(GRACE, &id(T0 + 2_000, GRACE));
+    // The phone is away at the next start and says nothing of the settings. What it said before
+    // is all there is, and it said on.
+    std::fs::write(world.dir.join("signal.phone-away"), b"").unwrap();
+    world.restart();
+    world.connected();
+    assert_eq!(world.ask(Request::MarkRead { conversation: key(GRACE), message_id: id(T0 + 1_000, GRACE) }), Response::Ok);
+    world.heard(&format!("read receipts=true {}", id(T0 + 1_000, GRACE)));
+    world.ask(Request::Typing { conversation: key(GRACE), activity: protocol::Compose::Typing });
+    world.heard(&format!("typing {GRACE} started"));
+    world.send(GRACE, "7381", "Tuesday, then", None);
+    // Read back, as the shell does: the answer to the send does not carry the note.
+    let ours = world.until("our message", || world.messages(GRACE).into_iter().find(|message| message.client_id.as_deref() == Some("7381") && message.id != "7381"));
+    assert_eq!(ours.receipt_note, "");
+    // The phone is back with another word. It wins, and it is what is kept from now on.
+    world.steer("receipts off");
+    let kept = || std::fs::read_to_string(world.dir.join("signal").join(format!("{ME}.settings"))).unwrap_or_default();
+    world.until("the phone's last word kept", || kept().contains(r#""read_receipts":false"#).then_some(()));
+    assert_eq!(world.ask(Request::MarkRead { conversation: key(GRACE), message_id: id(T0 + 2_000, GRACE) }), Response::Ok);
+    world.heard(&format!("read receipts=false {}", id(T0 + 2_000, GRACE)));
+}
+
+#[test]
+fn a_phone_that_turned_the_receipts_off_is_still_off_after_a_restart() {
+    let mut world = World::linked();
+    world.connected();
+    for (at, text) in [(1, "one"), (2, "two")] {
+        world.steer(&format!("incoming grace {} {text}", T0 + at * 1_000));
+    }
+    world.arrived(GRACE, &id(T0 + 2_000, GRACE));
+    world.steer("receipts off");
+    let kept = || std::fs::read_to_string(world.dir.join("signal").join(format!("{ME}.settings"))).unwrap_or_default();
+    world.until("the phone's word kept", || kept().contains(r#""read_receipts":false"#).then_some(()));
+    // The phone is away at the next start. What it last said was off, and off it stays: the
+    // failure to avoid is a receipt the account did not agree to.
+    std::fs::write(world.dir.join("signal.phone-away"), b"").unwrap();
+    world.restart();
+    world.connected();
+    assert_eq!(world.ask(Request::MarkRead { conversation: key(GRACE), message_id: id(T0 + 2_000, GRACE) }), Response::Ok);
+    world.heard(&format!("read receipts=false {}", id(T0 + 2_000, GRACE)));
+    world.send(GRACE, "7382", "Quiet", None);
+    let ours = world.until("our message", || world.messages(GRACE).into_iter().find(|message| message.client_id.as_deref() == Some("7382") && message.id != "7382"));
+    assert_eq!(ours.receipt_note, "Read receipts are off");
+}
+
+#[test]
 fn an_unlinked_device_expires_keeps_what_was_read_and_signing_out_unlinks() {
     let world = World::linked();
     world.connected();
@@ -2281,6 +2334,65 @@ fn storage_service_manifest_seeds_contacts_groups_pins_archive_and_mutes_on_firs
         let c = world.conversation(CLUB)?;
         (g.title == "G. Ombra" && g.pin.is_none() && c.pin == Some(0)).then_some(())
     });
+}
+
+#[test]
+fn sticker_packs_the_storage_service_holds_fill_the_picker_and_a_removal_takes_one_out() {
+    // Both packs were installed on the phone before this device was linked: it never hears the
+    // sync message that announced them, only what the Storage Service keeps, an id and a key.
+    let pack_id = "0123456789abcdef0123456789abcdef";
+    let pack_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let other_id = "fedcba9876543210fedcba9876543210";
+    let other_key = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let installed = |id: &str, key: &str| format!(r#"{{"id":"{id}","key":"{key}"}}"#);
+    let previews = |world: &World, id: &str| world.calls().iter().filter(|call| **call == format!("sticker-pack-preview {id}")).count();
+    let mut world = World::start_with_setup(Some(SESSION), |dir| {
+        let manifest = format!(r#"{{"sticker_packs":[{},{}]}}"#, installed(pack_id, pack_key), installed(other_id, other_key));
+        std::fs::write(dir.join("signal.storage.json"), &manifest).unwrap();
+    });
+    world.connected();
+
+    let stickers = |world: &World| -> Vec<protocol::CatalogItem> {
+        match world.ask(Request::Catalog {
+            account: account(),
+            space: None,
+            kind: protocol::CatalogKind::Stickers,
+            query: String::new(),
+            cursor: None,
+        }) {
+            Response::Catalog { items, .. } => items,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Each pack's manifest is fetched as for any install, so the picker holds the pack's stickers.
+    let items = world.until("both packs from the storage are in the picker", || {
+        let items = stickers(&world);
+        (items.len() == 4).then_some(items)
+    });
+    let mut ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    ids.sort();
+    assert_eq!(ids, [format!("{pack_id}:0"), format!("{pack_id}:1"), format!("{other_id}:0"), format!("{other_id}:1")]);
+    assert!(items.iter().all(|item| item.pack == "Signal Cats"), "{items:?}");
+    assert_eq!(previews(&world, pack_id), 1);
+    assert_eq!(previews(&world, other_id), 1);
+
+    // A pack removed on the phone leaves the picker. The storage is read on every change, so a
+    // pack this device already holds is not fetched from Signal again.
+    let updated = format!(r#"{{"sticker_packs":[{{"id":"{pack_id}","removed":true}},{}]}}"#, installed(other_id, other_key));
+    world.steer(&format!("storage-manifest {updated}"));
+    world.until("the removed pack is out of the picker and the other stays", || {
+        let items = stickers(&world);
+        (items.len() == 2 && items.iter().all(|item| item.id.starts_with(other_id))).then_some(())
+    });
+    assert_eq!(previews(&world, other_id), 1, "a held pack was fetched again");
+
+    // The same after a restart: the held pack is read from this device's list, not fetched anew.
+    std::fs::write(world.dir.join("signal.storage.json"), &updated).unwrap();
+    world.restart();
+    world.connected();
+    world.until("the held pack is in the picker after the restart", || (!stickers(&world).is_empty()).then_some(()));
+    assert!(stickers(&world).iter().all(|item| item.id.starts_with(other_id)));
+    assert_eq!(previews(&world, other_id), 1, "the held pack was fetched again after the restart");
 }
 
 #[test]

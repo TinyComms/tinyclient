@@ -65,6 +65,7 @@ Seven adapters ship, one per `Network::ALL`, started from `adapters::start`: Dis
 | `Reactions {conversation}` | `Reactions {conversation, rules}` (kept 5 min) | `Command::ReactionRules` |
 | `Edit {.., text}`, `Delete {..}` | `Ok` once the network accepted | `Command::Edit` / `Delete`. Discord, Telegram and Tiny do this. An adapter that does not answers `Unsupported`. |
 | `Fetch {account, ids, size, retry}` | `Media {files}` | store (size, retry); `blobs` |
+| `CancelDownload {account, id}` | `Ok` | `Command::CancelDownload`. Telegram stops the download at the piece on its way and keeps no part file of it; the others do nothing. |
 | `SignIn {network, at}`, `SignOut {account}` | `Status` | server |
 | `CallStart`, `CallAccept`, `CallDecline`, `CallEnd`, `CallSet`, `Media(..)` | `Status` | `media::Calls`; `Command::Call*` |
 | `Play(Start {account, file, path, conversation, message, title, at, rate, output} \| Pause \| Seek {at} \| Rate {rate} \| Stop)` | `Ok`; then `Change::Playback` | `playback::Player`; `mediad --play` |
@@ -260,7 +261,7 @@ changing again replaces its entry, so the list is bounded (256) by how many thin
 | Presence and activity, typing, voice occupants, what the shell watches, links and capabilities, the change list, the call, upload progress, previews asked, and five minutes of profiles, info panes and catalog pages (64 / 64 / 16 / 32 at most) | chatd memory, bounded, gone at restart. |
 | Files opened in another app under their own names | `open/` in the support directory: hard links into the cache, emptied when the shell starts. |
 | Panics, chatd's stderr | `crash.log` (cut at 256 KB), `chatd.log` (cut at 4 MB at start) in the support directory. |
-| Retention | Newest 2,000 messages per conversation (`KEEP_MESSAGES`). Nothing older than the retention the user chose, 7, 30 or 90 days, default 90, unless the conversation was opened in that time. A thread row that names its parent goes when its parent goes, or when its root message has aged out and nobody opened the thread in that same window. `Store::prune`, at start and daily. |
+| Retention | Newest 2,000 messages per conversation (`KEEP_MESSAGES`). Nothing older than the retention the user chose, 7, 30 or 90 days, default 90, unless the conversation was opened in that time. Neither rule touches Signal: no server serves its messages again. A thread row that names its parent goes when its parent goes, or when its root message has aged out and nobody opened the thread in that same window. `Store::prune`, at start and daily. |
 
 ## What an adapter must do
 

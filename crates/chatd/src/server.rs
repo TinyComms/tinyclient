@@ -6674,6 +6674,15 @@ impl Chat {
                     Err(err) => internal(err),
                 }
             }
+            Request::CancelDownload { account, id } => {
+                // Only an adapter that fetches files over its own session (Telegram) has a
+                // download of its own to stop; the others let the command pass.
+                let adapter = lock(&self.adapters).get(&account).map(Adapter::sender);
+                if let Some(adapter) = adapter {
+                    let _ = adapter.send(Command::CancelDownload { id });
+                }
+                Response::Ok
+            }
             Request::FetchPreview { account, ids, max_bytes } => {
                 let adapter = lock(&self.adapters).get(&account).map(Adapter::sender);
                 let ids = &ids[..ids.len().min(PAGE_LIMIT as usize)];
