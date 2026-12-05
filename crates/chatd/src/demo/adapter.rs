@@ -1515,6 +1515,7 @@ impl Demo {
             | Command::Watch(_)
             | Command::Wanted(_)
             | Command::WantedSpan { .. }
+            | Command::CancelDownload { .. }
             | Command::TelegramCallSignal { .. }
             | Command::TelegramAcceptLoginToken { .. }
             | Command::TelegramCallSpeaking { .. }
