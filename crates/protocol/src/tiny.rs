@@ -1734,6 +1734,23 @@ pub fn parse_message_link(input: &str) -> Option<(String, String, String)> {
     Some((normalized, conversation_id.to_owned(), message_id.to_owned()))
 }
 
+const SIGNIN_APP_PREFIX: &str = "tinyclient://signin#";
+
+/// Build an app link that signs in to a server: `tinyclient://signin#<server origin>`.
+/// It carries no secret; the passkey is asked for on the server's own page.
+pub fn signin_link(origin: &str) -> Option<String> {
+    Some(format!("{SIGNIN_APP_PREFIX}{}", invite_origin(origin)?))
+}
+
+/// Parse a sign-in app link, returning the normalized origin. Validated like an invite's origin:
+/// an `http` origin is returned too, and needs the same user-visible warning before connecting.
+pub fn parse_signin_link(input: &str) -> Option<String> {
+    if input.len() > INVITE_ORIGIN_MAX + SIGNIN_APP_PREFIX.len() {
+        return None;
+    }
+    invite_origin(input.strip_prefix(SIGNIN_APP_PREFIX)?)
+}
+
 /// The host, and a port when it is not the usual one. `https://private.tinyclient.io` is
 /// `private.tinyclient.io`. `http://127.0.0.1:8080` keeps the port.
 pub fn join_host(origin: &str) -> String {
@@ -2019,6 +2036,34 @@ mod tests {
             "tinyclient://join#abc",
         ] {
             assert_eq!(parse_message_link(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn signin_links_carry_only_a_validated_origin() {
+        let link = signin_link("https://Chat.Example:8443").unwrap();
+        assert_eq!(link, "tinyclient://signin#https://chat.example:8443");
+        assert_eq!(parse_signin_link(&link).as_deref(), Some("https://chat.example:8443"));
+        assert_eq!(parse_signin_link("tinyclient://signin#https://tiny.example:443").as_deref(), Some("https://tiny.example"));
+        // Plain http is read, like an invite's origin; the sheet warns before connecting.
+        assert_eq!(parse_signin_link("tinyclient://signin#http://127.0.0.1:8080").as_deref(), Some("http://127.0.0.1:8080"));
+        assert!(signin_link("ftp://tiny.example").is_none());
+        let long = format!("tinyclient://signin#https://{}.example", "a".repeat(600));
+        for bad in [
+            "tinyclient://signin#",
+            "tinyclient://signin#tiny.example",
+            "tinyclient://signin#https://tiny.example/",
+            "tinyclient://signin#https://tiny.example/path",
+            "tinyclient://signin#https://user@tiny.example",
+            "tinyclient://signin#https://tiny.example?x=1",
+            "tinyclient://signin#https://tiny.example.",
+            "tinyclient://signin#javascript://tiny.example",
+            "tinyclient://signin#https://tiny example",
+            "tinyclient://signin/https://tiny.example",
+            "tinyclient://join#https://tiny.example",
+            long.as_str(),
+        ] {
+            assert_eq!(parse_signin_link(bad), None, "{bad}");
         }
     }
 

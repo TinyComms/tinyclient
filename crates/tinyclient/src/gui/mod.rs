@@ -1752,6 +1752,7 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
             if (url.starts_with("tinyclient://join#") && protocol::parse_invite_link(&url).is_some())
                 || protocol::parse_room_link(&url).is_some()
                 || protocol::parse_message_link(&url).is_some()
+                || protocol::parse_signin_link(&url).is_some()
             {
                 let mut queue = received.borrow_mut();
                 if queue.len() < 8 && !queue.contains(&url) { queue.push_back(url); }
@@ -1928,6 +1929,12 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                                 shell.tiny_open_message_link(&origin, &conv_id, &msg_id, cx);
                             });
                             cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
+                        } else if let Some(origin) = protocol::parse_signin_link(&next) {
+                            // Waits in line until the accounts are known, or the sheet is free.
+                            if window.update(cx, |shell, _, cx| shell.tiny_open_signin_link(&origin, cx)).unwrap_or(false) {
+                                links.borrow_mut().pop_front();
+                                cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
+                            }
                         } else if cx.update(|cx| signin::open_invite(&next, cx)) {
                             links.borrow_mut().pop_front();
                             cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });

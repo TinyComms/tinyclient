@@ -1317,6 +1317,34 @@ impl Shell {
         }
     }
 
+    /// Open a `tinyclient://signin#<origin>` link. A server already here is shown, and signed in
+    /// to again when its session is gone; any other is offered on the sheet's address step, which
+    /// the user confirms. `false` while the accounts are not known yet or the sheet is busy.
+    pub(in crate::gui) fn tiny_open_signin_link(&mut self, origin: &str, cx: &mut Context<Self>) -> bool {
+        let Some(snapshot) = self.snapshot.as_ref() else { return false };
+        let host = protocol::join_host(origin);
+        let found = snapshot.accounts.iter().find(|a| {
+            a.key.network == Network::Tiny && (a.name.eq_ignore_ascii_case(&host) || protocol::join_host(&a.name).eq_ignore_ascii_case(&host))
+        });
+        let Some((account, link)) = found.map(|a| (a.key.clone(), a.link.clone())) else {
+            let offered = super::signin::open_signin(origin, cx);
+            if offered {
+                tracing::info!("sign-in link: a new server, offered on the address step");
+            }
+            return offered;
+        };
+        tracing::info!(?link, "sign-in link: a server already here");
+        if self.open.is_some() || !matches!(self.sidebar_state.mode, Mode::Network(Network::Tiny)) {
+            self.remember();
+        }
+        self.go(Mode::Network(Network::Tiny), cx);
+        self.prefer_tiny(account.clone(), cx);
+        if matches!(link, Link::SignedOut | Link::Expired) {
+            self.sign_in_account(account, cx);
+        }
+        true
+    }
+
     /// Server origin (`https://host[:port]`) for a signed-in Tiny account, for building message links.
     pub(in crate::gui) fn tiny_origin(&self, account: &AccountKey) -> Option<String> {
         if self.tiny_state.account.as_ref() == Some(account) {
