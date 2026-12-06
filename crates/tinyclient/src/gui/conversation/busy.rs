@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::icons::{icon, Icon};
 use crate::gui::theme;
-use gpui::{div, prelude::*, px, radians, Animation, AnimationExt, Div, Stateful, Transformation};
+use gpui::{prelude::*, px, radians, Animation, AnimationExt, Div, Stateful, Transformation};
 
 /// How long a wait goes on before the mark shows.
 pub const DELAY: Duration = Duration::from_millis(400);
@@ -20,14 +20,19 @@ pub const HOLD: Duration = Duration::from_millis(600);
 pub const GIVE_UP: Duration = Duration::from_secs(15);
 
 /// The mark: a small arc turning in the strip under the last message, above the composer, at the
-/// left, in line with the messages' text. It takes no room, so nothing moves when it comes and goes. Under Reduce Motion GPUI
-/// draws its first frame, so it holds still.
+/// left, in line with the messages' text. It takes no room, so nothing moves when it comes and goes.
 pub fn mark() -> Stateful<Div> {
-    let arc = icon(Icon::Loader, 24., theme::text_faint()).with_animation(
-        "busy-mark-turning",
-        Animation::new(Duration::from_millis(900)).repeat(),
-        |arc, turned| arc.with_transformation(Transformation::rotate(radians(turned * std::f32::consts::TAU))),
-    );
+    let arc = icon(Icon::Loader, 24., theme::text_faint());
+    let arc = if crate::gui::app::reduce_motion() {
+        arc.into_any_element()
+    } else {
+        arc.with_animation(
+            "busy-mark-turning",
+            Animation::new(Duration::from_millis(900)).repeat(),
+            |arc, turned| arc.with_transformation(Transformation::rotate(radians(turned * std::f32::consts::TAU))),
+        )
+        .into_any_element()
+    };
     crate::gui::components::spoken(gpui::Role::Status, "Loading").absolute().bottom(px(0.)).left(px(theme::PANE_PAD)).child(arc)
 }
 
@@ -46,6 +51,10 @@ pub struct Verdict {
 }
 
 impl Busy {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// `waiting` is whether the pane is waiting on anything at `now`.
     pub fn observe(&mut self, waiting: bool, now: Instant) -> Verdict {
         if !waiting {
@@ -67,6 +76,12 @@ impl Busy {
             return Verdict { visible: false, wake: None };
         }
         if waited < DELAY {
+            if let Some(shown) = self.shown {
+                let held = now.saturating_duration_since(shown);
+                if held < HOLD {
+                    return Verdict { visible: true, wake: Some(HOLD - held) };
+                }
+            }
             return Verdict { visible: false, wake: Some(DELAY - waited) };
         }
         self.shown.get_or_insert(now);
@@ -126,5 +141,30 @@ mod tests {
         busy.observe(false, at(start, 200));
         assert!(!busy.observe(true, at(start, 500)).visible, "the clock began again at 500, not 0");
         assert!(busy.observe(true, at(start, 900)).visible);
+    }
+
+    #[test]
+    fn a_new_wait_inside_the_hold_keeps_the_mark_visible() {
+        let start = Instant::now();
+        let mut busy = Busy::default();
+        busy.observe(true, start);
+        assert!(busy.observe(true, at(start, 400)).visible);
+        busy.observe(false, at(start, 500));
+        let again = busy.observe(true, at(start, 520));
+        assert!(again.visible);
+        assert_eq!(again.wake, Some(Duration::from_millis(480)));
+    }
+
+    #[test]
+    fn resetting_for_another_conversation_starts_a_fresh_clock() {
+        let start = Instant::now();
+        let mut busy = Busy::default();
+        busy.observe(true, start);
+        assert!(busy.observe(true, at(start, 400)).visible);
+        busy.reset();
+        let first = busy.observe(true, at(start, 16_000));
+        assert!(!first.visible);
+        assert_eq!(first.wake, Some(DELAY));
+        assert!(busy.observe(true, at(start, 16_400)).visible);
     }
 }

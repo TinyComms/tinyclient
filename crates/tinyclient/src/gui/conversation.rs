@@ -410,7 +410,7 @@ pub struct Pane {
     fetching: HashSet<String>,
     busy: busy::Busy,
     /// A redraw is already waiting to re-check [`Self::busy`].
-    busy_timer: bool,
+    busy_timer: Option<Instant>,
     /// Replacing reads started since this pane opened. An earlier answer does not land over a later one.
     page_epoch: u64,
     stale: bool,
@@ -676,7 +676,7 @@ impl Pane {
             refreshing: 0,
             fetching: HashSet::new(),
             busy: busy::Busy::default(),
-            busy_timer: false,
+            busy_timer: None,
             page_epoch: 0,
             stale: false,
             away: false,
@@ -1207,6 +1207,8 @@ impl Pane {
         self.history_miss = None;
         self.refreshing = 0;
         self.fetching.clear();
+        self.busy.reset();
+        self.busy_timer = None;
         self.page_epoch = 0;
         self.stale = false;
         self.away = false;
@@ -4010,16 +4012,21 @@ impl Render for Pane {
         let awaiting_first = !showing_app_tab && !self.is_thread() && self.window.messages.is_empty() && self.older_failed.is_none();
         let waiting = self.loading_older || self.loading_newer || self.refreshing > 0 || !self.fetching.is_empty() || awaiting_first;
         let verdict = self.busy.observe(waiting, Instant::now());
-        if let (Some(wake), false) = (verdict.wake, self.busy_timer) {
-            self.busy_timer = true;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(wake).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.busy_timer = false;
-                    cx.notify();
-                });
-            })
-            .detach();
+        if let Some(wake) = verdict.wake {
+            let deadline = Instant::now() + wake;
+            if self.busy_timer.is_none_or(|pending| deadline < pending) {
+                self.busy_timer = Some(deadline);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(deadline.saturating_duration_since(Instant::now())).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.busy_timer == Some(deadline) {
+                            this.busy_timer = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
         }
         let busy_mark = verdict.visible.then(busy::mark);
         let app_bar = self.app_tabs_bar(cx);
