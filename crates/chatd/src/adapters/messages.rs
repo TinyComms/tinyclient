@@ -1112,7 +1112,9 @@ pub(crate) fn capability_ceiling() -> Capabilities {
         voice_notes: true,
         // Deleting a chat removes it on the phone, so it is the confirmed "Delete chat", not a close.
         clear_history: true,
-        delete: true,
+        // An SMS cannot be unsent: the phone deletes a text on this side only, and `Delete` for
+        // everyone is refused. So `delete` stays off. With it on, the window offered "Delete for
+        // everyone" on our own texts and said they leave for both sides.
         delete_for_me: true,
         reactions: true,
         // An RCS chat carries the quote. The shell offers Reply there only.

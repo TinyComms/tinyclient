@@ -1465,6 +1465,39 @@ fn a_text_deleted_on_the_phone_leaves_and_delete_reaches_the_phone() {
 }
 
 #[test]
+fn a_messages_account_deletes_for_me_alone() {
+    let world = World::linked();
+    world.connected();
+    let (accounts, _) = world.status();
+    let mine = accounts.iter().find(|status| status.key == account()).expect("Messages account");
+    // An SMS cannot be unsent. With `delete` set as well, the window offered "Delete for
+    // everyone" on our own texts and said they leave for both sides.
+    assert!(!mine.can.delete && mine.can.delete_for_me, "{:?}", mine.can);
+
+    // The phone is asked for that scope only. For everyone the delete is refused in words,
+    // the text stays and the phone hears nothing of it.
+    world.steer("incoming grace hi");
+    let text = world.arrived(GRACE, "hi");
+    match world.ask(Request::Delete {
+        conversation: key(GRACE),
+        message_id: text.id.clone(),
+        scope: protocol::DeleteScope::Everyone,
+    }) {
+        Response::Error { detail, .. } => assert!(detail.contains("only delete messages for you"), "{detail}"),
+        other => panic!("a text was unsent: {other:?}"),
+    }
+    assert!(
+        world.messages(GRACE).iter().any(|item| item.id == text.id),
+        "a refused delete removed the text"
+    );
+    assert!(
+        world.calls().iter().all(|call| !call.starts_with("delete ")),
+        "the phone was asked to unsend a text: {:?}",
+        world.calls()
+    );
+}
+
+#[test]
 fn three_texts_count_as_three_and_a_chat_read_on_the_phone_clears() {
     let world = World::linked();
     world.connected();
