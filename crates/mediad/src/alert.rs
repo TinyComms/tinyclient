@@ -14,7 +14,7 @@
 //! and writes it beside the database as `<id>.wav`, mono 16-bit. The shell then lists it.
 
 use crate::audio::Speaker;
-use crate::cue::{sound, wav, Sound};
+use crate::cue::{sound_stereo, wav, Sound};
 use crate::decode::Source;
 use crate::{CHANNELS, RATE};
 use protocol::settings;
@@ -27,11 +27,14 @@ pub const LONGEST: f64 = 30.;
 const IMPORT_PEAK_DB: f64 = -14.;
 /// How much of a repeat is kept playing ahead: enough that a busy moment cannot leave a hole.
 const AHEAD: Duration = Duration::from_millis(500);
+/// Size of each streamed chunk pushed to [`Speaker`]: small enough that even long 10-30s loops
+/// never overflow the speaker ring buffer or stall on [`Speaker::push`]'s write timeout.
+const CHUNK_FRAMES: usize = RATE as usize / 5; // 200 ms
 
 /// The sound as 48 kHz stereo at `percent` of its level.
 pub fn render(which: Sound, percent: u8) -> Vec<f32> {
     let gain = f32::from(percent.min(100)) / 100.;
-    sound(which, RATE).into_iter().flat_map(|s| [s * gain; CHANNELS]).collect()
+    sound_stereo(which, RATE).into_iter().map(|s| s * gain).collect()
 }
 
 /// What a word names: a bundled sound, or a file the user added.
@@ -121,6 +124,32 @@ fn options(args: &[String]) -> Result<Options, String> {
     Ok(parsed)
 }
 
+/// Streams `pcm` into `speaker` in 200 ms chunks, keeping roughly `ahead` frames buffered so
+/// even long 8-30 s loops never overflow the speaker ring buffer or block past `limit`.
+/// Returns `false` if playback was cut short by `limit` or a broken speaker.
+fn stream_chunks(
+    speaker: &mut Speaker,
+    pcm: &[f32],
+    ahead: usize,
+    began: Instant,
+    limit: Option<Duration>,
+) -> bool {
+    let chunk_samples = CHUNK_FRAMES * CHANNELS;
+    for chunk in pcm.chunks(chunk_samples) {
+        while speaker.queued() > ahead && !speaker.broken() {
+            if limit.is_some_and(|max| began.elapsed() >= max) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if speaker.broken() || limit.is_some_and(|max| began.elapsed() >= max) {
+            return false;
+        }
+        speaker.push(chunk);
+    }
+    true
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let options = options(args)?;
     let wanted = resolve(&options.word)?;
@@ -128,36 +157,30 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let output = options.output.as_deref().filter(|name| !name.is_empty());
     let mut speaker = Speaker::open(output).map_err(|err| format!("speaker: {err:?}"))?;
     let pcm = samples(&wanted, percent)?;
-    // A repeating sound carries its silence with it, so the same buffer is pushed each time.
+    // A repeating sound carries its silence with it, so the same buffer is streamed each time.
     let silence = options.gap.map(|ms| vec![0f32; (ms as usize * RATE as usize / 1000) * CHANNELS]);
+    let ahead = AHEAD.as_millis() as usize * RATE as usize / 1000;
     let began = Instant::now();
-    let limit = Duration::from_secs(options.limit);
+    let limit = silence.as_ref().map(|_| Duration::from_secs(options.limit));
     loop {
-        speaker.push(&pcm);
+        if !stream_chunks(&mut speaker, &pcm, ahead, began, limit) {
+            return Ok(());
+        }
         if let Some(silence) = &silence {
-            if !silence.is_empty() {
-                speaker.push(silence);
-            }
-        }
-        speaker.finish();
-        if silence.is_none() {
-            break;
-        }
-        // Wait until what is queued is the tail of this play, then add the next.
-        let ahead = AHEAD.as_millis() as usize * RATE as usize / 1000;
-        while speaker.queued() > ahead && !speaker.broken() {
-            if began.elapsed() >= limit {
+            if !silence.is_empty() && !stream_chunks(&mut speaker, silence, ahead, began, limit) {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(20));
+        } else {
+            break;
         }
-        if began.elapsed() >= limit || speaker.broken() {
+        if limit.is_some_and(|max| began.elapsed() >= max) || speaker.broken() {
             return Ok(());
         }
     }
-    // The device drains it; a second past its length is as long as anything waits.
-    let length = Duration::from_secs_f64(pcm.len() as f64 / CHANNELS as f64 / f64::from(RATE));
-    while speaker.queued() > 0 && !speaker.broken() && began.elapsed() < length + Duration::from_secs(1) {
+    speaker.finish();
+    // The device drains it; a second past its remaining queued audio is as long as anything waits.
+    let drain_deadline = Instant::now() + Duration::from_secs_f64(speaker.queued() as f64 / f64::from(RATE)) + Duration::from_secs(1);
+    while speaker.queued() > 0 && !speaker.broken() && Instant::now() < drain_deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     // The last buffer the device took is still sounding.
@@ -232,7 +255,8 @@ mod tests {
     fn a_sound_is_rendered_in_stereo_at_the_volume_asked() {
         let full = render(Sound::Pebble, 100);
         let half = render(Sound::Pebble, 50);
-        assert_eq!(full.len(), sound(Sound::Pebble, RATE).len() * CHANNELS);
+        assert_eq!(full.len(), sound_stereo(Sound::Pebble, RATE).len());
+        assert_eq!(full.len() % CHANNELS, 0);
         let peak = |pcm: &[f32]| pcm.iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!((peak(&half) * 2. - peak(&full)).abs() < 1e-4);
         assert!(render(Sound::Tap, 0).iter().all(|s| *s == 0.));
