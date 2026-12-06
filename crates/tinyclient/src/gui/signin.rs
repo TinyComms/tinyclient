@@ -185,6 +185,8 @@ pub struct Sheet {
     pass: Option<Network>,
     /// When re-authenticating an existing Tiny server account, its account key and known host/origin.
     reauth: Option<(AccountKey, Option<String>)>,
+    /// A sign-in link's server, not yet on this device: put on the address step for the user to confirm.
+    signin_server: Option<String>,
 }
 
 struct Holder(Entity<Sheet>);
@@ -242,6 +244,20 @@ pub fn open_invite(link: &str, cx: &mut App) -> bool {
         if sheet.face.is_some() { return false; }
         sheet.open(Network::Tiny, cx);
         sheet.invite.update(cx, |input, cx| input.set_text(&code, cx));
+        true
+    })
+}
+
+/// Offer a sign-in link's server on the address step, filled in, for the user to confirm.
+/// Nothing is sent to that server until they choose to continue.
+pub fn open_signin(origin: &str, cx: &mut App) -> bool {
+    holder(cx).update(cx, |sheet, cx| {
+        if sheet.face.is_some() { return false; }
+        sheet.open(Network::Tiny, cx);
+        // An https address is shown as its host; an http one keeps its scheme, so it stays http.
+        let typed = if origin.starts_with("https://") { shown_host(origin) } else { origin.to_owned() };
+        sheet.url.update(cx, |input, cx| input.set_text(&typed, cx));
+        sheet.signin_server = Some(typed);
         true
     })
 }
@@ -581,6 +597,7 @@ impl Sheet {
             shell: None,
             pass: None,
             reauth: None,
+            signin_server: None,
         }
     }
 
@@ -678,6 +695,7 @@ impl Sheet {
         self.local = None;
         self.code = None;
         self.reauth = None;
+        self.signin_server = None;
         self.clear_fields(cx);
         if cancel && !self.canned {
             self.request_cancel(cx);
@@ -835,7 +853,13 @@ impl Sheet {
                     self.answer(SignInInput::UseQr, cx);
                     return self.face.is_some();
                 }
+                let fresh = matches!(&step, SignInStep::Invite { server, .. } if server.is_empty());
                 self.show(step, cx);
+                // A sign-in link goes on to the address step, where its server waits to be confirmed.
+                if let Some(typed) = self.signin_server.take().filter(|_| fresh) {
+                    self.answer(SignInInput::HaveCode { url: String::new() }, cx);
+                    self.url.update(cx, |input, cx| input.set_text(&typed, cx));
+                }
                 self.face.is_some()
             }
             Ok(Response::Error { code: ErrorCode::Unsupported, detail }) => {

@@ -188,6 +188,11 @@ mod tests {
         let action = crate::quick::QuickAction::Quit.link();
         assert!(send(&name, &action).is_ok());
         assert_eq!(receiver.recv_timeout(Duration::from_secs(2)).unwrap(), action);
+        // So does a sign-in link.
+        let signin = protocol::signin_link("https://example.org").unwrap();
+        assert!(send(&name, &signin).is_ok());
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(2)).unwrap(), signin);
+        assert!(send(&name, "tinyclient://signin#example.org").is_err());
         assert!(send(&name, "tinyclient://action/nope").is_err());
         assert!(send(&name, "tinyclient://join#invalid").is_err());
         assert!(receiver.try_recv().is_err());
