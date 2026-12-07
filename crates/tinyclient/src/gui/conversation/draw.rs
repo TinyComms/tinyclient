@@ -2769,6 +2769,7 @@ impl Pane {
                     for (ix, item) in this.items.iter().enumerate() {
                         if item.message().is_some_and(|message| message.id == id) {
                             this.list.splice(ix..ix + 1, 1);
+                            this.estimate_rows();
                             break;
                         }
                     }
