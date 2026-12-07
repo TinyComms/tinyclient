@@ -21,7 +21,7 @@ pub const BUDGET: usize = 32 * 1024 * 1024;
 
 /// Most files being decoded at once. Each holds its pixels twice for a moment (the system's
 /// and ours), so this bounds the peak as well as the threads taken.
-pub const DECODES: usize = 2;
+pub const DECODES: usize = 4;
 
 #[cfg(target_os = "macos")]
 type Ref = *const c_void;
@@ -155,19 +155,17 @@ fn decode_portable(path: &Path, edge: u32, crop: Option<f32>) -> Option<Decoded>
         (nw, edge)
     };
     if (nw, nh) != (w, h) {
-        img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+        img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::CatmullRom);
     }
     let (width, height) = (img.width() as usize, img.height() as usize);
     let height = match crop {
         Some(ratio) => ((width as f32 * ratio).round() as usize).clamp(1, height),
         None => height,
     };
+    // Rows run top to bottom, so what is kept is the top.
     let mut bgra = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let pixel = img.get_pixel(x as u32, y as u32);
-            bgra.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
-        }
+    for pixel in img.as_raw()[..width * height * 4].chunks_exact(4) {
+        bgra.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
     }
     Some(Decoded { width: width as u32, height: height as u32, bgra })
 }
@@ -276,6 +274,16 @@ const MOST_READ: u64 = 32 << 20;
 /// Reads the picture at `path` for the window: its frames, at most `limits`, when it moves and
 /// they are wanted and fit in the budget; else its first frame.
 pub fn load(path: &Path, edge: u32, crop: Option<f32>, frames: Option<Limits>) -> Option<(Arc<RenderImage>, Moves)> {
+    // An MP4 or WebM that is a GIF: mediad turns it into frames, and it is nothing without them.
+    if frames::is_video_file(path) {
+        let limits = frames?;
+        // The tile's own size gate trusts the network's byte count, which may be 0 (unknown).
+        if std::fs::metadata(path).ok()?.len() > super::media::GIF_VIDEO_MOST {
+            return None;
+        }
+        let image = frames::decode_video(path, edge, limits).filter(|found| anim::MESSAGES.take(found.bytes())).and_then(anim::render_image)?;
+        return Some((image, Moves::Playing));
+    }
     let moving = std::fs::metadata(path)
         .ok()
         .filter(|meta| meta.len() <= MOST_READ && might_move(path))

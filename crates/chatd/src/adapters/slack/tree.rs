@@ -191,6 +191,8 @@ impl Slack {
             let mut row = self.placed(id, ConversationKind::Group, &others.join(", "));
             row.group = self.ctx.note("group:directs");
             row.private = true;
+            // Anyone in a group DM may pin there, as in a Discord one.
+            row.rights.pin = true;
             return Some(row);
         }
         let space_id = self.workspace_for_channel(channel);

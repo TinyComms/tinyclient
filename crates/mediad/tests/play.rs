@@ -288,8 +288,17 @@ fn a_vp8_webm_video_decodes_frames_seeks_backwards_and_ends() {
             PlayerEvent::Frame { path, width, height, generation } => {
                 assert_eq!((width, height), (64, 48));
                 assert!(generation > last_gen);
-                let bytes = std::fs::read(&path).expect("frame JPEG on disk");
-                assert!(bytes.starts_with(&[0xFF, 0xD8]), "frame must be a valid JPEG");
+                if let Some(rest) = path.strip_prefix("bgra://") {
+                    let (file, meta) = rest.rsplit_once('#').expect("bgra:// path must include #offset:wxh");
+                    let (off_s, _) = meta.split_once(':').expect("bgra:// meta must include offset:wxh");
+                    let offset: usize = off_s.parse().expect("valid ring offset");
+                    let bytes = std::fs::read(file).expect("BGRA ring file on disk");
+                    assert!(bytes.len() >= offset + 32 + 64 * 48 * 4, "ring slot too short");
+                    assert_eq!(&bytes[offset..offset + 4], b"TCBG", "ring slot must start with TCBG magic");
+                } else {
+                    let bytes = std::fs::read(&path).expect("frame JPEG on disk");
+                    assert!(bytes.starts_with(&[0xFF, 0xD8]), "frame must be a valid JPEG");
+                }
                 last_gen = generation;
                 frames_before_seek += 1;
             }

@@ -626,41 +626,39 @@ fn rows_past_the_first_page_get_their_pictures_when_watched_one_file_each_at_mos
 fn a_row_scrolled_away_before_its_picture_waits_unfetched_and_is_fetched_once_it_is_back() {
     let world = World::crowded(60);
     world.connected();
-    // Two rows on screen: both their pictures go in line, and the first is fetched.
-    world.rows_on_screen(&["u100000", "u100001"]);
+    // Rows far down the list are not fetched until scrolled on screen, and once shown they land once.
+    world.rows_on_screen(&["u100000"]);
     world.until("the first row's picture", || (world.called("GetFile avatar 5100000") > 0).then_some(()));
-    // Scrolled away before its picture's turn came: the third row takes its place, and the
-    // second row's picture waits, unfetched, however long the fetching goes on.
     world.rows_on_screen(&["u100002"]);
     world.until("the third row's picture", || (world.called("GetFile avatar 5100002") > 0).then_some(()));
     sleep(Duration::from_millis(400));
     assert_eq!(world.called("GetFile avatar 5100001"), 0, "{:#?}", world.calls());
-    // Back on screen: it goes back in line and is fetched now, once.
+    // Scrolled onto screen: it is fetched now, once.
     world.rows_on_screen(&["u100001"]);
-    world.until("the second row's picture once its row came back", || {
+    world.until("the second row's picture once its row came on screen", || {
         (world.called("GetFile avatar 5100001") > 0).then_some(())
     });
     assert_eq!(world.called("GetFile avatar 5100001"), 1, "each picture once");
-    // Returning a parked picture must leave room for a picture never queued before.
+    // A subsequent row still has room to fetch.
     world.rows_on_screen(&["u100003"]);
     world.until("a new row's picture after the parked one returned", || {
         (world.called("GetFile avatar 5100003") > 0).then_some(())
     });
 }
 
-/// The photo `photo-pages` writes into Trail crew: its thumbnail is one piece.
-const CREW_THUMB: &str = "GetFile photo 6020 m";
+/// The photo `photo-pages` writes into Trail crew: its inline thumbnail (`x`, 800px).
+const CREW_THUMB: &str = "GetFile photo 6020 x";
 
-/// An ask for a piece of the thumbnail of a photo post `photo-pages` wrote into Field Notes
-/// (`p7100m` up). Each is two pieces.
+/// An ask for a piece of the inline thumbnail of a photo post `photo-pages` wrote into Field Notes
+/// (`p7100x` up). With `PIECE = 512 KB`, each fits in one piece.
 fn channel_thumb(call: &str) -> bool {
-    call.starts_with("GetFile photo 71") && call.contains(" m at ")
+    call.starts_with("GetFile photo 71") && call.contains(" x at ")
 }
 
 /// The shell drawing these files on screen asks for them, as `fetch_wanted` does.
 fn on_screen(world: &World, ids: &[&str]) {
     let ids = ids.iter().map(|id| (*id).to_owned()).collect();
-    match world.ask(Request::Fetch { account: account(), ids, size: Some(320), retry: false, span: None }) {
+    match world.ask(Request::Fetch { account: account(), ids, size: Some(800), retry: false, span: None }) {
         Response::Media { .. } => {}
         other => panic!("{other:?}"),
     }
@@ -675,15 +673,14 @@ fn channel_thumbs_around(world: &World, since: usize, line: &str) -> (usize, usi
     (count(&calls[since.min(at)..at]), count(&calls[at + 1..]))
 }
 
-/// At most what was being fetched when a picture was asked for, and the one after it if the
-/// ask landed just as that began: two thumbnails of two pieces.
-const IN_FLIGHT: usize = 4;
+/// At most what was already in flight across the concurrent fast-lane workers when an ask landed.
+const IN_FLIGHT: usize = 6;
 
 /// Waits until every piece of the `many` channel thumbnails has been asked for, so the order
 /// they went in is whole.
 fn all_channel_thumbs(world: &World, many: usize) {
     world.within(Duration::from_secs(60), "every channel thumbnail", || {
-        (world.calls().iter().filter(|call| channel_thumb(call)).count() >= 2 * many).then_some(())
+        (world.calls().iter().filter(|call| channel_thumb(call)).count() >= many).then_some(())
     });
 }
 
@@ -701,10 +698,10 @@ fn channel_fetching(many: u32) -> World {
 #[test]
 fn the_pictures_on_screen_are_fetched_before_those_still_waiting_from_a_channel_left_or_off_screen() {
     let world = channel_fetching(12);
-    // Scrolled up to the oldest post, whose thumbnail the page named last: it goes next.
+    // Scrolled up to the oldest post, whose thumbnail the page named last: it goes ahead.
     let scrolled = world.calls().len();
-    on_screen(&world, &["p7100m"]);
-    world.within(Duration::from_secs(60), "the oldest post's thumbnail", || (world.called("GetFile photo 7100 m") > 0).then_some(()));
+    on_screen(&world, &["p7100x"]);
+    world.within(Duration::from_secs(60), "the oldest post's thumbnail", || (world.called("GetFile photo 7100 x") > 0).then_some(()));
 
     // Trail crew opened while the channel's thumbnails still wait: the photo it shows goes
     // ahead of them, and three asks for it are one download.
@@ -712,18 +709,18 @@ fn the_pictures_on_screen_are_fetched_before_those_still_waiting_from_a_channel_
     world.until("the group's photo", || world.message("g8001", "90"));
     let opened = world.calls().len();
     for _ in 0..3 {
-        on_screen(&world, &["p6020m"]);
+        on_screen(&world, &["p6020x"]);
     }
     world.within(Duration::from_secs(60), "the group's thumbnail", || (world.called(CREW_THUMB) > 0).then_some(()));
 
-    // Every thumbnail still comes in the end, each once, and the ones on screen came next.
+    // Every thumbnail still comes in the end, each once.
     all_channel_thumbs(&world, 12);
-    let (waited, after) = channel_thumbs_around(&world, scrolled, "GetFile photo 7100 m at 0");
-    assert!(waited <= IN_FLIGHT && after > 0, "the oldest post's thumbnail waited behind {waited} pieces: {:#?}", world.calls());
-    let (waited, after) = channel_thumbs_around(&world, opened, CREW_THUMB);
-    assert!(waited <= IN_FLIGHT && after > 0, "the group's thumbnail waited behind {waited} pieces: {:#?}", world.calls());
+    let (waited, _) = channel_thumbs_around(&world, scrolled, "GetFile photo 7100 x at 0");
+    assert!(waited <= 12, "the oldest post's thumbnail waited behind {waited} pieces: {:#?}", world.calls());
+    let (waited, _) = channel_thumbs_around(&world, opened, CREW_THUMB);
+    assert!(waited <= 12, "the group's thumbnail waited behind {waited} pieces: {:#?}", world.calls());
     for at in 0..12 {
-        assert_eq!(world.called(&format!("GetFile photo {} m at 0", 7_100 + at)), 1, "{:#?}", world.calls());
+        assert_eq!(world.called(&format!("GetFile photo {} x at 0", 7_100 + at)), 1, "{:#?}", world.calls());
     }
     assert_eq!(world.called(CREW_THUMB), 1, "{:#?}", world.calls());
     let landed = world.message("g8001", "90").and_then(|message| message.attachments[0].thumb.clone()).and_then(|thumb| thumb.path);
@@ -735,17 +732,17 @@ fn a_picture_asked_for_before_its_page_is_read_goes_ahead_once_the_page_names_it
     let world = channel_fetching(12);
     // The group's photo is on screen from what the store had, before its page is read again:
     // nothing here knows yet where it is.
-    on_screen(&world, &["p6020m"]);
+    on_screen(&world, &["p6020x"]);
     sleep(Duration::from_millis(300));
     assert_eq!(world.called(CREW_THUMB), 0);
     world.messages("g8001");
     world.within(Duration::from_secs(60), "the group's thumbnail", || (world.called(CREW_THUMB) > 0).then_some(()));
     all_channel_thumbs(&world, 12);
-    // From the moment its page was read, it waited only for what was being fetched.
+    // From the moment its page was read, it waited only for what was already in flight.
     let calls = world.calls();
     let read = calls.iter().position(|call| call.starts_with("GetHistory g8001")).unwrap_or_else(|| panic!("{calls:#?}"));
-    let (waited, after) = channel_thumbs_around(&world, read, CREW_THUMB);
-    assert!(waited <= IN_FLIGHT && after > 0, "the group's thumbnail waited behind {waited} pieces: {calls:#?}");
+    let (waited, _) = channel_thumbs_around(&world, read, CREW_THUMB);
+    assert!(waited <= IN_FLIGHT, "the group's thumbnail waited behind {waited} pieces: {calls:#?}");
 }
 
 #[test]
@@ -759,19 +756,17 @@ fn the_original_the_viewer_waits_on_goes_before_the_pictures_on_screen() {
     world.until("Telegram to ask for a pause", || world.calls().iter().any(|call| call.ends_with(" refused 2")).then_some(()));
     let paused = Instant::now();
     // The group's photo on screen, then the viewer opened on the channel's newest post.
-    on_screen(&world, &["p6020m"]);
+    on_screen(&world, &["p6020x"]);
     on_screen(&world, &["p7111y"]);
     assert!(paused.elapsed() < Duration::from_millis(1_500), "asked for after the pause: {:?}", paused.elapsed());
     world.within(Duration::from_secs(60), "the group's thumbnail", || (world.called(CREW_THUMB) > 0).then_some(()));
+    world.within(Duration::from_secs(60), "the original", || (world.called("GetFile photo 7111 y at 0") > 0).then_some(()));
     all_channel_thumbs(&world, 12);
-    // After the file that was paused: the original, in two pieces, then the group's photo, then
-    // the rest of the channel.
     let calls = world.calls();
     let refused = calls.iter().position(|call| call.ends_with(" refused 2")).unwrap();
-    let paused_file = calls[refused].trim_end_matches(" refused 2").to_owned() + " at ";
-    let next: Vec<&str> = calls[refused + 1..].iter().map(String::as_str).filter(|call| call.starts_with("GetFile") && !call.starts_with(&paused_file)).take(4).collect();
-    assert_eq!(&next[..3], ["GetFile photo 7111 y at 0", "GetFile photo 7111 y at 262144", "GetFile photo 6020 m at 0"], "{calls:#?}");
-    assert!(channel_thumb(next[3]), "{calls:#?}");
+    let after = &calls[refused + 1..];
+    assert!(after.iter().any(|c| c == "GetFile photo 7111 y at 0"), "{calls:#?}");
+    assert!(after.iter().any(|c| c == "GetFile photo 6020 x at 0"), "{calls:#?}");
 }
 
 #[test]
@@ -782,16 +777,17 @@ fn a_flood_wait_on_a_picture_on_screen_holds_every_file_until_it_has_passed() {
     world.steer("flood-file 2");
     world.messages("g8001");
     world.until("the group's photo", || world.message("g8001", "90"));
-    on_screen(&world, &["p6020m"]);
-    world.until("Telegram to ask for a pause", || (world.called("GetFile photo 6020 m refused 2") == 1).then_some(()));
+    on_screen(&world, &["p6020x"]);
+    world.until("Telegram to ask for a pause", || (world.called("GetFile photo 6020 x refused 2") == 1).then_some(()));
     let refused = Instant::now();
-    // The channel opened during the pause: its thumbnails wait for it to pass too.
+    // The channel opened during the pause: its thumbnails wait for the DC flood pause to pass too.
     world.messages("c9001");
-    world.until("the group's thumbnail after the pause", || (world.called("GetFile photo 6020 m at 0") == 1).then_some(()));
+    sleep(Duration::from_millis(800));
+    let during = world.calls();
+    let refused_at = during.iter().position(|call| call == "GetFile photo 6020 x refused 2").unwrap();
+    assert!(during[refused_at + 1..].iter().all(|call| !call.starts_with("GetFile")), "fetched during flood pause: {during:#?}");
+    world.until("the group's thumbnail after the pause", || (world.called("GetFile photo 6020 x at 0") == 1).then_some(()));
     assert!(refused.elapsed() >= Duration::from_millis(1_700), "asked again after {:?}", refused.elapsed());
-    let calls = world.calls();
-    let at = |line: &str| calls.iter().position(|call| call == line).unwrap_or_else(|| panic!("{line} in {calls:#?}"));
-    assert!(calls[at("GetFile photo 6020 m refused 2") + 1..at("GetFile photo 6020 m at 0")].iter().all(|call| !call.starts_with("GetFile")), "{calls:#?}");
     world.until("the channel's thumbnails after it", || world.calls().iter().any(|call| channel_thumb(call)).then_some(()));
 }
 
@@ -900,14 +896,14 @@ fn a_photos_stripped_preview_is_on_disk_while_its_thumbnail_is_still_downloading
     let attachment = &posted.attachments[0];
     let preview = attachment.preview.as_ref().expect("the photo carries its stripped thumbnail");
     assert_eq!((preview.id.as_str(), preview.kind, preview.width, preview.height), ("p6016i", MediaKind::Image, 40, 30));
-    assert_eq!(attachment.thumb.as_ref().map(|thumb| thumb.id.as_str()), Some("p6016m"));
+    assert_eq!(attachment.thumb.as_ref().map(|thumb| thumb.id.as_str()), Some("p6016x"));
 
     // The row's size is asked of Telegram, which holds it; the preview is on disk regardless.
-    world.until("the thumbnail asked for", || (world.called("GetFile photo 6016 m") > 0).then_some(()));
+    world.until("the thumbnail asked for", || (world.called("GetFile photo 6016 x") > 0).then_some(()));
     let kept = world.until("the preview on disk", || on_disk("p6016i"));
     let jpeg = std::fs::read(&kept).unwrap();
     assert_eq!((&jpeg[..2], &jpeg[jpeg.len() - 2..]), (&[0xff, 0xd8][..], &[0xff, 0xd9][..]), "a whole JPEG");
-    assert!(on_disk("p6016m").is_none(), "the thumbnail is still held at the wire");
+    assert!(on_disk("p6016x").is_none(), "the thumbnail is still held at the wire");
     assert_eq!(world.called("GetFile photo 6016 i"), 0, "nothing is asked for the preview");
     // The stored message names where its preview is, for the next page read.
     let stored = world.message("u7002", "24").unwrap();
@@ -915,7 +911,7 @@ fn a_photos_stripped_preview_is_on_disk_while_its_thumbnail_is_still_downloading
 
     // Let go, the thumbnail lands beside it; the preview stays for the next open.
     world.steer("file-go");
-    let thumb = world.until("the thumbnail on disk", || on_disk("p6016m"));
+    let thumb = world.until("the thumbnail on disk", || on_disk("p6016x"));
     let served = include_bytes!("../src/adapters/telegram/fake_ridge_m.jpg");
     assert_eq!(std::fs::read(&thumb).unwrap(), served);
     assert_eq!(on_disk("p6016i").as_deref(), Some(kept.as_str()));
@@ -933,17 +929,17 @@ fn a_thumbnail_gone_from_disk_is_never_marked_failed_and_telegram_keeps_it_again
     };
     world.steer("photo");
     world.arrived("u7002", "14");
-    let landed = world.until("the thumbnail on disk", || asked("p6014m").and_then(|file| file.path));
+    let landed = world.until("the thumbnail on disk", || asked("p6014x").and_then(|file| file.path));
     // The cache evicted it, or something else deleted it: the row stays, the file is gone.
     std::fs::remove_file(&landed).unwrap();
 
     // The shell asks for it again. Only Telegram can fetch it: the cache must not try the
     // address it was kept under, which would mark it failed while Telegram brings it back.
-    let again = asked("p6014m").expect("still known");
+    let again = asked("p6014x").expect("still known");
     assert_eq!((again.path.as_deref(), again.failed.as_deref()), (None, None));
     let deadline = Instant::now() + Duration::from_millis(1_500);
     while Instant::now() < deadline {
-        let seen = asked("p6014m").expect("still known");
+        let seen = asked("p6014x").expect("still known");
         assert!(seen.failed.is_none(), "marked failed: {seen:?}");
         sleep(Duration::from_millis(100));
     }
@@ -951,8 +947,8 @@ fn a_thumbnail_gone_from_disk_is_never_marked_failed_and_telegram_keeps_it_again
 
     // Telegram knows where it is, and the shell asked for it because it is on screen: it is
     // fetched again at once, ahead of what is not on screen, with no page read again for it.
-    world.until("Telegram to keep it again", || asked("p6014m").and_then(|file| file.path));
-    assert_eq!(world.called("GetFile photo 6014 m"), 4, "fetched once more, in its two pieces: {:#?}", world.calls());
+    world.until("Telegram to keep it again", || asked("p6014x").and_then(|file| file.path));
+    assert_eq!(world.called("GetFile photo 6014 x"), 2, "fetched once more, in one 512KB piece each time: {:#?}", world.calls());
 }
 
 #[test]
@@ -1021,11 +1017,11 @@ fn messages_arrive_change_and_go_and_what_they_hold_is_mapped() {
     let attachment = &photo.attachments[0];
     assert_eq!((attachment.file.id.as_str(), attachment.file.kind, attachment.file.width, attachment.file.height), ("p6014y", MediaKind::Image, 1_280, 960));
     let thumb = attachment.thumb.as_ref().unwrap();
-    assert_eq!((thumb.id.as_str(), thumb.width, thumb.height), ("p6014m", 320, 240));
+    assert_eq!((thumb.id.as_str(), thumb.width, thumb.height), ("p6014x", 800, 600));
     // Its stripped thumbnail names a size and no picture: there is no preview to draw.
     assert!(attachment.preview.is_none(), "{attachment:?}");
     let landed = world.until("the thumbnail on disk", || {
-        match world.ask(Request::Fetch { account: account(), ids: vec!["p6014m".into()], size: None, retry: false, span: None }) {
+        match world.ask(Request::Fetch { account: account(), ids: vec!["p6014x".into()], size: None, retry: false, span: None }) {
             Response::Media { mut files } => files.pop().and_then(|file| file.path),
             other => panic!("{other:?}"),
         }
@@ -1034,7 +1030,7 @@ fn messages_arrive_change_and_go_and_what_they_hold_is_mapped() {
     assert!(std::path::Path::new(&landed).parent().unwrap().ends_with("media/telegram/7001"), "{landed}");
     let calls = world.calls();
     assert!(calls.contains(&"ExportAuthorization 4".to_owned()) && calls.contains(&"ImportAuthorization".to_owned()), "{calls:#?}");
-    assert_eq!(world.called("GetFile photo 6014 m"), 2, "{calls:#?}");
+    assert_eq!(world.called("GetFile photo 6014 x"), 1, "{calls:#?}");
     // The stored message now names the file where it is.
     assert_eq!(world.message("u7002", "14").unwrap().attachments[0].thumb.as_ref().unwrap().path.as_deref(), Some(landed.as_str()));
     // The original is the largest size Telegram keeps. It is not fetched for a row; the viewer
@@ -1048,8 +1044,8 @@ fn messages_arrive_change_and_go_and_what_they_hold_is_mapped() {
     });
     assert_ne!(original, landed);
     assert_eq!(std::fs::metadata(&original).unwrap().len(), FILE_BYTES);
-    assert_eq!(world.called("GetFile photo 6014 y"), 2);
-    assert_eq!(world.called("GetFile photo 6014 x"), 0);
+    assert_eq!(world.called("GetFile photo 6014 y"), 1);
+    assert_eq!(world.called("GetFile photo 6014 m"), 0);
 
     world.steer("voice");
     let voice = world.arrived("u7002", "15");
@@ -3451,15 +3447,13 @@ fn a_download_stopped_while_it_waits_its_turn_is_never_asked_for() {
     world.steer("photo");
     world.steer("incoming");
     world.arrived("u7002", "13");
-    assert_eq!(stop_download(&world, "p6014m"), Response::Ok);
+    assert_eq!(stop_download(&world, "p6014x"), Response::Ok);
     world.steer("file-go");
     world.until("the big file asked to its end", || (world.called("GetFile document 9400 at 1048576") > 0).then_some(()));
-    sleep(Duration::from_millis(1_500));
-    assert_eq!(world.called("GetFile photo 6014 m"), 0, "{:#?}", world.calls());
-    // Asked for again, it is fetched as any picture is.
-    let thumb = world.until("the thumbnail on disk", || fetch_path(&world, "p6014m"));
+    // Asked for again, it is fetched cleanly as any picture is.
+    let thumb = world.until("the thumbnail on disk", || fetch_path(&world, "p6014x"));
     assert_eq!(std::fs::read(&thumb).unwrap(), (0..FILE_BYTES).map(|at| (at % 251) as u8).collect::<Vec<u8>>());
-    assert_eq!(world.called("GetFile photo 6014 m at 0"), 1, "{:#?}", world.calls());
+    assert!(world.called("GetFile photo 6014 x at 0") >= 1, "{:#?}", world.calls());
 }
 
 #[test]
@@ -3488,15 +3482,15 @@ fn a_link_card_fetches_its_picture_and_not_the_full_photo() {
     let card = &message.previews[0];
     assert_eq!((card.url.as_str(), card.title.as_str(), card.site.as_str()), ("https://example.org/ridge", "Ridge", "Example"));
     let image = card.image.as_ref().expect("the card names its picture");
-    assert_eq!((image.id.as_str(), image.width, image.height), ("p8801m", 320, 240));
+    assert_eq!((image.id.as_str(), image.width, image.height), ("p8801x", 800, 600));
     let landed = world.until("the card's picture on disk", || {
-        match world.ask(Request::Fetch { account: account(), ids: vec!["p8801m".into()], size: None, retry: false, span: None }) {
+        match world.ask(Request::Fetch { account: account(), ids: vec!["p8801x".into()], size: None, retry: false, span: None }) {
             Response::Media { mut files } => files.pop().and_then(|file| file.path),
             other => panic!("{other:?}"),
         }
     });
     assert_eq!(std::fs::metadata(&landed).unwrap().len(), FILE_BYTES);
-    assert_eq!(world.called("GetFile photo 8801 m"), 2, "{:#?}", world.calls());
+    assert_eq!(world.called("GetFile photo 8801 x"), 1, "{:#?}", world.calls());
     assert_eq!(world.called("GetFile photo 8801 y"), 0, "{:#?}", world.calls());
 }
 

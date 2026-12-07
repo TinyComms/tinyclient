@@ -29,7 +29,7 @@ fn thread_row(id: &str, title: &str, root: &str, position: i32, group: Option<St
         position,
         parent: Some(discord::SHOWCASE.to_owned()),
         root: Some(root.to_owned()),
-        ..ConversationRow::new(id, ConversationKind::Thread, title)
+        ..super::demo_row(id, ConversationKind::Thread, title)
     }
 }
 
@@ -394,6 +394,32 @@ pub fn seed(s: &mut Seeder, discord: &Discord) -> Fallible<Pending> {
         who: Vec::new(),
         ..Reaction::default()
     });
+    // A super reaction, counted on its own.
+    loved.reactions.insert(4, Reaction {
+        emoji: "✨".to_owned(),
+        file: None,
+        count: 0,
+        mine: false,
+        who: Vec::new(),
+        burst: 3,
+        mine_burst: false,
+        burst_colors: vec!["#5865F2".to_owned(), "#EB459E".to_owned()],
+    });
+    // Who gave each: real people of the cast, so the reactor list names them. The 7 eyes and
+    // :tailwag: keep no list, as Discord's own payload has none, so asking for them is exercised.
+    let people: Vec<String> = (0..=12).map(|at| who(at).id.clone()).collect();
+    for (place, reaction) in loved.reactions.iter_mut().enumerate() {
+        if reaction.emoji == "👀" || reaction.emoji == ":tailwag:" {
+            continue;
+        }
+        let wanted = (reaction.count.max(reaction.burst) as usize).min(protocol::REACTION_REACTORS);
+        let mut ids: Vec<String> = Vec::new();
+        if reaction.mine {
+            ids.push(me.id.clone());
+        }
+        ids.extend(people.iter().cycle().skip(place).take(wanted.saturating_sub(ids.len())).cloned());
+        reaction.who = ids;
+    }
     feed.push(loved);
 
     let mut reply = s.message(account, me, step(6), "Same spot as this one. The camera was pointing the right way for once.");

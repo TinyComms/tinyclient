@@ -20,9 +20,61 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// passes in about this long.
 const TICK: Duration = Duration::from_millis(200);
 
-/// Decodes one video playback JPEG frame into a GPUI `RenderImage` (BGRA), off the main thread.
-fn decode_video_frame(path: &Path) -> Option<Arc<RenderImage>> {
-    let jpeg = std::fs::read(path).ok()?;
+/// The first four bytes of a slot of `mediad --play`'s raw picture ring (`TCBG`).
+const BGRA_MAGIC: [u8; 4] = *b"TCBG";
+/// A slot's header: magic, width, height and byte length (`u32`, little-endian), a sequence
+/// number (`u64`) and eight reserved bytes. The BGRA8 pixels follow.
+const BGRA_HEADER: usize = 32;
+/// The most pixel bytes a slot may claim: a 4K picture, well past what mediad writes.
+const BGRA_MAX: usize = 3840 * 2160 * 4;
+
+/// `(width, height, sequence)` from a slot's header, when it is a whole one.
+fn bgra_header(head: &[u8; BGRA_HEADER]) -> Option<(u32, u32, u64)> {
+    if head[..4] != BGRA_MAGIC {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let (width, height, len) = (word(4), word(8), word(12));
+    let bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    (width > 0 && height > 0 && bytes <= BGRA_MAX && bytes == len as usize).then(|| (width, height, u64::from_le_bytes(head[16..24].try_into().unwrap_or_default())))
+}
+
+/// One picture from a slot named `bgra://<ring file>#<offset>:<width>x<height>`: straight from
+/// the page cache, no JPEG to decode. `None` for a slot that was being rewritten while it was
+/// read (the header, cleared before the pixels change and written again after, differs between
+/// the two reads) or a file that is gone.
+fn read_bgra_slot(descriptor: &str) -> Option<(u32, u32, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (file, slot) = descriptor.strip_prefix("bgra://")?.rsplit_once('#')?;
+    let (offset, size) = slot.split_once(':')?;
+    let (want_w, want_h) = size.split_once('x')?;
+    let offset: u64 = offset.parse().ok()?;
+    let mut file = std::fs::File::open(file).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut head = [0u8; BGRA_HEADER];
+    file.read_exact(&mut head).ok()?;
+    let (width, height, _) = bgra_header(&head)?;
+    if width.to_string() != want_w || height.to_string() != want_h {
+        return None;
+    }
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    file.read_exact(&mut pixels).ok()?;
+    let mut after = [0u8; BGRA_HEADER];
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(&mut after).ok()?;
+    (after == head).then_some((width, height, pixels))
+}
+
+/// One video playback picture as a GPUI `RenderImage` (BGRA), off the main thread. A raw ring
+/// slot (`bgra://…`) is the pixels as they are: `RenderImage` takes BGRA in an `RgbaImage`'s
+/// buffer, so nothing is decoded or swapped. A JPEG (the older frame, and a call's) is decoded.
+fn decode_video_frame(path: &str) -> Option<Arc<RenderImage>> {
+    if path.starts_with("bgra://") {
+        let (width, height, pixels) = read_bgra_slot(path)?;
+        let image = image::RgbaImage::from_raw(width, height, pixels)?;
+        return Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])));
+    }
+    let jpeg = std::fs::read(Path::new(path)).ok()?;
     let mut pixels = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
         .ok()?
         .into_rgba8();
@@ -170,7 +222,7 @@ impl Shell {
             return;
         };
         self.playing_state.video_reading = Some(generation);
-        let read_path = std::path::PathBuf::from(&path);
+        let read_path = path.clone();
         cx.spawn(async move |this, cx| {
             let decoded = cx
                 .background_executor()
@@ -597,5 +649,41 @@ mod tests {
         assert_eq!(clock(0), "0:00");
         assert_eq!(clock(6_999), "0:06");
         assert_eq!(clock(83_000), "1:23");
+    }
+
+    /// A slot as `mediad` writes it: the header, then the pixels.
+    fn slot(width: u32, height: u32, seq: u64, pixels: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; BGRA_HEADER];
+        bytes[..4].copy_from_slice(&BGRA_MAGIC);
+        bytes[4..8].copy_from_slice(&width.to_le_bytes());
+        bytes[8..12].copy_from_slice(&height.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(width * height * 4).to_le_bytes());
+        bytes[16..24].copy_from_slice(&seq.to_le_bytes());
+        bytes.extend_from_slice(pixels);
+        bytes
+    }
+
+    #[test]
+    fn a_raw_ring_slot_is_read_as_it_lies_and_a_cleared_or_wrong_one_is_not() {
+        let dir = std::env::temp_dir().join(format!("tinyclient-playing-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ring.bgra");
+        let first = slot(2, 1, 7, &[1, 2, 3, 255, 4, 5, 6, 255]);
+        let second = slot(1, 1, 8, &[9, 8, 7, 255]);
+        let cleared = vec![0u8; BGRA_HEADER + 4];
+        let offset = first.len();
+        std::fs::write(&file, [first, second, cleared.clone()].concat()).unwrap();
+        let path = file.display().to_string();
+        assert_eq!(read_bgra_slot(&format!("bgra://{path}#0:2x1")), Some((2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255])));
+        assert_eq!(read_bgra_slot(&format!("bgra://{path}#{offset}:1x1")), Some((1, 1, vec![9, 8, 7, 255])));
+        assert_eq!(read_bgra_slot(&format!("bgra://{path}#0:3x1")), None, "the size the event named is not the slot's");
+        assert_eq!(read_bgra_slot(&format!("bgra://{path}#{}:1x1", offset + 36)), None, "a slot mid-rewrite has no header");
+        assert_eq!(read_bgra_slot(&format!("bgra://{path}#999999:2x1")), None, "past the end");
+        assert_eq!(read_bgra_slot("bgra://no-such-ring.bgra#0:2x1"), None);
+        assert_eq!(read_bgra_slot("round.jpg"), None);
+        let image = decode_video_frame(&format!("bgra://{path}#0:2x1")).expect("a RenderImage");
+        assert_eq!((image.size(0).width.0, image.size(0).height.0), (2, 1));
+        assert!(decode_video_frame("round.jpg").is_none(), "a JPEG that is not there is no frame");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

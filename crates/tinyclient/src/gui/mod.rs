@@ -30,6 +30,7 @@ mod live_location;
 pub(crate) mod lock;
 mod logs;
 mod meetings;
+mod network_home;
 mod pane;
 mod people;
 mod phone;
@@ -829,9 +830,19 @@ pub(crate) fn prove_cross_messenger_video_playback() -> Result<(), String> {
                 if (width, height) != (32, 32) || generation <= last_gen {
                     return Err(format!("unexpected frame ({width}x{height}, gen={generation})"));
                 }
-                let jpeg = std::fs::read(&path).map_err(|e| format!("read decoded JPEG {path}: {e}"))?;
-                if !jpeg.starts_with(&[0xFF, 0xD8]) {
-                    return Err("decoded video frame was not a valid JPEG".into());
+                if let Some(rest) = path.strip_prefix("bgra://") {
+                    let (file, meta) = rest.rsplit_once('#').ok_or_else(|| format!("malformed bgra path {path}"))?;
+                    let (off_s, _) = meta.split_once(':').ok_or_else(|| format!("malformed bgra meta {path}"))?;
+                    let offset: usize = off_s.parse().map_err(|e| format!("bad bgra offset in {path}: {e}"))?;
+                    let ring = std::fs::read(file).map_err(|e| format!("read BGRA ring {file}: {e}"))?;
+                    if ring.len() < offset + 32 + 32 * 32 * 4 || &ring[offset..offset + 4] != b"TCBG" {
+                        return Err("decoded video frame slot was not a valid TCBG BGRA frame".into());
+                    }
+                } else {
+                    let jpeg = std::fs::read(&path).map_err(|e| format!("read decoded JPEG {path}: {e}"))?;
+                    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+                        return Err("decoded video frame was not a valid JPEG".into());
+                    }
                 }
                 last_gen = generation;
                 frames_before_seek += 1;

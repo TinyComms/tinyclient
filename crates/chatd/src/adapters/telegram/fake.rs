@@ -639,7 +639,7 @@ fn crew_photo() -> tl::enums::Photo {
 }
 
 fn is_crew_thumb(location: &tl::enums::InputFileLocation) -> bool {
-    matches!(location, tl::enums::InputFileLocation::InputPhotoFileLocation(photo) if photo.id == CREW_PHOTO && photo.thumb_size == "m")
+    matches!(location, tl::enums::InputFileLocation::InputPhotoFileLocation(photo) if photo.id == CREW_PHOTO && matches!(photo.thumb_size.as_str(), "m" | "x"))
 }
 
 
@@ -2343,7 +2343,7 @@ fn held_file(location: &tl::enums::InputFileLocation) -> bool {
 
 /// The row's size of `photo-preview`'s photo.
 fn is_ridge_thumb(location: &tl::enums::InputFileLocation) -> bool {
-    matches!(location, tl::enums::InputFileLocation::InputPhotoFileLocation(photo) if photo.id == RIDGE && photo.thumb_size == "m")
+    matches!(location, tl::enums::InputFileLocation::InputPhotoFileLocation(photo) if photo.id == RIDGE && matches!(photo.thumb_size.as_str(), "m" | "x"))
 }
 
 impl Drop for Fake {

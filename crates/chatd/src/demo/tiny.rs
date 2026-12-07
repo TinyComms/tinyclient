@@ -15,13 +15,19 @@
 
 use super::{Fallible, Seeder, Who};
 use crate::hub::Hub;
+use crate::store::{ConversationRow, PersonRow, SpaceRow};
 use protocol::{
-    AccountKey, Change, MediaKind, Network, Request, Response, TinyAccess, TinyAudit, TinyBan,
-    TinyCapabilities, TinyCategory, TinyChannel, TinyCode, TinyCommunity, TinyInvite, TinyMember, TinyOverride,
-    TinyBot, TinyRole, TinyRoleEdit, TinyRoom, TinySeat, TinyServerInfo, TINY_ALL, TINY_BAN_MEMBERS,
-    TINY_CREATE_INVITES, TINY_DEAFEN_MEMBERS, TINY_DISCONNECT_MEMBERS, TINY_EVERYONE_DEFAULT,
-    TINY_KICK_MEMBERS, TINY_MOVE_MEMBERS, TINY_MUTE_MEMBERS, TINY_PRIORITY_SPEAKER, TINY_SPEAK,
-    TINY_TIMEOUT_MEMBERS, TINY_VIEW_AUDIT_LOG, TINY_VOICE_ACTIVITY,
+    AccountKey, Attachment, CallSupport, Change, ConversationKind, Encryption, Key, MediaKind, Network,
+    Occupant, Occupants, Presence, Reaction, ReplyTo, Request, Response, Seal, TinyAccess, TinyAudit, TinyBan,
+    TinyBot, TinyCapabilities, TinyCategory, TinyChannel, TinyCode, TinyCommunity, TinyInvite, TinyMember,
+    TinyMultiVideoCapabilities, TinyOverride, TinyPasskey, TinyPasskeys, TinyRole, TinyRoleEdit, TinyRoom,
+    TinySeat, TinyServerInfo, TINY_ALL, TINY_BAN_MEMBERS, TINY_CREATE_INVITES, TINY_DEAFEN_MEMBERS,
+    TINY_DISCONNECT_MEMBERS, TINY_EVERYONE_DEFAULT, TINY_FEATURE_BLOCKS, TINY_FEATURE_CUSTOM_EMOJI,
+    TINY_FEATURE_DIRECT_CALLS, TINY_FEATURE_E2EE_CALLS, TINY_FEATURE_E2EE_TEXT, TINY_FEATURE_GROUPS,
+    TINY_FEATURE_GROUP_CALLS, TINY_FEATURE_LINK_PREVIEWS, TINY_FEATURE_MENTIONS, TINY_FEATURE_MESSAGE_SEARCH,
+    TINY_FEATURE_MULTI_VIDEO, TINY_FEATURE_PINS, TINY_FEATURE_PRESENCE_STATUS, TINY_FEATURE_STICKERS,
+    TINY_FEATURE_THREADS, TINY_KICK_MEMBERS, TINY_MOVE_MEMBERS, TINY_MUTE_MEMBERS, TINY_PRIORITY_SPEAKER,
+    TINY_SPEAK, TINY_TIMEOUT_MEMBERS, TINY_VIEW_AUDIT_LOG, TINY_VOICE_ACTIVITY,
 };
 use std::sync::Mutex;
 
@@ -33,6 +39,21 @@ const ORIGIN: &str = "https://nightshift.example";
 /// has not, whenever the demo is seeded.
 fn from_now(hours: i64) -> String {
     protocol::tiny_time(crate::hub::now() + hours * 3_600)
+}
+
+/// `minutes` ago, as the server writes a time. The demo's audit, joins and bans are placed
+/// relative to now, so every day group (Today, Yesterday, This week, Earlier) has rows
+/// whenever the demo is seeded.
+fn minutes_ago(minutes: i64) -> String {
+    protocol::tiny_time(crate::hub::now() - minutes * 60)
+}
+
+fn hours_ago(hours: i64) -> String {
+    minutes_ago(hours * 60)
+}
+
+fn days_ago(days: i64) -> String {
+    minutes_ago(days * 24 * 60)
 }
 
 /// Bots made in this process. The demo has no tinyserver behind it.
@@ -50,6 +71,74 @@ pub fn account() -> AccountKey {
         network: Network::Tiny,
         account: ME.to_owned(),
     }
+}
+
+/// What the Moderator role holds beyond what everyone does.
+const MODERATION: u64 = TINY_KICK_MEMBERS
+    | TINY_TIMEOUT_MEMBERS
+    | TINY_MUTE_MEMBERS
+    | TINY_DEAFEN_MEMBERS
+    | TINY_MOVE_MEMBERS
+    | TINY_DISCONNECT_MEMBERS
+    | TINY_VIEW_AUDIT_LOG
+    | TINY_CREATE_INVITES
+    | TINY_PRIORITY_SPEAKER;
+
+/// `member`, `moderator`, `admin` or `owner`, from what `/role` or `--seed-demo=role=` was given.
+pub(crate) fn parse_role(word: &str) -> Option<&'static str> {
+    match word.trim().to_ascii_lowercase().as_str() {
+        "member" => Some("member"),
+        "mod" | "moderator" => Some("moderator"),
+        "admin" => Some("admin"),
+        "owner" => Some("owner"),
+        _ => None,
+    }
+}
+
+/// What a demo role is on the server: the word the server keeps for it (`owner`, `admin` or
+/// `member`: a moderator is a member holding the Moderator role), and what it may do.
+fn demo_access(role: &str) -> (&'static str, TinyAccess) {
+    let (word, roles, permissions, rank, owner): (&'static str, Vec<String>, u64, i32, bool) = match role {
+        "member" => ("member", Vec::new(), TINY_EVERYONE_DEFAULT, 0, false),
+        "moderator" => ("member", vec![MODERATOR.into()], TINY_EVERYONE_DEFAULT | MODERATION | TINY_BAN_MEMBERS, 2, false),
+        "owner" => ("owner", Vec::new(), TINY_ALL, 4, true),
+        _ => ("admin", vec![ADMIN.into()], TINY_ALL, 3, false),
+    };
+    (word, TinyAccess { owner, roles, permissions, rank })
+}
+
+/// What we may do in a channel as `role`: moderators and above pin, and delete what others said.
+fn row_rights(role: &str) -> protocol::ConversationRights {
+    let moderates = role != "member";
+    protocol::ConversationRights { pin: moderates, delete_others: moderates, ..protocol::ConversationRights::default() }
+}
+
+/// Makes us `role` on the page: the server's word for it, our access, our own member row, and
+/// what we may do in each channel.
+fn grant(community: &mut TinyCommunity, role: &str) {
+    let (word, access) = demo_access(role);
+    community.role = word.to_owned();
+    if let Some(me) = community.members.iter_mut().find(|member| member.user_id == ME) {
+        me.role = word.to_owned();
+        me.owner = access.owner;
+        me.roles = access.roles.clone();
+    }
+    for channel in &mut community.channels {
+        channel.my_permissions = Some(access.permissions);
+    }
+    community.access = Some(access);
+}
+
+/// `/role member|mod|admin|owner`: become that on the Tiny server, and tell the window. Answers
+/// the role now held, or why the words were not understood.
+pub(crate) fn set_demo_role(hub: &Hub, target: &str) -> Result<String, &'static str> {
+    let role = parse_role(target).ok_or("Use /role member, mod, admin or owner.")?;
+    let mut page = PAGE.lock().unwrap_or_else(|poison| poison.into_inner());
+    let community = page.as_mut().ok_or("The Tiny server is not seeded.")?;
+    grant(community, role);
+    drop(page);
+    hub.changed(Change::Tiny { account: account() });
+    Ok(role.to_owned())
 }
 
 /// The page as the demo keeps it. Set by [`seed`], changed by [`answer`].
@@ -195,6 +284,7 @@ fn audit(
 /// The page, its icon on disk, and us.
 pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     let account = account();
+    let demo_role = s.mode.role.unwrap_or("admin");
     s.store.set_account(&account, "Night Shift", ME)?;
     let look = s.look(super::png::Art::Badge);
     let icon = s.photo(
@@ -209,21 +299,22 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     let icon_path = crate::blobs::path_of(&s.media, &account, &icon.id)
         .to_string_lossy()
         .into_owned();
+    let me_avatar = s.avatar(&account, "tiny-avatar-robin", "Robin Vale").ok();
     let me = Who {
         id: ME.to_owned(),
         name: "Robin Vale".to_owned(),
-        avatar: None,
+        avatar: me_avatar,
         bot: false,
         me: true,
     };
     s.myself(&account, &me)?;
 
-    let members = vec![
+    let mut members = vec![
         member(
             OWNER,
             "Mara Okafor",
             "mara@nightshift.example",
-            "2025-11-02T18:00:00Z",
+            &days_ago(200),
             &[],
             true,
             None,
@@ -232,7 +323,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             ME,
             "Robin Vale",
             "robin@nightshift.example",
-            "2025-11-02T18:20:00Z",
+            &days_ago(200),
             &[ADMIN],
             false,
             None,
@@ -241,7 +332,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             DEV,
             "Dev Patel",
             "dev@nightshift.example",
-            "2025-11-03T20:11:00Z",
+            &days_ago(199),
             &[MODERATOR, RAID],
             false,
             None,
@@ -250,7 +341,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             LEILA,
             "Leila Haddad",
             "leila@nightshift.example",
-            "2025-12-14T09:30:00Z",
+            &days_ago(150),
             &[MODERATOR],
             false,
             None,
@@ -259,7 +350,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             THEO,
             "Theo Marchetti",
             "theo@nightshift.example",
-            "2026-01-08T21:45:00Z",
+            &days_ago(100),
             &[RAID],
             false,
             None,
@@ -268,7 +359,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             SAM,
             "Sam Achterberg",
             "sam@nightshift.example",
-            "2026-02-19T19:05:00Z",
+            &days_ago(80),
             &[RAID],
             false,
             None,
@@ -277,7 +368,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             LENA,
             "Lena Brandt",
             "lena@nightshift.example",
-            "2026-04-02T17:40:00Z",
+            &hours_ago(26),
             &[],
             false,
             None,
@@ -288,7 +379,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 KOFI,
                 "Kofi Asante",
                 "kofi@nightshift.example",
-                "2026-06-21T22:10:00Z",
+                &hours_ago(3),
                 &[],
                 false,
                 None,
@@ -298,7 +389,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             INES,
             "Ines Marchetti",
             "ines@nightshift.example",
-            "2026-07-30T16:00:00Z",
+            &days_ago(20),
             &[RAID],
             false,
             Some("2026-10-27T23:52:00Z"),
@@ -309,7 +400,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 PRIYA,
                 "Priya Raman",
                 "priya@nightshift.example",
-                "2026-08-12T12:30:00Z",
+                &days_ago(4),
                 &[],
                 false,
                 Some("2026-10-21T19:15:00Z"),
@@ -321,23 +412,54 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 PAVEL,
                 "Pavel Orlov",
                 "pavel@nightshift.example",
-                "2026-09-03T20:20:00Z",
+                &days_ago(40),
                 &[],
                 false,
                 Some("2026-10-28T08:03:00Z"),
             )
         },
     ];
+    // Give every member their portrait from demo/photos and record them in the store so
+    // channels, DMs, mentions, and voice tiles show real faces and presences.
+    let mut person_rows = Vec::new();
+    let mut cast: Vec<Who> = Vec::new();
+    let online_ids = [OWNER, ME, DEV, LEILA, THEO, SAM, LENA, KOFI];
+    for m in &mut members {
+        let av_id = format!("tiny-av-{}", m.user_id);
+        let file = s.avatar(&account, &av_id, &m.display_name).ok();
+        if let Some(ref f) = file {
+            m.avatar = Some(f.id.clone());
+            m.avatar_path = crate::blobs::path_of(&s.media, &account, &f.id)
+                .to_string_lossy()
+                .into_owned();
+        }
+        let handle = m.display_name.to_lowercase().replace(' ', ".");
+        person_rows.push(PersonRow {
+            id: m.user_id.clone(),
+            name: m.display_name.clone(),
+            handle,
+            avatar: file.as_ref().map(|f| f.id.clone()),
+            bot: false,
+            status: String::new(),
+            link: String::new(),
+        });
+        let presence = if online_ids.contains(&m.user_id.as_str()) {
+            Presence::Online
+        } else {
+            Presence::Offline
+        };
+        s.presence.push((Key::new(&account, m.user_id.clone()), presence, String::new()));
+        cast.push(Who {
+            id: m.user_id.clone(),
+            name: m.display_name.clone(),
+            avatar: file,
+            bot: false,
+            me: m.user_id == ME,
+        });
+    }
+    s.store.upsert_people(&account, &person_rows)?;
 
-    let moderation = TINY_KICK_MEMBERS
-        | TINY_TIMEOUT_MEMBERS
-        | TINY_MUTE_MEMBERS
-        | TINY_DEAFEN_MEMBERS
-        | TINY_MOVE_MEMBERS
-        | TINY_DISCONNECT_MEMBERS
-        | TINY_VIEW_AUDIT_LOG
-        | TINY_CREATE_INVITES
-        | TINY_PRIORITY_SPEAKER;
+    let moderation = MODERATION;
     let roles = vec![
         role(ADMIN, "Admin", Some("#E5484D"), 3, TINY_ALL, true, 1),
         role(
@@ -398,9 +520,9 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     lounge.participants = vec![
         TinySeat {
             speaking: true,
+            camera: true,
             ..seat(OWNER)
         },
-        seat(ME),
         TinySeat {
             muted: true,
             ..seat(THEO)
@@ -411,6 +533,9 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             ..seat(LENA)
         },
     ];
+    if !s.mode.calls {
+        lounge.participants.insert(1, seat(ME));
+    }
     let mut music = room(
         "room-music",
         "Music room",
@@ -436,6 +561,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         TinySeat {
             speaking: true,
             priority: true,
+            sharing: true,
             ..seat(DEV)
         },
         TinySeat {
@@ -577,11 +703,19 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         media: "up".to_owned(),
         capabilities: TinyCapabilities {
             version: "0.4.0".to_owned(),
-            features: ["server", "roles", "categories", "channel_layout", "bans", "timeouts", "invite_options", "audit_query", "voice_moderation", "upload_limits"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            multi_video: None,
+            features: [
+                "server", "roles", "categories", "channel_layout", "bans", "timeouts",
+                "invite_options", "audit_query", "voice_moderation", "upload_limits",
+                TINY_FEATURE_MULTI_VIDEO, TINY_FEATURE_E2EE_CALLS, TINY_FEATURE_DIRECT_CALLS,
+                TINY_FEATURE_GROUPS, TINY_FEATURE_GROUP_CALLS, TINY_FEATURE_E2EE_TEXT,
+                TINY_FEATURE_PINS, TINY_FEATURE_MESSAGE_SEARCH, TINY_FEATURE_BLOCKS,
+                TINY_FEATURE_MENTIONS, TINY_FEATURE_CUSTOM_EMOJI, TINY_FEATURE_STICKERS,
+                TINY_FEATURE_LINK_PREVIEWS, TINY_FEATURE_THREADS, TINY_FEATURE_PRESENCE_STATUS,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            multi_video: Some(TinyMultiVideoCapabilities { max_slots: 6 }),
         },
         access: Some(TinyAccess { owner: false, roles: vec![ADMIN.into()], permissions: TINY_ALL, rank: 3 }),
         me: ME.to_owned(),
@@ -614,7 +748,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 reason: "Harassment in voice".into(),
                 banned_by: Some(OWNER.into()),
                 banned_by_name: "Mara Okafor".into(),
-                created_at: "2026-09-30T22:00:00Z".into(),
+                created_at: days_ago(24),
                 expires_at: None,
             },
             TinyBan {
@@ -624,7 +758,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 reason: "Posted the same link in every channel".into(),
                 banned_by: Some(DEV.into()),
                 banned_by_name: "Dev Patel".into(),
-                created_at: "2026-10-12T03:15:00Z".into(),
+                created_at: days_ago(10),
                 expires_at: None,
             },
             TinyBan {
@@ -634,14 +768,227 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 reason: "Cooling off after the raid argument".into(),
                 banned_by: Some(ME.into()),
                 banned_by_name: "Robin Vale".into(),
-                created_at: "2026-10-25T23:40:00Z".into(),
+                created_at: hours_ago(30),
                 expires_at: Some(from_now(3 * 24)),
             },
         ],
         provider: "Pocket ID".to_owned(),
         new_devices: Vec::new(),
     };
+    let mut community = community;
+    if let Some(role) = s.mode.role {
+        grant(&mut community, role);
+    }
     *PAGE.lock().unwrap() = Some(community);
+
+    // Seed the Tiny server's space, text channels, direct messages, and group chat in the store
+    // so clicking any channel or DM in Night Shift opens a real conversation you can message & call.
+    s.store.replace_spaces(
+        &account,
+        &[SpaceRow {
+            id: "server".to_owned(),
+            name: "Night Shift".to_owned(),
+            icon: Some(icon.id.clone()),
+            position: 0,
+        }],
+    )?;
+    let who_of = |id: &str| -> &Who {
+        cast.iter().find(|w| w.id == id).unwrap_or(&me)
+    };
+    let avatar_id = |id: &str| -> Option<String> {
+        who_of(id).avatar.as_ref().map(|f| f.id.clone())
+    };
+    let friday_cover = s.cover(&account, "grp-friday", "group-design-crit.webp")?;
+    let space = Key::new(&account, "server");
+    let rows = vec![
+        ConversationRow {
+            position: 0,
+            topic: "Everything Night Shift.".to_owned(),
+            listed: true,
+            rights: row_rights(demo_role),
+            moderate: row_rights(demo_role).delete_others,
+            can_pin: row_rights(demo_role).pin,
+            ..ConversationRow::new("chan-general", ConversationKind::Channel, "general")
+        },
+        ConversationRow {
+            position: 1,
+            topic: "Drop tracks for Friday music night.".to_owned(),
+            rights: row_rights(demo_role),
+            moderate: row_rights(demo_role).delete_others,
+            can_pin: row_rights(demo_role).pin,
+            ..ConversationRow::new("chan-music", ConversationKind::Channel, "playlists")
+        },
+        ConversationRow {
+            position: 2,
+            topic: "Tuesday strat notes.".to_owned(),
+            private: true,
+            encryption: Encryption::EndToEnd,
+            rights: row_rights(demo_role),
+            moderate: row_rights(demo_role).delete_others,
+            can_pin: row_rights(demo_role).pin,
+            ..ConversationRow::new("chan-raid", ConversationKind::Channel, "raid-plans")
+        },
+        ConversationRow {
+            position: 10,
+            avatar: avatar_id(OWNER),
+            peer: Some(OWNER.to_owned()),
+            call: CallSupport::Native,
+            call_video: true,
+            listed: true,
+            encryption: Encryption::EndToEnd,
+            ..ConversationRow::new("dm-mara", ConversationKind::Direct, "Mara Okafor")
+        },
+        ConversationRow {
+            position: 11,
+            avatar: avatar_id(DEV),
+            peer: Some(DEV.to_owned()),
+            call: CallSupport::Native,
+            call_video: true,
+            listed: true,
+            encryption: Encryption::EndToEnd,
+            ..ConversationRow::new("dm-dev", ConversationKind::Direct, "Dev Patel")
+        },
+        ConversationRow {
+            position: 12,
+            avatar: avatar_id(LEILA),
+            peer: Some(LEILA.to_owned()),
+            call: CallSupport::Native,
+            call_video: true,
+            listed: true,
+            ..ConversationRow::new("dm-leila", ConversationKind::Direct, "Leila Haddad")
+        },
+        ConversationRow {
+            position: 13,
+            avatar: friday_cover,
+            call: CallSupport::Native,
+            call_video: true,
+            listed: true,
+            ..ConversationRow::new("grp-friday", ConversationKind::Group, "Friday music crew")
+        },
+    ];
+    s.store.replace_tree(&space, &[], &rows)?;
+
+    // #general
+    let general = Key::new(&account, "chan-general");
+    let g0 = s.say(&general, who_of(OWNER), 240, "Server's been rock solid since the update. Latency in Lounge stayed under 35ms all night.")?;
+    let mut g1 = s.message(&account, who_of(DEV), 220, "Uptime 41 days and counting! Caught sunrise from the balcony while testing the new build:");
+    let dawn_look = s.look(super::png::Art::Scene);
+    let dawn = s.photo(&account, "tiny-weir-dawn", MediaKind::Image, "weir-dawn.webp", dawn_look, 640, 480)?;
+    g1.attachments.push(Attachment {
+        mime: "image/webp".to_owned(),
+        ..Attachment::new("weir-dawn.webp", dawn)
+    });
+    g1.reactions = vec![
+        Reaction { emoji: "🔥".into(), file: None, count: 3, mine: true, who: vec![ME.into(), OWNER.into(), LEILA.into()], ..Reaction::default() },
+        Reaction { emoji: "👏".into(), file: None, count: 2, mine: false, who: vec![THEO.into(), SAM.into()], ..Reaction::default() },
+    ];
+    s.post(&general, &g1)?;
+    let mut g2 = s.message(&account, &me, 180, "Looks awesome. I'll hop into Lounge after I grab coffee.");
+    g2.reply_to = Some(ReplyTo {
+        id: g0,
+        sender: "Mara Okafor".into(),
+        snippet: "Server's been rock solid since the update. Latency in Lounge stayed under 35ms all night.".into(),
+        person: Some(Key::new(&account, OWNER)),
+        deleted: false,
+        thumb: None,
+        story: false,
+    });
+    s.post(&general, &g2)?;
+    let g3 = s.say(&general, who_of(LEILA), 35, "Music night starts at 9pm tonight — drop tracks in #playlists!")?;
+    let _g4 = s.say(&general, who_of(OWNER), 8, "@Robin Vale hop into Lounge whenever you're free, my camera's on if you want to check the stage layout.")?;
+    s.counts(&general, 2, 1, Some(&g3))?;
+
+    // #playlists
+    let music_ch = Key::new(&account, "chan-music");
+    let mut m0 = s.message(&account, who_of(LEILA), 320, "Starting tonight's queue with some ambient synth + lo-fi beats.");
+    m0.reactions = vec![Reaction { emoji: "🎧".into(), file: None, count: 4, mine: true, who: vec![ME.into(), OWNER.into(), DEV.into(), KOFI.into()], ..Reaction::default() }];
+    s.post(&music_ch, &m0)?;
+    s.say(&music_ch, who_of(THEO), 290, "Added three tracks to the shared queue. 128 kbps in Music room sounds crisp.")?;
+    s.say(&music_ch, &me, 260, "Queue is stacked tonight.")?;
+
+    // #raid-plans (E2EE)
+    let raid_ch = Key::new(&account, "chan-raid");
+    for (uid, mins, text) in [
+        (DEV, 180, "Tuesday raid starts at 20:00 sharp. Push-to-talk is enforced in Raid night."),
+        (SAM, 140, "I'll stream the map callouts from the second monitor."),
+        (OWNER, 95, "Remember this channel is end-to-end encrypted — new devices need verification to read history."),
+    ] {
+        let mut msg = s.message(&account, who_of(uid), mins, text);
+        msg.seal = Seal::Encrypted;
+        s.post(&raid_ch, &msg)?;
+    }
+
+    // DMs on Night Shift
+    let dm_mara = Key::new(&account, "dm-mara");
+    let mut dm0 = s.message(&account, who_of(OWNER), 600, protocol::UNDECRYPTABLE);
+    dm0.seal = Seal::Undecryptable;
+    s.post(&dm_mara, &dm0)?;
+    let mut dm1 = s.message(&account, &me, 120, "Did the new server permissions roll out cleanly?");
+    dm1.seal = Seal::Encrypted;
+    s.post(&dm_mara, &dm1)?;
+    let mut dm2 = s.message(&account, who_of(OWNER), 14, "Yep! Want to test a quick video call in here or jump into Lounge?");
+    dm2.seal = Seal::Encrypted;
+    s.post(&dm_mara, &dm2)?;
+    s.counts(&dm_mara, 1, 0, Some(&dm1.id))?;
+
+    let dm_dev = Key::new(&account, "dm-dev");
+    for (uid, mins, text) in [
+        (DEV, 410, "I'm sharing my screen in Raid night if you want to test watching a stream."),
+        (ME, 405, "Nice, I'll jump in and check the video tile + pop-out."),
+    ] {
+        let mut msg = s.message(&account, who_of(uid), mins, text);
+        msg.seal = Seal::Encrypted;
+        s.post(&dm_dev, &msg)?;
+    }
+
+    let dm_leila = Key::new(&account, "dm-leila");
+    s.say(&dm_leila, who_of(LEILA), 210, "Can you bump the bitrate on Music room to 128 kbps?")?;
+    s.say(&dm_leila, &me, 205, "Done! Already bumped in Server Settings.")?;
+
+    // Group DM with an active call so the live Join pill renders in Night Shift
+    let grp_friday = Key::new(&account, "grp-friday");
+    s.say(&grp_friday, who_of(OWNER), 90, "Sound check for Friday music night!")?;
+    s.say(&grp_friday, who_of(LEILA), 55, "Hopped into the group call, join whenever you're ready.")?;
+    s.occupants.push((
+        grp_friday,
+        Occupants {
+            people: vec![
+                Occupant {
+                    person: Key::new(&account, OWNER),
+                    name: "Mara Okafor".into(),
+                    avatar: who_of(OWNER).avatar.clone(),
+                    muted: false,
+                    deafened: false,
+                    server_muted: false,
+                    server_deafened: false,
+                    suppressed: false,
+                    streaming: false,
+                    camera: true,
+                    speaking: true,
+                    hand_raised: false,
+                    is_channel: false,
+                },
+                Occupant {
+                    person: Key::new(&account, LEILA),
+                    name: "Leila Haddad".into(),
+                    avatar: who_of(LEILA).avatar.clone(),
+                    muted: false,
+                    deafened: false,
+                    server_muted: false,
+                    server_deafened: false,
+                    suppressed: false,
+                    streaming: false,
+                    camera: false,
+                    speaking: false,
+                    hand_raised: false,
+                    is_channel: false,
+                },
+            ],
+            total: 2,
+            ..Occupants::default()
+        },
+    ));
+
     Ok(me)
 }
 
@@ -655,7 +1002,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Robin Vale",
             "member.timeout",
             Some((PAVEL, "Pavel Orlov")),
-            "2026-10-28T08:04:00Z",
+            &hours_ago(2),
             "Spamming the raid channel",
         ),
         audit(
@@ -664,7 +1011,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Dev Patel",
             "call.server_mute",
             Some((SAM, "Sam Achterberg")),
-            "2026-10-27T21:12:00Z",
+            &hours_ago(5),
             "Open mic",
         ),
         detailed(
@@ -674,7 +1021,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Dev Patel",
                 "call.move",
                 Some((THEO, "Theo Marchetti")),
-                "2026-10-27T20:58:00Z",
+                &minutes_ago(5 * 60 + 20),
                 "",
             ),
             r#"{"room_id":"room-raid"}"#,
@@ -686,7 +1033,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Leila Haddad",
                 "invite.create",
                 None,
-                "2026-10-26T19:02:00Z",
+                &hours_ago(26),
                 "",
             ),
             r#"{"label":"Friday music night"}"#,
@@ -697,7 +1044,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Robin Vale",
             "member.ban",
             Some(("tiny-hot", "Jonas Weber")),
-            "2026-10-25T23:40:00Z",
+            &hours_ago(30),
             "Cooling off after the raid argument",
         ),
         detailed(
@@ -707,7 +1054,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "room.override",
                 None,
-                "2026-10-24T18:30:00Z",
+                &days_ago(3),
                 "",
             ),
             r#"{"name":"Music room"}"#,
@@ -719,7 +1066,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "room.update",
                 None,
-                "2026-10-24T18:28:00Z",
+                &minutes_ago(3 * 1440 + 2),
                 "",
             ),
             r#"{"name":"Music room"}"#,
@@ -730,7 +1077,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Mara Okafor",
             "member.roles",
             Some((LEILA, "Leila Haddad")),
-            "2026-10-20T17:00:00Z",
+            &days_ago(5),
             "",
         ),
         audit(
@@ -739,7 +1086,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Mara Okafor",
             "server.update",
             None,
-            "2026-10-19T15:22:00Z",
+            &days_ago(6),
             "",
         ),
         audit(
@@ -748,7 +1095,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Mara Okafor",
             "server.icon",
             None,
-            "2026-10-19T15:20:00Z",
+            &minutes_ago(6 * 1440 + 2),
             "",
         ),
         audit(
@@ -757,7 +1104,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Dev Patel",
             "member.ban",
             Some(("tiny-spam", "freecoins_4u")),
-            "2026-10-12T03:15:00Z",
+            &days_ago(10),
             "Posted the same link in every channel",
         ),
         audit(
@@ -766,7 +1113,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Mara Okafor",
             "member.ban",
             Some(("tiny-gone", "Rook")),
-            "2026-09-30T22:00:00Z",
+            &days_ago(24),
             "Harassment in voice",
         ),
         audit(
@@ -775,7 +1122,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Pavel Orlov",
             "invite.accept",
             Some((PAVEL, "Pavel Orlov")),
-            "2026-09-03T20:20:00Z",
+            &days_ago(40),
             "",
         ),
         audit(
@@ -784,7 +1131,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Mara Okafor",
             "layout.update",
             None,
-            "2026-08-20T21:00:00Z",
+            &days_ago(55),
             "",
         ),
         detailed(
@@ -794,7 +1141,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "category.create",
                 None,
-                "2026-08-20T20:58:00Z",
+                &minutes_ago(55 * 1440 + 2),
                 "",
             ),
             r#"{"name":"Away"}"#,
@@ -806,7 +1153,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "role.update",
                 None,
-                "2026-08-02T19:10:00Z",
+                &days_ago(70),
                 "",
             ),
             r#"{"name":"Moderator"}"#,
@@ -817,7 +1164,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Mara Okafor",
             "member.roles",
             Some((DEV, "Dev Patel")),
-            "2026-07-01T18:00:00Z",
+            &days_ago(90),
             "",
         ),
         audit(
@@ -826,7 +1173,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Mara Okafor",
             "role.order",
             None,
-            "2026-06-30T22:14:00Z",
+            &days_ago(100),
             "",
         ),
         detailed(
@@ -836,7 +1183,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "role.create",
                 None,
-                "2026-06-30T22:12:00Z",
+                &minutes_ago(100 * 1440 + 2),
                 "",
             ),
             r#"{"name":"Raid crew"}"#,
@@ -848,7 +1195,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "role.create",
                 None,
-                "2026-06-30T22:10:00Z",
+                &minutes_ago(100 * 1440 + 4),
                 "",
             ),
             r#"{"name":"Moderator"}"#,
@@ -860,7 +1207,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "room.create",
                 None,
-                "2026-01-08T20:00:00Z",
+                &days_ago(150),
                 "",
             ),
             r#"{"name":"Raid night"}"#,
@@ -872,7 +1219,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "room.create",
                 None,
-                "2025-11-02T18:40:00Z",
+                &days_ago(200),
                 "",
             ),
             r#"{"name":"Music room"}"#,
@@ -884,7 +1231,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "room.create",
                 None,
-                "2025-11-02T18:31:00Z",
+                &minutes_ago(200 * 1440 + 9),
                 "",
             ),
             r#"{"name":"Lounge"}"#,
@@ -895,7 +1242,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Mara Okafor",
             "member.roles",
             Some((ME, "Robin Vale")),
-            "2025-11-02T18:25:00Z",
+            &minutes_ago(200 * 1440 + 15),
             "",
         ),
         audit(
@@ -904,7 +1251,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Robin Vale",
             "invite.accept",
             Some((ME, "Robin Vale")),
-            "2025-11-02T18:20:00Z",
+            &minutes_ago(200 * 1440 + 20),
             "",
         ),
         detailed(
@@ -914,7 +1261,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 "Mara Okafor",
                 "invite.create",
                 None,
-                "2025-11-02T18:10:00Z",
+                &minutes_ago(200 * 1440 + 30),
                 "",
             ),
             r#"{"label":"Robin"}"#,
@@ -925,12 +1272,12 @@ fn audit_rows() -> Vec<TinyAudit> {
             "Mara Okafor",
             "invite.accept",
             Some((OWNER, "Mara Okafor")),
-            "2025-11-02T18:00:00Z",
+            &minutes_ago(200 * 1440 + 40),
             "",
         ),
-        by_setup(3, "bootstrap", "2025-11-02T17:58:00Z"),
-        by_setup(2, "bootstrap", "2025-11-02T17:55:00Z"),
-        by_setup(1, "bootstrap", "2025-11-02T17:50:00Z"),
+        by_setup(3, "bootstrap", &minutes_ago(200 * 1440 + 42)),
+        by_setup(2, "bootstrap", &minutes_ago(200 * 1440 + 45)),
+        by_setup(1, "bootstrap", &minutes_ago(200 * 1440 + 50)),
     ]
 }
 
@@ -1463,8 +1810,148 @@ pub fn answer(hub: &Hub, request: &Request) -> Option<Response> {
             bots_store().retain(|bot| bot.id != *bot_id);
             Some(Response::Ok)
         }
+        Request::TinyPasskeysRead { account } if ours(account) => Some(Response::TinyPasskeys {
+            passkeys: TinyPasskeys {
+                passkeys: vec![
+                    TinyPasskey {
+                        id: "pk-laptop".into(),
+                        label: "1Password".into(),
+                        created_at: "2026-06-15T10:00:00Z".into(),
+                        last_used_at: Some(from_now(-3)),
+                        synced: true,
+                        flagged: false,
+                    },
+                    TinyPasskey {
+                        id: "pk-key".into(),
+                        label: "YubiKey 5C".into(),
+                        created_at: "2026-09-01T14:20:00Z".into(),
+                        last_used_at: None,
+                        synced: false,
+                        flagged: true,
+                    },
+                ],
+                recovery_codes_left: 7,
+            },
+        }),
+        Request::TinyE2ee { account, ask } if ours(account) => match ask {
+            protocol::E2eeAsk::Status => Some(Response::TinyE2ee { status: demo_e2ee_status() }),
+            protocol::E2eeAsk::Link => Some(Response::TinyE2eeLink { link: None }),
+            protocol::E2eeAsk::Person { user_id } => {
+                match demo_e2ee_status().people.into_iter().find(|p| p.user_id == *user_id) {
+                    Some(person) => Some(Response::TinyE2eePerson { person }),
+                    None => Some(Response::Error {
+                        code: protocol::ErrorCode::NotFound,
+                        detail: "Nobody by that id.".into(),
+                    }),
+                }
+            }
+            _ => Some(Response::Ok),
+        },
         _ => None,
     }
+}
+
+fn demo_e2ee_status() -> protocol::E2eeStatus {
+    use protocol::{DeviceState, E2eeDevice, E2eePerson, E2eeStatus, Trust};
+    let digits = |seed: u32| -> String {
+        (0..60u32)
+            .map(|n| char::from(b'0' + ((n * 7 + seed * 3 + n / 5) % 10) as u8))
+            .collect()
+    };
+    let device = |id: &str, label: &str, fingerprint: &str, this: bool| E2eeDevice {
+        device_id: id.into(),
+        label: label.into(),
+        created_at: "2026-10-02T09:14:00Z".into(),
+        fingerprint: fingerprint.into(),
+        this,
+        untrusted: false,
+    };
+    E2eeStatus {
+        mode: "optional".into(),
+        device: DeviceState::Ready,
+        device_id: "dev-desktop".into(),
+        fingerprint: "3f9a 41c2 07be d815".into(),
+        devices: vec![
+            device("dev-desktop", "Robin's desktop", "3f9a 41c2 07be d815", true),
+            device("dev-phone", "Robin's phone", "a17e 9c04 52fd 3b60", false),
+        ],
+        people: vec![
+            E2eePerson {
+                user_id: OWNER.into(),
+                name: "Mara Okafor".into(),
+                safety: digits(1),
+                devices: vec![device("dev-mara", "Mara's laptop", "c4d2 8e11 f093 6a7b", false)],
+                trust: Trust::Verified,
+                identity_changed: false,
+            },
+            E2eePerson {
+                user_id: DEV.into(),
+                name: "Dev Patel".into(),
+                safety: digits(4),
+                devices: vec![device("dev-dev", "Dev's desktop", "7b30 e5a9 1d6c 0f42", false)],
+                trust: Trust::Changed,
+                identity_changed: true,
+            },
+        ],
+        recovery_set: true,
+        backup: true,
+        linking: true,
+        ..E2eeStatus::default()
+    }
+}
+
+/// Look up a member's display name on the demo Tiny server.
+pub(crate) fn member_name(user_id: &str) -> String {
+    let page = PAGE.lock().unwrap_or_else(|p| p.into_inner());
+    page.as_ref()
+        .and_then(|c| c.members.iter().find(|m| m.user_id == user_id))
+        .map(|m| m.display_name.clone())
+        .unwrap_or_else(|| user_id.to_owned())
+}
+
+/// Snapshot the seats of a demo Tiny room (and whether the room exists).
+pub(crate) fn room_seats(room_id: &str) -> Option<(String, Vec<TinySeat>, bool)> {
+    let page = PAGE.lock().unwrap_or_else(|p| p.into_inner());
+    let community = page.as_ref()?;
+    let room = community.rooms.iter().find(|r| r.id == room_id)?;
+    Some((room.name.clone(), room.participants.clone(), room.ptt_only))
+}
+
+/// Mutate a demo Tiny room's seats and announce `Change::Tiny`.
+pub(crate) fn update_room_seats(hub: &Hub, room_id: &str, apply: impl FnOnce(&mut Vec<TinySeat>)) {
+    let mut page = PAGE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(community) = page.as_mut() else {
+        return;
+    };
+    if let Some(room) = community.rooms.iter_mut().find(|r| r.id == room_id) {
+        apply(&mut room.participants);
+    }
+    drop(page);
+    hub.changed(Change::Tiny { account: account() });
+}
+
+/// Ensure `ME` sits only in `room_id` (or in no room when `room_id` is `None`), announcing `Change::Tiny`.
+pub(crate) fn place_me_in_room(hub: &Hub, room_id: Option<&str>, muted: bool, deafened: bool, camera: bool, sharing: bool) {
+    let mut page = PAGE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(community) = page.as_mut() else {
+        return;
+    };
+    for room in &mut community.rooms {
+        room.participants.retain(|s| s.user_id != ME);
+    }
+    if let Some(target) = room_id {
+        if let Some(room) = community.rooms.iter_mut().find(|r| r.id == target) {
+            room.participants.push(TinySeat {
+                muted,
+                deafened,
+                camera,
+                sharing,
+                ..seat(ME)
+            });
+        }
+    }
+    drop(page);
+    hub.changed(Change::Tiny { account: account() });
 }
 
 fn code(role: &str) -> Response {
@@ -1502,5 +1989,56 @@ mod tests {
         assert!(audit_page(&rows, &filter(None, None, "role.", 50))
             .iter()
             .all(|row| row.action.starts_with("role.")));
+    }
+
+    /// The audit, joins and bans are placed from now, so each day group has rows whenever the
+    /// demo is seeded; the ids still run 30 down to 1 as the server's paging needs.
+    #[test]
+    fn the_audit_spans_every_day_group_and_keeps_its_ids_descending() {
+        let rows = audit_rows();
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), (1..=30).rev().collect::<Vec<_>>());
+        let age_days = |row: &TinyAudit| {
+            let at = protocol::tiny_unix(&row.created_at).expect("a server time");
+            (crate::hub::now() - at) / 86_400
+        };
+        let ages: Vec<i64> = rows.iter().map(age_days).collect();
+        assert!(ages.windows(2).all(|pair| pair[0] <= pair[1]), "older as the id falls: {ages:?}");
+        assert!(ages.iter().any(|days| *days == 0), "today");
+        assert!(ages.iter().any(|days| *days == 1), "yesterday");
+        assert!(ages.iter().any(|days| (2..=6).contains(days)), "this week");
+        assert!(ages.iter().any(|days| *days >= 7), "earlier");
+    }
+
+    #[test]
+    fn a_role_is_understood_by_its_short_or_long_name() {
+        assert_eq!(parse_role("mod"), Some("moderator"));
+        assert_eq!(parse_role(" Moderator "), Some("moderator"));
+        assert_eq!(parse_role("ADMIN"), Some("admin"));
+        assert_eq!(parse_role("member"), Some("member"));
+        assert_eq!(parse_role("owner"), Some("owner"));
+        assert_eq!(parse_role("wizard"), None);
+    }
+
+    #[test]
+    fn each_role_holds_what_it_should() {
+        let (word, owner) = demo_access("owner");
+        assert_eq!((word, owner.owner, owner.permissions), ("owner", true, TINY_ALL));
+        let (word, admin) = demo_access("admin");
+        assert_eq!((word, admin.owner, admin.roles), ("admin", false, vec![ADMIN.to_owned()]));
+        let (word, moderator) = demo_access("moderator");
+        assert_eq!(word, "member");
+        assert_eq!(moderator.roles, vec![MODERATOR.to_owned()]);
+        assert!(moderator.permissions & TINY_KICK_MEMBERS != 0 && moderator.permissions & TINY_ALL != TINY_ALL);
+        let (_, member) = demo_access("member");
+        assert_eq!(member.permissions & TINY_KICK_MEMBERS, 0);
+        assert!(owner.rank > admin.rank && admin.rank > moderator.rank && moderator.rank > member.rank);
+        assert!(row_rights("admin").pin && row_rights("moderator").delete_others);
+        assert!(!row_rights("member").pin && !row_rights("member").delete_others);
+    }
+
+    #[test]
+    fn an_unknown_role_is_refused_and_nothing_is_announced() {
+        let hub = Hub::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap());
+        assert_eq!(set_demo_role(&hub, "wizard"), Err("Use /role member, mod, admin or owner."));
     }
 }
