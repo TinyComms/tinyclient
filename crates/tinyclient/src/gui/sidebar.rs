@@ -1820,6 +1820,8 @@ impl Shell {
     pub(in crate::gui) fn pick_row(&mut self, row: &Conversation, cx: &mut Context<Self>) {
         self.sidebar_state.walked.clear();
         if row.key.network == Network::Discord && row.kind.is_direct() && matches!(&self.sidebar_state.mode, Mode::Space(space) if space.network == Network::Discord) {
+            // `go` would close what is open; remembering keeps Back to the server.
+            self.remember();
             self.set_mode(Mode::Network(Network::Discord), cx);
         }
         if row.kind == ConversationKind::Forum && row.key.network == Network::Discord {

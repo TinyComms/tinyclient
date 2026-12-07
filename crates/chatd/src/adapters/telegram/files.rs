@@ -585,12 +585,12 @@ impl Dispatcher {
                 self.account = to;
             }
             Job::Fetch(want) => {
-                if self.flying.contains(&want.file.id) || self.line.fetch(want) {
+                if self.in_hand(&want.file.id) || self.line.fetch(want) {
                     self.counted.fetch_sub(1, Ordering::Relaxed);
                 }
             }
             Job::First(want) => {
-                if self.flying.contains(&want.file.id) || self.line.first(want) {
+                if self.in_hand(&want.file.id) || self.line.first(want) {
                     self.counted.fetch_sub(1, Ordering::Relaxed);
                 }
             }
@@ -600,7 +600,7 @@ impl Dispatcher {
                 }
             }
             Job::Seen(want, at) => {
-                if self.flying.contains(&want.file.id) || self.line.seen(want, at) {
+                if self.in_hand(&want.file.id) || self.line.seen(want, at) {
                     self.counted.fetch_sub(1, Ordering::Relaxed);
                 }
             }
@@ -634,6 +634,16 @@ impl Dispatcher {
         self.counted.fetch_sub(let_go, Ordering::Relaxed);
     }
 
+    /// Whether a worker already has this file. Asked again after a stop, the stop is taken back,
+    /// so the fetch in hand carries on instead of the new ask being lost.
+    fn in_hand(&self, id: &str) -> bool {
+        let flying = self.flying.iter().any(|held| held == id);
+        if flying {
+            lock(&self.halts).remove(id);
+        }
+        flying
+    }
+
     /// The next work for a free worker, with the connection it goes over.
     fn next(&mut self) -> Option<(Lane, Arc<Account>, Work)> {
         loop {
@@ -647,6 +657,11 @@ impl Dispatcher {
                 // — still counted, so the resume cannot spend the same turn twice.
                 Work::Full(want, _) if want.watched && want.row.as_deref().is_none_or(|row| !row_shown(&account, row)) => {
                     self.parked.push((Instant::now(), want));
+                }
+                // A copy that came back into the line (a parked row's) while a worker has the file:
+                // two workers would write the same `.part`.
+                Work::Full(want, _) if self.flying.contains(&want.file.id) => {
+                    self.counted.fetch_sub(1, Ordering::Relaxed);
                 }
                 work => {
                     self.counted.fetch_sub(1, Ordering::Relaxed);
@@ -1118,7 +1133,8 @@ pub(super) fn plan_span_chunks(
         windows.push((tail_start, total));
     }
     let req_end = if end <= start { start.saturating_add(piece) } else { end };
-    let clamped_end = if total > 0 { req_end.min(total) } else { req_end };
+    // With no size to stop at, a window is a few pieces, not whatever the shell named.
+    let clamped_end = if total > 0 { req_end.min(total) } else { req_end.min(start.saturating_add(8 * piece)) };
     if clamped_end > start {
         windows.push((align_down(start), clamped_end));
     }
@@ -1650,7 +1666,11 @@ fn download(account: &Account, want: &mut Want, urgency: Urgency, start: u64, ou
         (true, MediaKind::Image) | (false, _) => PIECE,
         (true, _) => FILE_PIECE,
     };
-    let most = most_bytes(want.original, want.file.bytes);
+    let most = match most_bytes(want.original, want.file.bytes) {
+        // Fetched unasked with no size to go by: no more than an original picture may be.
+        most if want.auto_fetch && want.file.bytes == 0 => most.min(LARGEST_ORIGINAL),
+        most => most,
+    };
     let mut offset = start as i64;
     let (mut renewed, mut floods) = (false, 0);
     loop {

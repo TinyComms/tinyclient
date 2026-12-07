@@ -1569,7 +1569,8 @@ impl Slack {
         };
         // The picture itself, where it is small enough to stand in for a size Slack did not make.
         let longest = whole.width.max(whole.height);
-        let small = whole.bytes <= WHOLE && sizes.last().is_some_and(|(.., largest)| *largest < longest);
+        // Slack may not say the size (0): the pixels then keep it to a screen's worth.
+        let small = whole.bytes <= WHOLE && longest <= 4096 && sizes.last().is_some_and(|(.., largest)| *largest < longest);
         if kind == MediaKind::Image && small {
             sizes.push((url.to_owned(), whole.width, whole.height, longest));
         }

@@ -462,7 +462,7 @@ pub(crate) fn call_accepts(busy: bool, leave: bool) -> bool {
 
 /// The drawer belongs to a Tiny server's own screens: its home, its channels, its direct
 /// messages. Any other network's conversation has none.
-fn drawer_context(mode: &Mode, open: Option<&protocol::Conversation>) -> bool {
+pub(in crate::gui) fn drawer_context(mode: &Mode, open: Option<&protocol::Conversation>) -> bool {
     matches!(mode, Mode::Network(Network::Tiny)) && open.is_none_or(|open| open.key.network == Network::Tiny)
 }
 
@@ -570,17 +570,6 @@ impl Shell {
         }
         let community = self.tiny_state.community.as_ref().filter(|_| self.tiny_state.account.as_ref() == Some(account))?;
         community.member(user_id).map(|member| member.avatar_path.clone()).filter(|path| !path.is_empty()).map(std::path::PathBuf::from)
-    }
-
-    /// The role the header says for the other person of a Tiny direct conversation.
-    #[allow(dead_code)]
-    pub(in crate::gui) fn tiny_header_role(&self, open: &protocol::Conversation) -> Option<model::HeaderRole> {
-        if open.key.network != Network::Tiny || open.kind != protocol::ConversationKind::Direct {
-            return None;
-        }
-        let peer = open.peer.as_deref().filter(|id| !id.is_empty())?;
-        let community = self.tiny_state.community.as_ref().filter(|_| self.tiny_state.account.as_ref() == Some(&open.key.account()))?;
-        model::header_role(community, community.member(peer)?)
     }
 
     /// The server's own page (home or a voice channel) is what the pane shows. `seen` also holds

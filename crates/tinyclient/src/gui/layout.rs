@@ -2345,11 +2345,19 @@ impl Render for Shell {
             .on_mouse_move(cx.listener(Self::resize))
             .on_mouse_down(
                 MouseButton::Navigate(gpui::NavigationDirection::Back),
-                cx.listener(|this, _, _, cx| this.travel(true, cx)),
+                cx.listener(|this, _, _, cx| {
+                    if !super::hotkeys::side_button_taken(protocol::hotkey::Key::Mouse4) {
+                        this.travel(true, cx)
+                    }
+                }),
             )
             .on_mouse_down(
                 MouseButton::Navigate(gpui::NavigationDirection::Forward),
-                cx.listener(|this, _, _, cx| this.travel(false, cx)),
+                cx.listener(|this, _, _, cx| {
+                    if !super::hotkeys::side_button_taken(protocol::hotkey::Key::Mouse5) {
+                        this.travel(false, cx)
+                    }
+                }),
             )
             .on_mouse_up(
                 MouseButton::Left,

@@ -132,6 +132,8 @@ enum LiveAction {
     Handoff(Key),
     /// Open the conversation.
     Open(Key, String),
+    /// Open a server or workspace (an event with no channel of its own).
+    Space(Key),
     /// Open a link (a meeting's join URL).
     Link(String),
 }
@@ -301,6 +303,10 @@ impl Shell {
         // Discord events that have started.
         let mut now_items = happening(&rows);
         for event in home.upcoming.iter().filter(|event| network == Network::Teams && super::time::same_day(event.start, now)) {
+            // Neither a join link nor a chat: nothing to press.
+            if !event.join_url.starts_with("https://") && event.conversation.is_empty() {
+                continue;
+            }
             let link = event.join_url.starts_with("https://").then(|| event.join_url.clone());
             now_items.push(Live {
                 id: event.id.clone(),
@@ -323,7 +329,7 @@ impl Shell {
                 icon: "icons/calendar.svg",
                 title: event.name.clone(),
                 detail: if event.place.is_empty() { "Event · live now".to_owned() } else { format!("Event · {}", event.place) },
-                action: event.conversation.clone().map_or_else(|| LiveAction::Open(event.space.clone(), event.name.clone()), |key| LiveAction::Open(key, event.name.clone())),
+                action: event.conversation.clone().map_or_else(|| LiveAction::Space(event.space.clone()), |key| LiveAction::Open(key, event.name.clone())),
             });
         }
         if !now_items.is_empty() {
@@ -372,8 +378,12 @@ impl Shell {
         }
 
         // The timeline.
-        let filter = self.network_home_state.filter;
         let has_channels = timeline.iter().any(|c| !c.kind.is_direct());
+        // A Channels filter carried over from a network that had channels reads as All here.
+        let filter = match self.network_home_state.filter {
+            TimelineFilter::Channels if !has_channels => TimelineFilter::All,
+            other => other,
+        };
         let mut chips = div().flex().flex_wrap().gap(px(6.));
         for candidate in [TimelineFilter::All, TimelineFilter::Mentions, TimelineFilter::Unread, TimelineFilter::Channels, TimelineFilter::Directs] {
             if candidate == TimelineFilter::Channels && !has_channels {
@@ -511,7 +521,7 @@ impl Shell {
     fn network_home_live(&self, item: Live, cx: &mut Context<Self>) -> Div {
         let (label, kind) = match &item.action {
             LiveAction::Join(_) | LiveAction::Handoff(_) | LiveAction::Link(_) => ("Join", ButtonKind::Secondary),
-            LiveAction::Open(..) => ("Open", ButtonKind::Ghost),
+            LiveAction::Open(..) | LiveAction::Space(_) => ("Open", ButtonKind::Ghost),
         };
         let action = item.action.clone();
         let id = SharedString::from(format!("nh-live-{}", item.id));
@@ -543,6 +553,7 @@ impl Shell {
                         LiveAction::Join(key) => this.call_start(key, cx),
                         LiveAction::Handoff(key) => this.call_handoff(key, cx),
                         LiveAction::Open(key, title) => this.select(key, &title, cx),
+                        LiveAction::Space(key) => this.go(Mode::Space(key), cx),
                         LiveAction::Link(url) => cx.open_url(&url),
                     })),
             )

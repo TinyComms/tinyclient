@@ -317,12 +317,14 @@ impl Shell {
                 }),
             ),
         );
-        items = items.child(menu_item("header-ov-pins", Some("icons/pin.svg"), "Pinned messages", None).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.conversation_state.header_overflow.set(false);
-                this.open_pins(cx);
-            },
-        )));
+        if self.snapshot.as_ref().and_then(|s| s.account(&open.key.account())).is_some_and(|a| a.can.pins) {
+            items = items.child(menu_item("header-ov-pins", Some("icons/pin.svg"), "Pinned messages", None).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.conversation_state.header_overflow.set(false);
+                    this.open_pins(cx);
+                },
+            )));
+        }
         if can_threads {
             items = items.child(menu_item("header-ov-threads", Some("icons/messages-square.svg"), "Threads", None).on_click(
                 cx.listener(|this, _, _, cx| {

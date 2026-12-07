@@ -277,6 +277,10 @@ pub fn load(path: &Path, edge: u32, crop: Option<f32>, frames: Option<Limits>) -
     // An MP4 or WebM that is a GIF: mediad turns it into frames, and it is nothing without them.
     if frames::is_video_file(path) {
         let limits = frames?;
+        // The tile's own size gate trusts the network's byte count, which may be 0 (unknown).
+        if std::fs::metadata(path).ok()?.len() > super::media::GIF_VIDEO_MOST {
+            return None;
+        }
         let image = frames::decode_video(path, edge, limits).filter(|found| anim::MESSAGES.take(found.bytes())).and_then(anim::render_image)?;
         return Some((image, Moves::Playing));
     }

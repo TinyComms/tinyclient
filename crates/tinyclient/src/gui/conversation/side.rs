@@ -1596,7 +1596,6 @@ impl Shell {
     }
 
     /// For slice D's Details: the open conversation's pinned messages, over Details.
-    #[allow(dead_code)]
     pub(in crate::gui) fn open_pins(&mut self, cx: &mut Context<Self>) {
         let Some(conversation) = self.open_key().cloned() else {
             return;

@@ -1732,6 +1732,10 @@ impl Pane {
                             entry.1 = more;
                         }
                         Ok(Response::Error { detail, .. }) if after.is_some() => this.say(detail, cx),
+                        // Remembered as empty, so a hover does not ask again every time it rests.
+                        _ if after.is_none() => {
+                            this.fetched_reactors.entry(cache_key).or_insert_with(|| (Vec::new(), false));
+                        }
                         _ => {}
                     }
                     cx.notify();
