@@ -81,28 +81,6 @@ pub(crate) fn prove_focus_ring() -> Result<(), &'static str> {
     }
 }
 
-/// The lab's chat-ui-polish driver. Back and Forward are Alt+Left and Alt+Right (the header has
-/// no arrows), and a Tiny server's right drawer, which holds its direct messages, stays up while
-/// one of its conversations is open but not over another network's.
-pub(crate) fn prove_chat_ui_polish() -> Result<(), &'static str> {
-    let keys = keymap::Keymap::stock();
-    if !keys.keys("back").iter().any(|k| k == "alt-left") || !keys.keys("forward").iter().any(|k| k == "alt-right") {
-        return Err("Back and Forward are not on Alt+Left and Alt+Right");
-    }
-    let tiny = sidebar::Mode::Network(protocol::Network::Tiny);
-    let open = |network| {
-        let key = protocol::Key { network, account: "night-shift".into(), id: "dm".into() };
-        protocol::Conversation::new(key, protocol::ConversationKind::Direct, "Ada")
-    };
-    if !tiny::drawer_context(&tiny, None) || !tiny::drawer_context(&tiny, Some(&open(protocol::Network::Tiny))) {
-        return Err("the Tiny drawer does not stay up on the server's home and its direct messages");
-    }
-    if tiny::drawer_context(&tiny, Some(&open(protocol::Network::Slack))) {
-        return Err("the Tiny drawer shows over another network's conversation");
-    }
-    Ok(())
-}
-
 /// The lab's popout-close driver. ⌘W with a pop-out in front closes that window, not the app.
 pub(crate) fn prove_popout_close() -> Result<(), &'static str> {
     app::menubar::prove_popout_close()

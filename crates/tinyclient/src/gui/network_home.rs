@@ -51,6 +51,9 @@ impl TimelineFilter {
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub filter: TimelineFilter,
+    /// The network whose home was last logged as shown, and whether its timeline had anything,
+    /// so the log says it once per visit and again when the timeline fills.
+    pub logged: std::cell::Cell<Option<(Network, bool)>>,
 }
 
 // ---- What is listed: pure ----------------------------------------------------------------
@@ -412,6 +415,10 @@ impl Shell {
             );
         }
         let shown: Vec<Rc<Conversation>> = timeline.iter().filter(|c| matches(filter, c)).cloned().collect();
+        let seen = Some((network, !timeline.is_empty()));
+        if self.network_home_state.logged.replace(seen) != seen {
+            tracing::info!("tinyclient: network home: {} with {} in its timeline", network.word(), timeline.len());
+        }
         let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Activity", Some(shown.len()))).child(chips);
         if shown.is_empty() {
             section = section.child(

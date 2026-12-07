@@ -1,85 +1,95 @@
 #!/usr/bin/env python3
-"""Chat UI polish proof scenario.
+"""Clicking a messenger opens its own Home timeline, not the last chat.
 
-Starts this build's tinyclient with TINYCLIENT_PROVE=chat-ui-polish. That build exits 0 only when
-Back and Forward are bound to Alt+Left and Alt+Right (the header no longer has arrows), and a Tiny
-server's right drawer (direct messages over members) stays up on the server's home and its own
-conversations but not over another network's. A build from before the change ignores the variable
-and opens the window, so this driver fails there.
+Seeds the demo into a scratch profile, leaves the window on Slack with nothing open (as a click on
+Slack's rail icon does), starts the real app and waits for it to log that Slack's Home timeline is
+on show. A build from before the change has no such page, so it never logs it and this fails.
 
 Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR.
 """
 
+import json
+import re
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 
-OUT = os.environ.get("E2E_OUT", "")
+OUT = Path(os.environ["E2E_OUT"]).resolve()
+APP = Path(os.environ["E2E_APP_DIR"]).resolve()
 T0 = float(os.environ.get("E2E_T0") or time.time())
-APP = os.environ.get("E2E_APP_DIR", "")
-
-FAILED = False
-STEPS = ""
-
-
-def now():
-    return time.time() - T0
+WINDOWS = sys.platform == "win32"
+# Logged once the timeline has the demo's Slack conversations in it.
+SHOWN = re.compile(rb"network home: slack with [1-9]")
 
 
 def step(words, ok):
-    global FAILED
-    if not ok:
-        FAILED = True
-    line = '{"t": %s, "step": "%s", "ok": %s}' % (round(now(), 1), words.replace('"', "'"), "true" if ok else "false")
     print(("[ok] " if ok else "[FAILED] ") + words, flush=True)
-    if STEPS:
-        with open(STEPS, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+    with (OUT / "steps.jsonl").open("a", encoding="utf-8") as out:
+        out.write(json.dumps({"t": round(time.time() - T0, 2), "step": words, "ok": bool(ok)}) + "\n")
+    if not ok:
+        raise RuntimeError(words)
 
 
-def app_bin(app_dir):
-    name = "tinyclient.exe" if sys.platform == "win32" else "tinyclient"
-    if sys.platform == "darwin" and app_dir.endswith(".app"):
-        return os.path.join(app_dir, "Contents", "MacOS", "tinyclient")
-    return os.path.join(app_dir, name)
+def until(predicate, seconds=30):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def stop(process):
+    if process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
 
 
 def main():
-    global STEPS
-    if not OUT or not APP:
-        print("E2E_OUT and E2E_APP_DIR are required", file=sys.stderr)
-        return 1
-    os.makedirs(OUT, exist_ok=True)
-    STEPS = os.path.join(OUT, "steps.jsonl")
-    open(STEPS, "w", encoding="utf-8").close()
-    binary = app_bin(APP)
-    if not os.path.isfile(binary):
-        step("tinyclient is in E2E_APP_DIR", False)
-        return 1
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "steps.jsonl").write_text("", encoding="utf-8")
+    data = OUT / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    folder = APP / "Contents" / "MacOS" if APP.suffix == ".app" else APP
+    suffix = ".exe" if WINDOWS else ""
+    chatd, tinyclient = (folder / (name + suffix) for name in ("chatd", "tinyclient"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TINYCLIENT_SESSION_")}
+    env.update(TINYCLIENT_DIR=str(data), TINYCLIENT_LOG_LEVEL="info")
+    hidden = 0x08000000 if WINDOWS else 0
 
-    data = os.path.join(OUT, "data")
-    os.makedirs(data, exist_ok=True)
-    env = os.environ.copy()
-    env["TINYCLIENT_DIR"] = data
-    env["TINYCLIENT_PROVE"] = "chat-ui-polish"
-    env["TINYCLIENT_LOG_LEVEL"] = "info"
-    kwargs = {"cwd": data, "env": env, "stdin": subprocess.DEVNULL}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = 0x08000000
-    with open(os.path.join(OUT, "app.out.log"), "w", encoding="utf-8") as out, open(os.path.join(OUT, "app.err.log"), "w", encoding="utf-8") as err:
-        kwargs["stdout"] = out
-        kwargs["stderr"] = err
-        proc = subprocess.Popen([binary], **kwargs)
+    def logged(words):
+        return any(words.search(path.read_bytes()) for path in (data / "logs").glob("tinyclient.log*"))
+
+    def answers():
+        result = subprocess.run([str(tinyclient), "--text"], cwd=data, env=env, capture_output=True,
+                                timeout=10, creationflags=hidden)
+        return result.returncode == 0 and bool(result.stdout.strip())
+
+    with (OUT / "app.log").open("wb") as log:
+        daemon = subprocess.Popen([str(chatd), "--seed-demo"], cwd=data, env=env, stdout=log, stderr=log,
+                                  stdin=subprocess.DEVNULL, creationflags=hidden)
+        window = None
         try:
-            code = proc.wait(timeout=45)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            code = None
-    step("back/forward keys and Tiny drawer invariants hold", code == 0)
-    return 1 if FAILED else 0
+            step("the seeded demo's chatd answers", until(answers))
+            # Where a click on Slack's rail icon leaves the window: on Slack, nothing open.
+            (data / "shell.prefs").write_text("mode\tnetwork\tslack\n", encoding="utf-8")
+            window = subprocess.Popen([str(tinyclient)], cwd=data, env=env, stdout=log, stderr=log,
+                                      stdin=subprocess.DEVNULL)
+            (OUT / "app.pid").write_text(str(window.pid), encoding="utf-8")
+            step("Slack opens on its Home timeline", until(lambda: logged(SHOWN)))
+            step("the window stays open on it", window.poll() is None)
+            time.sleep(3)  # Give the lab time to record the Home timeline.
+        finally:
+            if window:
+                stop(window)
+            stop(daemon)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

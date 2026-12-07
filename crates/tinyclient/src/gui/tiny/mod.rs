@@ -462,7 +462,7 @@ pub(crate) fn call_accepts(busy: bool, leave: bool) -> bool {
 
 /// The drawer belongs to a Tiny server's own screens: its home, its channels, its direct
 /// messages. Any other network's conversation has none.
-pub(in crate::gui) fn drawer_context(mode: &Mode, open: Option<&protocol::Conversation>) -> bool {
+fn drawer_context(mode: &Mode, open: Option<&protocol::Conversation>) -> bool {
     matches!(mode, Mode::Network(Network::Tiny)) && open.is_none_or(|open| open.key.network == Network::Tiny)
 }
 
