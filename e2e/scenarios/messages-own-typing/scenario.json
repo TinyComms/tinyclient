@@ -1,0 +1,12 @@
+{
+  "id": "messages-own-typing",
+  "title": "Google Messages: our own typing is never drawn as the other person typing, and theirs is filed under their id",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build bypasses chatd and cannot run the scripted Messages phone.",
+    "ios": "The lab's phone demo build bypasses chatd and cannot run the scripted Messages phone."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}
