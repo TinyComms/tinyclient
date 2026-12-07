@@ -117,7 +117,8 @@ impl Shell {
             .tooltip(tip(if people { "Hide people" } else { "Show people" }, None))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx)));
-        let invite = page.may.invite.then(|| {
+        // The home has its own Invite button.
+        let invite = (page.may.invite && room.is_some()).then(|| {
             icon_button("tiny-invite", "icons/user-plus.svg", false)
                 .tooltip(tip("Invite people", None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

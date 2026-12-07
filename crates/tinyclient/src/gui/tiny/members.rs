@@ -198,7 +198,10 @@ impl Shell {
             .items_center()
             .gap(px(8.))
             .children(back)
-            .child(pane_title("People"));
+            .child(pane_title("People"))
+            // The window's own buttons sit over this strip's right end: a hairline keeps the title
+            // off them, as the pane's top bar does.
+            .when(chrome::end_pad(End::Right, 12.) > 12., |strip| strip.child(div().flex_none().w(px(1.)).h(px(16.)).bg(theme::hairline())));
         Some(
             div()
                 .relative()
@@ -233,9 +236,9 @@ impl Shell {
     /// Direct messages of this server, newest first: the header with its New button, the rows, and
     /// "Show all (N)" / "Show fewer" under them.
     fn direct_section(&self, mut list: Stateful<Div>, page: &Page, directs: &Directs, cx: &mut Context<Self>) -> Stateful<Div> {
-        let header = section_header("Direct messages", true)
-            .pl(px(theme::INSET + 2.))
-            .pr(px(theme::INSET + 4.))
+        // In capitals and on the same edge as the role groups under it.
+        let header = section_header("DIRECT MESSAGES", true)
+            .pr(px(theme::PANE_PAD - 4.))
             .child(div().flex_1())
             .child(
                 div()

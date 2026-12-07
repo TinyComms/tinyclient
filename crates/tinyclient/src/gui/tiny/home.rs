@@ -2,13 +2,14 @@
 //! Four things, top to bottom, each sized to what this account may see:
 //!
 //! 1. A compact header: icon, name and the role this account holds, description, the counts, and
-//!    Join / Invite / Settings; the welcome its admins wrote, in one line.
-//! 2. "Happening now": the calls with someone in them, voice channels and group direct messages.
+//!    Join / Invite / Settings; the welcome its admins wrote, in two lines at most.
+//! 2. "Happening now", only while someone is in a call: voice channels and group direct messages.
 //! 3. "Needs attention", only when something does: mentions and direct messages for anyone, a
 //!    moderator's timeouts and bans that end soon, an admin's invites about to lapse, an owner's
 //!    unfinished setup. Every row goes straight to where it is dealt with.
 //! 4. Activity, newest first and grouped by day: channels' latest words, who joined, and, for
-//!    those who may read the audit log, what moderators and admins did.
+//!    those who may read the audit log, what moderators and admins did. Sign-in and setup rows
+//!    (passkeys, devices, the server setup) are only under Admin, and a repeat folds into "×N".
 //!
 //! What each list holds is worked out by plain functions below the drawing, and tested there.
 
@@ -60,13 +61,14 @@ impl Filter {
         }
     }
 
+    /// All is what people did; sign-in and setup chatter is only under Admin.
     fn matches(self, class: Class) -> bool {
         match self {
-            Filter::All => true,
+            Filter::All => class != Class::Security,
             Filter::Channels => class == Class::Channels,
             Filter::People => class == Class::People,
             Filter::Moderation => class == Class::Moderation,
-            Filter::Admin => class == Class::Admin,
+            Filter::Admin => matches!(class, Class::Admin | Class::Security),
         }
     }
 }
@@ -78,6 +80,8 @@ enum Class {
     People,
     Moderation,
     Admin,
+    /// Passkeys, sign-ins, devices and setup: the admins' to read, never in All.
+    Security,
 }
 
 /// The chips this account is offered: Moderation and Admin only with the right to read the audit
@@ -235,8 +239,9 @@ enum Entry {
     /// A text channel's latest message. `topic` stands in while there is no preview.
     Channel { name: String, preview: String, topic: String, unread: u32 },
     Joined { user_id: String, name: String },
-    /// One row of the audit log: its action (for the glyph), the sentence, and the reason given.
-    Audit { action: String, text: String, reason: String },
+    /// One row of the audit log: its action (for the glyph), the sentence, the reason given, and
+    /// how many of the same in a row it stands for.
+    Audit { action: String, text: String, reason: String, count: usize },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,13 +256,22 @@ struct TimelineItem {
 /// Which part of the log an action is. A server older than this client has actions it does not
 /// know; those are the admins'.
 fn class_of(action: &str) -> Class {
+    let under = |prefixes: &[&str]| prefixes.iter().any(|prefix| action.starts_with(prefix));
     match action {
-        "invite.accept" | "account.avatar" => Class::People,
-        "member.timeout" | "member.ban" | "member.unban" | "member.remove" | "member.kick" => Class::Moderation,
-        _ if action.starts_with("call.") => Class::Moderation,
-        _ if ["channel.", "room.", "category.", "layout."].iter().any(|prefix| action.starts_with(prefix)) => Class::Channels,
+        "invite.accept" | "member.join" | "account.avatar" | "account.rename" => Class::People,
+        "member.timeout" | "member.ban" | "member.unban" | "member.remove" | "member.kick" | "message.delete" => Class::Moderation,
+        "message.pin" | "message.unpin" => Class::Channels,
+        "bootstrap" | "account.delete" => Class::Security,
+        _ if under(&["call.", "report."]) => Class::Moderation,
+        _ if under(&["channel.", "room.", "category.", "layout."]) => Class::Channels,
+        _ if under(&["passkey.", "recovery.", "identity.", "session.", "setup.", "group."]) => Class::Security,
         _ => Class::Admin,
     }
+}
+
+/// Rows that say the same again: one person doing one thing to one person, one after another.
+fn repeats(a: &TinyAudit, b: &TinyAudit) -> bool {
+    a.action == b.action && a.actor_id == b.actor_id && a.subject_user_id == b.subject_user_id && a.action != "bootstrap"
 }
 
 /// Who the row is about: the one named, else the one in its detail.
@@ -276,13 +290,14 @@ fn person_of(row: &TinyAudit) -> Option<String> {
 fn audit_target(community: &TinyCommunity, row: &TinyAudit) -> Target {
     let action = row.action.as_str();
     let page = |page| Target::Settings(page);
-    if action.starts_with("member.") || action.starts_with("call.") || matches!(action, "invite.accept" | "account.avatar") {
+    if action.starts_with("member.") || action.starts_with("call.") || matches!(action, "invite.accept" | "account.avatar" | "account.rename") {
         return person_of(row).filter(|id| community.member(id).is_some()).map_or(page(SettingsPage::Audit), Target::Profile);
     }
     match action {
         _ if action.starts_with("role.") => page(SettingsPage::Roles),
         _ if action.starts_with("invite.") => page(SettingsPage::Invites),
         _ if action.starts_with("server.") || action == "bootstrap" => page(SettingsPage::Overview),
+        _ if action.starts_with("emoji.") => page(SettingsPage::Emoji),
         _ if ["channel.", "room.", "category.", "layout."].iter().any(|prefix| action.starts_with(prefix)) => page(SettingsPage::Channels),
         _ => page(SettingsPage::Audit),
     }
@@ -317,22 +332,33 @@ fn build_timeline(community: &TinyCommunity, chats: &[Rc<Conversation>], may: &M
         }
     }
     if may.read_audit {
+        let mut last: Option<&TinyAudit> = None;
         for (row, count) in audit_collapse(&community.audit) {
             let Some(at) = protocol::tiny_unix(&row.created_at) else {
                 continue;
             };
             let class = class_of(&row.action);
-            if class == Class::Admin && tier < RoleTier::Admin {
+            if matches!(class, Class::Admin | Class::Security) && tier < RoleTier::Admin {
                 continue;
             }
-            if row.action == "invite.accept" && person_of(row).is_some_and(|id| joined.contains(id.as_str())) {
+            if matches!(row.action.as_str(), "invite.accept" | "member.join") && person_of(row).is_some_and(|id| joined.contains(id.as_str())) {
                 continue;
             }
+            // The same again, older: the newer row stands for it with "×2".
+            if last.is_some_and(|newer| repeats(newer, row)) {
+                if let Some(Entry::Audit { count, .. }) = items.last_mut().map(|item| &mut item.entry) {
+                    *count += 1;
+                }
+                continue;
+            }
+            last = Some(row);
+            let text = audit_sentence(community, row, count);
             items.push(TimelineItem {
                 id: format!("a-{}", row.id),
                 at,
                 class,
-                entry: Entry::Audit { action: row.action.clone(), text: audit_sentence(community, row, count), reason: row.reason.trim().to_owned() },
+                // A feed line, as "Mo joined" is: no full stop.
+                entry: Entry::Audit { action: row.action.clone(), text: text.strip_suffix('.').unwrap_or(&text).to_owned(), reason: row.reason.trim().to_owned(), count: 1 },
                 target: audit_target(community, row),
             });
         }
@@ -408,15 +434,12 @@ impl Shell {
         let filter = clamp_filter(self.tiny_state.home_filter, &offered);
         let at = now();
 
-        let mut column = div().w_full().max_w(px(READABLE)).px(px(24.)).pt(px(20.)).pb(px(32.)).flex().flex_col().gap(px(20.)).child(self.tiny_home_header(page, tier, cx));
+        let mut column = div().w_full().max_w(px(READABLE)).px(px(32.)).pt(px(24.)).pb(px(40.)).flex().flex_col().gap(px(24.)).child(self.tiny_home_header(page, tier, cx));
         // A device of the person that this one did not add: said here too, where it is seen.
         if let Some(notice) = super::settings::linking::added_notice("tiny-home-added", &page.community.new_devices, cx) {
             column = column.child(notice);
         }
-        if let Some(welcome) = page.community.server.as_ref().map(|server| server.welcome.trim().to_owned()).filter(|words| !words.is_empty()) {
-            column = column.child(self.tiny_home_welcome(welcome));
-        }
-        column = column.child(self.tiny_happening_now(page, &chats, cx));
+        column = column.children(self.tiny_happening_now(page, &chats, cx));
         let attention = build_attention(page.community, &chats, &page.may, tier, at);
         if !attention.is_empty() {
             column = column.child(self.tiny_needs_attention(page, &attention, cx));
@@ -445,23 +468,25 @@ impl Shell {
     fn tiny_home_header(&self, page: &Page, tier: RoleTier, cx: &mut Context<Self>) -> Div {
         let server = page.community.server.as_ref();
         let description = server.map(|server| server.description.trim().to_owned()).filter(|words| !words.is_empty());
-        let in_voice: usize = page.community.rooms.iter().map(|room| room.participants.len()).sum();
-        let members = page.community.members.len();
-        let online = if page.live { page.community.online.len() } else { members };
-        let facts = format!("{members} {} · {online} online · {in_voice} in voice", if members == 1 { "member" } else { "members" });
+        let welcome = server.map(|server| server.welcome.trim().to_owned()).filter(|words| !words.is_empty());
         let avatar = Avatar::named(&page.name, 48.).shape(Shape::Place).image_at(page.icon()).build();
 
-        // The role this account holds here, in its own colour; else what it may do, in words.
+        // The role this account holds here, its dot in the role's colour, leading the counts.
         let held = page.community.member(page.me).and_then(|me| model::header_role(page.community, me));
         let (role_name, role_color) = match held {
-            Some(role) => (role.name, role.color.map(|color| theme::role_color_on(color, theme::raised(), 4.5))),
+            Some(role) => (role.name, role.color.map(|color| theme::role_color_on(color, theme::canvas(), 4.5))),
             None => (tier.label().to_owned(), None),
         };
-        let badge = chip(theme::hover())
-            .border_1()
-            .border_color(theme::hairline())
-            .when_some(role_color, |pill, color| pill.child(div().size(px(8.)).flex_none().rounded_full().bg(color)))
-            .child(div().type_micro().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(role_name));
+        let facts = div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .type_small()
+            .text_color(theme::text_faint())
+            .when_some(role_color, |line, color| line.child(div().size(px(8.)).flex_none().rounded_full().bg(color)))
+            .child(div().flex_none().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(role_name))
+            .child(div().min_w_0().truncate().child(format!("· {}", counts(page))));
 
         let mut actions = div().flex_none().flex().items_center().gap(px(6.));
         if let Some(default) = server.and_then(|server| server.default_room_id.as_ref()).and_then(|id| page.community.rooms.iter().find(|room| room.id == *id)) {
@@ -475,7 +500,7 @@ impl Shell {
         }
         if page.may.invite {
             actions = actions.child(
-                button_with_icon("tiny-home-invite", ButtonKind::Primary, "icons/user-plus.svg", "Invite")
+                button_with_icon("tiny-home-invite", ButtonKind::Secondary, "icons/user-plus.svg", "Invite")
                     .on_click(cx.listener(|this, _, window, cx| this.tiny_open_modal(super::Modal::Invite, window, cx))),
             );
         }
@@ -487,58 +512,39 @@ impl Shell {
         );
         div()
             .flex()
-            .items_center()
+            .flex_col()
             .gap(px(12.))
-            .child(avatar)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.))
+                    .items_center()
+                    .gap(px(12.))
+                    .child(avatar)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().min_w_0().truncate().type_title().text_color(theme::text()).child(page.name.clone()))
-                            .child(badge),
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().min_w_0().truncate().type_headline().text_color(theme::text()).child(page.name.clone()))
+                            .child(facts),
                     )
-                    .children(description.map(|words| div().min_w_0().truncate().type_ui().text_color(theme::text_soft()).child(words)))
-                    .child(div().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(facts)),
+                    .child(actions),
             )
-            .child(actions)
-    }
-
-    /// What the server's admins wrote to new people, in one row; the whole of it on hover.
-    fn tiny_home_welcome(&self, welcome: String) -> Div {
-        settings::card().flex_row().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).child(glyph("icons/message-square.svg", 16., theme::accent_text())).child(
-            div()
-                .id("tiny-home-welcome")
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .type_ui()
-                .text_color(theme::text_soft())
-                .tooltip(tip(welcome.clone(), None))
-                .child(div().flex().min_w_0().gap(px(6.)).child(div().flex_none().font_weight(theme::SEMIBOLD).text_color(theme::text()).child("Welcome")).child(div().min_w_0().truncate().child(welcome))),
-        )
+            .children(description.map(|words| div().id("tiny-home-description").line_clamp(2).type_ui().text_color(theme::text_soft()).tooltip(tip(words.clone(), None)).child(words)))
+            .children(welcome.map(home_welcome))
     }
 
     /// The calls with someone in them, a row each: voice channels, then group direct messages.
-    fn tiny_happening_now(&self, page: &Page, chats: &[Rc<Conversation>], cx: &mut Context<Self>) -> Div {
+    fn tiny_happening_now(&self, page: &Page, chats: &[Rc<Conversation>], cx: &mut Context<Self>) -> Option<Div> {
         let rooms: Vec<&TinyRoom> = page.community.rooms.iter().filter(|room| !room.participants.is_empty()).collect();
         let groups: Vec<&Rc<Conversation>> = chats.iter().filter(|chat| chat.kind == ConversationKind::Group && chat.occupants.as_ref().is_some_and(|occupants| occupants.total > 0)).collect();
         let count = rooms.len() + groups.len();
-        let mut section = div().flex().flex_col().gap(px(6.)).child(heading("Happening now", (count > 0).then_some(count)));
         if count == 0 {
-            return section.child(div().type_small().text_color(theme::text_faint()).child(if page.community.rooms.is_empty() {
-                "This server has no voice channels yet."
-            } else {
-                "Nobody is in a call right now."
-            }));
+            return None;
         }
+        let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Happening now", Some(count)));
         let mut card = settings::card();
         let mut first = true;
         for room in rooms {
@@ -550,7 +556,7 @@ impl Shell {
             first = false;
         }
         section = section.child(card);
-        section
+        Some(section)
     }
 
     fn tiny_voice_row(&self, page: &Page, room: &TinyRoom, first: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -673,12 +679,12 @@ impl Shell {
                     .child(glyph("icons/chevron-right.svg", 14., theme::text_faint())),
             );
         }
-        div().flex().flex_col().gap(px(6.)).child(heading("Needs attention", Some(items.len()))).child(card)
+        div().flex().flex_col().gap(px(8.)).child(heading("Needs attention", Some(items.len()))).child(card)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn tiny_timeline(&self, page: &Page, chats: &[Rc<Conversation>], tier: RoleTier, offered: &[Filter], filter: Filter, at: i64, cx: &mut Context<Self>) -> Div {
-        let chips = div().flex().flex_wrap().items_center().gap(px(4.)).children(offered.iter().map(|chip| {
+        let chips = div().flex().flex_wrap().items_center().gap(px(6.)).children(offered.iter().map(|chip| {
             let chip = *chip;
             let on = chip == filter;
             div()
@@ -687,30 +693,35 @@ impl Shell {
                 .aria_label(chip.label())
                 .h(px(24.))
                 .px(px(10.))
-                .rounded(px(12.))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .cursor_pointer()
                 .type_small()
-                .when(on, |el| el.bg(theme::accent_soft()).text_color(theme::accent_text()).font_weight(theme::SEMIBOLD))
-                .when(!on, |el| el.text_color(theme::text_soft()).hover(|style| style.bg(theme::hover())))
+                .border_1()
+                .when(on, |el| el.bg(theme::accent_soft()).border_color(gpui::transparent_black()).text_color(theme::accent_text()))
+                .when(!on, |el| el.bg(theme::raised()).border_color(theme::hairline()).text_color(theme::text_soft()).hover(|style| style.border_color(theme::border())))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.tiny_state.home_filter = chip;
                     cx.notify();
                 }))
                 .child(chip.label())
         }));
-        let mut section = div().flex().flex_col().gap(px(8.)).child(div().flex().items_center().justify_between().gap(px(8.)).child(heading("Activity", None)).child(chips));
         let items = build_timeline(page.community, chats, &page.may, tier, filter);
+        log_shown(filter, &items);
+        let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Activity", None)).when(offered.len() > 1, |section| section.child(chips));
         if items.is_empty() {
-            return section.child(settings::card().px(px(12.)).py(px(12.)).type_ui().text_color(theme::text_soft()).child("Nothing here yet."));
+            return section.child(settings::card().px(px(16.)).py(px(16.)).type_ui().text_color(theme::text_soft()).child(if filter == Filter::All {
+                "Nothing here yet. Messages, joins and calls will show up as they happen."
+            } else {
+                "Nothing matches this filter."
+            }));
         }
         for group in group_by_day(items, at) {
-            let mut card = settings::card();
-            for (ix, item) in group.items.iter().enumerate() {
-                card = card.child(self.tiny_timeline_row(page, item, ix > 0, cx));
-            }
-            section = section.child(div().flex().flex_col().gap(px(4.)).child(div().type_small().font_weight(theme::MEDIUM).text_color(theme::text_faint()).child(group.label)).child(card));
+            // Rows sit on the page under their day, lit on hover, with no box around them.
+            section = section
+                .child(div().pt(px(8.)).type_micro().text_color(theme::text_faint()).child(group.label.to_uppercase()))
+                .child(div().flex().flex_col().mx(px(-8.)).children(group.items.iter().map(|item| self.tiny_timeline_row(page, item, cx))));
         }
         if page.may.read_audit {
             section = section.child(div().flex().child(
@@ -719,6 +730,7 @@ impl Shell {
                     .role(gpui::Role::Button)
                     .h(px(28.))
                     .px(px(8.))
+                    .ml(px(-8.))
                     .rounded(px(theme::R_CONTROL))
                     .flex()
                     .items_center()
@@ -735,23 +747,30 @@ impl Shell {
         section
     }
 
-    fn tiny_timeline_row(&self, page: &Page, item: &TimelineItem, divided: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn tiny_timeline_row(&self, page: &Page, item: &TimelineItem, cx: &mut Context<Self>) -> AnyElement {
         let (lead, line, detail, pill): (AnyElement, AnyElement, Option<String>, Option<u32>) = match &item.entry {
             Entry::Channel { name, preview, topic, unread } => {
-                let lead = div().size(px(24.)).flex_none().rounded_full().bg(theme::hover()).flex().items_center().justify_center().child(glyph("icons/hash.svg", 14., theme::text_soft())).into_any_element();
-                let line = div().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(format!("#{name}")).into_any_element();
+                let lead = lead_glyph("icons/hash.svg", theme::text_soft());
+                let line = div().min_w_0().truncate().type_ui().when(*unread > 0, |line| line.font_weight(theme::SEMIBOLD)).text_color(theme::text()).child(format!("#{name}")).into_any_element();
                 let detail = Some(if preview.is_empty() { topic.clone() } else { preview.clone() }).filter(|words| !words.is_empty());
                 (lead, line, detail, Some(*unread).filter(|unread| *unread > 0))
             }
             Entry::Joined { user_id, name } => {
-                let lead = Avatar::new(&page.key(user_id), name, 24.).image_at(page.picture(user_id)).build().into_any_element();
-                let line = div().min_w_0().type_ui().text_color(theme::text()).whitespace_normal().child(format!("{name} joined")).into_any_element();
+                let lead = Avatar::new(&page.key(user_id), name, 28.).image_at(page.picture(user_id)).build().into_any_element();
+                let line = div().min_w_0().truncate().type_ui().text_color(theme::text()).child(format!("{name} joined")).into_any_element();
                 (lead, line, None, None)
             }
-            Entry::Audit { action, text, reason } => {
+            Entry::Audit { action, text, reason, count } => {
                 let (icon, tone) = audit_icon(action);
-                let lead = div().size(px(24.)).flex_none().rounded_full().bg(theme::hover()).flex().items_center().justify_center().child(glyph(icon, 14., tone)).into_any_element();
-                let line = div().min_w_0().type_ui().text_color(theme::text()).whitespace_normal().child(text.clone()).into_any_element();
+                let lead = lead_glyph(icon, tone);
+                let line = div()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .child(div().min_w_0().type_ui().text_color(theme::text()).whitespace_normal().child(text.clone()))
+                    .when(*count > 1, |line| line.child(div().flex_none().type_small().text_color(theme::text_faint()).child(format!("×{count}"))))
+                    .into_any_element();
                 (lead, line, Some(reason.clone()).filter(|reason| !reason.is_empty()).map(|reason| format!("Reason: {reason}")), None)
             }
         };
@@ -760,12 +779,12 @@ impl Shell {
             .id(SharedString::from(format!("tiny-home-item-{}", item.id)))
             .w_full()
             .min_h(px(44.))
-            .px(px(12.))
-            .py(px(8.))
-            .when(divided, |row| row.border_t_1().border_color(theme::hairline()))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(theme::R_CARD))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(12.))
             .cursor_pointer()
             .hover(|style| style.bg(theme::hover()))
             .on_click(cx.listener(move |this, _, window, cx| this.tiny_home_go(target.clone(), window, cx)))
@@ -787,13 +806,13 @@ impl Shell {
                     .h(px(18.))
                     .px(px(5.))
                     .rounded_full()
-                    .bg(theme::accent())
+                    .bg(theme::accent_soft())
                     .flex()
                     .items_center()
                     .justify_center()
                     .type_micro()
                     .font_weight(theme::SEMIBOLD)
-                    .text_color(theme::on_accent())
+                    .text_color(theme::accent_text())
                     .child(count.to_string())
             }))
             .child(
@@ -821,6 +840,53 @@ fn call_row(id: SharedString, first: bool) -> gpui::Stateful<Div> {
         .gap(px(8.))
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
+}
+
+/// The 28 px round lead of a row that has no face: a glyph in its tone.
+fn lead_glyph(icon: &'static str, tone: gpui::Rgba) -> AnyElement {
+    div().size(px(28.)).flex_none().rounded_full().bg(theme::hover()).flex().items_center().justify_center().child(glyph(icon, 14., tone)).into_any_element()
+}
+
+/// "8 members · 3 online · 2 in voice", leaving out a call nobody is in.
+fn counts(page: &Page) -> String {
+    let members = page.community.members.len();
+    let online = if page.live { page.community.online.len() } else { members };
+    let in_voice: usize = page.community.rooms.iter().map(|room| room.participants.len()).sum();
+    let mut words = format!("{} · {online} online", plural(members, "member", "members"));
+    if in_voice > 0 {
+        words.push_str(&format!(" · {in_voice} in voice"));
+    }
+    words
+}
+
+/// What the server's admins wrote to new people, under the header: two lines at most, the whole
+/// of it on hover, with an accent rule rather than a box.
+fn home_welcome(welcome: String) -> gpui::Stateful<Div> {
+    div()
+        .id("tiny-home-welcome")
+        .pl(px(12.))
+        .border_l_2()
+        .border_color(theme::accent_soft())
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .tooltip(tip(welcome.clone(), None))
+        .child(div().type_micro().text_color(theme::text_faint()).child("WELCOME"))
+        .child(div().line_clamp(2).type_ui().text_color(theme::text_soft()).child(welcome))
+}
+
+thread_local! {
+    static LOGGED: std::cell::Cell<Option<(Filter, usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Says once what the Activity list shows, for the lab and for a bug report: how many rows, and
+/// how many of them are sign-in or setup chatter (none, under All).
+fn log_shown(filter: Filter, items: &[TimelineItem]) {
+    let quiet = items.iter().filter(|item| item.class == Class::Security).count();
+    let seen = Some((filter, items.len(), quiet));
+    if LOGGED.with(|cell| cell.replace(seen)) != seen {
+        tracing::info!("tinyclient: tiny home: {} activity shows {} rows, {quiet} of them sign-in or setup", filter.label(), items.len());
+    }
 }
 
 #[cfg(test)]
@@ -1008,7 +1074,7 @@ mod tests {
         let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["c-g", "j-mem", "a-3", "a-2", "j-adm"]);
         assert!(matches!(&items[0].entry, Entry::Channel { unread: 2, .. }));
-        assert!(matches!(&items[2].entry, Entry::Audit { text, .. } if text == "Ada banned Mo."));
+        assert!(matches!(&items[2].entry, Entry::Audit { text, .. } if text == "Ada banned Mo"));
         // Without the right to read the log, only channels and joins are there.
         let plain = build_timeline(&community, &chats, &may_none(), RoleTier::Member, Filter::All);
         assert_eq!(plain.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["c-g", "j-mem", "j-adm"]);
@@ -1030,9 +1096,35 @@ mod tests {
     }
 
     #[test]
+    fn sign_in_and_setup_chatter_stays_under_admin_and_repeats_fold() {
+        let mut community = community(None);
+        let mut by_setup = audit(4, "passkey.claim_link", NOW - 400);
+        by_setup.actor_id = None;
+        by_setup.actor_name = String::new();
+        community.audit = vec![audit(1, "passkey.add", NOW - 100), audit(2, "passkey.add", NOW - 110), audit(3, "passkey.claim", NOW - 300), by_setup, audit(5, "member.ban", NOW - 500)];
+        let ids = |tier, filter| build_timeline(&community, &[], &may_all(), tier, filter).into_iter().map(|item| item.id).collect::<Vec<_>>();
+        // All is what people did: the ban and the joins, no passkeys.
+        assert_eq!(ids(RoleTier::Owner, Filter::All), ["a-5", "j-mem", "j-adm"]);
+        // Admin has them, the two passkeys Ada added one after the other as one row.
+        assert_eq!(ids(RoleTier::Owner, Filter::Admin), ["a-1", "a-3", "a-4"]);
+        let admin = build_timeline(&community, &[], &may_all(), RoleTier::Owner, Filter::Admin);
+        assert!(matches!(&admin[0].entry, Entry::Audit { text, count: 2, .. } if text == "Ada added a passkey"));
+        assert!(matches!(&admin[2].entry, Entry::Audit { text, count: 1, .. } if text == "Server setup created a passkey link for Mo"));
+        // A moderator never sees them.
+        assert!(ids(RoleTier::Moderator, Filter::All).iter().all(|id| id != "a-1" && id != "a-3"));
+        // A ban of someone else is not a repeat.
+        let mut other = audit(6, "member.ban", NOW - 501);
+        other.subject_user_id = Some("adm".into());
+        community.audit.push(other);
+        let moderation: Vec<_> = build_timeline(&community, &[], &may_all(), RoleTier::Owner, Filter::Moderation).into_iter().map(|item| item.id).collect();
+        assert_eq!(moderation, ["a-5", "a-6"]);
+    }
+
+    #[test]
     fn the_timeline_is_capped() {
         let mut community = community(None);
-        community.audit = (0..60).map(|i| audit(i, "member.ban", NOW - i * 60)).collect();
+        // Each about someone else, so none folds into the one before.
+        community.audit = (0..60).map(|i| TinyAudit { subject_user_id: Some(format!("u{i}")), ..audit(i, "member.ban", NOW - i * 60) }).collect();
         let items = build_timeline(&community, &[], &may_all(), RoleTier::Admin, Filter::All);
         assert_eq!(items.len(), TIMELINE_CAP);
         assert!(items.windows(2).all(|pair| pair[0].at >= pair[1].at));

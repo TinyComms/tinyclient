@@ -996,6 +996,14 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
 /// invite was printed three times), then weeks of a server being run.
 fn audit_rows() -> Vec<TinyAudit> {
     vec![
+        // Sign-in chatter, newest: the Home keeps it under Admin and folds the repeat.
+        audit(34, LEILA, "Leila Haddad", "passkey.add", Some((LEILA, "Leila Haddad")), &minutes_ago(20), ""),
+        audit(33, LEILA, "Leila Haddad", "passkey.add", Some((LEILA, "Leila Haddad")), &minutes_ago(21), ""),
+        audit(32, DEV, "Dev Patel", "passkey.claim", Some((DEV, "Dev Patel")), &minutes_ago(45), ""),
+        detailed(
+            TinyAudit { subject_user_id: Some(DEV.into()), subject_name: "Dev Patel".into(), ..by_setup(31, "passkey.claim_link", &minutes_ago(50)) },
+            r#"{"days":7}"#,
+        ),
         audit(
             30,
             ME,
@@ -1992,11 +2000,11 @@ mod tests {
     }
 
     /// The audit, joins and bans are placed from now, so each day group has rows whenever the
-    /// demo is seeded; the ids still run 30 down to 1 as the server's paging needs.
+    /// demo is seeded; the ids still run 34 down to 1 as the server's paging needs.
     #[test]
     fn the_audit_spans_every_day_group_and_keeps_its_ids_descending() {
         let rows = audit_rows();
-        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), (1..=30).rev().collect::<Vec<_>>());
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), (1..=34).rev().collect::<Vec<_>>());
         let age_days = |row: &TinyAudit| {
             let at = protocol::tiny_unix(&row.created_at).expect("a server time");
             (crate::hub::now() - at) / 86_400
