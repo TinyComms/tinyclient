@@ -62,8 +62,9 @@ fn boost_row(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>) ->
 }
 
 /// S6: this conversation's own notification sound, kept here only (the network never sees it),
-/// over its account's and the global one. Picking one plays it.
-fn sound_row(row: &Conversation, cx: &mut Context<InfoPane>) -> Div {
+/// over its account's and the global one. Picking one plays it. Folded, the row names the
+/// sound in use; the choices show under it once it is clicked.
+fn sound_row(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>) -> Div {
     use protocol::settings::{self, GLOBAL};
     let values = crate::gui::app::prefs::values();
     let scope = settings::conversation_scope(&row.key);
@@ -103,7 +104,34 @@ fn sound_row(row: &Conversation, cx: &mut Context<InfoPane>) -> Div {
         chips = chips.child(choice(ix + 1, (*name).to_owned(), Some(*word), cx));
     }
     let muted = (row.muted).then(|| div().type_small().text_color(theme::text_faint()).child("Muted conversations make no sound."));
-    div().flex().flex_col().gap(px(6.)).child(div().type_ui().child("Sound")).child(chips).children(muted)
+    let open = pane.sound_open(&row.key);
+    let key = row.key.clone();
+    let shown = sound_words(own.as_deref(), inherited_name, &names);
+    let toggle = div()
+        .id("details-sound-toggle")
+        .h(px(theme::CONTROL))
+        .px(px(8.))
+        .mr(px(-8.))
+        .rounded(px(theme::R_CONTROL))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .cursor_pointer()
+        .text_color(theme::text_soft())
+        .hover(|toggle| toggle.bg(theme::hover()).text_color(theme::text()))
+        .active(|toggle| toggle.bg(theme::pressed()))
+        .child(shown)
+        .child(glyph(if open { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }, 14., theme::text_faint()))
+        .on_click(cx.listener(move |pane, _, _, cx| pane.toggle_sound(&key, cx)));
+    div().flex().flex_col().gap(px(6.)).child(draw::setting_row("Sound", toggle)).when(open, |column| column.child(chips)).children(muted)
+}
+
+/// What the folded Sound row says: the conversation's own sound, else "Default (Pebble)".
+fn sound_words(own: Option<&str>, inherited: &str, names: &[(&str, &str)]) -> String {
+    match own {
+        None => format!("Default ({inherited})"),
+        Some(word) => names.iter().find(|(known, _)| *known == word).map_or_else(|| "None".to_owned(), |(_, name)| (*name).to_owned()),
+    }
 }
 
 /// Disappearing-messages timer control in the info pane (separate from local `keep_days`).
@@ -346,10 +374,10 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         })
         .mt(px(12.)),
     );
+    top = top.child(sound_row(pane, row, cx).mt(px(4.)));
     if local {
-        top = top.child(div().type_small().text_color(theme::text_faint()).child("Kept on this device."));
+        top = top.child(div().mt(px(2.)).type_small().text_color(theme::text_faint()).child("Kept on this device."));
     }
-    top = top.child(sound_row(row, cx).mt(px(8.)));
     if let Some(boosts) = boost_row(pane, row, cx) {
         top = top.child(boosts.mt(px(8.)));
     }
@@ -988,10 +1016,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         MembersShown::Row { members, online } => {
             sections = sections.child(draw::label("Members", !any));
             any = true;
-            let words = match online {
-                Some(online) => format!("{} · {} online", facts::thousands(members), facts::thousands(online)),
-                None => facts::thousands(members),
-            };
+            let words = facts::members_words(members, online);
             sections = sections.child(
                 div()
                     .id("details-members")
@@ -1062,11 +1087,10 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         body = body.child(draw::rule().mt(px(16.))).child(
             div()
                 .px(px(theme::PANE_PAD))
-                .pt(px(12.))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
-                .child(div().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child("Bookmarks"))
+                .gap(px(4.))
+                .child(draw::label("Bookmarks", true))
                 .child(chips),
         );
     }
@@ -1103,11 +1127,10 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         body = body.child(draw::rule().mt(px(16.))).child(
             div()
                 .px(px(theme::PANE_PAD))
-                .pt(px(12.))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
-                .child(div().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child("Meeting"))
+                .gap(px(4.))
+                .child(draw::label("Meeting", true))
                 .child(div().type_small().text_color(theme::text_soft()).child(line))
                 .child(actions),
         );
@@ -1154,12 +1177,11 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         body = body.child(draw::rule().mt(px(16.))).child(
             div()
                 .px(px(theme::PANE_PAD))
-                .pt(px(12.))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(div().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child("Tabs"))
-                .child(div().type_micro().text_color(theme::text_faint()).child("Tabs open in your browser or Teams."))
+                .child(draw::label("Tabs", true))
+                .child(div().type_small().text_color(theme::text_faint()).child("Tabs open in your browser or Teams."))
                 .child(rows),
         );
     }
@@ -1169,12 +1191,11 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
     let created = info.map(facts::created_line).unwrap_or_default();
     let export_key = row.key.clone();
     let export_row = div()
-        .mt(px(4.))
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(2.))
         .child(
-            button_with_icon("details-export", ButtonKind::Secondary, "icons/folder-plus.svg", "Export cached messages…")
+            draw::foot_action("details-export", "icons/download.svg", "Export cached messages…")
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1196,9 +1217,9 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         )
         .child(
             div()
-                .type_micro()
+                .type_small()
                 .text_color(theme::text_faint())
-                .child("Writes unencrypted JSON, HTML, and cached files (including messages that were end-to-end encrypted in transit). Only cached messages are included; member lists are omitted."),
+                .child("Writes unencrypted JSON, HTML and cached files, including messages that were end-to-end encrypted in transit. Only cached messages; no member lists."),
         );
     body.child(
         div()
@@ -1206,7 +1227,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
             .pt(px(16.))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(4.))
             .children(draw::foot_line(created))
             .children(link.filter(|_| facts::foot_opens(network)).map(|url| draw::open_in("details-open", network).on_click(move |_, _, cx| cx.open_url(&url))))
             .child(export_row),
@@ -1774,4 +1795,17 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
             })
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sound_words;
+
+    #[test]
+    fn the_folded_sound_row_names_the_sound_in_use() {
+        let names = [("pebble", "Pebble"), ("none", "None")];
+        assert_eq!(sound_words(None, "Pebble", &names), "Default (Pebble)");
+        assert_eq!(sound_words(Some("pebble"), "Drop", &names), "Pebble");
+        assert_eq!(sound_words(Some("gone"), "Drop", &names), "None");
+    }
 }
