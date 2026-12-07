@@ -898,7 +898,27 @@ fn premier() -> protocol::TinyCommunity {
             accepted_by: None,
             ..Default::default()
         }],
-        audit: Vec::new(),
+        // Sign-in chatter above a timeout: the home keeps the passkeys under Admin.
+        audit: {
+            let row = |id: i64, actor: Option<(&str, &str)>, action: &str, subject: (&str, &str), minutes: i64| protocol::TinyAudit {
+                id,
+                actor_id: actor.map(|(id, _)| id.into()),
+                actor_name: actor.map(|(_, name)| name.into()).unwrap_or_default(),
+                action: action.into(),
+                subject_user_id: Some(subject.0.into()),
+                subject_name: subject.1.into(),
+                created_at: stamp(now() - minutes * 60),
+                ..Default::default()
+            };
+            let (halvard, ana) = (("halvard", "Halvard Eide"), ("ana", "Ana Ruiz"));
+            vec![
+                row(6, Some(halvard), "passkey.add", halvard, 20),
+                row(5, Some(halvard), "passkey.add", halvard, 21),
+                row(4, Some(ana), "passkey.claim", ana, 45),
+                row(3, None, "passkey.claim_link", ana, 50),
+                protocol::TinyAudit { reason: "Shouting over the music".into(), ..row(2, Some((ME, ME_NAME)), "member.timeout", ana, 90) },
+            ]
+        },
         origin: "https://premier.example".into(),
         rooms: vec![
             protocol::TinyRoom::new("c-lobby", "lobby"),
@@ -914,7 +934,12 @@ fn premier() -> protocol::TinyCommunity {
         capabilities: protocol::TinyCapabilities { version: String::new(), features: vec![protocol::TINY_FEATURE_E2EE_TEXT.into()], multi_video: None },
         access: None,
         me: ME.into(),
-        server: None,
+        server: Some(protocol::TinyServerInfo {
+            name: "Premier".into(),
+            description: "Friends from the Thursday league. Games most nights, music on Fridays.".into(),
+            welcome: "Say hi in the lobby and pick up a role. Voice is open all evening.".into(),
+            ..Default::default()
+        }),
         roles: Vec::new(),
         categories: Vec::new(),
         bans: Vec::new(),

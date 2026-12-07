@@ -117,6 +117,9 @@ pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count
     let named = |what: &str| text("name").map_or_else(|| format!("a {what}"), |name| format!("the {what} {name}"));
     let room_name =
         || text("room_name").or_else(|| text("room_id").and_then(|id| community.rooms.iter().find(|room| room.id == id).map(|room| room.name.clone()))).unwrap_or_else(|| "another channel".to_owned());
+    let in_channel = || {
+        text("channel_id").and_then(|id| community.channels.iter().find(|channel| channel.id == id).map(|channel| format!(" in #{}", channel.name))).unwrap_or_default()
+    };
     match row.action.as_str() {
         "bootstrap" if count > 1 => {
             format!("The server was set up, and {count} owner invites were printed.")
@@ -166,6 +169,11 @@ pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count
         "channel.update" => format!("{who} changed {}.", text("name").map_or_else(|| "a text channel".to_owned(), |name| format!("#{name}"))),
         "channel.delete" => format!("{who} deleted {}.", text("name").map_or_else(|| "a text channel".to_owned(), |name| format!("#{name}"))),
         "channel.override" => format!("{who} changed who may do what in {}.", text("name").map_or_else(|| "a text channel".to_owned(), |name| format!("#{name}"))),
+        // The server writes deafening as `call.server_mute` with only `server_deafened` set.
+        "call.server_mute" if flag("server_muted").is_none() && flag("server_deafened").is_some() => match flag("server_deafened") {
+            Some(false) => format!("{who} let {whom} hear again."),
+            _ => format!("{who} server-deafened {whom}."),
+        },
         "call.server_mute" => match flag("server_muted") {
             Some(false) => format!("{who} let {whom} speak again."),
             _ => format!("{who} server-muted {whom}."),
@@ -176,7 +184,89 @@ pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count
         },
         "call.move" => format!("{who} moved {whom} to {}.", room_name()),
         "call.kick" | "call.disconnect" => format!("{who} disconnected {whom} from a call."),
-        other => format!("{who} did {}.", other.replace(['.', '_'], " ")),
+        "member.join" => format!("{who} joined."),
+        "account.rename" => match text("display_name") {
+            Some(name) => format!("{who} changed their name to {name}."),
+            None => format!("{who} changed their name."),
+        },
+        "account.delete" => format!("{who} deleted their account."),
+        "passkey.add" => format!("{who} added a passkey."),
+        "passkey.claim" => format!("{who} claimed their passkey."),
+        "passkey.claim_link" if whom != "someone" && whom != who => format!("{who} created a passkey link for {whom}."),
+        "passkey.claim_link" => format!("{who} created a passkey link."),
+        "passkey.link" => format!("{who} created a link to add a passkey."),
+        "passkey.remove" => format!("{who} removed a passkey."),
+        "passkey.flag" => format!("{who}'s passkey was flagged: it may have been copied."),
+        "passkey.recover" => format!("{who} signed in with a recovery code."),
+        "recovery.regenerate" => format!("{who} made new recovery codes."),
+        "identity.relink" => format!("{whom}'s sign-in was moved to a new account at their provider."),
+        "identity.retire" => format!("{whom} switched from their old sign-in to a passkey."),
+        "session.logout" => format!("{who} signed out."),
+        "session.close_all" => format!("{who} signed out everywhere."),
+        "session.handoff_issued" => format!("{who} started adding a device."),
+        "session.handoff_redeemed" => match text("device_label") {
+            Some(label) => format!("{who} added a device: {label}."),
+            None => format!("{who} added a device."),
+        },
+        "setup.apply" => format!("{who} changed the server's privacy settings."),
+        "setup.device_handoff" => match flag("device_handoff") {
+            Some(false) => format!("{who} turned off adding devices with a code."),
+            _ => format!("{who} turned on adding devices with a code."),
+        },
+        "bot.create" => format!("{who} added {}.", named("bot")),
+        "bot.revoke" => format!("{who} removed a bot."),
+        "emoji.create" => format!("{who} added {}.", text("name").map_or_else(|| "an emoji".to_owned(), |name| format!(":{name}:"))),
+        "emoji.update" => match (text("old_name"), text("name")) {
+            (Some(old), Some(name)) => format!("{who} renamed :{old}: to :{name}:."),
+            _ => format!("{who} changed an emoji."),
+        },
+        "emoji.delete" => format!("{who} removed {}.", text("name").map_or_else(|| "an emoji".to_owned(), |name| format!(":{name}:"))),
+        "message.delete" => format!("{who} deleted a message by {whom}{}.", in_channel()),
+        "message.pin" => format!("{who} pinned a message{}.", in_channel()),
+        "message.unpin" => format!("{who} unpinned a message{}.", in_channel()),
+        "group.create" => format!("{who} started a group conversation."),
+        "group.rename" => match text("name") {
+            Some(name) => format!("{who} renamed a group conversation to {name}."),
+            None => format!("{who} renamed a group conversation."),
+        },
+        "group.add" => format!("{who} added someone to a group conversation."),
+        "group.leave" => format!("{who} left a group conversation."),
+        "group.delete" => format!("{who} deleted a group conversation."),
+        "report.create" => format!("Someone reported {whom}."),
+        "report.triage" => match text("to").as_deref() {
+            Some("actioned") => format!("{who} acted on a report about {whom}."),
+            Some("dismissed") => format!("{who} dismissed a report about {whom}."),
+            _ => format!("{who} reviewed a report about {whom}."),
+        },
+        "report.annotate" => format!("{who} added a note to a report."),
+        "report.link" => format!("{who} linked a report to the log."),
+        "report.preserve" => format!("{who} kept a report's evidence."),
+        "report.unpreserve" => format!("{who} let a report's evidence expire."),
+        "report.expire" => "A report's evidence expired.".to_owned(),
+        other => fallback(&who, other),
+    }
+}
+
+/// A sentence for an action this client does not know yet: "Mara created a widget.", else
+/// "Mara changed the widget settings.", never the raw action.
+fn fallback(who: &str, action: &str) -> String {
+    let (noun, verb) = action.split_once('.').unwrap_or((action, ""));
+    let noun = noun.replace('_', " ");
+    let past = match verb {
+        "create" | "add" => Some("added"),
+        "update" | "change" | "edit" => Some("changed"),
+        "delete" | "remove" => Some("removed"),
+        "rename" => Some("renamed"),
+        "revoke" => Some("revoked"),
+        "enable" => Some("turned on"),
+        "disable" => Some("turned off"),
+        _ => None,
+    };
+    let article = if noun.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+    match past {
+        Some(past) if !noun.is_empty() => format!("{who} {past} {article} {noun}."),
+        _ if !noun.is_empty() => format!("{who} changed the {noun} settings."),
+        _ => format!("{who} made a change."),
     }
 }
 
@@ -190,7 +280,23 @@ pub(in crate::gui) fn icon(action: &str) -> (&'static str, gpui::Rgba) {
         "member.owner" => ("icons/crown.svg", theme::warning()),
         "call.move" => ("icons/arrow-right-left.svg", theme::text_soft()),
         "call.server_deafen" => ("icons/headphone-off.svg", theme::warning()),
-        _ if action.starts_with("call.") => ("icons/mic-off.svg", theme::warning()),
+        "member.join" => ("icons/user-plus.svg", theme::positive()),
+        "passkey.flag" => ("icons/triangle-alert.svg", theme::danger()),
+        "passkey.recover" | "recovery.regenerate" => ("icons/lock.svg", theme::text_soft()),
+        "account.delete" => ("icons/user-x.svg", theme::text_soft()),
+        "account.rename" | "account.avatar" | "group.rename" => ("icons/pencil.svg", theme::text_soft()),
+        "message.delete" => ("icons/trash-2.svg", theme::warning()),
+        "message.pin" | "message.unpin" => ("icons/pin.svg", theme::text_soft()),
+        "report.create" => ("icons/triangle-alert.svg", theme::warning()),
+        "setup.apply" => ("icons/lock.svg", theme::accent_text()),
+        _ if action.starts_with("passkey.") || action.starts_with("identity.") => ("icons/key.svg", theme::text_soft()),
+        _ if action.starts_with("session.handoff") || action == "setup.device_handoff" => ("icons/smartphone.svg", theme::text_soft()),
+        _ if action.starts_with("session.") => ("icons/log-out.svg", theme::text_soft()),
+        _ if action.starts_with("bot.") => ("icons/bot.svg", theme::text_soft()),
+        _ if action.starts_with("emoji.") => ("icons/smile.svg", theme::text_soft()),
+        _ if action.starts_with("group.") => ("icons/messages-square.svg", theme::text_soft()),
+        _ if action.starts_with("report.") => ("icons/shield.svg", theme::text_soft()),
+        _ if action.starts_with("call.")=> ("icons/mic-off.svg", theme::warning()),
         _ if action.starts_with("member.") => ("icons/users.svg", theme::text_soft()),
         _ if action.starts_with("role.") => ("icons/shield.svg", theme::accent_text()),
         _ if action.starts_with("invite.") => ("icons/user-plus.svg", theme::positive()),
@@ -475,9 +581,54 @@ mod tests {
         assert_eq!(sentence(&community, &named, 1), "Robin Vale banned Pavel Orlov.");
         let system = TinyAudit { actor_id: None, ..with("invite.create", r#"{"label":"Owner"}"#) };
         assert_eq!(sentence(&community, &system, 1), "Server setup created an invite: “Owner”.");
-        assert_eq!(sentence(&community, &with("weird.thing", ""), 1), "Mara did weird thing.");
+        assert_eq!(sentence(&community, &with("weird.thing", ""), 1), "Mara changed the weird settings.");
+        assert_eq!(sentence(&community, &with("widget.create", ""), 1), "Mara added a widget.");
+        assert_eq!(sentence(&community, &with("emoji_pack.delete", ""), 1), "Mara removed an emoji pack.");
         assert_eq!(icon("member.ban").0, "icons/ban.svg");
         assert_eq!(icon("role.order").0, "icons/shield.svg");
+    }
+
+    /// Every action tinyserver writes to its audit log (its migrations and `db` crate), as of 2026-12.
+    const SERVER_ACTIONS: &[&str] = &[
+        "account.avatar", "account.delete", "account.rename", "bootstrap", "bot.create", "bot.revoke", "call.kick", "call.move", "call.server_mute",
+        "category.create", "category.delete", "category.update", "channel.create", "channel.delete", "channel.override", "channel.update",
+        "emoji.create", "emoji.delete", "emoji.update", "group.add", "group.create", "group.delete", "group.leave", "group.rename",
+        "identity.relink", "identity.retire", "invite.accept", "invite.create", "invite.revoke", "layout.update", "member.ban", "member.join",
+        "member.owner", "member.remove", "member.role", "member.roles", "member.timeout", "member.unban", "message.delete", "message.pin",
+        "message.unpin", "passkey.add", "passkey.claim", "passkey.claim_link", "passkey.flag", "passkey.link", "passkey.recover", "passkey.remove",
+        "recovery.regenerate", "report.annotate", "report.create", "report.expire", "report.link", "report.preserve", "report.triage",
+        "report.unpreserve", "role.create", "role.delete", "role.order", "role.update", "room.create", "room.delete", "room.override",
+        "room.rename", "room.update", "server.icon", "server.update", "session.close_all", "session.handoff_issued", "session.handoff_redeemed",
+        "session.logout", "setup.apply", "setup.device_handoff",
+    ];
+
+    #[test]
+    fn every_server_action_reads_as_a_sentence_with_its_own_glyph() {
+        let community = community();
+        for action in SERVER_ACTIONS {
+            let row = TinyAudit { actor_id: Some("m".into()), subject_user_id: Some("l".into()), action: (*action).into(), ..TinyAudit::default() };
+            let said = sentence(&community, &row, 1);
+            assert!(!said.contains(" did ") && !said.contains(action) && !said.contains('_'), "{action}: {said}");
+            assert!(said.ends_with('.') && said.starts_with(char::is_uppercase), "{action}: {said}");
+            assert_ne!(icon(action).0, "icons/list.svg", "{action} has no glyph of its own");
+        }
+    }
+
+    #[test]
+    fn security_and_account_rows_say_what_happened() {
+        let community = community();
+        let with = |actor: Option<&str>, action: &str, detail: &str| TinyAudit { actor_id: actor.map(str::to_owned), subject_user_id: Some("l".into()), action: action.into(), detail: detail.into(), ..TinyAudit::default() };
+        assert_eq!(sentence(&community, &with(Some("m"), "passkey.add", ""), 1), "Mara added a passkey.");
+        assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim", ""), 1), "Leila claimed their passkey.");
+        assert_eq!(sentence(&community, &with(None, "passkey.claim_link", r#"{"days":7}"#), 1), "Server setup created a passkey link for Leila.");
+        assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim_link", ""), 1), "Leila created a passkey link.");
+        assert_eq!(sentence(&community, &with(Some("m"), "session.handoff_redeemed", r#"{"device_label":"Pixel 9"}"#), 1), "Mara added a device: Pixel 9.");
+        assert_eq!(sentence(&community, &with(Some("m"), "call.server_mute", r#"{"server_muted":null,"server_deafened":true}"#), 1), "Mara server-deafened Leila.");
+        assert_eq!(sentence(&community, &with(Some("m"), "call.server_mute", r#"{"server_muted":false,"server_deafened":null}"#), 1), "Mara let Leila speak again.");
+        assert_eq!(sentence(&community, &with(Some("m"), "emoji.update", r#"{"old_name":"cat","name":"kitty"}"#), 1), "Mara renamed :cat: to :kitty:.");
+        assert_eq!(sentence(&community, &with(None, "report.create", ""), 1), "Someone reported Leila.");
+        assert_eq!(icon("passkey.add").0, "icons/key.svg");
+        assert_eq!(icon("passkey.flag").0, "icons/triangle-alert.svg");
     }
 
     #[test]
