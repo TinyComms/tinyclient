@@ -306,6 +306,8 @@ struct Inner {
     watch: WatchSet,
     watch_pending: bool,
     idle_pending: bool,
+    /// The one timer that clears typing lines when they have had their time.
+    typing_pending: bool,
     presence: HashMap<Key, Seen>,
     /// Counts the times anyone's presence changed, for lists that group by it.
     presence_rev: u64,
@@ -463,11 +465,14 @@ impl Hub {
                     Due::Wait(wait) => cx.background_executor().timer(wait).await,
                     Due::Nothing => break,
                     Due::Send(watching) => {
+                        // The typists answer for the conversation asked about, not the one open
+                        // by the time the answer comes.
+                        let asked = watching.conversation.clone();
                         let request = Request::Watch(watching);
                         let answer = ask_async(request).await;
                         match answer {
                             Ok(Response::Watching { people, typists }) => {
-                                cx.update(|cx| hub.watching(people, typists, cx));
+                                cx.update(|cx| hub.watching(people, asked, typists, cx));
                             }
                             // chatd is away. The shell reads everything again when it is back,
                             // and that is when this is sent again.
@@ -481,18 +486,51 @@ impl Hub {
         .detach();
     }
 
-    fn watching(&self, people: Vec<Person>, typists: Vec<Typist>, cx: &mut App) {
+    fn watching(&self, people: Vec<Person>, asked: Option<Key>, typists: Vec<Typist>, cx: &mut App) {
         {
             let mut inner = self.0.borrow_mut();
             // What is no longer on screen is no longer kept current, so it is not kept.
             let Inner { watch, presence, .. } = &mut *inner;
             presence.retain(|person, _| watch.is_watching(person));
-            if let Some(open) = watch.conversation.clone() {
-                inner.typing.insert(open, (typists, now()));
+            if let Some(asked) = asked {
+                inner.typing.insert(asked, (typists, now()));
             }
         }
         self.learn(&people);
+        self.ensure_typing_timer(cx);
         self.notify(cx);
+    }
+
+    /// Typing lines time out without a word from chatd, so one timer repaints the window as each
+    /// ends: the sidebar row and header of a conversation that is no longer open clear too.
+    fn ensure_typing_timer(&self, cx: &mut App) {
+        {
+            let mut inner = self.0.borrow_mut();
+            if inner.typing_pending || inner.typing.is_empty() {
+                return;
+            }
+            inner.typing_pending = true;
+        }
+        let hub = self.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                // Lines end on whole seconds, so a second's tick is as soon as any can end.
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let (dropped, empty) = {
+                    let mut inner = hub.0.borrow_mut();
+                    let dropped = prune_typing(&mut inner.typing, now());
+                    (dropped, inner.typing.is_empty())
+                };
+                if dropped {
+                    cx.update(|cx| hub.notify(cx));
+                }
+                if empty {
+                    break;
+                }
+            }
+            hub.0.borrow_mut().typing_pending = false;
+        })
+        .detach();
     }
 
     /// Takes the ephemeral changes; the stored kinds are for whoever holds the list.
@@ -524,10 +562,10 @@ impl Hub {
                     inner.typing.insert(conversation.clone(), (typists.clone(), now()));
                 }
                 // Other conversations' lines have had their time by now.
-                let now = now();
-                inner.typing.retain(|_, (typists, heard)| live(typists, *heard, now).next().is_some());
+                prune_typing(&mut inner.typing, now());
                 let visible = inner.watch.shows_row(conversation);
                 drop(inner);
+                self.ensure_typing_timer(cx);
                 if visible {
                     self.notify(cx);
                 }
@@ -828,6 +866,17 @@ fn live(typists: &[Typist], heard: i64, now: i64) -> impl Iterator<Item = &Typis
     typists.iter().filter(move |typist| now < typist.until.min(heard + TYPING_SECONDS))
 }
 
+/// Drops the conversations nobody is typing in any more; true when one that showed a line did.
+fn prune_typing(typing: &mut HashMap<Key, (Vec<Typist>, i64)>, now: i64) -> bool {
+    let mut dropped = false;
+    typing.retain(|_, (typists, heard)| {
+        let keep = live(typists, *heard, now).next().is_some();
+        dropped |= !keep && !typists.is_empty();
+        keep
+    });
+    dropped
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1021,6 +1070,23 @@ mod tests {
         assert_eq!(names(105), ["tomasz"]);
         assert_eq!(names(111), ["tomasz"]);
         assert!(names(112).is_empty());
+    }
+
+    #[test]
+    fn a_conversation_whose_typists_have_had_their_time_is_dropped_wherever_it_is() {
+        let typist = |name: &str, until: i64| Typist { id: name.into(), name: name.into(), until, activity: protocol::Compose::Typing };
+        let mut typing = HashMap::new();
+        typing.insert(key("left"), (vec![typist("ines", 105)], 100));
+        typing.insert(key("open"), (vec![typist("tomasz", 200)], 100));
+        typing.insert(key("quiet"), (Vec::new(), 100));
+        assert!(!prune_typing(&mut typing, 104), "nobody's line ended yet; an empty answer is no repaint");
+        assert!(!typing.contains_key(&key("quiet")));
+        assert!(prune_typing(&mut typing, 105));
+        assert!(!typing.contains_key(&key("left")));
+        assert!(typing.contains_key(&key("open")));
+        assert!(prune_typing(&mut typing, 112));
+        assert!(typing.is_empty());
+        assert!(!prune_typing(&mut typing, 113));
     }
 
     #[test]

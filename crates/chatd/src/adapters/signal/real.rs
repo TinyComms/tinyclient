@@ -1971,6 +1971,8 @@ impl Session {
                     self.tell(Event::Receipt { by: sender, sent: timestamp, read, viewed, at: sent });
                 }
             }
+            // Our other devices say when we type; that is nobody else typing.
+            ContentBody::TypingMessage(_) if sender == self.me => {}
             ContentBody::TypingMessage(TypingMessage { action, group_id, .. }) => {
                 let peer = match group_id {
                     Some(group) => Peer::Group(hex(&group)),
