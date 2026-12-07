@@ -990,6 +990,7 @@ impl Shell {
             .on_key_down(cx.listener(Self::typed))
             .on_key_down(cx.listener(Self::page_sidebar))
             .on_action(cx.listener(|this, _: &CloseRight, window, cx| this.close_right(Some(window), cx)))
+            .on_action(cx.listener(|this, _: &ShowDetails, _, cx| this.toggle_details(cx)))
             .on_action(cx.listener(|this, _: &SearchConversation, window, cx| this.search_here(window, cx)))
             .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.search_everywhere(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTop, window, cx| {
@@ -1213,6 +1214,7 @@ pub(crate) fn dispatch_binding(id: &str, window: &mut gpui::Window, cx: &mut App
 /// can be looked at without clicking:
 /// `--size WxH` / `--narrow`, `--mode inbox|people|discord|slack|space` (`--space N` picks
 /// which), `--filter unread|mentions`, `--open-first` / `--open N` (a row of the list on show),
+/// `--open-id ID` (a held conversation by its id),
 /// `--cursor N`, `--switcher [letters]`, `--menu add|own|network|space|row`, `--float`,
 /// `--hide-sidebar`, `--right thread|members`, `--pin N`, `--toast`, `--components`,
 /// `--walk N` (N presses of the unread walk), `--back N` (N steps back in history),
@@ -1310,6 +1312,13 @@ mod shot {
                 let row = if has("--open-first") { Some(0) } else { flag("--open").and_then(|n| n.parse::<usize>().ok()) };
                 if let Some(row) = row {
                     shell.open_listed(row, cx);
+                }
+                // A conversation by its id, from whichever list holds it (a Tiny server's column has no rows).
+                if let Some(id) = flag("--open-id") {
+                    let held = shell.held_rows().find(|row| row.key.id == id).map(|row| (row.key.clone(), row.title.clone()));
+                    if let Some((key, title)) = held {
+                        shell.select(key, &title, cx);
+                    }
                 }
             }
             _ => {

@@ -566,8 +566,18 @@ impl Shell {
         if open.kind == ConversationKind::Group && open.key.network == Network::Tiny && !open.topic.is_empty() {
             return Some(Beside::Path(open.topic.clone()));
         }
-        let path = path_line(&open.subtitle());
-        (!path.is_empty()).then(|| Beside::Path(path))
+        let path = if open.key.network == Network::Tiny && matches!(open.kind, ConversationKind::Channel | ConversationKind::Voice) {
+            let mut logged = self.conversation_state.tiny_line_logged.borrow_mut();
+            if logged.as_ref() != Some(&open.key) {
+                *logged = Some(open.key.clone());
+                // No names in the log: only that the line left chatd's "Rooms" bucket out.
+                tracing::info!("tinyclient: header: a Tiny channel says its server and topic");
+            }
+            tiny_channel_line(&open.space_title, &open.topic)
+        } else {
+            path_line(&open.subtitle())
+        };
+        (!path.is_empty()).then_some(Beside::Path(path))
     }
 }
 
@@ -600,6 +610,12 @@ fn person_line(line: &crate::gui::people::PeerLine) -> Div {
         row = row.child(div().min_w_0().truncate().type_ui().text_color(theme::text_faint()).child(line.extra.clone()));
     }
     row
+}
+
+/// A Tiny channel's line: its server and topic. chatd files every channel under one "Rooms"
+/// group, which is not a place worth naming.
+fn tiny_channel_line(server: &str, topic: &str) -> String {
+    [server.trim(), topic.trim()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 /// One path glyph everywhere: `›`.
@@ -642,11 +658,19 @@ fn mark(c: &Conversation) -> Option<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::path_line;
+    use super::{path_line, tiny_channel_line};
 
     #[test]
     fn the_path_reads_with_one_glyph() {
         assert_eq!(path_line("Moss & Lichen > Trail · Maps and routes"), "Moss & Lichen › Trail · Maps and routes");
         assert_eq!(path_line("a>b"), "a>b");
+    }
+
+    #[test]
+    fn a_tiny_channel_names_its_server_and_topic_and_never_the_rooms_bucket() {
+        assert_eq!(tiny_channel_line("Premier", "Say hi"), "Premier · Say hi");
+        assert_eq!(tiny_channel_line("Premier", "  "), "Premier");
+        assert_eq!(tiny_channel_line("", "Say hi"), "Say hi");
+        assert_eq!(tiny_channel_line("", ""), "");
     }
 }

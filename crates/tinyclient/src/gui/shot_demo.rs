@@ -437,6 +437,7 @@ fn build() -> Fixture {
     said(&mut priya, ME, "Sounds good, talk tomorrow!");
 
     let mut lobby = in_space(row(&t, "c-lobby", ConversationKind::Channel, "lobby", ago(300)), premier, "Premier", "rooms", "Rooms", 0);
+    lobby.topic = "Say hi, plan game nights, share clips".into();
     lobby.unread = 5;
     lobby.call = protocol::CallSupport::Native;
     lobby.encryption = protocol::Encryption::Plain;
@@ -921,13 +922,14 @@ fn premier() -> protocol::TinyCommunity {
         },
         origin: "https://premier.example".into(),
         rooms: vec![
-            protocol::TinyRoom::new("c-lobby", "lobby"),
+            protocol::TinyRoom::new("r-lounge", "lounge"),
             protocol::TinyRoom {
                 participants: vec![protocol::TinySeat { user_id: "halvard".into(), ..Default::default() }],
                 ..protocol::TinyRoom::new("r-games", "game night")
             },
         ],
-        channels: Vec::new(),
+        // The inbox's "#lobby" row is this text channel.
+        channels: vec![protocol::TinyChannel { topic: "Say hi, plan game nights, share clips".into(), ..protocol::TinyChannel::new("c-lobby", "lobby") }],
         online: vec![ME.into(), "halvard".into()],
         media: "up".into(),
         // It speaks end-to-end encrypted text, so Encryption is one of its settings' pages.

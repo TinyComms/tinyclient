@@ -77,6 +77,8 @@ pub struct State {
     /// Overflow `…` menu in the conversation header when narrow (< 520 px usable).
     header_overflow: Cell<bool>,
     header_overflow_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The Tiny channel whose header line was last logged, so it is logged once per channel.
+    tiny_line_logged: std::cell::RefCell<Option<Key>>,
     /// Live top/bounds of the main conversation body (below header & any live location bar).
     body_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
