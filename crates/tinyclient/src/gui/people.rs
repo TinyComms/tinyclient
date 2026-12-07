@@ -246,13 +246,10 @@ pub fn draw_people(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> Op
     #[cfg(feature = "gui-shot")]
     shot::stage_people(&list, cx);
     shell.watch_peer(cx);
-    // With no conversation open there is no composer to hold the card, so the list does.
-    let floating = shell.snapshot.as_ref().is_none_or(|snapshot| snapshot.open.is_none());
     Some(
         gpui::div()
             .size_full()
             .child(list)
-            .children(floating.then(|| shell.floating(cx)).flatten())
             .into_any_element(),
     )
 }
@@ -558,8 +555,7 @@ impl Shell {
         }
     }
 
-    /// The profile card and the row menu, over everything. Drawn by one host a frame: the
-    /// composer when a conversation is open, the People list when none is.
+    /// The profile card and row menu, hosted by the window root above every pane.
     pub(super) fn floating(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.watch_peer(cx);
         let floating = self.people_state.floating.get()?.clone();

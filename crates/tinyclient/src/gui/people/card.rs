@@ -1910,7 +1910,10 @@ impl Render for Floating {
             }
         }));
         if modal {
-            return div().child(modal_layer(
+            // Floating is a flex child of the window's main column. Give its modal layer a
+            // window-sized containing block so the backdrop centers against the viewport,
+            // rather than the zero-height space after the conversation composer.
+            return div().absolute().inset_0().size_full().child(modal_layer(
                 "people-modal-backdrop",
                 window,
                 fade_in(("float", self.opened), 160, surface),
