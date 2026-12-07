@@ -6951,7 +6951,9 @@ fn show_file(account: &Account, client_id: &str, index: usize, file: &wire::File
     }
     let mut attachment = Attachment::new(file.name.clone(), media);
     attachment.mime = file.mime.clone();
-    if !file.thumb.is_empty() {
+    // A picture's file is already on disk: a thumbnail of it would only draw it soft. A video's
+    // poster is all there is to show of it.
+    if !file.thumb.is_empty() && file.mime.starts_with("video/") {
         let thumb = MediaFile::new(format!("signal:{client_id}:{index}:thumb"), MediaKind::Image);
         if let Some(landed) = account.ctx.landed(&thumb, &format!("signal://file/{client_id}/{index}/thumb"), &file.thumb) {
             attachment.thumb = Some(landed);

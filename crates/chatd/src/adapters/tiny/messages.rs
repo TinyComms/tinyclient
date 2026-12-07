@@ -1822,7 +1822,8 @@ fn merge_reaction(ctx: &Context, saved: &Saved, frame: &Value) {
         None if !on => 0,
         None => 1,
     };
-    let mine = (field(frame, "user_id") == saved.user_id).then_some(on);
+    let user_id = field(frame, "user_id");
+    let mine = (user_id == saved.user_id).then_some(on);
     let at = message.reactions.iter().position(|have| have.emoji == emoji);
     if count == 0 {
         if let Some(at) = at {
@@ -1830,13 +1831,50 @@ fn merge_reaction(ctx: &Context, saved: &Saved, frame: &Value) {
         }
     } else if let Some(at) = at {
         message.reactions[at].count = count;
+        track_reactor(&mut message.reactions[at].who, user_id, on);
         if let Some(mine) = mine {
             message.reactions[at].mine = mine;
         }
     } else {
-        message.reactions.push(Reaction { emoji: emoji.to_owned(), file: None, count, mine: mine.unwrap_or(false), who: Vec::new(), ..Reaction::default() });
+        let mut who = Vec::new();
+        track_reactor(&mut who, user_id, on);
+        message.reactions.push(Reaction { emoji: emoji.to_owned(), file: None, count, mine: mine.unwrap_or(false), who, ..Reaction::default() });
     }
     let _ = ctx.message(conversation_id, &message);
+}
+
+/// Names `user` among a reaction's people when they add it, and takes them out when they remove
+/// it, so a chip's tooltip can say who reacted. The list stops at `REACTION_REACTORS`.
+fn track_reactor(who: &mut Vec<String>, user: &str, on: bool) {
+    if user.is_empty() {
+        return;
+    }
+    if !on {
+        who.retain(|id| id != user);
+    } else if who.len() < protocol::REACTION_REACTORS && !who.iter().any(|id| id == user) {
+        who.push(user.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod reactor_tracking {
+    use super::track_reactor;
+
+    #[test]
+    fn a_reaction_names_who_added_it_once_and_forgets_who_took_it_back() {
+        let mut who = Vec::new();
+        track_reactor(&mut who, "u1", true);
+        track_reactor(&mut who, "u1", true);
+        track_reactor(&mut who, "u2", true);
+        track_reactor(&mut who, "", true);
+        assert_eq!(who, ["u1", "u2"]);
+        track_reactor(&mut who, "u1", false);
+        assert_eq!(who, ["u2"]);
+        for n in 0..protocol::REACTION_REACTORS + 5 {
+            track_reactor(&mut who, &format!("x{n}"), true);
+        }
+        assert_eq!(who.len(), protocol::REACTION_REACTORS);
+    }
 }
 
 /// One folded encrypted reaction, onto the stored message it landed on: the count and

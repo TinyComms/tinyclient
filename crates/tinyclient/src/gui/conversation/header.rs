@@ -101,124 +101,69 @@ impl Shell {
         let left_chrome = (if !sidebar_shown { 36. } else { 0. }) + 56. + 44.;
         let end_pad = chrome::end_pad(End::Conversation, 12.);
         let usable = (room - theme::PANE_PAD - end_pad - left_chrome).max(0.);
-        let compact = usable < 460.;
-        let overflow_narrow = usable < 520.;
-        if !overflow_narrow {
-            self.conversation_state.header_overflow.set(false);
-        }
-        let beside = (usable >= 360.).then(|| self.beside(open)).flatten();
-        let role = (usable >= 380.).then(|| self.tiny_header_role(open)).flatten();
+        // Two breakpoints. Below `compact` the call pill is an icon and the line after the title
+        // goes; below `tiny` the passive lock and clock glyphs go too.
+        let compact = usable < 480.;
+        let tiny = usable < 380.;
+        let beside = (!compact).then(|| self.beside(open)).flatten();
         let search = icon_button("search", "icons/search.svg", self.pane_shows(|layer| matches!(layer, Layer::Search)))
             .aria_label("Search in conversation")
             .tooltip(tip("Search in conversation", Some("⌘F")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.toggle_conversation_search(window, cx)));
         let can_add = self.can_add_people(open);
-        let add_people = (!overflow_narrow && can_add).then(|| {
-            let conversation = open.clone();
-            icon_button("add-people", "icons/user-plus.svg", false)
-                .tooltip(tip("Add people", None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| this.open_add_people(&conversation, window, cx)))
-        });
         let can_threads = open.key.network == Network::Discord
             && matches!(open.kind, ConversationKind::Channel | ConversationKind::Announcement);
-        let threads_btn = (!overflow_narrow && can_threads).then(|| {
-            icon_button("channel-threads", "icons/messages-square.svg", self.pane_shows(|layer| matches!(layer, Layer::Threads(_))))
-                .aria_label("Threads")
-                .tooltip(tip("Threads", None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_channel_threads(cx)))
-        });
         let can_thread_settings = open.key.network == Network::Discord
             && open.kind == ConversationKind::Thread
             && (open.rights.manage_threads || open.rights.rename);
-        let thread_settings = (!overflow_narrow && can_thread_settings).then(|| {
-            icon_button("thread-settings", "icons/pencil.svg", false)
-                .aria_label("Thread settings")
-                .tooltip(tip("Thread settings", None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| this.composer_toggle_thread_settings(cx)))
-        });
-        let thread_membership = (open.key.network == Network::Discord && open.kind == ConversationKind::Thread).then(|| {
-            let key = open.key.clone();
-            let joined = open.followed;
-            let full_label = if joined { "Leave thread" } else { "Join thread" };
-            let label = if compact {
-                if joined { "Leave" } else { "Join" }
-            } else {
-                full_label
-            };
-            div()
-                .id("thread-follow-toggle")
-                .role(gpui::Role::Button)
-                .aria_label(full_label)
-                .tooltip(tip(full_label, None))
-                .tab_index(0)
-                .focus_visible(|style| style.shadow(theme::focus_ring()))
-                .h(px(theme::CONTROL))
-                .px(px(8.))
-                .rounded(px(theme::R_CONTROL))
-                .border_1()
-                .border_color(theme::border())
-                .flex()
-                .items_center()
-                .type_small()
-                .text_color(theme::text_soft())
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_follow_thread(key.clone(), !joined, cx)))
-                .child(label)
-        });
         let can_setup = open.key.network == Network::Discord && open.space.is_some();
-        let setup = (!overflow_narrow && can_setup).then(|| {
-            let space = Key { id: open.space.clone().unwrap_or_default(), ..open.key.clone() };
-            icon_button("server-setup", "icons/list.svg", false)
-                .aria_label("Server setup")
-                .tooltip(tip("Server setup", None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| this.open_server_gate(space.clone(), cx)))
-        });
         // When the sidebar is visible, the call dock already shows the active call; only show the
         // top-bar live-call hint when the sidebar is collapsed/hidden.
         let live_hint = (!sidebar_shown)
             .then(|| self.snapshot.as_ref().and_then(|snapshot| self.call_live_hint(snapshot, cx)))
             .flatten();
         let call = self.snapshot.as_ref().and_then(|snapshot| self.call_pill(snapshot, compact, cx)).map(|call| {
-            call.whitespace_nowrap()
+            div().flex_none().ml(px(8.)).child(call.whitespace_nowrap()).into_any_element()
         });
         let stage_pill = self.snapshot.as_ref().and_then(|snapshot| self.call_return_stage_pill(snapshot, cx));
+        // One primary live/call action. On Teams the official app's hand-off lives in the More
+        // menu, so "Meet" is the single button instead of "Open in Teams ↗" beside it.
+        let meet = self.meeting_button(open, link, compact, cx).map(|meet| meet.into_any_element());
+        let primary = stage_pill.map(|pill| div().flex_none().ml(px(8.)).child(pill).into_any_element()).or_else(|| {
+            if open.key.network == Network::Teams {
+                meet.or(call)
+            } else {
+                call
+            }
+        });
         // The window's own buttons sit over the strip's right end: a hairline keeps the actions off them.
         let window_buttons = end_pad > 12.;
-        // Lit means "this kind is in the pane now". In a channel, Members and Details are two
-        // values of one switch; beside a direct conversation Details is the other person.
-        let members = (!direct && !teams_channel).then(|| {
-            icon_button("members", "icons/users.svg", self.pane_shows(|layer| matches!(layer, Layer::Members(_))))
-                .aria_label("Members")
-                .tooltip(tip("Members", None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_member_list(cx)))
-        });
-        // Beside a channel or group Details has a button; beside a direct conversation the title
-        // is the way to the person, a link that opens their profile, so no button is drawn there.
-        let details = (!direct).then(|| {
-            icon_button("details", "icons/info.svg", self.pane_shows(|layer| matches!(layer, Layer::Details(_))))
-                .aria_label("Details")
-                .tooltip(tip("Details", Some("⌘.")))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx)))
-        });
-        let pop_key = open.key.clone();
-        let windowed = (!overflow_narrow).then(|| {
-            icon_button("pop-out-conversation", "icons/picture-in-picture-2.svg", false)
-                .aria_label("Open in New Window")
-                .tooltip(tip("Open in New Window", None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| this.pop_out_conversation(pop_key.clone(), cx)))
-        });
-        let overflow_open = overflow_narrow && self.conversation_state.header_overflow.get();
-        let overflow_btn = overflow_narrow.then(|| {
+        // Lit means "this kind is in the pane now". Beside a Tiny conversation the button is the
+        // Tiny drawer, even on a direct one. In a channel Members and Details are two values of
+        // one switch; beside a direct conversation Details is the other person.
+        let tiny_drawer = self.tiny_drawer_context_for(open);
+        let members = if tiny_drawer {
+            let lit = self.tiny_drawer_visible(window);
+            Some(
+                icon_button("members", "icons/users.svg", lit)
+                    .aria_label("People")
+                    .tooltip(tip("People", None))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx))),
+            )
+        } else {
+            (!direct && !teams_channel).then(|| {
+                icon_button("members", "icons/users.svg", self.pane_shows(|layer| matches!(layer, Layer::Members(_))))
+                    .aria_label("Members")
+                    .tooltip(tip("Members", None))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_member_list(cx)))
+            })
+        };
+        // Always there: secondary and network-specific actions live behind it.
+        let overflow_open = self.conversation_state.header_overflow.get();
+        let overflow_btn = {
             let anchor = self.conversation_state.header_overflow_anchor.clone();
             icon_button("header-overflow", "icons/ellipsis.svg", overflow_open)
                 .relative()
@@ -237,14 +182,14 @@ impl Shell {
                         .left_0()
                         .size_full(),
                 )
-        });
+        };
         let overflow_menu = overflow_open
-            .then(|| self.header_overflow_menu(open, can_setup, can_thread_settings, can_threads, can_add, window, cx))
+            .then(|| self.header_overflow_menu(open, direct, can_setup, can_thread_settings, can_threads, can_add, window, cx))
             .flatten();
         // The title keeps 96 (48 when narrow), or its whole width when shorter, so a short name is
         // not padded away from what follows. The line after it truncates first, then the title.
         let title_tip = if direct { "Open profile".to_owned() } else { open.title.clone() };
-        let title_cap = if usable < 460. { 48. } else { 96. };
+        let title_cap = if compact { 48. } else { 96. };
         let title = div()
             .id("conversation-title")
             .role(if direct { gpui::Role::Button } else { gpui::Role::Heading })
@@ -254,7 +199,6 @@ impl Shell {
             .truncate()
             .type_title()
             .tooltip(tip(title_tip, direct.then_some("⌘.")))
-            .when_some(role.as_ref().and_then(|role| role.color), |title, color| title.text_color(theme::role_color(color)))
             .child(open.title.clone());
         let title = if direct {
             title
@@ -333,34 +277,17 @@ impl Shell {
                     .child(title)
                     .children(self.discord_account_label(&open.key).map(|name| div().flex_none().type_small().text_color(theme::text_faint()).child(name)))
                     .children(mark(open))
-                    .children(role.map(|role| role_chip(&role.name, role.color)))
-                    .children(self.encryption_chip(open, usable, cx))
-                    .children(self.disappearing_chip(open, usable < 520., cx))
-                    .children(self.meeting_chip(open, usable < 540., cx))
+                    .children(self.encryption_chip(open, compact, tiny, cx))
+                    .children(self.disappearing_chip(open, tiny, cx))
+                    .children(self.meeting_chip(open, compact, cx))
                     .children(line)
                     .children(trouble.map(|words| div().flex_none().type_small().text_color(theme::text_faint()).child(words))),
             )
             .children(live_hint.map(|hint| div().flex_none().ml(px(8.)).child(hint)))
-            .children(self.follow_button(open, compact, cx).map(|follow| div().flex_none().ml(px(8.)).child(follow)))
-            .children(call.map(|call| div().flex_none().ml(px(8.)).child(call)))
-            .children(self.meeting_button(open, link, compact, cx))
-            .children(stage_pill.map(|pill| div().flex_none().ml(px(8.)).child(pill)))
-            .children(thread_membership.map(|btn| div().flex_none().ml(px(8.)).child(btn)))
+            .children(primary)
             .child(
-                div()
-                    .flex_none()
-                    .ml(px(8.))
-                    .flex()
-                    .gap(px(4.))
-                    .children(setup)
-                    .children(thread_settings)
-                    .children(threads_btn)
-                    .children(add_people)
-                    .child(search)
-                    .children(members)
-                    .children(details)
-                    .children(windowed)
-                    .children(overflow_btn),
+                // At most: the primary action, Search, Members and More.
+                div().flex_none().ml(px(8.)).flex().gap(px(4.)).child(search).children(members).child(overflow_btn),
             )
             .children(overflow_menu)
             .when(window_buttons, |bar| bar.child(div().flex_none().ml(px(8.)).w(px(1.)).h(px(16.)).bg(theme::hairline())))
@@ -370,6 +297,7 @@ impl Shell {
     fn header_overflow_menu(
         &self,
         open: &Conversation,
+        direct: bool,
         can_setup: bool,
         can_thread_settings: bool,
         can_threads: bool,
@@ -379,24 +307,22 @@ impl Shell {
     ) -> Option<AnyElement> {
         let anchor = self.conversation_state.header_overflow_anchor.get()?;
         let max_w = (f32::from(window.viewport_size().width) - 16.).max(180.);
-        let mut items = menu().w(px(220.0_f32.min(max_w)));
-        if can_setup {
-            let space = Key { id: open.space.clone().unwrap_or_default(), ..open.key.clone() };
-            items = items.child(menu_item("header-ov-setup", Some("icons/list.svg"), "Server setup", None).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.conversation_state.header_overflow.set(false);
-                    this.open_server_gate(space.clone(), cx);
-                }),
-            ));
-        }
-        if can_thread_settings {
-            items = items.child(menu_item("header-ov-thread-settings", Some("icons/pencil.svg"), "Thread settings", None).on_click(
+        let mut items = menu().w(px(240.0_f32.min(max_w)));
+        // Details (Profile beside a person) and the pinned messages over it.
+        items = items.child(
+            menu_item("header-ov-details", Some("icons/info.svg"), if direct { "Profile" } else { "Details" }, Some("⌘.")).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.conversation_state.header_overflow.set(false);
-                    this.composer_toggle_thread_settings(cx);
+                    this.toggle_details(cx);
                 }),
-            ));
-        }
+            ),
+        );
+        items = items.child(menu_item("header-ov-pins", Some("icons/pin.svg"), "Pinned messages", None).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.conversation_state.header_overflow.set(false);
+                this.open_pins(cx);
+            },
+        )));
         if can_threads {
             items = items.child(menu_item("header-ov-threads", Some("icons/messages-square.svg"), "Threads", None).on_click(
                 cx.listener(|this, _, _, cx| {
@@ -414,8 +340,55 @@ impl Shell {
                 }),
             ));
         }
+        let can_follow = open.kind == ConversationKind::Announcement
+            && self.snapshot.as_ref().and_then(|s| s.account(&open.key.account())).is_some_and(|a| a.can.announcement_follow);
+        if can_follow {
+            let conversation = open.clone();
+            items = items.child(menu_item("header-ov-follow", Some("icons/megaphone.svg"), "Follow channel", None).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.conversation_state.header_overflow.set(false);
+                    this.open_follow(&conversation, window, cx);
+                }),
+            ));
+        }
+        if open.key.network == Network::Discord && open.kind == ConversationKind::Thread {
+            let key = open.key.clone();
+            let joined = open.followed;
+            let (icon, label) = if joined { ("icons/log-out.svg", "Leave thread") } else { ("icons/log-in.svg", "Join thread") };
+            items = items.child(menu_item("header-ov-thread-follow", Some(icon), label, None).on_click(cx.listener(move |this, _, _, cx| {
+                this.conversation_state.header_overflow.set(false);
+                this.toggle_follow_thread(key.clone(), !joined, cx);
+            })));
+        }
+        if can_thread_settings {
+            items = items.child(menu_item("header-ov-thread-settings", Some("icons/pencil.svg"), "Thread settings", None).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.conversation_state.header_overflow.set(false);
+                    this.composer_toggle_thread_settings(cx);
+                }),
+            ));
+        }
+        if can_setup {
+            let space = Key { id: open.space.clone().unwrap_or_default(), ..open.key.clone() };
+            items = items.child(menu_item("header-ov-setup", Some("icons/list.svg"), "Server setup", None).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.conversation_state.header_overflow.set(false);
+                    this.open_server_gate(space.clone(), cx);
+                }),
+            ));
+        }
+        // The official app, for a network whose call lives there. Teams' primary button is "Meet".
+        if open.key.network == Network::Teams && open.call == protocol::CallSupport::Handoff {
+            let key = open.key.clone();
+            items = items.child(menu_item("header-ov-open-in", Some("icons/arrow-up-right.svg"), "Open in Teams", None).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.conversation_state.header_overflow.set(false);
+                    this.call_handoff(key.clone(), cx);
+                }),
+            ));
+        }
         let pop_key = open.key.clone();
-        items = items.child(menu_item("header-ov-popout", Some("icons/picture-in-picture-2.svg"), "Open in New Window", None).on_click(
+        items = items.child(menu_item("header-ov-popout", Some("icons/external-link.svg"), "Open in New Window", None).on_click(
             cx.listener(move |this, _, _, cx| {
                 this.conversation_state.header_overflow.set(false);
                 this.pop_out_conversation(pop_key.clone(), cx);
@@ -443,64 +416,21 @@ impl Shell {
         signed.iter().find(|account| account.key == key.account()).and_then(|account| (!account.name.is_empty()).then(|| account.name.clone()))
     }
 
-    /// Follow button in the header strip for Discord announcement channels.
-    fn follow_button(&self, open: &Conversation, compact: bool, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
-        if open.kind != ConversationKind::Announcement {
-            return None;
-        }
-        let allowed = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.account(&open.key.account()))
-            .is_some_and(|a| a.can.announcement_follow);
-        if !allowed {
-            return None;
-        }
-        let conv = open.clone();
-        Some(
-            div()
-                .id("announcement-follow")
-                .role(gpui::Role::Button)
-                .aria_label("Follow")
-                .tab_index(0)
-                .focus_visible(|style| style.shadow(theme::focus_ring()))
-                .flex_none()
-                .h(px(theme::CONTROL))
-                .when(compact, |el| el.w(px(theme::CONTROL)).justify_center())
-                .when(!compact, |el| el.px(px(10.)).gap(px(5.)))
-                .rounded(px(theme::R_CONTROL))
-                .bg(theme::field())
-                .border_1()
-                .border_color(theme::border())
-                .hover(|style| style.bg(theme::selected()).border_color(theme::border_strong()))
-                .active(|style| style.bg(theme::pressed()))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .type_small()
-                .font_weight(theme::MEDIUM)
-                .text_color(theme::text())
-                .tooltip(tip("Follow this announcement channel into one of your servers", None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| this.open_follow(&conv, window, cx)))
-                .child(glyph("icons/megaphone.svg", 13., theme::text_soft()))
-                .when(!compact, |el| el.child("Follow")),
-        )
-    }
-
-    /// Whether the conversation is end-to-end encrypted, where its network says: a lock and the
-    /// words, or the plain words that the server can read it. A plaintext conversation keeps that
-    /// label for good; it is never called encrypted. Opens Encryption, where the safety numbers are.
-    fn encryption_chip(&self, open: &Conversation, usable: f32, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+    /// Whether the conversation is end-to-end encrypted, where its network says. Sealed is a quiet
+    /// 12px green lock with no words (its tooltip says what it means, a click opens Encryption
+    /// where the safety numbers are) and goes when the row is `tiny`. A plaintext conversation
+    /// keeps its amber warning for good, words included while there is room; it is never called
+    /// encrypted.
+    fn encryption_chip(&self, open: &Conversation, compact: bool, tiny: bool, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
         if open.encryption.is_unknown() {
             return None;
         }
         let sealed = open.encryption.is_sealed();
-        // Green when only the members' devices can read it. Amber when the server can.
-        // A plaintext conversation is never drawn with the lock.
+        if sealed && tiny {
+            return None;
+        }
         let (icon, tone) = if sealed { ("icons/lock.svg", theme::online()) } else { ("icons/triangle-alert.svg", theme::warning()) };
-        let show_words = if sealed { usable >= 760. } else { usable >= 480. };
-        let short_words = if sealed { "Encrypted" } else { "Not encrypted" };
+        let show_words = !sealed && !compact;
         let conversation = open.key.clone();
         Some(
             div()
@@ -522,12 +452,16 @@ impl Shell {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| this.tiny_open_encryption(&conversation, sealed, window, cx)))
                 .child(glyph(icon, 12., tone))
-                .when(show_words, |el| el.child(short_words)),
+                .when(show_words, |el| el.child("Not encrypted")),
         )
     }
 
-    /// Shows the conversation's active disappearing-messages timer in the header.
-    fn disappearing_chip(&self, open: &Conversation, compact: bool, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+    /// The conversation's disappearing-messages timer, drawn quietly inline: a 12px clock and the
+    /// duration in faint text, no border and no fill. A click opens Details. Goes when `tiny`.
+    fn disappearing_chip(&self, open: &Conversation, tiny: bool, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+        if tiny {
+            return None;
+        }
         let secs = open.disappearing.filter(|&s| s > 0)?;
         let label = protocol::format_disappearing(secs);
         let tip_words = if open.key.network == Network::Telegram {
@@ -541,24 +475,18 @@ impl Shell {
                 .flex_none()
                 .self_center()
                 .h(px(20.))
-                .when(compact, |el| el.w(px(20.)).justify_center())
-                .when(!compact, |el| el.px(px(7.)).gap(px(4.)))
-                .rounded_full()
-                .bg(theme::hover())
-                .border_1()
-                .border_color(theme::hairline())
+                .gap(px(3.))
                 .flex()
                 .items_center()
                 .cursor_pointer()
                 .type_micro()
-                .font_weight(theme::MEDIUM)
-                .text_color(theme::text_soft())
-                .hover(|style| style.bg(theme::selected()).border_color(theme::border()).text_color(theme::text()))
+                .text_color(theme::text_faint())
+                .hover(|style| style.text_color(theme::text_soft()))
                 .tooltip(tip(tip_words, None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx)))
-                .child(glyph("icons/clock.svg", 12., theme::text_soft()))
-                .when(!compact, |el| el.child(label)),
+                .child(glyph("icons/clock.svg", 12., theme::text_faint()))
+                .child(label),
         )
     }
 
@@ -670,23 +598,6 @@ fn person_line(line: &crate::gui::people::PeerLine) -> Div {
         row = row.child(div().min_w_0().truncate().type_ui().text_color(theme::text_faint()).child(line.extra.clone()));
     }
     row
-}
-
-/// The other person's role on this server. One chip, the most senior. No email.
-fn role_chip(name: &str, color: Option<u32>) -> Div {
-    let tone = color.map(theme::role_color).unwrap_or(theme::text_soft());
-    div()
-        .flex_none()
-        .self_center()
-        .h(px(20.))
-        .px(px(7.))
-        .rounded_full()
-        .bg(theme::hover())
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .child(div().size(px(6.)).flex_none().rounded_full().bg(tone))
-        .child(div().min_w_0().max_w(px(84.)).truncate().type_micro().font_weight(theme::MEDIUM).text_color(theme::text()).child(name.to_owned()))
 }
 
 /// One path glyph everywhere: `›`.

@@ -279,7 +279,7 @@ fn moss(s: &mut Seeder, account: &AccountKey, cast: &[Who], me: &Who) -> Fallibl
                 // Only staff post in these, and only staff see the staff channels.
                 read_only: *kind == Announcement,
                 private: *category == "Staff",
-                ..ConversationRow::new(id, *kind, *name)
+                ..super::demo_row(id, *kind, *name)
             });
         }
     }
@@ -371,7 +371,7 @@ fn moss(s: &mut Seeder, account: &AccountKey, cast: &[Who], me: &Who) -> Fallibl
                 followed: true,
                 ..Filing::default()
             }),
-            ..ConversationRow::new(id, Thread, title)
+            ..super::demo_row(id, Thread, title)
         })?;
         s.say(&post, &cast[who], minutes, text)?;
         s.counts(&post, unread, 0, None)?;
@@ -394,7 +394,7 @@ fn small(s: &mut Seeder, account: &AccountKey, cast: &[Who]) -> Fallible<()> {
                     position: rows.len() as i32,
                     // Not opted in to: listed only under "Browse more channels".
                     opted_out: at == 0 && *category == "Deep ends",
-                    ..ConversationRow::new(format!("41000000000000{at}{:03}", rows.len()), Channel, *name)
+                    ..super::demo_row(format!("41000000000000{at}{:03}", rows.len()), Channel, *name)
                 });
             }
         }
@@ -430,7 +430,7 @@ fn direct(s: &mut Seeder, account: &AccountKey, cast: &[Who], me: &Who) -> Falli
             avatar: who.avatar.as_ref().map(|file| file.id.clone()),
             peer: Some(who.id.clone()),
             call: CallSupport::Native,
-            ..ConversationRow::new(format!("500000000000000{:03}", at + 1), ConversationKind::Direct, who.name.clone())
+            ..super::demo_row(format!("500000000000000{:03}", at + 1), ConversationKind::Direct, who.name.clone())
         })
     };
 
@@ -506,7 +506,7 @@ fn direct(s: &mut Seeder, account: &AccountKey, cast: &[Who], me: &Who) -> Falli
     let carpool = s.conversation(account, ConversationRow {
         call: CallSupport::Native,
         avatar,
-        ..ConversationRow::new("510000000000000001", ConversationKind::Group, "Foray carpool")
+        ..super::demo_row("510000000000000001", ConversationKind::Group, "Foray carpool")
     })?;
     let said = s.script(&carpool, cast, me, &[
         (DITA, 400, "Who is driving on Saturday?"),
@@ -528,7 +528,7 @@ fn direct(s: &mut Seeder, account: &AccountKey, cast: &[Who], me: &Who) -> Falli
 
     let band = s.conversation(account, ConversationRow {
         call: CallSupport::Native,
-        ..ConversationRow::new("510000000000000002", ConversationKind::Group, "Kofi Asante, Mirela Dragan, Wren Halloran")
+        ..super::demo_row("510000000000000002", ConversationKind::Group, "Kofi Asante, Mirela Dragan, Wren Halloran")
     })?;
     s.script(&band, cast, me, &[
         (MIRELA, 8000, "Rehearsal moved to Wednesday."),
@@ -561,7 +561,7 @@ fn many(s: &mut Seeder, account: &AccountKey, cast: &[Who], spaces: &mut Vec<Spa
             .map(|(position, name)| ConversationRow {
                 group: Some(group.clone()),
                 position: position as i32,
-                ..ConversationRow::new(format!("42000000000000{at:02}{position:02}"), Channel, *name)
+                ..super::demo_row(format!("42000000000000{at:02}{position:02}"), Channel, *name)
             })
             .collect();
         s.store.replace_tree(&Key::new(account, space.id.clone()), &[Group::new(group.clone(), "Text", 0)], &rows)?;

@@ -28,9 +28,10 @@ const SYSTEM: &[&str] = &[
 const THUMBS: &[u32] = &[360, 480, 720, 960, 1024];
 /// The size a row normally shows: a picture is drawn at most 400 by 300 points, so this is
 /// enough at 1x. The other sizes are registered beside it for a screen that needs more.
-const SHOWN: u32 = 480;
-/// A picture no larger than this is itself registered as the largest size of its thumbnail.
-const WHOLE: u32 = 2048;
+const SHOWN: u32 = 720;
+/// A picture (or GIF) of no more bytes than this is itself registered as the largest size of its
+/// thumbnail: a QHD screenshot or a phone photo is sharp, not capped at Slack's biggest thumbnail.
+const WHOLE: u64 = 8 << 20;
 
 /// A link preview's text is a summary, not the article.
 const DESCRIPTION: usize = 400;
@@ -1568,9 +1569,13 @@ impl Slack {
         };
         // The picture itself, where it is small enough to stand in for a size Slack did not make.
         let longest = whole.width.max(whole.height);
-        if kind == MediaKind::Image && longest <= WHOLE && sizes.last().is_some_and(|(.., largest)| *largest < longest) {
+        let small = whole.bytes <= WHOLE && sizes.last().is_some_and(|(.., largest)| *largest < longest);
+        if kind == MediaKind::Image && small {
             sizes.push((url.to_owned(), whole.width, whole.height, longest));
         }
+        // A small GIF is itself the largest moving size, kept beside the thumbnails Slack made and
+        // never chosen as the one a row shows.
+        let whole_gif = (kind == MediaKind::Gif && small).then(|| (url.to_owned(), whole.width, whole.height, longest));
         let shown = sizes.iter().position(|(.., longest)| *longest >= SHOWN).or(sizes.len().checked_sub(1));
         let thumb = match shown {
             Some(shown) => {
@@ -1582,7 +1587,7 @@ impl Slack {
                 };
                 media.push((thumb.clone(), url));
                 // After the file itself, which `message` registers first.
-                let others = sizes.into_iter().map(|(url, .., longest)| (longest, url)).collect();
+                let others = sizes.into_iter().chain(whole_gif).map(|(url, .., longest)| (longest, url)).collect();
                 variants.push((thumb.id.clone(), others));
                 Some(thumb)
             }

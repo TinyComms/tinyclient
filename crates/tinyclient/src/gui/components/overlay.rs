@@ -208,33 +208,110 @@ pub fn menu_item_more(
     label: impl Into<SharedString>,
     open: bool,
 ) -> Stateful<Div> {
-    let chevron = if open {
-        glyph("icons/chevron-right.svg", 14., theme::text_soft()).into_any_element()
-    } else {
-        div()
-            .relative()
-            .size(px(14.))
-            .flex_none()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .group_hover("menu-item", |s| s.opacity(0.))
-                    .child(glyph("icons/chevron-right.svg", 14., theme::text_faint())),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .opacity(0.)
-                    .group_hover("menu-item", |s| s.opacity(1.))
-                    .child(glyph("icons/chevron-right.svg", 14., theme::text_soft())),
-            )
-            .into_any_element()
-    };
     menu_row(id, icon, label, None, theme::text(), theme::text_soft(), theme::selected(), true)
         .when(open, |row| row.bg(theme::selected()))
-        .child(chevron)
+        .child(chevron(open))
+}
+
+/// The trailing chevron of a submenu row: lit while the submenu is `open` or the row is hovered.
+fn chevron(open: bool) -> AnyElement {
+    if open {
+        return glyph("icons/chevron-right.svg", 14., theme::text_soft()).into_any_element();
+    }
+    div()
+        .relative()
+        .size(px(14.))
+        .flex_none()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .group_hover("menu-item", |s| s.opacity(0.))
+                .child(glyph("icons/chevron-right.svg", 14., theme::text_faint())),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .opacity(0.)
+                .group_hover("menu-item", |s| s.opacity(1.))
+                .child(glyph("icons/chevron-right.svg", 14., theme::text_soft())),
+        )
+        .into_any_element()
+}
+
+/// A submenu row that also says something about what is inside: its label, a muted detail
+/// on the right ("3", "Checking…"), then the chevron. `active` is the submenu showing, `focused`
+/// the keyboard cursor; either keeps the row lit.
+pub fn menu_item_more_detail(
+    id: impl Into<ElementId>,
+    icon: Option<&'static str>,
+    label: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    active: bool,
+    focused: bool,
+) -> Stateful<Div> {
+    let detail = detail.into();
+    menu_row(id, icon, label, None, theme::text(), theme::text_soft(), theme::selected(), true)
+        .when(active || focused, |row| row.bg(theme::selected()))
+        .child(div().flex_none().whitespace_nowrap().type_small().text_color(theme::text_faint()).child(detail))
+        .child(chevron(active))
+}
+
+/// A compact, muted row that states a fact and takes no click: "Seen 4:12 PM", "Delivered".
+/// `detail` sits right-aligned and may be empty.
+pub fn menu_info_row(icon: &'static str, label: impl Into<SharedString>, detail: impl Into<SharedString>) -> Div {
+    let phone = crate::gui::phone::active();
+    let detail = detail.into();
+    div()
+        .flex_none()
+        .h(px(if phone { 40. } else { 26. }))
+        .px(px(if phone { 12. } else { 8. }))
+        .flex()
+        .items_center()
+        .gap(px(if phone { 14. } else { 8. }))
+        .type_small()
+        .text_color(theme::text_faint())
+        .child(glyph(icon, if phone { 18. } else { 14. }, theme::text_faint()))
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .when(!detail.is_empty(), |row| row.child(div().flex_none().whitespace_nowrap().child(detail)))
+}
+
+/// A person in a reader or delivery list: their 20 pt `avatar`, their name, and `detail`
+/// (when they saw it) right-aligned. It takes a click, to open their card; `focused` is the
+/// keyboard cursor.
+pub fn menu_person_row(
+    id: impl Into<ElementId>,
+    avatar: impl IntoElement,
+    name: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    focused: bool,
+) -> Stateful<Div> {
+    let (name, detail) = (name.into(), detail.into());
+    let phone = crate::gui::phone::active();
+    div()
+        .id(id)
+        .role(gpui::Role::MenuItem)
+        .aria_label(name.clone())
+        .tab_index(0)
+        .flex_none()
+        .h(px(if phone { 48. } else { theme::row_height(theme::ROW_ONE) }))
+        .px(px(if phone { 12. } else { 8. }))
+        .rounded(px(if phone { theme::R_CARD } else { theme::R_CONTROL }))
+        .flex()
+        .items_center()
+        .gap(px(if phone { 14. } else { 8. }))
+        .cursor_pointer()
+        .text_color(theme::text())
+        .when(focused, |row| row.bg(theme::selected()))
+        .hover(|style| style.bg(theme::selected()))
+        .active(|style| style.bg(theme::pressed()))
+        .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+        .child(div().flex_none().size(px(20.)).child(avatar))
+        .child(div().flex_1().min_w_0().truncate().child(name))
+        .when(!detail.is_empty(), |row| {
+            row.child(div().flex_none().whitespace_nowrap().type_small().text_color(theme::text_faint()).child(detail))
+        })
 }
 
 /// A slider's track and knob, `width` wide, filled to `at` (0 to 1). `mark` draws a tick

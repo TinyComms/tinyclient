@@ -2248,7 +2248,7 @@ fn a_channel_reads_as_it_does_in_slack_and_stays_current() {
     assert_eq!((image.file.id.as_str(), image.file.kind), ("F0IMG", MediaKind::Image));
     assert_eq!((image.file.width, image.file.height, image.file.bytes), (1600, 900, 48211));
     let thumb = image.thumb.as_ref().unwrap();
-    assert_eq!((thumb.width, thumb.height, thumb.kind), (480, 270, MediaKind::Image), "the size a row shows at 1x");
+    assert_eq!((thumb.width, thumb.height, thumb.kind), (720, 405, MediaKind::Image), "the size a row shows at 1x");
     let reactions: Vec<(&str, u32, bool, bool)> = shipping
         .reactions
         .iter()
@@ -2266,7 +2266,7 @@ fn a_channel_reads_as_it_does_in_slack_and_stays_current() {
         panic!("no media");
     };
     let known: Vec<(&str, MediaKind, u32, u32)> = files.iter().map(|file| (file.id.as_str(), file.kind, file.width, file.height)).collect();
-    assert_eq!(known, [("F0IMG", MediaKind::Image, 1600, 900), ("F0IMG:thumb", MediaKind::Image, 480, 270)]);
+    assert_eq!(known, [("F0IMG", MediaKind::Image, 1600, 900), ("F0IMG:thumb", MediaKind::Image, 720, 405)]);
 
     // The thumbnail is fetched at the size it is drawn: as registered when the shell names no
     // size or a small one, and the smallest of Slack's other sizes that is large enough for a

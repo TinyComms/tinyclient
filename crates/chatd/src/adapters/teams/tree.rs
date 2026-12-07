@@ -403,18 +403,23 @@ impl Teams {
                     let chan_id = text(channel, "id");
                     let (private, shared, mark) = channel_flags_with(channel, "", &own_tenant, true);
                     let pin = pinned_channels.iter().position(|p| p == chan_id).map(|ix| ix as i32);
-                    ConversationRow {
+                    let read_only = channel["isArchived"] == true;
+                    let mut row = ConversationRow {
                         space: Some(host_id.clone()),
                         position: position as i32,
                         call: CallSupport::Handoff,
                         private,
                         shared,
                         mark,
-                        read_only: channel["isArchived"] == true,
+                        read_only,
+                        can_pin: !read_only,
                         opted_out: channel["isFavorite"] == false && channel["isPinned"] != true,
                         filing: Some(Filing { pin, ..Filing::default() }),
                         ..ConversationRow::new(chan_id, ConversationKind::Channel, text(channel, "displayName"))
-                    }
+                    };
+                    // A channel shared into this tenant pins like any other, unless it is archived.
+                    row.rights.pin = !read_only;
+                    row
                 })
                 .collect();
             self.ctx.tree(&host_id, &[], &rows)?;
