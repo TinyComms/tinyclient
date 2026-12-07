@@ -553,6 +553,23 @@ fn the_first_message_of_a_new_conversation_opens_for_the_other_person() {
     prove_first_encrypted_message().expect("first message opens for the other person");
 }
 
+/// The server unreachable at launch left the device "not set up" until chatd restarted.
+#[test]
+fn a_device_that_could_not_reach_the_server_at_launch_enrols_when_it_answers() {
+    let fake = Fake::start(0);
+    let mut device = device(&fake, ADA, "late-launch");
+    device.engine = None;
+    let unreachable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    device.saved.base_url = format!("http://{}", unreachable.local_addr().unwrap());
+    drop(unreachable);
+    device.enrol();
+    assert!(matches!(device.state, DeviceState::Failed { .. }), "{:?}", device.state);
+    assert!(!device.retry_if_failed(), "still unreachable");
+    device.saved.base_url = fake.base.clone();
+    assert!(device.retry_if_failed(), "{:?}", device.state);
+    assert!(!device.retry_if_failed(), "a ready device is left alone");
+}
+
 #[test]
 fn resuming_after_publishing_conversations_settles_an_add_missed_while_offline() {
     let fake = Fake::start(0);

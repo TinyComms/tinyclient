@@ -1950,6 +1950,15 @@ fn heard_frame(
             live.connected(true);
             super::e2ee::set_ws_connected(saved, true);
             ctx.link(Link::Connected);
+            // The server answers again: a device that could not enrol at launch tries now, off
+            // this thread, and rereads what it showed as undecryptable.
+            let (ctx2, saved2) = (ctx.clone(), saved.clone());
+            let _ = std::thread::Builder::new().name("tiny-e2ee-retry".into()).spawn(move || {
+                if super::e2ee::retry_failed(&saved2) {
+                    tracing::info!("chatd: Tiny e2ee: enrolled after the server came back");
+                    super::messages::refresh(&ctx2, &saved2);
+                }
+            });
         }
         "resync" => return Some(End::Resync),
         "pong" => {}
