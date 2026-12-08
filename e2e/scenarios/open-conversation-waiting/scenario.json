@@ -1,0 +1,12 @@
+{
+  "id": "open-conversation-waiting",
+  "title": "An open conversation shows the waiting mark after a real wait and takes it away when the wait ends",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build bypasses chatd and cannot reach a conversation whose history is still being fetched.",
+    "ios": "The lab's phone demo build bypasses chatd and cannot reach a conversation whose history is still being fetched."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}
