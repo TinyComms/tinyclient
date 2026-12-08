@@ -33,6 +33,8 @@
 //!   with replies, and people who are Busy, presenting or out of office.
 //! - Signal (connected): a linked device's flat chat list: direct chats and two groups, with
 //!   replies, a mention, reactions and an edited message, and no presence and no calls.
+//! - Mattermost (connected): one server with Field Team and Product Team channels, public and
+//!   private channels, direct and group chats, unread counts, a threaded post and emoji examples.
 //! - Tiny server (connected): "Night Shift", with an icon, roles in colour, categories of
 //!   voice channels and people seated in calls in every state (`tiny`). The server answers its
 //!   Tiny requests from the demo, since there is no HTTP server behind it.
