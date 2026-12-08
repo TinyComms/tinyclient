@@ -53,6 +53,13 @@ impl<T> Answer<T> {
             _ => None,
         }
     }
+
+    fn got_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Answer::Got(value) => Some(value),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +144,14 @@ pub struct InfoPane {
     admin_log_loading: bool,
     /// A Telegram channel's boost level, loaded when its Details open.
     boosts: Option<(Key, Answer<protocol::ChannelBoosts>)>,
+    /// A Telegram group's or channel's invite links, loaded when its Details open and this
+    /// account may make them (`Request::ChatInvites`).
+    invites: Option<(Key, Answer<Vec<protocol::ChatInviteLink>>)>,
+    /// A Telegram group's or channel's pending join requests, loaded when its "Requests" row is
+    /// unfolded (`Request::JoinRequests`).
+    requests: Option<(Key, Answer<Vec<protocol::JoinRequest>>)>,
+    /// The conversation whose "Requests" row is unfolded, its requests listed under it.
+    requests_open: Option<Key>,
     /// The Boost button is waiting for a yes.
     boost_confirm: bool,
     /// The content width, from the pane's.
@@ -210,6 +225,9 @@ impl InfoPane {
             admin_log: None,
             admin_log_loading: false,
             boosts: None,
+            invites: None,
+            requests: None,
+            requests_open: None,
             boost_confirm: false,
             width: 268.,
             spaces: Vec::new(),
@@ -507,6 +525,9 @@ impl InfoPane {
         if !same {
             self.boosts = None;
             self.boost_confirm = false;
+            self.invites = None;
+            self.requests = None;
+            self.requests_open = None;
         }
         self.row = row.or_else(|| self.row.clone().filter(|_| same));
         let gated = self.row.as_ref().is_some_and(|r| r.age_restricted) && !self.age_gate_passed;
@@ -537,6 +558,7 @@ impl InfoPane {
                             this.ask_members(key.clone(), asked, cx);
                         }
                         this.load_boosts(key.clone(), cx);
+                        this.load_invites(key.clone(), cx);
                         // Names stay out of the log: the kind of conversation is enough to see Details answered.
                         if let Some(noun) = facts::tiny_channel_noun(&info.conversation) {
                             tracing::info!("tinyclient: details: {noun} on a Tiny server");
@@ -1890,6 +1912,160 @@ impl InfoPane {
         });
     }
 
+    /// Asks for the invite links this account made in a Telegram group or channel it may make
+    /// them for, once per Details: they are the links the pane copies and revokes.
+    fn load_invites(&mut self, key: Key, cx: &mut Context<Self>) {
+        if !self.row.as_ref().is_some_and(|row| row.key == key && facts::can_create_invite(row)) {
+            return;
+        }
+        if self.invites.as_ref().is_some_and(|(held, answer)| held == &key && !matches!(answer, Answer::Failed)) {
+            return;
+        }
+        self.invites = Some((key.clone(), Answer::Waiting));
+        let this = cx.weak_entity();
+        super::ask_later(cx, Request::ChatInvites { conversation: key.clone(), revoked: false }, move |answer, cx| {
+            let _ = this.update(cx, |this, cx| {
+                let Some((held, slot)) = this.invites.as_mut() else {
+                    return;
+                };
+                if held != &key {
+                    return;
+                }
+                *slot = match answer {
+                    Ok(Response::ChatInvites { invites, .. }) => Answer::Got(invites),
+                    _ => Answer::Failed,
+                };
+                cx.notify();
+            });
+        });
+    }
+
+    /// Asks for the join requests waiting in a Telegram group or channel (`Request::JoinRequests`),
+    /// at most the hundred chatd answers with. A list already shown stays until the answer.
+    fn load_requests(&mut self, key: Key, cx: &mut Context<Self>) {
+        if matches!(self.requests, Some((ref held, Answer::Waiting)) if *held == key) {
+            return;
+        }
+        if !self.requests.as_ref().is_some_and(|(held, _)| *held == key) {
+            self.requests = Some((key.clone(), Answer::Waiting));
+        }
+        let this = cx.weak_entity();
+        super::ask_later(cx, Request::JoinRequests { conversation: key.clone(), link: None, limit: 100 }, move |answer, cx| {
+            let _ = this.update(cx, |this, cx| {
+                let Some((held, slot)) = this.requests.as_mut() else {
+                    return;
+                };
+                if held != &key {
+                    return;
+                }
+                *slot = match answer {
+                    Ok(Response::JoinRequests { requests, .. }) => Answer::Got(requests),
+                    // A list already shown stays when asking again comes to nothing.
+                    _ if slot.got().is_none() => Answer::Failed,
+                    _ => slot.clone(),
+                };
+                cx.notify();
+            });
+        });
+    }
+
+    /// Folds or unfolds the "Requests" row of a Telegram group or channel. Unfolding asks for
+    /// the waiting requests, so what it lists is what the network holds now.
+    pub(in crate::gui) fn toggle_requests(&mut self, conversation: &Key, cx: &mut Context<Self>) {
+        self.requests_open = if self.requests_open(conversation) { None } else { Some(conversation.clone()) };
+        if self.requests_open(conversation) {
+            self.load_requests(conversation.clone(), cx);
+        }
+        cx.notify();
+    }
+
+    /// The join requests waiting in the conversation, once asked.
+    pub(in crate::gui) fn requests_for(&self, conversation: &Key) -> Option<&[protocol::JoinRequest]> {
+        self.requests.as_ref().filter(|(key, _)| key == conversation).and_then(|(_, answer)| answer.got()).map(Vec::as_slice)
+    }
+
+    /// Whether asking for the conversation's join requests came to nothing.
+    pub(in crate::gui) fn requests_failed(&self, conversation: &Key) -> bool {
+        matches!(&self.requests, Some((held, Answer::Failed)) if held == conversation)
+    }
+
+    /// Whether Details' "Requests" row is unfolded for this conversation.
+    pub(in crate::gui) fn requests_open(&self, conversation: &Key) -> bool {
+        self.requests_open.as_ref() == Some(conversation)
+    }
+
+    /// The invite links this account made in the conversation, once asked.
+    pub(in crate::gui) fn invites_for(&self, conversation: &Key) -> Option<&[protocol::ChatInviteLink]> {
+        self.invites.as_ref().filter(|(key, _)| key == conversation).and_then(|(_, answer)| answer.got()).map(Vec::as_slice)
+    }
+
+    /// Makes an invite link for a Telegram group or channel (`Request::CreateInvite`), as the
+    /// network makes one with nothing set. The pane lists it once chatd answers.
+    pub(in crate::gui) fn create_invite(&mut self, conversation: Key, cx: &mut Context<Self>) {
+        let key = conversation.clone();
+        let request = Request::CreateInvite {
+            conversation,
+            title: None,
+            expire_date: None,
+            usage_limit: None,
+            request_needed: false,
+        };
+        self.manage_then(request, cx, move |pane, answer, cx| {
+            if let Ok(Response::ChatInvite { invite }) = answer {
+                pane.link_answered(&key, invite);
+                cx.notify();
+            }
+        });
+    }
+
+    /// Revokes one invite link of a Telegram group or channel (`Request::RevokeInvite`). The
+    /// pane stops listing it once chatd answers.
+    pub(in crate::gui) fn revoke_invite(&mut self, conversation: &Key, link: String, cx: &mut Context<Self>) {
+        let key = conversation.clone();
+        self.manage_then(Request::RevokeInvite { conversation: key.clone(), link }, cx, move |pane, answer, cx| {
+            if let Ok(Response::ChatInvite { invite }) = answer {
+                pane.link_answered(&key, invite);
+                cx.notify();
+            }
+        });
+    }
+
+    /// Keeps what the pane shows of a chat's links in step with one chatd answered about.
+    fn link_answered(&mut self, key: &Key, invite: &protocol::ChatInviteLink) {
+        let listed = match self.invites.take() {
+            Some((held, Answer::Got(listed))) if held == *key => listed,
+            _ => Vec::new(),
+        };
+        let own = self.info.got_mut().filter(|info| info.conversation.key == *key).map(|info| &mut info.link);
+        let listed = match own {
+            Some(own) => facts::link_answered(own, listed, invite),
+            None => facts::link_answered(&mut String::new(), listed, invite),
+        };
+        self.invites = Some((key.clone(), Answer::Got(listed)));
+    }
+
+    /// Approves or declines one who asked to join a Telegram group or channel. Once chatd says
+    /// it is done, the request leaves the list and the "Requests" count goes down by one.
+    pub(in crate::gui) fn answer_join_request(&mut self, conversation: &Key, user_id: &str, approved: bool, cx: &mut Context<Self>) {
+        let (key, asked) = (conversation.clone(), user_id.to_owned());
+        self.manage_then(facts::join_request_answer(conversation, user_id, approved), cx, move |pane, answer, cx| {
+            if !matches!(answer, Ok(Response::Ok)) {
+                return;
+            }
+            if let Some((held, Answer::Got(requests))) = pane.requests.as_mut() {
+                if held == &key {
+                    requests.retain(|request| request.user_id != asked);
+                }
+            }
+            if let Answer::Got(info) = &mut pane.info {
+                if info.conversation.key == key {
+                    info.pending_requests = info.pending_requests.saturating_sub(1);
+                }
+            }
+            cx.notify();
+        });
+    }
+
     pub(in crate::gui) fn share_history(&self) -> protocol::HistoryShare {
         self.share_history
     }
@@ -2255,16 +2431,29 @@ impl InfoPane {
 
     /// Sends a group-management request that asks no confirmation, and shows a refusal.
     pub(in crate::gui) fn manage_now(&mut self, request: Request, cx: &mut Context<Self>) {
+        self.manage_then(request, cx, |_, _, _| {});
+    }
+
+    /// The same, and hands the answer to `then` when the pane is still up. Nothing is sent from
+    /// a run that only draws.
+    fn manage_then(
+        &mut self,
+        request: Request,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut InfoPane, &std::io::Result<Response>, &mut Context<InfoPane>) + 'static,
+    ) {
         if only_draws() {
             return;
         }
+        let this = cx.weak_entity();
         let shell = self.shell.clone();
         super::ask_later(cx, request, move |answer, cx| {
-            if let Ok(Response::Error { detail, .. }) = answer {
+            if let Ok(Response::Error { detail, .. }) = &answer {
                 let _ = shell.update(cx, |shell, cx| {
-                    shell.toast(Some(("icons/circle-alert.svg", theme::danger())), detail, cx);
+                    shell.toast(Some(("icons/circle-alert.svg", theme::danger())), detail.clone(), cx);
                 });
             }
+            let _ = this.update(cx, |this, cx| then(this, &answer, cx));
         });
         cx.notify();
     }

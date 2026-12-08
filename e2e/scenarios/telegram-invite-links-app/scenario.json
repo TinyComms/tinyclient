@@ -1,0 +1,12 @@
+{
+  "id": "telegram-invite-links-app",
+  "title": "A Telegram group's invite links are made and revoked and its join requests are approved and declined over chatd, and the requests that wait are the number on the group's row",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run desktop chatd. The invite links and the join requests are the desktop adapter's, on the scripted Telegram wire.",
+    "ios": "The phone proof build does not run desktop chatd. The invite links and the join requests are the desktop adapter's, on the scripted Telegram wire."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

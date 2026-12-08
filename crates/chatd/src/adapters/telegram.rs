@@ -330,8 +330,6 @@ struct Live {
     /// Cached `contacts.resolveUsername` lookups (lowercased bare username -> peer or miss),
     /// populated only on explicit clicks so repeated clicks never repeat flood-limited RPCs.
     resolved_usernames: HashMap<String, Option<Who>>,
-    /// Live pending join-request counts reported by `updatePendingJoinRequests`.
-    pending_requests: HashMap<Who, u32>,
     /// Voice/round messages we already sent `readMessageContents` for on this connection.
     played_sent: VecDeque<(String, i32)>,
     /// Messages whose `readMessageContents` mention consumption has already been accounted for.

@@ -364,7 +364,7 @@ mod tests {
     /// the user reaches cannot be forgotten. Only ever remove names.
     const NOT_SENT_YET: &[&str] = &[
         "ReorderPinned", "JumpToDate", "TopicCreate", "TopicUpdate", "TopicDelete", "Moderate", "Unban", "ReportReasons",
-        "ChatInvites", "CreateInvite", "RevokeInvite", "JoinRequests", "SetDefaultReaction", "DeleteParticipantHistory",
+        "SetDefaultReaction", "DeleteParticipantHistory",
         "ReportSpamMessages", "ConferenceCreate", "ConferenceRemove", "GroupCallSaveDefaultJoinAs", "BookmarkAdd",
         "BookmarkEdit", "AccountFiles", "DeleteFile", "InviteMember", "AddCustomEmoji", "UserGroups", "UserGroupCreate",
         "UserGroupUpdate", "UserGroupMembers", "SectionCreate", "SectionRename", "SectionDelete", "SectionReorder",

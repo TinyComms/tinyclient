@@ -6446,6 +6446,110 @@ fn invite_links_join_preview_revoke_and_join_requests() {
 }
 
 #[test]
+fn a_join_request_the_wire_reports_is_the_number_on_the_row() {
+    let world = World::signed_in();
+    world.connected();
+
+    // Two wait on Telegram's side, but it has said nothing of them to this connection, so the
+    // row carries no number.
+    let crew = world.conversation("g8001").expect("the group's row");
+    assert_eq!((crew.pending_requests, crew.badge()), (0, protocol::Badge::None));
+
+    world.steer("join-request g8001 7003");
+    let waiting = world.until("the count on the row", || world.conversation("g8001").filter(|row| row.pending_requests == 2));
+    assert_eq!(waiting.badge(), protocol::Badge::Count(2));
+
+    // Approving one leaves one on the row. Telegram's answer says the count itself; the one
+    // less guessed before it was read must not be taken off a second time.
+    assert_eq!(
+        world.ask(Request::HandleJoinRequest {
+            conversation: key("g8001"),
+            user_id: Some("u7002".into()),
+            approved: true,
+            link: None,
+        }),
+        Response::Ok
+    );
+    let one = world.until("one request left on the row", || world.conversation("g8001").filter(|row| row.pending_requests == 1));
+    assert_eq!(one.badge(), protocol::Badge::Count(1));
+
+    // Declining the other: the number goes with it.
+    assert_eq!(
+        world.ask(Request::HandleJoinRequest {
+            conversation: key("g8001"),
+            user_id: Some("u7003".into()),
+            approved: false,
+            link: None,
+        }),
+        Response::Ok
+    );
+    world.until("no request left on the row", || {
+        world
+            .conversation("g8001")
+            .filter(|row| row.pending_requests == 0 && row.badge() == protocol::Badge::None)
+            .map(drop)
+    });
+}
+
+#[test]
+fn a_chats_details_teach_its_row_how_many_requests_wait() {
+    let world = World::signed_in();
+    world.connected();
+
+    // The wire said nothing, and the chat's full info does, as Telegram's does for an admin.
+    let Response::ConversationInfo { info } = world.ask(Request::ConversationInfo { conversation: key("g8001") }) else {
+        panic!("no info");
+    };
+    assert_eq!((info.pending_requests, info.conversation.pending_requests), (2, 2));
+    let crew = world.conversation("g8001").expect("the group's row");
+    assert_eq!((crew.pending_requests, crew.badge()), (2, protocol::Badge::Count(2)));
+}
+
+#[test]
+fn invite_links_and_join_requests_reach_the_window_cut_to_size() {
+    let world = World::signed_in();
+    world.connected();
+
+    // A title far past what a link's name can be is cut to what the window may hold.
+    let Response::ChatInvite { invite } = world.ask(Request::CreateInvite {
+        conversation: key("g8001"),
+        title: Some("t".repeat(400)),
+        expire_date: None,
+        usage_limit: None,
+        request_needed: false,
+    }) else {
+        panic!("expected ChatInvite from CreateInvite");
+    };
+    assert_eq!(invite.title.chars().count(), 100);
+    let Response::ChatInvites { invites, .. } = world.ask(Request::ChatInvites {
+        conversation: key("g8001"),
+        revoked: false,
+    }) else {
+        panic!("expected ChatInvites");
+    };
+    assert!(invites.iter().any(|one| one.link == invite.link && one.title.chars().count() == 100), "{invites:?}");
+    let Response::ChatInvite { invite: revoked } = world.ask(Request::RevokeInvite {
+        conversation: key("g8001"),
+        link: invite.link.clone(),
+    }) else {
+        panic!("expected ChatInvite from RevokeInvite");
+    };
+    assert!(revoked.revoked && revoked.title.chars().count() == 100, "{revoked:?}");
+
+    // What someone said with their request is cut the same way.
+    world.steer(&format!("join-request g8001 7005 {}", "y".repeat(300)));
+    let Response::JoinRequests { requests, .. } = world.ask(Request::JoinRequests {
+        conversation: key("g8001"),
+        link: None,
+        limit: 50,
+    }) else {
+        panic!("expected JoinRequests");
+    };
+    let said = requests.iter().find(|request| request.user_id == "u7005").expect("the new request");
+    assert_eq!((said.name.as_str(), said.about.chars().count()), ("Prize Desk", 200));
+}
+
+#[test]
 fn a_search_previews_a_public_channel_until_it_is_joined() {
     let world = World::signed_in();
     world.connected();

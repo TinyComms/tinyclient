@@ -313,7 +313,8 @@ const TABLES: &str = "
 
 /// The number a row shows (`Conversation::badge`), as SQL over `conversation c`. A bot, an
 /// archived chat count only mentions; a request, a hidden row and a muted row count nothing
-/// here — muted is quiet on the rail, whatever waits inside it (`polish/03` §6).
+/// here — muted is quiet on the rail, whatever waits inside it (`polish/03` §6). A row's live
+/// waiting join requests are never stored, so they are not in it either.
 const ATTENTION: &str = "CASE WHEN c.special = 'request' OR c.hidden OR c.muted THEN 0
                               WHEN c.kind IN ('direct', 'group') AND NOT c.bot AND NOT c.archived
                               THEN max(c.unread, c.mentions) ELSE c.mentions END";
@@ -946,6 +947,7 @@ fn conversation_from(row: &Row) -> rusqlite::Result<Conversation> {
         locked: row.get(75)?,
         age_restricted: row.get(76)?,
         voice_notes_forbidden: row.get(77)?,
+        pending_requests: 0,
     })
 }
 

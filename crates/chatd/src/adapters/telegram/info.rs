@@ -218,11 +218,7 @@ pub(super) fn conversation(account: &Account, conversation: &str) -> Result<Conv
                 about.description = chat.about;
                 about.disappearing = chat.ttl_period.filter(|&s| s > 0).map(|s| s as u32);
                 let _ = account.ctx.disappearing(conversation, about.disappearing);
-                about.pending_requests = chat
-                    .requests_pending
-                    .map(|n| n.max(0) as u32)
-                    .or_else(|| account.live().pending_requests.get(&who).copied())
-                    .unwrap_or(0);
+                about.pending_requests = requests_waiting(account, who, chat.requests_pending);
                 if about.link.is_empty() {
                     if let Some(tl::enums::ExportedChatInvite::ChatInviteExported(inv)) = &chat.exported_invite {
                         if !inv.revoked && !inv.link.is_empty() {
@@ -254,11 +250,7 @@ pub(super) fn conversation(account: &Account, conversation: &str) -> Result<Conv
                 about.online = channel.online_count.map(|count| count.max(0) as u32);
                 about.disappearing = channel.ttl_period.filter(|&s| s > 0).map(|s| s as u32);
                 let _ = account.ctx.disappearing(conversation, about.disappearing);
-                about.pending_requests = channel
-                    .requests_pending
-                    .map(|n| n.max(0) as u32)
-                    .or_else(|| account.live().pending_requests.get(&who).copied())
-                    .unwrap_or(0);
+                about.pending_requests = requests_waiting(account, who, channel.requests_pending);
                 if about.link.is_empty() {
                     if let Some(tl::enums::ExportedChatInvite::ChatInviteExported(inv)) = &channel.exported_invite {
                         if !inv.revoked && !inv.link.is_empty() {
@@ -270,6 +262,19 @@ pub(super) fn conversation(account: &Account, conversation: &str) -> Result<Conv
         }
     }
     Ok(about)
+}
+
+/// How many join requests wait in `who`. What its full info says is true now and is kept for
+/// the row; where it says nothing, the last `updatePendingJoinRequests` stands.
+fn requests_waiting(account: &Account, who: Who, told: Option<i32>) -> u32 {
+    match told {
+        Some(count) => {
+            let count = count.max(0) as u32;
+            account.ctx.set_pending_requests(&who.text(), count);
+            count
+        }
+        None => account.ctx.pending_requests(&who.text()),
+    }
 }
 
 fn invite_hash(raw: &str) -> Result<String, Fault> {
@@ -639,13 +644,12 @@ pub(super) fn handle_join_request(
         }
         None => account.ask(&tl::functions::messages::HideAllChatJoinRequests { approved, peer, link })?,
     };
+    // One request is gone, or all were, so that is the row's count now. Telegram's answer may
+    // say the count itself (`updatePendingJoinRequests`, applied below), and then that stands.
+    let left = if user_id.is_none() { 0 } else { account.ctx.pending_requests(&who.text()).saturating_sub(1) };
+    account.ctx.set_pending_requests(&who.text(), left);
     super::learn_updates(account, &answer);
     super::live::answered(account, &answer);
-    if user_id.is_none() {
-        account.live().pending_requests.insert(who, 0);
-    } else if let Some(count) = account.live().pending_requests.get_mut(&who) {
-        *count = count.saturating_sub(1);
-    }
     Ok(())
 }
 

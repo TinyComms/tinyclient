@@ -8,7 +8,8 @@
 //! `delete`, `ttl`, `ttl-gone`, `topic`, `comments`, `typing`, `typing-stop`, `read`, `status`,
 //! `poll`, `poll-full`, `poll-update`, `poll-counts`, `voice`, `link`, `cdn-file`, `big-file`,
 //! `forward`, `flood-send N`, `flood-file N`, `photo-pages N`, `revoke`, `photo-preview`,
-//! `secret`, `secret-gone`, and the holds of `TINYCLIENT_TELEGRAM_HOLD`,
+//! `secret`, `secret-gone`, `join-request <chat> <user>` for a join request that waits for an
+//! admin, and the holds of `TINYCLIENT_TELEGRAM_HOLD`,
 //! `TINYCLIENT_TELEGRAM_PEER_HOLD` and `TINYCLIENT_TELEGRAM_FILE_HOLD` through `dialogs-go`,
 //! `peer-go` and `file-go`). Every request it is sent is appended to `telegram.calls`, one line
 //! each, so a test can see what the network would have heard.
@@ -2406,6 +2407,35 @@ impl World {
                     self.noforwards.insert(who);
                 }
                 Vec::new()
+            }
+            // `join-request <chat> <user> [what they said with it]`: that person asks to join the
+            // chat by a link that needs approval. The request waits with the others (once per
+            // person), and Telegram says how many are pending.
+            "join-request" => {
+                let (Some((who, None)), Some(user_id)) =
+                    (words.next().and_then(Who::parse), words.next().and_then(|word| word.parse::<i64>().ok()))
+                else {
+                    return Vec::new();
+                };
+                let said = words.clone().collect::<Vec<&str>>().join(" ");
+                if !self.join_requests.iter().any(|asked| asked.user_id == user_id) {
+                    self.join_requests.push(tl::types::ChatInviteImporter {
+                        requested: true,
+                        via_chatlist: false,
+                        user_id,
+                        date: crate::hub::now() as i32,
+                        about: (!said.is_empty()).then_some(said),
+                        approved_by: None,
+                    });
+                }
+                vec![update(
+                    tl::types::UpdatePendingJoinRequests {
+                        peer: who.peer(),
+                        requests_pending: self.join_requests.len() as i32,
+                        recent_requesters: self.join_requests.iter().map(|asked| asked.user_id).collect(),
+                    }
+                    .into(),
+                )]
             }
             "paid-reaction" => {
                 // Adds a paid ⭐ reaction with a top-senders leaderboard on Workshop message 41.
@@ -7454,6 +7484,13 @@ impl World {
                 .get(&Who::Group(request.chat_id))
                 .copied()
                 .map(Who::peer);
+            // An admin's chat says how many join requests wait in it, and who asked. Both ride on
+            // one flag of the wire, so both are said or the answer cannot be read. The fake's
+            // requests are the crew's.
+            if request.chat_id == CREW {
+                full.requests_pending = Some(self.join_requests.len() as i32);
+                full.recent_requesters = Some(self.join_requests.iter().map(|asked| asked.user_id).collect());
+            }
             // Its admins allow three reactions.
             let three = ["👍", "❤", "🔥"].map(|emoticon| tl::types::ReactionEmoji { emoticon: emoticon.to_owned() }.into());
             full.available_reactions = Some(tl::types::ChatReactionsSome { reactions: three.to_vec() }.into());

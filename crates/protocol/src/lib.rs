@@ -865,6 +865,11 @@ pub struct Conversation {
     /// Telegram setting or group banned rights). Empty when allowed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub voice_notes_forbidden: String,
+    /// Join requests waiting for this account's yes in a Telegram group or channel
+    /// (`updatePendingJoinRequests`). Counted like a mention by [`Conversation::badge`], so the row
+    /// carries their number. Never stored: kept live by chatd and rides on the row when read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pending_requests: u32,
 }
 
 /// What became of my newest message, as its mark says it (`design/06-live-signals.md` §4).
@@ -947,6 +952,7 @@ impl Conversation {
             reaction: String::new(),
             owner: String::new(),
             voice_notes_forbidden: String::new(),
+            pending_requests: 0,
         }
     }
 
@@ -991,16 +997,18 @@ impl Conversation {
     }
 
     /// The one rule for numbers and dots. A number means someone needs me: every unread message
-    /// of a direct conversation with a person, each mention anywhere. A dot is an unmuted row
-    /// with unread messages and no mention. A bot, an archived chat and a message request raise
-    /// a number only for a mention.
+    /// of a direct conversation with a person, each mention anywhere, each join request waiting
+    /// for this account's yes. A dot is an unmuted row with unread messages and no mention. A
+    /// bot, an archived chat and a message request raise a number only for a mention.
     pub fn badge(&self) -> Badge {
         let quiet = self.bot || self.archived || self.special == Special::Request;
         let needs_me = if self.kind.is_direct() && !self.muted && !quiet {
             self.unread.max(self.mentions)
         } else {
             self.mentions
-        };
+        }
+        // A waiting join request is for this account alone, as a mention is, muted or not.
+        .max(if quiet { 0 } else { self.pending_requests });
         match (needs_me, self.unread, self.muted) {
             (0, 0, _) | (0, _, true) => Badge::None,
             (0, _, false) => Badge::Dot,
@@ -5879,6 +5887,38 @@ mod tests {
         assert_eq!(teams_chan.badge(), Badge::Dot);
         teams_chan.mentions = 2;
         assert_eq!(teams_chan.badge(), Badge::Count(2));
+    }
+
+    #[test]
+    fn a_waiting_join_request_is_a_number_on_the_row_and_an_old_row_still_reads() {
+        use ConversationKind::{Channel, Direct, Group};
+        let waiting = |kind, unread: u32, mentions: u32, muted: bool, pending: u32| {
+            Conversation { pending_requests: pending, ..row(kind, unread, mentions, muted) }
+        };
+        // Nothing unread and nothing said: the waiting requests are the row's number.
+        assert_eq!(waiting(Channel, 0, 0, false, 2).badge(), Badge::Count(2));
+        assert_eq!(waiting(Channel, 0, 0, false, 0).badge(), Badge::None);
+        // A channel's unread is only a dot; its one request is the number.
+        assert_eq!(waiting(Channel, 5, 0, false, 1).badge(), Badge::Count(1));
+        // The larger of a direct conversation's unread and its requests, and of a mention.
+        assert_eq!(waiting(Direct, 4, 0, false, 7).badge(), Badge::Count(7));
+        assert_eq!(waiting(Direct, 9, 0, false, 7).badge(), Badge::Count(9));
+        assert_eq!(waiting(Channel, 5, 3, false, 1).badge(), Badge::Count(3));
+        // Muted: plain unread is quiet, a request still counts, as a mention does.
+        assert_eq!(waiting(Group, 5, 0, true, 1).badge(), Badge::Count(1));
+        assert_eq!(waiting(Group, 5, 0, true, 0).badge(), Badge::None);
+        // A quiet row (a bot, an archive, a request) shows a number only for a mention.
+        let bot = Conversation { bot: true, ..waiting(Direct, 4, 0, false, 2) };
+        assert_eq!(bot.badge(), Badge::Dot);
+        let archived = Conversation { archived: true, ..waiting(Group, 0, 0, false, 2) };
+        assert_eq!(archived.badge(), Badge::None);
+        // None waiting is left off the wire, and a row from before the field reads with none.
+        let plain = serde_json::to_value(waiting(Channel, 0, 0, false, 0)).unwrap();
+        assert!(plain.get("pending_requests").is_none());
+        let mut old = serde_json::to_value(waiting(Channel, 0, 0, false, 3)).unwrap();
+        assert_eq!(old["pending_requests"], 3);
+        old.as_object_mut().unwrap().remove("pending_requests");
+        assert_eq!(serde_json::from_value::<Conversation>(old).unwrap().pending_requests, 0);
     }
 
     #[test]

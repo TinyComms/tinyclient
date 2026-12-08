@@ -857,6 +857,18 @@ pub fn can_add_members(conversation: &Conversation) -> bool {
     conversation.kind != ConversationKind::Direct && conversation.rights.add_members
 }
 
+/// Whether this account may make and revoke invite links for a Telegram group or channel.
+/// Whoever may add members there may export a link: Telegram decides both with `invite_users`.
+pub fn can_create_invite(conversation: &Conversation) -> bool {
+    conversation.key.network == Network::Telegram && can_add_members(conversation)
+}
+
+/// Whether this account may revoke the chat's own invite link, the one its owner made: an admin
+/// who deals with the chat's people may. A link this account made, it may always revoke.
+pub fn can_revoke_chat_link(conversation: &Conversation) -> bool {
+    conversation.key.network == Network::Telegram && conversation.rights.manage_members
+}
+
 /// Whether this account may remove a person from this group or channel.
 pub fn can_remove_members(conversation: &Conversation) -> bool {
     conversation.kind != ConversationKind::Direct && conversation.rights.remove_members
@@ -1018,6 +1030,60 @@ pub fn conversation_link(conversation: &Conversation, info: Option<&Conversation
         Network::Slack => conversation.space.as_ref().map(|team| format!("slack://channel?team={team}&id={id}")),
         Network::Telegram | Network::Teams | Network::Signal => told,
         Network::Messages | Network::Tiny | Network::Mattermost => None,
+    }
+}
+
+/// The invite links Details lists for a Telegram group or channel: first the chat's own
+/// (`ConversationInfo::link`, when it is an invite link), then the ones this account made, and
+/// none twice or revoked.
+pub fn invite_links(own: &str, made: &[protocol::ChatInviteLink]) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    if protocol::link::telegram_invite_hash(own).is_some() {
+        links.push(own.to_owned());
+    }
+    for invite in made {
+        if !invite.revoked && !invite.link.is_empty() && !links.contains(&invite.link) {
+            links.push(invite.link.clone());
+        }
+    }
+    links
+}
+
+/// The links the pane shows once chatd answered about one (`Request::CreateInvite` or
+/// `Request::RevokeInvite`): the chat's own link is forgotten when it is the one revoked, a
+/// new link joins the ones listed, and a revoked one leaves them.
+pub fn link_answered(
+    own: &mut String,
+    listed: Vec<protocol::ChatInviteLink>,
+    answer: &protocol::ChatInviteLink,
+) -> Vec<protocol::ChatInviteLink> {
+    if answer.revoked && *own == answer.link {
+        own.clear();
+    }
+    let mut listed: Vec<protocol::ChatInviteLink> = listed.into_iter().filter(|known| known.link != answer.link).collect();
+    if !answer.revoked {
+        listed.push(answer.clone());
+    }
+    listed
+}
+
+/// What a join request's row calls the person: their name, or their id where the network gave none.
+pub fn requester(request: &protocol::JoinRequest) -> &str {
+    if request.name.is_empty() {
+        request.user_id.as_str()
+    } else {
+        request.name.as_str()
+    }
+}
+
+/// What Approve or Deny sends for one who asked to join a group: the same request whether the
+/// network lists them among its members (Signal) or apart from them (Telegram).
+pub fn join_request_answer(conversation: &protocol::Key, user_id: &str, approved: bool) -> protocol::Request {
+    protocol::Request::HandleJoinRequest {
+        conversation: conversation.clone(),
+        user_id: Some(user_id.to_owned()),
+        approved,
+        link: None,
     }
 }
 
@@ -1412,6 +1478,7 @@ mod tests {
             reaction: String::new(),
             owner: String::new(),
             voice_notes_forbidden: String::new(),
+            pending_requests: 0,
         }
     }
 
@@ -2007,5 +2074,72 @@ mod tests {
         assert_eq!(members_words(1, None), "1 member");
         assert_eq!(members_words(4, Some(3)), "4 members · 3 online");
         assert_eq!(members_words(12_408, None), "12,408 members");
+    }
+
+    #[test]
+    fn whoever_may_add_members_to_a_telegram_chat_makes_its_invite_links() {
+        let mut crew = row(Network::Telegram, ConversationKind::Group);
+        assert!(!can_create_invite(&crew), "a member who may not invite makes none");
+        crew.rights.add_members = true;
+        assert!(can_create_invite(&crew));
+        // Links are for a group or a channel, and Telegram alone answers `CreateInvite`.
+        crew.kind = ConversationKind::Direct;
+        assert!(!can_create_invite(&crew));
+        let mut slack = row(Network::Slack, ConversationKind::Channel);
+        slack.rights.add_members = true;
+        assert!(!can_create_invite(&slack));
+        // The chat's own link is its owner's: only an admin who deals with the chat's people
+        // may revoke it, whatever the right to add members says.
+        assert!(!can_revoke_chat_link(&crew));
+        crew.rights.manage_members = true;
+        assert!(can_revoke_chat_link(&crew));
+        assert!(!can_revoke_chat_link(&slack));
+    }
+
+    #[test]
+    fn the_chats_own_link_comes_first_and_no_link_is_listed_twice_or_revoked() {
+        let made = |link: &str, revoked: bool| protocol::ChatInviteLink { link: link.to_owned(), revoked, ..protocol::ChatInviteLink::default() };
+        let own = "https://t.me/+crew_primary";
+        let listed = invite_links(own, &[made(own, false), made("https://t.me/+second", false), made("https://t.me/+gone", true), made("", false)]);
+        assert_eq!(listed, [own, "https://t.me/+second"]);
+        // A public chat's address is no invite link: only the made ones are listed.
+        assert_eq!(invite_links("https://t.me/fieldnotes", &[made("https://t.me/+second", false)]), ["https://t.me/+second"]);
+        assert!(invite_links("", &[]).is_empty());
+    }
+
+    #[test]
+    fn a_link_chatd_answers_about_joins_the_list_or_leaves_it_once_revoked() {
+        let made = |link: &str, revoked: bool| protocol::ChatInviteLink { link: link.to_owned(), revoked, ..protocol::ChatInviteLink::default() };
+        let first = made("https://t.me/+first", false);
+        // A new link joins the ones listed, and the chat's own link stays.
+        let mut own = "https://t.me/+own".to_owned();
+        assert_eq!(link_answered(&mut own, vec![first.clone()], &made("https://t.me/+second", false)), [first.clone(), made("https://t.me/+second", false)]);
+        assert_eq!(own, "https://t.me/+own");
+        // Revoking one takes it out, and an answer about a revoked one nobody listed adds nothing.
+        assert_eq!(link_answered(&mut own, vec![first.clone()], &made("https://t.me/+first", true)), Vec::<protocol::ChatInviteLink>::new());
+        assert!(link_answered(&mut own, Vec::new(), &made("https://t.me/+first", true)).is_empty());
+        assert_eq!(own, "https://t.me/+own");
+        // The chat's own link being the one revoked, the pane forgets it too.
+        assert!(link_answered(&mut own, Vec::new(), &made("https://t.me/+own", true)).is_empty());
+        assert_eq!(own, "");
+        // A link made again takes its older self's place.
+        let again = made("https://t.me/+first", false);
+        assert_eq!(link_answered(&mut own, vec![first, again.clone()], &again), [again]);
+    }
+
+    #[test]
+    fn a_join_request_is_answered_with_the_one_request_and_called_by_name_or_id() {
+        let crew = row(Network::Telegram, ConversationKind::Group).key;
+        assert_eq!(
+            join_request_answer(&crew, "u7002", true),
+            protocol::Request::HandleJoinRequest { conversation: crew.clone(), user_id: Some("u7002".into()), approved: true, link: None }
+        );
+        assert_eq!(
+            join_request_answer(&crew, "u7002", false),
+            protocol::Request::HandleJoinRequest { conversation: crew, user_id: Some("u7002".into()), approved: false, link: None }
+        );
+        let named = protocol::JoinRequest { user_id: "u7002".into(), name: "Odalys Brandt".into(), ..Default::default() };
+        assert_eq!(requester(&named), "Odalys Brandt");
+        assert_eq!(requester(&protocol::JoinRequest { user_id: "u7003".into(), ..Default::default() }), "u7003");
     }
 }

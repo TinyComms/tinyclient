@@ -804,44 +804,75 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         sections = sections.child(draw::label("About", true)).child(div().type_ui().line_clamp(6).child(about));
     }
     if network == Network::Telegram && row.kind != ConversationKind::Direct {
-        if let Some(url) = link.as_ref().filter(|url| protocol::link::telegram_invite_hash(url).is_some()) {
+        // The chat's own link and the ones this account made: each to copy, and to revoke where
+        // this account may (its own made links always, the chat's own as an admin), with a way
+        // to make one.
+        let own = link.as_deref().unwrap_or_default();
+        let made = facts::invite_links(own, pane.invites_for(&row.key).unwrap_or_default());
+        let (can_invite, admin) = (facts::can_create_invite(&row), facts::can_revoke_chat_link(&row));
+        if !made.is_empty() || can_invite {
             let first = !any;
             any = true;
-            let shown = url.clone();
-            let copy = url.clone();
-            sections = sections.child(draw::label("Invite link", first)).child(
-                div()
-                    .min_h(px(theme::ROW_ONE))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(shown))
-                    .child(
-                        button("details-invite-copy", ButtonKind::Secondary, "Copy")
+            sections = sections.child(draw::label("Invite link", first));
+            // The chat's own link leads the list when it is an invite link.
+            let leads = protocol::link::telegram_invite_hash(own).is_some();
+            for (ix, url) in made.iter().enumerate() {
+                let made_here = !(leads && ix == 0);
+                sections = sections.child(invite_link_row(row, ix, url, can_invite && (made_here || admin), cx));
+            }
+            if can_invite {
+                let key = row.key.clone();
+                sections = sections.child(
+                    div().mt(px(6.)).child(
+                        button("details-invite-create", ButtonKind::Secondary, "Create link")
                             .h(px(26.))
                             .px(px(8.))
                             .type_small()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
-                            })),
+                            .on_click(cx.listener(move |pane, _, _, cx| pane.create_invite(key.clone(), cx))),
                     ),
-            );
+                );
+            }
         }
         if let Some(count) = info.map(|info| info.pending_requests).filter(|count| *count > 0) {
             let first = !any;
             any = true;
+            let unfolded = pane.requests_open(&row.key);
+            let key = row.key.clone();
+            // The row unfolds to the people waiting, each to approve or deny, as a Signal
+            // group's requesters are in its member list.
             sections = sections.child(
                 div()
+                    .id("details-requests")
                     .h(px(theme::ROW_ONE))
                     .mt(px(if first { 0. } else { 8. }))
+                    .mx(px(-8.))
+                    .px(px(8.))
+                    .rounded(px(theme::R_CONTROL))
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .type_ui()
                     .text_color(theme::text())
+                    .cursor_pointer()
+                    .hover(|row| row.bg(theme::hover()))
                     .child(glyph("icons/users.svg", 16., theme::text_soft()))
-                    .child(format!("Requests ({count})")),
+                    .child(format!("Requests ({count})"))
+                    .on_click(cx.listener(move |pane, _, _, cx| pane.toggle_requests(&key, cx))),
             );
+            if unfolded {
+                let note = |words: &'static str| div().type_small().text_color(theme::text_faint()).child(words);
+                match pane.requests_for(&row.key) {
+                    Some(requests) if requests.is_empty() => sections = sections.child(note("No requests left.")),
+                    Some(requests) => {
+                        for (ix, request) in requests.iter().enumerate() {
+                            sections = sections.child(join_request_row(ix, request, &row.key, cx));
+                        }
+                    }
+                    // Folding the row and unfolding it asks again.
+                    None if pane.requests_failed(&row.key) => sections = sections.child(note("Couldn't load the requests. Fold the row and unfold it to try again.")),
+                    None => sections = sections.child(note("Loading requests…")),
+                }
+            }
         }
     }
     match facts::members_shown(row, info) {
@@ -961,13 +992,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                                             .type_small()
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                             .on_click(cx.listener(move |pane, _, _, cx| {
-                                                let request = Request::HandleJoinRequest {
-                                                    conversation: conv.clone(),
-                                                    user_id: Some(id.clone()),
-                                                    approved,
-                                                    link: None,
-                                                };
-                                                pane.manage_now(request, cx);
+                                                pane.manage_now(facts::join_request_answer(&conv, &id, approved), cx);
                                             })),
                                     );
                                 }
@@ -1232,6 +1257,70 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
             .children(link.filter(|_| facts::foot_opens(network)).map(|url| draw::open_in("details-open", network).on_click(move |_, _, cx| cx.open_url(&url))))
             .child(export_row),
     )
+}
+
+/// One invite link of a Telegram group or channel: the link to read, Copy, and Revoke where
+/// this account may revoke it.
+fn invite_link_row(row: &Conversation, ix: usize, url: &str, can_revoke: bool, cx: &mut Context<InfoPane>) -> Div {
+    let copy = url.to_owned();
+    let mut line = div()
+        .min_h(px(theme::ROW_ONE))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(url.to_owned()))
+        .child(
+            button(("details-invite-copy", ix), ButtonKind::Secondary, "Copy")
+                .h(px(26.))
+                .px(px(8.))
+                .type_small()
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                })),
+        );
+    if can_revoke {
+        let (key, link) = (row.key.clone(), url.to_owned());
+        line = line.child(
+            button(("details-invite-revoke", ix), ButtonKind::Ghost, "Revoke")
+                .h(px(26.))
+                .px(px(8.))
+                .type_small()
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    pane.revoke_invite(&key, link.clone(), cx);
+                })),
+        );
+    }
+    line
+}
+
+/// One who asked to join a Telegram group or channel: their name, what they said with it, and
+/// Approve and Deny, as a Signal group's requester has.
+fn join_request_row(ix: usize, request: &protocol::JoinRequest, conversation: &Key, cx: &mut Context<InfoPane>) -> Div {
+    let mut line = div()
+        .min_h(px(theme::ROW_ONE))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(facts::requester(request).to_owned()));
+    if !request.handle.is_empty() {
+        line = line.child(div().flex_none().type_small().text_color(theme::text_faint()).child(format!("@{}", request.handle)));
+    }
+    for (approved, label) in [(true, "Approve"), (false, "Deny")] {
+        let (key, id) = (conversation.clone(), request.user_id.clone());
+        line = line.child(
+            button((if approved { "details-request-approve" } else { "details-request-deny" }, ix), ButtonKind::Ghost, label)
+                .h(px(22.))
+                .px(px(6.))
+                .type_small()
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    pane.answer_join_request(&key, &id, approved, cx);
+                })),
+        );
+    }
+    let said = request.about.trim().to_owned();
+    div().flex().flex_col().child(line).when(!said.is_empty(), |block| {
+        block.child(div().type_small().text_color(theme::text_soft()).line_clamp(2).child(said))
+    })
 }
 
 /// Details' Call (a group DM's, a voice channel's Join) and its "…", each when it has one.

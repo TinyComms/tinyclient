@@ -809,9 +809,10 @@ pub(super) fn apply(account: &Account, update: &Update) {
             }
         }
         Update::PendingJoinRequests(pending) => {
+            // Kept by chatd, so it rides on the chat's row; the Details pane asks again.
             let who = Who::of(&pending.peer);
-            let count = pending.requests_pending.max(0) as u32;
-            account.live().pending_requests.insert(who, count);
+            account.ctx.set_pending_requests(&who.text(), pending.requests_pending.max(0) as u32);
+            account.ctx.info_stale(&who.text());
         }
         Update::DraftMessage(drafted) => {
             let who = Who::of(&drafted.peer);

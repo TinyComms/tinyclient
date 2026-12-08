@@ -219,9 +219,16 @@ pub fn badge_look(conversation: &Conversation) -> BadgeLook {
         return BadgeLook::Mention(conversation.mentions);
     }
     // Telegram draws a muted row's count, quiet (`03` §4); the other networks draw nothing
-    // for a muted row's plain unread (D7, R8).
-    if conversation.muted && conversation.unread > 0 && conversation.key.network == Network::Telegram {
-        return BadgeLook::Quiet(conversation.unread);
+    // for a muted row's plain unread (D7, R8). Its waiting join requests are the network's own
+    // count too, and draw the same way, in place of the unread.
+    if conversation.muted && conversation.key.network == Network::Telegram {
+        let count = match conversation.badge() {
+            Badge::Count(count) => count,
+            _ => conversation.unread,
+        };
+        if count > 0 {
+            return BadgeLook::Quiet(count);
+        }
     }
     match (conversation.badge(), conversation.muted) {
         (_, true) | (Badge::None, _) => BadgeLook::None,
@@ -911,6 +918,19 @@ mod tests {
             Conversation { unread, mentions, muted, ..Conversation::new(key, kind, "Fernhill") }
         };
         assert_eq!(mute_mark(&elsewhere(ConversationKind::Group, 7, 0, true)), None);
+    }
+
+    #[test]
+    fn waiting_join_requests_are_a_rows_number_and_draw_quiet_on_a_muted_row() {
+        use BadgeLook::*;
+        let waiting = |kind, unread: u32, muted: bool, pending: u32| Conversation { pending_requests: pending, ..row(kind, unread, 0, muted) };
+        assert_eq!(badge_look(&waiting(ConversationKind::Channel, 0, false, 2)), Count(2));
+        // Unread that is only a dot gives way to the requests' number.
+        assert_eq!(badge_look(&waiting(ConversationKind::Channel, 5, false, 1)), Count(1));
+        // Muted on Telegram they draw as the muted count does, in place of the unread.
+        assert_eq!(badge_look(&waiting(ConversationKind::Channel, 0, true, 1)), Quiet(1));
+        assert_eq!(badge_look(&waiting(ConversationKind::Channel, 5, true, 0)), Quiet(5));
+        assert_eq!(badge_look(&waiting(ConversationKind::Channel, 0, false, 0)), None);
     }
 
     #[test]
