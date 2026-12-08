@@ -99,6 +99,7 @@ impl PendingMod {
 pub struct InfoPane {
     shell: WeakEntity<Shell>,
     hub: Hub,
+    media_seen: u64,
     scene: Scene,
     subject: Option<Subject>,
     profile: Answer<Profile>,
@@ -183,6 +184,7 @@ impl InfoPane {
     pub fn new(shell: WeakEntity<Shell>, hub: Hub) -> InfoPane {
         InfoPane {
             shell,
+            media_seen: hub.media_rev(),
             hub,
             scene: Scene::default(),
             subject: None,
@@ -234,7 +236,12 @@ impl InfoPane {
     }
 
     pub fn see(&mut self, scene: Scene, cx: &mut Context<Self>) {
-        if scene != self.scene {
+        let media_rev = self.hub.media_rev();
+        let media_changed = media_rev != self.media_seen;
+        if media_changed {
+            self.media_seen = media_rev;
+        }
+        if scene != self.scene || media_changed {
             self.scene = scene;
             cx.notify();
         }

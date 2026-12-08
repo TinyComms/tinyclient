@@ -864,8 +864,8 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                         known => known,
                     };
                     let word = presence::word(shown, network);
-                    let avatar = hub.avatar(&person.key.account(), person.avatar.as_ref(), cx);
-                    let face = Avatar::new(&person.key, &person.name, 24.).image(avatar.as_ref()).build();
+                    let avatar = hub.person_picture(person, cx);
+                    let face = Avatar::new(&person.key, &person.name, 24.).image_at(avatar).build();
                     let face = face.children(Shape::of(shown).and_then(|shape| presence::dot(shape, 24., &ring)));
                     let key = person.key.clone();
                     let is_self = !me_id.is_empty() && person.key.id == me_id;

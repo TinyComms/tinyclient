@@ -552,7 +552,7 @@ impl Shell {
         let Some(open) = self.snapshot.as_ref().and_then(|snapshot| snapshot.open.as_ref()) else {
             return;
         };
-        if open.key.network != Network::Tiny || open.peer.as_ref().is_none_or(|id| id.is_empty()) {
+        if open.key.network != Network::Tiny {
             return;
         }
         let account = open.key.account();
@@ -807,6 +807,9 @@ impl Shell {
             .as_ref()
             .is_some_and(|server| matches!(server.sign_in_methods.as_str(), "any" | "passkey"));
         let check_passkeys = passkeys_active && state.passkeys.list.is_none() && !state.passkeys.older;
+        if let Some(account) = state.account.as_ref() {
+            self.people_state.hub().learn_tiny_pictures(account, &community.members);
+        }
         state.community = Some(community);
         if callable {
             self.tiny_warm(cx);

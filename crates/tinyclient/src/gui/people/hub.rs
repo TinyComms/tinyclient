@@ -322,6 +322,10 @@ struct Inner {
     file_order: VecDeque<(AccountKey, String)>,
     wanted_files: Vec<(AccountKey, String)>,
     fetch_pending: bool,
+    /// Counts avatar/file arrivals so open views (`Composer`, `MemberList`, `InfoPane`) repaint.
+    media_rev: u64,
+    /// Disk paths for Tiny server member avatars learned from `TinyCommunity`.
+    tiny_pictures: HashMap<Key, std::path::PathBuf>,
     /// Per-person active story rings (Telegram #540).
     story_rings: HashMap<Key, protocol::PeerStoryRing>,
     /// Repaints the window when something a view looks up has changed.
@@ -577,7 +581,13 @@ impl Hub {
             }
             Change::Media { account, file } => {
                 let fetched = Fetched::of(file, Instant::now()).unwrap_or(Fetched::Failed(Instant::now()));
-                self.0.borrow_mut().files.insert((account.clone(), file.id.clone()), fetched);
+                let landed = matches!(fetched, Fetched::Here(_));
+                let mut inner = self.0.borrow_mut();
+                inner.files.insert((account.clone(), file.id.clone()), fetched);
+                if landed {
+                    inner.media_rev += 1;
+                }
+                drop(inner);
                 self.notify(cx);
             }
             // The links may have dropped and come back, and chatd may have restarted.
@@ -641,6 +651,31 @@ impl Hub {
 
     pub fn presence_rev(&self) -> u64 {
         self.0.borrow().presence_rev
+    }
+
+    pub fn media_rev(&self) -> u64 {
+        self.0.borrow().media_rev
+    }
+
+    /// Records the on-disk avatar paths loaded with a Tiny server's `TinyCommunity` page so
+    /// `@` mention completion, channel Members, and Details reuse them without waiting on a fetch.
+    pub fn learn_tiny_pictures(&self, account: &AccountKey, members: &[protocol::TinyMember]) {
+        let mut inner = self.0.borrow_mut();
+        let mut changed = false;
+        let before = inner.tiny_pictures.len();
+        inner.tiny_pictures.retain(|key, _| key.account() != *account);
+        if inner.tiny_pictures.len() != before {
+            changed = true;
+        }
+        for member in members {
+            if !member.avatar_path.is_empty() {
+                inner.tiny_pictures.insert(Key::new(account, &member.user_id), std::path::PathBuf::from(&member.avatar_path));
+                changed = true;
+            }
+        }
+        if changed {
+            inner.media_rev += 1;
+        }
     }
 
     /// People a list or an answer just showed us: their presence as chatd had it, and who they
@@ -803,6 +838,20 @@ impl Hub {
         file.map(|file| self.file(account, file, cx))
     }
 
+    /// A person's avatar path on disk: checks `person.avatar` (or what `Hub` already learned for
+    /// `person.key`), triggers a fetch when missing, and falls back to Tiny's cached member file.
+    pub fn person_picture(&self, person: &Person, cx: &mut App) -> Option<std::path::PathBuf> {
+        let learned = person.avatar.is_none().then(|| self.0.borrow().people.get(&person.key).and_then(|known| known.avatar.clone())).flatten();
+        let file = person.avatar.as_ref().or(learned.as_ref());
+        let picture = self.avatar(&person.key.account(), file, cx);
+        picture
+            .as_ref()
+            .and_then(|file| file.path.as_deref())
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| self.0.borrow().tiny_pictures.get(&person.key).cloned())
+    }
+
     fn fetch(&self, cx: &mut App) {
         let wanted = {
             let mut inner = self.0.borrow_mut();
@@ -834,6 +883,7 @@ impl Hub {
                     hub.0.borrow_mut().files.insert((account.clone(), file.id), fetched);
                 }
                 if landed {
+                    hub.0.borrow_mut().media_rev += 1;
                     hub.notify(cx);
                 }
             });

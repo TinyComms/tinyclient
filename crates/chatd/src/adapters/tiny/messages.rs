@@ -216,6 +216,7 @@ pub(crate) fn publish(ctx: &Context, saved: &Saved, names: &HashMap<String, Stri
         .map(|(id, name)| PersonRow {
             id: id.clone(),
             name: name.clone(),
+            avatar: ctx.avatar_of(id),
             ..PersonRow::default()
         })
         .collect();
@@ -228,6 +229,7 @@ pub(crate) fn publish(ctx: &Context, saved: &Saved, names: &HashMap<String, Stri
             people.push(PersonRow {
                 id: block.user_id.clone(),
                 name: title_or(&block.display_name, "Someone"),
+                avatar: ctx.avatar_of(&block.user_id),
                 ..PersonRow::default()
             });
         }
@@ -308,10 +310,12 @@ pub(crate) fn publish(ctx: &Context, saved: &Saved, names: &HashMap<String, Stri
             continue;
         }
         let name = title_or(&direct.peer.display_name, "Someone");
+        let peer_avatar = ctx.avatar_of(&direct.peer.user_id);
         if !people.iter().any(|person| person.id == direct.peer.user_id) {
             people.push(PersonRow {
                 id: direct.peer.user_id.clone(),
                 name: name.clone(),
+                avatar: peer_avatar.clone(),
                 ..PersonRow::default()
             });
         }
@@ -319,6 +323,7 @@ pub(crate) fn publish(ctx: &Context, saved: &Saved, names: &HashMap<String, Stri
         row.space = Some(SPACE.to_owned());
         row.group = Some("directs".to_owned());
         row.peer = Some(direct.peer.user_id.clone());
+        row.avatar = peer_avatar;
         row.position = DIRECTS_AT + index as i32;
         row.call = direct_call(callable);
         row.can_pin = has_pins;
@@ -358,7 +363,7 @@ pub(crate) fn publish(ctx: &Context, saved: &Saved, names: &HashMap<String, Stri
         if !super::safe_id(&group.id) {
             continue;
         }
-        for person in group_people(group) {
+        for person in group_people(ctx, group) {
             if !people.iter().any(|known| known.id == person.id) {
                 people.push(person);
             }
@@ -1024,9 +1029,11 @@ fn direct_upsert(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, 
         return;
     }
     let name = title_or(&direct.peer.display_name, "Someone");
+    let peer_avatar = ctx.avatar_of(&direct.peer.user_id);
     let _ = ctx.people(&[PersonRow {
         id: direct.peer.user_id.clone(),
         name: name.clone(),
+        avatar: peer_avatar.clone(),
         ..PersonRow::default()
     }]);
     let mut group = Group::new("directs", "Direct messages", DIRECTS_AT);
@@ -1036,6 +1043,7 @@ fn direct_upsert(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, 
     row.space = Some(SPACE.to_owned());
     row.group = Some("directs".to_owned());
     row.peer = Some(direct.peer.user_id.clone());
+    row.avatar = peer_avatar;
     row.position = DIRECTS_AT;
     row.call = direct_call(directs_callable(saved));
     // A replayed creation predates any later upgrade. It can add encryption, never remove it.
@@ -4301,6 +4309,10 @@ fn channel_members(
         }
     }
 
+    let avatars = {
+        let mut store = ctx.hub.store();
+        super::manage::register_member_avatars(&mut store, &ctx.account, saved, &dir.members)
+    };
     let mut sections = Vec::new();
     let mut ordered = Vec::new();
     let mut push_group = |name: String, group: Vec<&protocol::TinyMember>| {
@@ -4310,10 +4322,12 @@ fn channel_members(
                 count: group.len() as u32,
             });
             for member in group {
-                ordered.push(protocol::Person::new(
+                let mut person = protocol::Person::new(
                     ctx.key(&member.user_id),
                     member_display_name(member),
-                ));
+                );
+                person.avatar = avatars.get(&member.user_id).cloned();
+                ordered.push(person);
             }
         }
     };
@@ -4918,12 +4932,17 @@ fn people_count(members: usize) -> String {
     if members == 1 { "1 person".to_owned() } else { format!("{members} people") }
 }
 
-fn group_people(group: &WireGroup) -> Vec<PersonRow> {
+fn group_people(ctx: &Context, group: &WireGroup) -> Vec<PersonRow> {
     group
         .members
         .iter()
         .filter(|member| super::safe_id(&member.user_id))
-        .map(|member| PersonRow { id: member.user_id.clone(), name: member_name(member), ..PersonRow::default() })
+        .map(|member| PersonRow {
+            id: member.user_id.clone(),
+            name: member_name(member),
+            avatar: ctx.avatar_of(&member.user_id),
+            ..PersonRow::default()
+        })
         .collect()
 }
 
@@ -4969,7 +4988,7 @@ fn group_upsert(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, g
         return;
     }
     let known = ctx.known(&group.id).ok().flatten();
-    let _ = ctx.people(&group_people(group));
+    let _ = ctx.people(&group_people(ctx, group));
     remember_group(saved, group);
     let mut section = Group::new("directs", "Direct messages", DIRECTS_AT);
     section.kind = GroupKind::Directs;
@@ -5085,7 +5104,17 @@ fn group_heard(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, ki
             let changed = if known { members.and_then(|members| change_group(saved, id, |group| group.members = members)) } else { None };
             match changed {
                 Some(kept) => {
-                    let people: Vec<PersonRow> = kept.members.iter().filter(|member| super::safe_id(&member.user_id)).map(|member| PersonRow { id: member.user_id.clone(), name: member_name(member), ..PersonRow::default() }).collect();
+                    let people: Vec<PersonRow> = kept
+                        .members
+                        .iter()
+                        .filter(|member| super::safe_id(&member.user_id))
+                        .map(|member| PersonRow {
+                            id: member.user_id.clone(),
+                            name: member_name(member),
+                            avatar: ctx.avatar_of(&member.user_id),
+                            ..PersonRow::default()
+                        })
+                        .collect();
                     let _ = ctx.people(&people);
                     group_retitle(ctx, saved, id, &kept);
                 }
@@ -5361,6 +5390,11 @@ fn group_members(ctx: &Context, saved: &Saved, id: &str, offset: u32, limit: u32
         group_fetch(ctx, saved, &HashMap::new(), id);
     }
     let kept = kept_group(saved, id).unwrap_or_default();
+    let dir = directory(saved);
+    let avatars = {
+        let mut store = ctx.hub.store();
+        super::manage::register_member_avatars(&mut store, &ctx.account, saved, &dir.members)
+    };
     let members = kept
         .members
         .iter()
@@ -5368,6 +5402,10 @@ fn group_members(ctx: &Context, saved: &Saved, id: &str, offset: u32, limit: u32
         .take(limit as usize)
         .map(|member| {
             let mut person = protocol::Person::new(ctx.key(&member.user_id), member_name(member));
+            person.avatar = avatars
+                .get(&member.user_id)
+                .cloned()
+                .or_else(|| ctx.hub.store().person(&ctx.key(&member.user_id)).ok().flatten().and_then(|p| p.avatar));
             if !member.reachable {
                 person.status = protocol::TINY_NOT_UPDATED.to_owned();
             }
@@ -6963,6 +7001,63 @@ mod tests {
         assert!(page2.members.is_empty(), "offset=1 skips the single member");
         assert_eq!(page2.sections, vec![protocol::MemberSection { name: "Mods".into(), count: 1 }]);
         assert_eq!(member_hits.load(Ordering::Relaxed), before, "recent directory copy is reused without another GET /v1/members");
+    }
+
+    #[test]
+    fn channel_members_and_people_carry_registered_member_avatars() {
+        let hash = "a".repeat(64);
+        let hash_resp = hash.clone();
+        let (_adapter, ctx, saved) = fixture(move |request| {
+            if request.starts_with("GET /v1/channels ") {
+                return Some(http(200, "OK", r#"{"channels":[{"id":"channel-av","name":"general","position":0}]}"#));
+            }
+            if request.starts_with("GET /v1/members ") {
+                return Some(http(
+                    200,
+                    "OK",
+                    &format!(
+                        r#"[
+                            {{"user_id":"{PEER}","display_name":"Bea","role":"member","roles":[],"avatar":"{hash_resp}"}},
+                            {{"user_id":"{ME}","display_name":"Ada","role":"owner","roles":[]}}
+                        ]"#
+                    ),
+                ));
+            }
+            if request.starts_with("GET /v1/roles ") {
+                return Some(http(200, "OK", r#"[]"#));
+            }
+            None
+        });
+        let live = Live::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        serve(&ctx, &saved, &live, Command::Members { conversation_id: "channel-av".into(), offset: 0, limit: 50, reply: tx });
+        let page = rx.recv().unwrap().expect("Command::Members must answer Ok");
+        let bea = page.members.iter().find(|p| p.key.id == PEER).expect("Bea listed");
+        let expected_id = format!("tiny-avatar-{PEER}-{hash}");
+        let avatar = bea.avatar.as_ref().expect("Bea carries avatar MediaFile");
+        assert_eq!(avatar.id, expected_id);
+        assert_eq!(avatar.kind, protocol::MediaKind::Avatar);
+
+        // Registered in store media table with the Tiny server avatar URL so Request::Fetch works.
+        let stored_media = ctx.hub.store().media(&ctx.account, std::slice::from_ref(&expected_id)).unwrap();
+        assert_eq!(stored_media.len(), 1);
+        assert!(stored_media[0].1.ends_with(&format!("/v1/users/{PEER}/avatar")));
+
+        // Syncing member avatars into person rows gives Request::People (`@` completion) the same avatar.
+        let members = super::super::members_of(&saved).unwrap();
+        let _ = ctx.people(&[PersonRow { id: PEER.into(), name: "Bea".into(), ..PersonRow::default() }]);
+        {
+            let mut store = ctx.hub.store();
+            super::super::manage::sync_member_avatars_in_store(&mut store, &ctx.account, &saved, &members);
+        }
+        let person = ctx.hub.store().person(&ctx.key(PEER)).unwrap().expect("Bea stored");
+        assert_eq!(person.avatar.as_ref().map(|f| f.id.as_str()), Some(expected_id.as_str()));
+
+        // A later name-only update preserves the avatar via ctx.avatar_of.
+        let preserved = ctx.avatar_of(PEER);
+        let _ = ctx.people(&[PersonRow { id: PEER.into(), name: "Bea R.".into(), avatar: preserved, ..PersonRow::default() }]);
+        let person = ctx.hub.store().person(&ctx.key(PEER)).unwrap().expect("Bea still stored");
+        assert_eq!(person.avatar.as_ref().map(|f| f.id.as_str()), Some(expected_id.as_str()));
     }
 
     #[test]
