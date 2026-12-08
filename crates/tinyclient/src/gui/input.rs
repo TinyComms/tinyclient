@@ -404,6 +404,11 @@ pub struct TextInput {
     line_height: Pixels,
     /// How far the text is scrolled: down in a multi-line field, sideways in a single-line one.
     scroll: Pixels,
+    /// When true, prepaint keeps the caret's row inside the viewport. Cleared after painting
+    /// and on wheel/scrollbar scrolling so the user can scroll away from the caret freely.
+    follow_caret: bool,
+    /// Active drag on the multiline scrollbar thumb: pointer's offset from the thumb's top.
+    scrollbar_drag: Option<Pixels>,
     is_selecting: bool,
     list_open: bool,
     alt_submits: bool,
@@ -456,6 +461,8 @@ impl TextInput {
             bounds: None,
             line_height: px(20.),
             scroll: px(0.),
+            follow_caret: true,
+            scrollbar_drag: None,
             is_selecting: false,
             list_open: false,
             alt_submits: false,
@@ -512,6 +519,8 @@ impl TextInput {
         self.editor.set_text(text);
         self.laid = None;
         self.scroll = px(0.);
+        self.follow_caret = true;
+        self.scrollbar_drag = None;
         self.is_selecting = false;
         cx.notify();
         self.schedule_spell(cx);
@@ -568,6 +577,7 @@ impl TextInput {
 
     fn edited(&mut self, cx: &mut Context<Self>) {
         self.edit_menu = None;
+        self.follow_caret = true;
         cx.emit(InputEvent::Changed);
         cx.notify();
         self.schedule_spell(cx);
@@ -613,6 +623,7 @@ impl TextInput {
     fn go(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
         let rows = self.rows();
         self.editor.go(motion, extend, rows.as_ref());
+        self.follow_caret = true;
         if extend { self.publish_primary(cx); }
         cx.notify();
     }
@@ -1115,39 +1126,94 @@ impl TextInput {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.edit_menu = None;
+        if self.editor.is_multiline() {
+            if let (Some(laid), Some(bounds)) = (&self.laid, self.bounds) {
+                let total = self.line_height * laid.rows.len() as f32;
+                if let Some((thumb_top, thumb_len)) = scrollbar_metrics(total, bounds.size.height, self.scroll) {
+                    if event.position.x >= bounds.right() - px(10.) {
+                        let y = event.position.y - bounds.top();
+                        let most = (total - bounds.size.height).max(px(0.));
+                        let travel = (bounds.size.height - thumb_len).max(px(0.));
+                        if y >= thumb_top && y <= thumb_top + thumb_len {
+                            self.scrollbar_drag = Some(y - thumb_top);
+                        } else {
+                            let next_top = (y - thumb_len / 2.).clamp(px(0.), travel);
+                            self.scroll = if travel > px(0.) { most * (next_top / travel) } else { px(0.) };
+                            self.scrollbar_drag = Some(thumb_len / 2.);
+                        }
+                        self.follow_caret = false;
+                        self.is_selecting = false;
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
         let offset = self.index_for_mouse_position(event.position);
         self.is_selecting = select_on_press(&mut self.editor, offset, event.modifiers.shift, event.click_count);
+        self.follow_caret = true;
         if !self.is_selecting { self.publish_primary(cx); }
         cx.notify();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.scrollbar_drag = None;
         if std::mem::replace(&mut self.is_selecting, false) {
             self.publish_primary(cx);
         }
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(grab) = self.scrollbar_drag {
+            if let (Some(laid), Some(bounds)) = (&self.laid, self.bounds) {
+                let total = self.line_height * laid.rows.len() as f32;
+                if let Some((_, thumb_len)) = scrollbar_metrics(total, bounds.size.height, self.scroll) {
+                    let most = (total - bounds.size.height).max(px(0.));
+                    let travel = (bounds.size.height - thumb_len).max(px(0.));
+                    let next_top = (event.position.y - bounds.top() - grab).clamp(px(0.), travel);
+                    let next = if travel > px(0.) { most * (next_top / travel) } else { px(0.) };
+                    self.follow_caret = false;
+                    if next != self.scroll {
+                        self.scroll = next;
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
         if self.is_selecting {
             self.editor.select_to(self.index_for_mouse_position(event.position));
+            self.follow_caret = true;
             cx.notify();
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Scrolls a multi-line field by one wheel event. Returns `true` when the field overflows
+    /// (and therefore owns the scroll gesture), `false` when it fits without scrolling.
+    pub fn scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) -> bool {
         let (Some(laid), Some(bounds)) = (&self.laid, self.bounds) else {
-            return;
+            return false;
         };
         if !self.editor.is_multiline() {
-            return;
+            return false;
         }
         let most = (self.line_height * laid.rows.len() as f32 - bounds.size.height).max(px(0.));
+        if most <= px(0.) {
+            return false;
+        }
         let next = (self.scroll - event.delta.pixel_delta(self.line_height).y).clamp(px(0.), most);
+        self.follow_caret = false;
         if next != self.scroll {
             self.scroll = next;
             cx.notify();
         }
-        cx.stop_propagation();
+        true
+    }
+
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.scroll_wheel(event, cx) {
+            cx.stop_propagation();
+        }
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
@@ -1176,6 +1242,18 @@ impl TextInput {
             (self.scroll, px(0.))
         }
     }
+}
+
+/// Scrollbar thumb `(top, height)` relative to `bounds.top()` when multiline text overflows.
+fn scrollbar_metrics(total: Pixels, view_height: Pixels, scroll: Pixels) -> Option<(Pixels, Pixels)> {
+    if total <= view_height || view_height <= px(0.) {
+        return None;
+    }
+    let length = (view_height * (view_height / total)).max(px(16.)).min(view_height);
+    let travel = (view_height - length).max(px(0.));
+    let most = total - view_height;
+    let at = if most > px(0.) { travel * (scroll.clamp(px(0.), most) / most) } else { px(0.) };
+    Some((at, length))
 }
 
 #[derive(Debug, PartialEq)]
@@ -1277,6 +1355,7 @@ impl EntityInputHandler for TextInput {
         cx: &mut Context<Self>,
     ) {
         self.editor.select_utf16(range_utf16);
+        self.follow_caret = true;
         cx.notify();
     }
 
@@ -1651,15 +1730,25 @@ impl Element for TextElement {
         let caret_row = laid.row_of(if empty { 0 } else { input.editor.cursor() });
         let caret_x = laid.x(&laid.rows[caret_row], caret);
 
-        // Keep the caret's line in view, and never scroll past the text.
+        // Follow the caret only after an edit, motion, or selection drag; manual wheel and
+        // scrollbar scrolling stays where the user put it, clamped to the text height.
         let mut scroll = input.scroll;
         if multiline {
-            let top = line_height * caret_row as f32;
             let most = (line_height * laid.rows.len() as f32 - bounds.size.height).max(px(0.));
-            if !input.is_selecting || top < scroll || top + line_height > scroll + bounds.size.height {
+            if input.follow_caret {
+                let top = line_height * caret_row as f32;
                 scroll = scroll.clamp((top + line_height - bounds.size.height).max(px(0.)), top);
             }
             scroll = scroll.clamp(px(0.), most);
+            if !input.follow_caret && most > px(0.) {
+                let caret_top = line_height * caret_row as f32;
+                if caret_top + line_height <= scroll || caret_top >= scroll + bounds.size.height {
+                    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!("composer: multiline input scrolled away from caret");
+                    }
+                }
+            }
         } else {
             let room = bounds.size.width - px(2.);
             scroll = scroll.clamp((caret_x - room).max(px(0.)), caret_x);
@@ -1713,13 +1802,10 @@ impl Element for TextElement {
             Vec::new()
         };
         let total = line_height * laid.rows.len() as f32;
-        let thumb = (multiline && total > bounds.size.height).then(|| {
-            let length = (bounds.size.height * (bounds.size.height / total)).max(px(16.));
-            let travel = bounds.size.height - length;
-            let at = travel * (scroll_y / (total - bounds.size.height));
+        let thumb = multiline.then(|| scrollbar_metrics(total, bounds.size.height, scroll_y)).flatten().map(|(at, length)| {
             fill(
                 Bounds::new(point(bounds.right() - px(4.), bounds.top() + at), size(px(4.), length)),
-                theme::selected(),
+                if input.scrollbar_drag.is_some() { theme::text_soft() } else { theme::selected() },
             )
             .corner_radii(px(2.))
         });
@@ -1781,6 +1867,7 @@ impl Element for TextElement {
             input.bounds = Some(bounds);
             input.line_height = line_height;
             input.scroll = if input.editor.is_multiline() { scroll_y } else { scroll_x };
+            input.follow_caret = false;
         });
     }
 }
@@ -1924,6 +2011,67 @@ mod secret_input_gui_tests {
         window.update(|this, window, _| assert!(this.send.is_focused(window)));
         window.simulate_keystrokes("shift-tab");
         window.update(|this, window, cx| assert!(this.input.focus_handle(cx).is_focused(window)));
+    }
+
+    #[test]
+    fn multiline_wheel_scroll_moves_away_from_caret_and_stays_across_redraws() {
+        use gpui::{Div, ParentElement};
+
+        struct Host {
+            input: Entity<TextInput>,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> Div {
+                div().w(px(360.)).flex().flex_col().child(div().w_full().flex().child(self.input.clone()))
+            }
+        }
+
+        let mut app = gpui::TestApp::new();
+        let mut window = app.open_window(|window, cx| {
+            bind_keys(cx);
+            let input = cx.new(|cx| {
+                let mut field = TextInput::multiline("Write a message", cx);
+                let lines = (1..=18).map(|i| format!("Line {i} of a long chat draft")).collect::<Vec<_>>().join("\n");
+                field.set_text(&lines, cx);
+                field
+            });
+            window.focus(&input.focus_handle(cx), cx);
+            Host { input }
+        });
+        window.draw();
+        let at_bottom = window.read(|host, cx| host.input.read(cx).scroll);
+        assert!(at_bottom > px(0.), "long draft with caret at end should start scrolled down");
+
+        // Wheel up away from the caret at the bottom; redrawing must keep the new scroll offset.
+        window.update(|host, _, cx| {
+            let event = ScrollWheelEvent {
+                delta: gpui::ScrollDelta::Lines(point(0., 6.)),
+                ..Default::default()
+            };
+            assert!(host.input.update(cx, |input, cx| input.scroll_wheel(&event, cx)));
+        });
+        window.draw();
+        let after_up = window.read(|host, cx| host.input.read(cx).scroll);
+        assert!(after_up < at_bottom, "wheel up must stay scrolled up after prepaint/paint (got {after_up:?}, was {at_bottom:?})");
+
+        // Wheel down moves forward and also sticks across redraws.
+        window.update(|host, _, cx| {
+            let event = ScrollWheelEvent {
+                delta: gpui::ScrollDelta::Lines(point(0., -2.)),
+                ..Default::default()
+            };
+            assert!(host.input.update(cx, |input, cx| input.scroll_wheel(&event, cx)));
+        });
+        window.draw();
+        let after_down = window.read(|host, cx| host.input.read(cx).scroll);
+        assert!(after_down > after_up && after_down <= at_bottom, "wheel down must move scroll forward");
+
+        // Typing brings the caret at the bottom back into view.
+        window.update(|host, _, cx| host.input.update(cx, |input, cx| input.insert("!", cx)));
+        window.draw();
+        let after_type = window.read(|host, cx| host.input.read(cx).scroll);
+        assert_eq!(after_type, at_bottom, "typing should follow the caret back into view");
     }
 
     #[test]
@@ -2163,5 +2311,16 @@ mod tests {
         assert_eq!(single.selected_text(), "hello world");
         assert_eq!(super::exported_text(single.selected_text(), false).as_deref(), Some("hello world"));
         assert_eq!(super::exported_text(single.selected_text(), true), None);
+    }
+
+    #[test]
+    fn scrollbar_metrics_maps_top_middle_and_bottom() {
+        use gpui::px;
+        assert_eq!(super::scrollbar_metrics(px(100.), px(160.), px(0.)), None);
+        let (top, len) = super::scrollbar_metrics(px(320.), px(160.), px(0.)).unwrap();
+        assert_eq!(top, px(0.));
+        assert_eq!(len, px(80.));
+        let (bot, _) = super::scrollbar_metrics(px(320.), px(160.), px(160.)).unwrap();
+        assert_eq!(bot, px(80.));
     }
 }
