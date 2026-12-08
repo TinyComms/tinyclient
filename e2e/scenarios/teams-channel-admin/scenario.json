@@ -1,0 +1,12 @@
+{
+  "id": "teams-channel-admin",
+  "title": "A Teams channel is renamed where the person may, deleted where the team lets them be, and kept where it does not",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone build is the demo, with invented data and no network: it has no Teams account whose channel could be renamed or deleted.",
+    "ios": "The lab's phone build is the demo, with invented data and no network: it has no Teams account whose channel could be renamed or deleted."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

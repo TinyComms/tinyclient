@@ -484,7 +484,12 @@ impl Teams {
         })
     }
 
-    /// Deletes a non-General Teams channel where allowed and removes it from the local store.
+    /// Deletes a Teams channel where the signed-in person may, with the middle tier's call
+    /// (`DELETE {middleTier}/beta/teams/{team}/channels/{channel}`) that creates a channel's
+    /// other half, and takes the channel and its reply chains out of the store, so out of the
+    /// tree and the window. Whether they may is the row's `rights.delete_channel`, read off the
+    /// team's member settings when the teams were listed: General is never deleted, and where
+    /// the right is missing Teams is not asked. What Teams itself refuses stays, in words.
     pub(super) fn delete_channel(&self, conversation: &str) -> Result<(), Fault> {
         if super::chain_of(conversation).is_some() {
             return Err(Fault::Refused {
@@ -511,6 +516,20 @@ impl Teams {
                 message: "The General channel cannot be deleted.".to_owned(),
             });
         }
+        // A listed channel that is read-only is in an archived team, or archived itself. A
+        // channel only previewed is read-only too, but not joined.
+        if row.read_only && row.joined {
+            return Err(Fault::Refused {
+                status: 400,
+                message: "This channel is archived, so it cannot be deleted here.".to_owned(),
+            });
+        }
+        if !row.rights.delete_channel {
+            return Err(Fault::Refused {
+                status: 403,
+                message: "Only team owners, or members the team's settings allow, can delete this channel.".to_owned(),
+            });
+        }
         let team_id = row.space.as_deref().unwrap_or(thread);
         let url = format!(
             "{}/beta/teams/{}/channels/{}",
@@ -526,6 +545,7 @@ impl Teams {
                 },
                 other => other,
             })?;
+        self.state().pinned_channels.retain(|id| id != thread);
         self.ctx.conversation_gone(thread)?;
         Ok(())
     }

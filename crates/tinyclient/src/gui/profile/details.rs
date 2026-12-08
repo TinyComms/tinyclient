@@ -389,7 +389,8 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         || facts::can_add_members(row)
         || facts::can_edit_picture(row)
         || facts::can_manage_settings(row)
-        || facts::can_view_admin_log(row);
+        || facts::can_view_admin_log(row)
+        || facts::can_delete_channel(row);
     if show_manage {
         let mut manage_bar = div().mt(px(10.)).flex().flex_wrap().items_center().gap(px(6.));
         if facts::can_rename(row) {
@@ -586,6 +587,21 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                     .px(px(8.))
                     .type_small()
                     .on_click(cx.listener(move |pane, _, _, cx| pane.load_admin_log(key.clone(), cx))),
+            );
+        }
+        if facts::can_delete_channel(row) {
+            let key = row.key.clone();
+            let name = row.title.clone();
+            // Last, because it is the one that cannot be taken back. It asks the same way a
+            // channel's row menu does on Discord: the name typed out.
+            manage_bar = manage_bar.child(
+                button("details-delete-channel", ButtonKind::Danger, "Delete channel…")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .type_small()
+                    .on_click(cx.listener(move |pane, _, _, cx| {
+                        pane.shell_do(cx, |shell, cx| shell.open_delete_channel(key.clone(), name.clone(), false, cx));
+                    })),
             );
         }
         top = top.child(manage_bar);

@@ -74,7 +74,7 @@ These are part of the goal. They are not in the product yet, so each one opens i
 
 | Not yet | Until then |
 | --- | --- |
-| Admin on Discord, Slack, Teams, and Telegram | Open in the official app. Tiny server settings are in the Tiny column. |
+| Admin on Discord, Slack, and Telegram; on Teams, making a team, changing its owners, moderating a channel and archiving a team | Open in the official app. What a Teams team needs day to day is here: a team is joined by its link or code and left from its menu, the same menu adds a channel, and a channel's Details rename it and, where the team lets the signed-in person, delete it (never General). None of it has run on a real account yet: it is proved on a scripted wire. Tiny server settings are in the Tiny column. |
 | Slack workflows, Teams tabs, Discord activities, Telegram mini apps | A Slack shortcut link is labeled Workflow · Open in Slack. The others open in the official app. |
 | Bot buttons, menus, modals, slash-command forms | The text, images, and links render. The controls open in the official app. |
 | Canvases, lists, Loop, whiteboards | A link card |
