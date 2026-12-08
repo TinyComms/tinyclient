@@ -38,7 +38,7 @@ const PEOPLE: &[Listed] = &[
     (
         "Ari Chen",
         "ari",
-        Presence::Away,
+        Presence::Idle,
         "On a field visit",
         Relation::Contact,
     ),
