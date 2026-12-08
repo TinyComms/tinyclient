@@ -45,7 +45,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     let channel = Key::new(&account, CHANNEL);
     let lines = [
         (0, 8, "Mattermost's canonical name for 🌬️ is :wind_blowing_face:."),
-        (1, 6, "A few more picker checks: 😮‍💨 :face_exhaling: · 😵‍💫 :face_with_spiral_eyes: · 🫠 :melting_face:."),
+        (1, 6, "Picker checks: 😌 :relaxed: · 🙁 :frowning_face: · 😮‍💨 :face_exhaling: · 😵‍💫 :face_with_spiral_eyes: · 🫠 :melting_face:."),
         (usize::MAX, 2, "Compare each glyph in the emoji picker, then try it in a reply."),
     ];
     s.script(&channel, &cast, &me, &lines)?;
@@ -67,6 +67,7 @@ mod tests {
         let page = store.messages(&channel, &protocol::Page::Newest, 10, crate::hub::now()).unwrap().unwrap();
         let text: Vec<_> = page.messages.iter().map(|message| message.text.as_str()).collect();
         assert!(text.iter().any(|line| line.contains(":wind_blowing_face:")));
+        assert!(text.iter().any(|line| line.contains(":relaxed:") && line.contains(":frowning_face:")));
         assert!(text.iter().any(|line| line.contains(":face_exhaling:")));
         assert!(text.iter().any(|line| line.contains(":face_with_spiral_eyes:")));
     }
