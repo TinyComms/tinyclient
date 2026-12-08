@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn demo_has_mattermost_shortcode_and_reaction_examples() {
-        let (_dir, store) = seeded();
+        let (_dir, mut store) = seeded();
         let account = account();
         let channel = Key::new(&account, EMOJI);
         let page = store
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn demo_covers_mattermost_channels_chats_unread_and_threads() {
-        let (_dir, store) = seeded();
+        let (_dir, mut store) = seeded();
         let account = account();
         let tree = store
             .tree(&Key::new(&account, SPACE), 0, 100)
