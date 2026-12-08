@@ -110,11 +110,17 @@ impl Cache {
     }
 
     /// The cache as an earlier run kept it. One that cannot be read is empty: its links are
-    /// looked up again, which costs a request and is never wrong.
+    /// looked up again, which costs a request and is never wrong. What is kept is bounded as it
+    /// is written, and bounded again here, so a note written by hand, or by a run with other
+    /// limits, gives the cache no more than it holds: a link too long to keep is not kept and
+    /// takes no place from the others, and past the cap the oldest leave.
     pub fn read(kept: &str) -> Cache {
         let bare: Vec<String> = serde_json::from_str(kept).unwrap_or_default();
+        // A link too long to keep is not kept, and takes no place from the ones that are.
+        let bare: Vec<String> = bare.into_iter().filter(|url| url.len() <= LINK_CAP).collect();
+        let extra = bare.len().saturating_sub(CACHE_CAP);
         Cache {
-            links: bare.into_iter().map(|url| (url, None)).collect(),
+            links: bare.into_iter().skip(extra).map(|url| (url, None)).collect(),
             failed: Vec::new(),
         }
     }
@@ -589,7 +595,7 @@ Connection: close
         let Looked::Preview(first) = found else {
             panic!("a preview");
         };
-        assert_eq!(first.title, "Tiny &amp; Fast");
+        assert_eq!(first.title, "Tiny & Fast", "what a page says is decoded, as the window shows it");
         assert_eq!(first.site, "Example News");
         assert_eq!(first.description, "A short summary.");
         assert!(!kept, "a link with a preview keeps it on its message, so the note does not change");
@@ -672,13 +678,37 @@ Connection: close
     fn a_failed_lookup_takes_no_place_from_the_pages_that_are_kept() {
         let mut cache = Cache::default();
         assert!(cache.insert("https://example.com/bare", Looked::NoPreview));
-        for n in 0..CACHE_CAP {
+        // One failed lookup more than the cache keeps.
+        for n in 0..=CACHE_CAP {
             assert!(!cache.insert(&format!("https://example.com/down/{n}"), Looked::Failed));
         }
         assert_eq!(cache.get("https://example.com/bare"), Some(Looked::NoPreview), "a page that said it has no preview is still kept");
         assert_eq!(cache.kept(), r#"["https://example.com/bare"]"#);
+        assert_eq!(cache.links.len(), 1, "a failed lookup takes no place from the pages that are kept");
+        assert_eq!(cache.failed.len(), CACHE_CAP);
         assert_eq!(cache.get("https://example.com/down/0"), None, "the oldest failed lookup left first");
-        assert_eq!(cache.get(&format!("https://example.com/down/{}", CACHE_CAP - 1)), Some(Looked::Failed));
+        assert_eq!(cache.get("https://example.com/down/1"), Some(Looked::Failed));
+        assert_eq!(cache.get(&format!("https://example.com/down/{CACHE_CAP}")), Some(Looked::Failed));
+    }
+
+    #[test]
+    fn a_note_holds_no_more_than_the_cache_does_and_no_link_too_long() {
+        // A note is written oldest first, as `kept` writes it.
+        let mut note: Vec<String> = (0..CACHE_CAP + 5).map(|n| format!("https://example.com/{n}")).collect();
+        note.push(format!("https://example.com/{}", "a".repeat(LINK_CAP)));
+        let cache = Cache::read(&serde_json::to_string(&note).unwrap());
+        assert_eq!(cache.links.len(), CACHE_CAP, "the newest are kept and the oldest leave");
+        assert_eq!(cache.get("https://example.com/5"), Some(Looked::NoPreview), "the oldest that is kept");
+        assert_eq!(cache.get("https://example.com/4"), None, "the newest of the five that leave a note too long to be held");
+        assert_eq!(cache.get("https://example.com/0"), None);
+        assert_eq!(cache.get(&note[CACHE_CAP + 5]), None, "the newest of all is too long to keep, so it is not kept");
+        // What a run of this code wrote is read as it was.
+        let mut written = Cache::default();
+        for n in 0..CACHE_CAP {
+            written.insert(&format!("https://example.com/{n}"), Looked::NoPreview);
+        }
+        assert_eq!(Cache::read(&written.kept()).links.len(), CACHE_CAP);
+        assert!(Cache::read("not a list of links").links.is_empty(), "a note that cannot be read is empty");
     }
 
     #[test]

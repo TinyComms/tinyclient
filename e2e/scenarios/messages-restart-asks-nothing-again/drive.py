@@ -1,29 +1,32 @@
 #!/usr/bin/env python3
-"""After a restart chatd asks neither the phone nor the pages again for what a Messages chat already has.
+"""After a restart chatd asks the phone for no page again that a Messages chat read, and no page
+again that already said it has no preview.
 
 Starts this build's chatd with the scripted phone (TINYCLIENT_MESSAGES_FAKE) on an isolated
 TINYCLIENT_DIR, steers it over its control file the way tests/messages.rs does, and speaks
 chatd's real socket. The phone scripts Grace's chat with a hundred lines, and a page server on
 loopback counts what chatd asks it for.
 
-The first run reads the chat back to its first line and shows two links from Grace: a page with
-no preview to show and a page with one. chatd is then stopped and started again on the same
-directory. The fixed build asks the phone for no page of the unchanged chat, fetches neither
-link again, and looks six links up one at a time. A build from before the fix asks for the
-newest page again, fetches the link without a preview again, and fetches the six at once, so
-this driver fails there.
+The first run reads the chat back to its first line and shows three links from Grace: a page
+that says nothing about itself, a page that is down, and a page with a preview. chatd is then
+stopped and started again on the same directory. The fixed build asks the phone for no page of
+the unchanged chat, fetches neither the page that said nothing nor the one with a preview
+again, and looks six links up one at a time. The page that was down is asked for once more: that
+it could not be got says nothing about the link, and the site may be up by now. A build from
+before the change asks for the newest page again, fetches the page that said nothing again, and
+fetches the six at once, so this driver fails there.
 
-Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR. E2E_NO_WINDOW=1 skips opening the window, for
-a run with no display.
+Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR. E2E_NO_WINDOW=1 skips the window, for a run with
+no display.
 
-Over each chatd this build's window is open on chatd's own directory, so the recording shows
-the app. The pages, what chatd asked the phone for and how many it asked at once are in no text
-the app prints, so they are read from the page server's count and from chatd over its socket.
-Two steps are red on the commit before this change because of chatd's code: "a link that had no
-preview is not fetched again after a restart" and "six links are looked up one at a time, not a
-thread each". "an unchanged chat is not asked for a page again" is red there only because that
-commit's scripted phone says of no chat when it changed; "a kept preview is not fetched again
-after a restart" passes there too, and shows nothing new.
+This build's window is open once for the whole run, on chatd's own directory, so the recording
+shows the app: the Mac's recorder films the one process `app.pid` names and no other. When the
+first chatd is gone, the window starts the second one itself, as it does when chatd dies;
+without a window the driver starts it. The pages, what chatd asked the phone for and how many it
+asked at once are in no text the app prints, so they are read from the page server's count and
+from chatd over its socket. Three steps are red on `main`: a page that said it has no preview is
+fetched again after a restart, a kept preview is fetched again, and six links are looked up at
+once. That a chat is not asked for a page again is on `main` since #1028, and passes there too.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -102,24 +105,28 @@ def served_by(stream):
     return server.value
 
 
-def connect(data, pid, seen):
+def socket_of(data, pid, seen):
     """chatd's chat socket, opened the way the window opens it. On Unix it is `chat.sock` under
-    the scratch directory. On Windows it is a named pipe chatd names after that path, so the
-    driver lists the machine's chat pipes before chatd starts (`seen`) and again now, opens
-    each one that appeared since, and keeps the one served by the chatd it started: it never
-    writes to another tinyclient. Raises OSError while chatd's pipe is not open yet."""
+    the scratch directory. On Windows it is a named pipe chatd names after that path: every
+    chatd on this directory makes the same one. Given the `pid` of a chatd just started, the
+    driver lists the machine's chat pipes before chatd starts (`seen`) and again now, opens each
+    one that appeared since, and keeps the one served by that chatd: it never writes to another
+    tinyclient. Without a pid it is the pipe found that way before (`Chat.pipe`). Raises OSError
+    while chatd's pipe is not open yet."""
     if sys.platform != "win32":
         stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         stream.settimeout(5)
         stream.connect(os.path.join(data, "chat.sock"))
         return stream
-    for name in chat_pipes() - seen:
+    names = chat_pipes() - seen if pid is not None else {Chat.pipe}
+    for name in names:
         try:
             stream = open("\\\\.\\pipe\\" + name, "r+b", buffering=0)
         except OSError:
-            # Busy this instant. It is looked at again on the next pass.
+            # Busy this instant, or gone. It is looked at again on the next pass.
             continue
-        if served_by(stream) == pid:
+        if pid is None or served_by(stream) == pid:
+            Chat.pipe = name
             return stream
         # Another chatd's, started in the same moment.
         seen.add(name)
@@ -157,7 +164,6 @@ def window_open(window, data):
         return False
 
 
-
 def write_all(stream, data):
     view = memoryview(data)
     while view:
@@ -168,8 +174,13 @@ def write_all(stream, data):
 
 
 class Chat:
-    def __init__(self, data, pid, seen):
-        self.stream = connect(data, pid, seen)
+    """A connection to chatd's chat socket. `pipe` is the name of the Windows pipe chatd makes
+    on this run's directory, found once by the process that served it."""
+
+    pipe = None
+
+    def __init__(self, data, pid=None, seen=None):
+        self.stream = socket_of(data, pid, seen)
 
     def ask(self, request):
         body = json.dumps(request, separators=(",", ":")).encode()
@@ -239,7 +250,7 @@ def key(id):
     return {"network": "messages", "account": ME, "id": id}
 
 
-def wait(what, chat, look, seconds=15):
+def wait(what, look, seconds=15):
     deadline = time.time() + seconds
     while time.time() < deadline:
         found = look()
@@ -335,6 +346,35 @@ def running(process, data, seen, what):
     return None
 
 
+def restarted(data, before):
+    """A connection to the chatd the window started in place of the one that answered `before`
+    as `Status.started`: the same socket, and a chatd that began later. None while the old one
+    still answers or no new one does."""
+    def other():
+        try:
+            chat = Chat(data)
+        except OSError:
+            return None
+        status = ask(chat, {"op": "status"})
+        if not status or status.get("started") in (None, before):
+            chat.close()
+            return None
+        return chat
+
+    return wait("the window starts chatd again once the first one is gone", other, 30)
+
+
+def answering(data):
+    """True while a chatd still answers on `data`."""
+    try:
+        chat = Chat(data)
+    except OSError:
+        return False
+    live = ask(chat, {"op": "status"}) is not None
+    chat.close()
+    return live
+
+
 def steer(control, line):
     """Appends a line to the phone's control file and waits until the phone has taken it."""
     deadline = time.time() + 10
@@ -365,6 +405,8 @@ LOCK = threading.Lock()
 PAGE = (b'<!doctype html><html><head><meta property="og:title" content="Kept page">'
         b'<meta property="og:site_name" content="Club News">'
         b'<meta property="og:description" content="Tuesday at seven."></head><body>ok</body></html>')
+# A page that answers and says nothing about itself: there is no preview to get, and that is kept.
+BARE = b'<!doctype html><html><head></head><body><p>Nothing to show here.</p></body></html>'
 
 
 class Pages(BaseHTTPRequestHandler):
@@ -380,7 +422,12 @@ class Pages(BaseHTTPRequestHandler):
         with LOCK:
             # Counted out before the answer: a client that comes back at once is never two.
             COUNT[0] -= 1
-        status, body = (404, b"gone") if self.path == "/dead" else (200, PAGE)
+        if self.path.startswith("/dead"):
+            status, body = (404, b"gone")
+        elif self.path.startswith("/bare/"):
+            status, body = (200, BARE)
+        else:
+            status, body = (200, PAGE)
         self.send_response(status)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
@@ -403,50 +450,33 @@ def hits(path):
 
 def drive(chatd_bin, tiny_bin, data, base):
     control, calls = (os.path.join(data, name) for name in ("messages.ctl", "messages.calls"))
+    bare = "See " + base + "/bare/kept"
     dead = "See " + base + "/dead"
     good = "Look at " + base + "/good"
     read = empty = 0
 
-    def with_chatd(run, what, act):
-        """chatd on the profile for `act` to steer through its socket, and stopped after."""
-        process, logs, env, seen = start(chatd_bin, data, run)
-        chat = running(process, data, seen, what)
-        window = None
-        try:
-            if chat is not None:
-                if not NO_WINDOW:
-                    window = open_window(tiny_bin, data, env)
-                    opened = wait_until(30, lambda: window.poll() is not None or window_open(window, data))
-                    step("the window opens on chatd's own directory", opened and window_open(window, data))
-                act(chat)
-        finally:
-            stop(window)
-            if chat:
-                chat.close()
-            stop(process)
-            for handle in logs:
-                handle.close()
-
     def first(chat):
         nonlocal read, empty
         # The first run reads Grace's chat back to its first line.
-        if wait("Messages is connected", chat, lambda: connected(chat)) is None:
+        if wait("Messages is connected", lambda: connected(chat)) is None:
             return
-        if wait("the phone's hundred lines are read back to the first", chat, lambda: (len(lines(chat)) == 100) or None) is None:
+        if wait("the phone's hundred lines are read back to the first", lambda: (len(lines(chat)) == 100) or None) is None:
             return
-        if wait("the chat with no message is read too", chat, lambda: (asked(calls, "history " + CLUB) >= 1) or None) is None:
+        if wait("the chat with no message is read too", lambda: (asked(calls, "history " + CLUB) >= 1) or None) is None:
             return
         read, empty = asked(calls, "history " + GRACE), asked(calls, "history " + CLUB)
         step("the hundred lines came in %d pages" % read, read >= 3)
 
-        # Links are looked up first asked first answered, so the one with no page is done
-        # once the other shows its preview.
-        step("Grace sends a link to a page with no preview", steer(control, "incoming grace " + dead))
+        # Links are looked up one after another, first asked first answered, so all three are
+        # done once the last shows its preview.
+        step("Grace sends a link to a page that says nothing about itself", steer(control, "incoming grace " + bare))
+        step("Grace sends a link to a page that is down", steer(control, "incoming grace " + dead))
         step("Grace sends a link to a page with a preview", steer(control, "incoming grace " + good))
-        kept = wait("the page's preview is kept on its message", chat, lambda: preview(chat, "/good"))
+        kept = wait("the page's preview is kept on its message", lambda: preview(chat, "/good"))
         if kept is not None:
             step("the preview is the page's own", kept.get("title") == "Kept page" and kept.get("site") == "Club News")
-        step("the link with no page was looked up once", hits("/dead") == 1)
+        step("the page that says nothing was looked up once", hits("/bare/kept") == 1)
+        step("the page that is down was looked up once", hits("/dead") == 1)
         step("the page with a preview was looked up once", hits("/good") == 1)
 
     def shown(chat):
@@ -455,9 +485,9 @@ def drive(chatd_bin, tiny_bin, data, base):
     def second(chat):
         # The chat with no message is asked for on every connection. That ask says the
         # background read has had its turn over the chats, Grace's included.
-        if wait("Messages is connected again", chat, lambda: connected(chat)) is None:
+        if wait("Messages is connected again", lambda: connected(chat)) is None:
             return
-        if wait("the background read has had its turn", chat, lambda: (asked(calls, "history " + CLUB) > empty) or None) is None:
+        if wait("the background read has had its turn", lambda: (asked(calls, "history " + CLUB) > empty) or None) is None:
             return
         time.sleep(1.0)
         step("an unchanged chat is not asked for a page again", asked(calls, "history " + GRACE) == read)
@@ -469,24 +499,68 @@ def drive(chatd_bin, tiny_bin, data, base):
              still is not None and still.get("title") == "Kept page")
         step("a kept preview is not fetched again after a restart", hits("/good") == 1)
 
-        step("Grace sends the message with the other link again", steer(control, "incoming grace " + dead))
+        step("Grace sends the message with the silent link again", steer(control, "incoming grace " + bare))
         time.sleep(1.0)
-        step("a link that had no preview is not fetched again after a restart", hits("/dead") == 1)
+        step("a page that said it has no preview is not fetched again after a restart", hits("/bare/kept") == 1)
+
+        # That the page could not be got says nothing about the link, and the site may be up by
+        # now: it is asked for again.
+        step("Grace sends the message with the link that was down again", steer(control, "incoming grace " + dead))
+        step("a page that could not be got is asked for again", wait_until(5, lambda: hits("/dead") == 2))
 
         # Six lines of different lengths: the scripted phone names a message after its length.
         for n in range(SLOW):
             steer(control, "incoming grace %s%d %s/slow/%d" % ("#" * (n + 1), n, base, n))
-        if wait("six slow pages each show their preview", chat, lambda: shown(chat), 20) is None:
+        if wait("six slow pages each show their preview", lambda: shown(chat), 20) is None:
             return
         step("six links are looked up one at a time, not a thread each", COUNT[1] == 1)
         step("each slow page was looked up once", all(hits("/slow/%d" % n) == 1 for n in range(SLOW)))
 
-    with_chatd(1, "chatd opens its socket", first)
-    if not read:
-        # Nothing was read, so there is nothing to compare a restart with.
-        return
-    # The second run finds everything the first one stored.
-    with_chatd(2, "chatd opens its socket again", second)
+    # One chatd on the profile for each run, steered through its socket, and the window open on
+    # it from the first to the last step.
+    process, logs, env, seen = start(chatd_bin, data, 1)
+    chat = None
+    window = None
+    try:
+        chat = running(process, data, seen, "chatd opens its socket")
+        if chat is not None:
+            if not NO_WINDOW:
+                window = open_window(tiny_bin, data, env)
+                opened = wait_until(30, lambda: window.poll() is not None or window_open(window, data))
+                step("the window opens on chatd's own directory", opened and window_open(window, data))
+            first(chat)
+        if not read:
+            # Nothing was read, so there is nothing to compare a restart with.
+            return
+        # The second run finds everything the first one stored. The first chatd is asked to
+        # stop, and the window starts the next one itself, as it does when chatd dies.
+        before = (ask(chat, {"op": "status"}) or {}).get("started")
+        step("chatd stops when it is asked", ask(chat, {"op": "shutdown"}) is not None)
+        chat.close()
+        chat = None
+        if window is None:
+            stop(process)
+            for handle in logs:
+                handle.close()
+            process, logs, env, seen = start(chatd_bin, data, 2)
+            chat = running(process, data, seen, "chatd opens its socket again")
+        else:
+            chat = restarted(data, before)
+        if chat is not None:
+            second(chat)
+    finally:
+        # The window first: a shell that outlives its chatd starts another.
+        stop(window)
+        if chat is not None:
+            # Not this driver's process when the window started it: asked over its socket, as
+            # the window asks at quit.
+            ask(chat, {"op": "shutdown"})
+            chat.close()
+        stop(process)
+        for handle in logs:
+            handle.close()
+        if chat is not None:
+            step("chatd is gone when the run is over", wait_until(10, lambda: not answering(data)))
 
 
 if __name__ == "__main__":

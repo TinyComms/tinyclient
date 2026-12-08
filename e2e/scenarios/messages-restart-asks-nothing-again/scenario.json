@@ -1,6 +1,6 @@
 {
   "id": "messages-restart-asks-nothing-again",
-  "title": "After a restart chatd asks neither the phone nor the pages again for what a Messages chat already has",
+  "title": "After a restart chatd asks the phone for no page again that a Messages chat read, and no page again that already said it has no preview",
   "platforms": ["windows", "macos", "linux"],
   "not_applicable": {
     "android": "The phone proof build does not run desktop chatd. The background read of a chat and its link previews are chatd's.",

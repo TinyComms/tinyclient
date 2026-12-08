@@ -687,9 +687,13 @@ struct Account {
     /// The links looked up for this account, each with its preview or with none. A page that
     /// said it has no preview is kept in the store, so a restart does not ask for it again; a
     /// lookup that failed is not, so a restart asks again.
+    /// One cache and one queue for every connection of the account, made where the adapter
+    /// starts: a reconnect makes a new `Account`, and a link that still waited is then looked up
+    /// by the same thread, and its note is the one cache's. A cache for each connection would
+    /// let the old one's thread write its note over the new one's.
     unfurls: Arc<Mutex<crate::unfurl::Cache>>,
     /// Where links wait for the one thread that looks them up.
-    unfurl_queue: crate::unfurl::Queue,
+    unfurl_queue: Arc<crate::unfurl::Queue>,
 }
 
 impl Account {
@@ -721,6 +725,8 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         send_tx.clone(),
         bg_tx.clone(),
     );
+    // Read once, and one thread, for every connection this adapter makes.
+    let (unfurls, unfurl_queue) = (Arc::new(Mutex::new(load_unfurls(&ctx))), Arc::new(crate::unfurl::Queue::start()));
     std::thread::Builder::new()
         .name("messages-link".into())
         .spawn(move || {
@@ -733,6 +739,8 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                     &socket_scheduled,
                     &link_send_tx,
                     &link_bg_tx,
+                    &unfurls,
+                    &unfurl_queue,
                     &mut gate,
                 )
             });
@@ -963,6 +971,8 @@ fn connect(
     scheduled: &Arc<Mutex<Vec<ScheduledSend>>>,
     send_tx: &std::sync::mpsc::Sender<SendWork>,
     bg_tx: &std::sync::mpsc::Sender<BgWork>,
+    unfurls: &Arc<Mutex<crate::unfurl::Cache>>,
+    unfurl_queue: &Arc<crate::unfurl::Queue>,
     gate: &mut bugle::Gate,
 ) -> Failure {
     let drive = match open(saved) {
@@ -993,8 +1003,8 @@ fn connect(
         sims: Mutex::default(),
         send_tx: send_tx.clone(),
         bg_tx: bg_tx.clone(),
-        unfurls: Arc::new(Mutex::new(load_unfurls(ctx))),
-        unfurl_queue: crate::unfurl::Queue::start(),
+        unfurls: unfurls.clone(),
+        unfurl_queue: unfurl_queue.clone(),
     });
     ctx.capabilities(capability_ceiling());
     let _ = ctx.describe(
@@ -4824,7 +4834,7 @@ mod tests {
             send_tx: std::sync::mpsc::channel().0,
             bg_tx: std::sync::mpsc::channel().0,
             unfurls: Arc::default(),
-            unfurl_queue: crate::unfurl::Queue::start(),
+            unfurl_queue: Arc::new(crate::unfurl::Queue::start()),
         }
     }
 
