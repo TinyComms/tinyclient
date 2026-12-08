@@ -1596,6 +1596,29 @@ fn signing_out_to_a_phone_that_does_not_answer_says_the_phone_may_still_list_thi
 }
 
 #[test]
+fn signing_in_again_gives_the_unpair_an_attempt_only_through_the_google_account() {
+    // One chatd, as the window has: signed out, then signed in again, each way once.
+    let world = World::start(None);
+    // Through the Google account: the pairing names an attempt, so the phone is asked to
+    // revoke it, and it answers.
+    assert!(matches!(world.sign_in(None), SignInStep::Browser { waiting: false, .. }));
+    world.sign_in(Some(SignInInput::OpenBrowser));
+    world.until("the emoji challenge", || matches!(world.sign_in(None), SignInStep::Emoji { .. }).then_some(()));
+    world.steer_link("confirm");
+    world.connected();
+    assert_eq!(world.sign_out(), "");
+    world.heard("unpair");
+    // Through a QR code: no attempt, so the phone is not asked, and the sign-out says so.
+    assert!(matches!(world.sign_in(None), SignInStep::Browser { waiting: false, .. }));
+    world.sign_in(Some(SignInInput::UseQr));
+    world.until("the QR code", || matches!(world.sign_in(None), SignInStep::Qr { link, .. } if !link.is_empty()).then_some(()));
+    world.steer_link("confirm");
+    world.connected();
+    assert_eq!(world.sign_out(), STILL_LISTED);
+    assert_eq!(world.calls().iter().filter(|call| *call == "unpair").count(), 1, "{:#?}", world.calls());
+}
+
+#[test]
 fn a_video_is_a_video_and_a_voice_note_has_a_waveform() {
     chatd::adapters::messages::prove_message_media().expect("a video and a voice note");
     let world = World::linked();

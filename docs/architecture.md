@@ -147,8 +147,9 @@ for the network, one account per server, and `TinyLocalServers` reads those orig
   sends `Command::SignOut(reply)` and waits up to 5 s for the adapter to end the session on the
   network before it drops the adapter and forgets the account. An adapter that could not end the
   session answers `Refusal::Refused` with words for the person: the account is forgotten all the
-  same, and the words ride on the answer as `Status.notice`. A session part a network reissues
-  while in use (Slack's rotated `d` cookie) is saved with `Context::save_session`.
+  same, and the words ride on the answer as `Status.notice`. So does chatd's own warning when
+  the adapter said nothing in those 5 s: the network may not have been told. A session part a
+  network reissues while in use (Slack's rotated `d` cookie) is saved with `Context::save_session`.
 - **Tiny server sign-in** is the sheet's (`SignInBegin`, `SignInAnswer`), and it ends in the
   system browser, not in `tinyclient-login`: chatd reads the server's provider
   (`GET /v1/auth/config`), listens on `127.0.0.1:0`, sends a PKCE S256 challenge, its state and the

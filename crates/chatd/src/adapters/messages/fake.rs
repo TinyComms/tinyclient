@@ -1,6 +1,8 @@
 //! A scripted Messages account, so the adapter can be driven through chatd's socket with no phone.
 //!
-//! `messages.signin.ctl` while linking: `confirm`, `expire`, `fail`.
+//! `messages.signin.ctl` while linking: `confirm`, `expire`, `fail`. A confirmed pairing through
+//! the Google account names a pairing attempt, which a sign-out asks the phone to revoke; one
+//! through a QR code names none.
 //! `messages.ctl` once linked:
 //! `incoming WHO TEXT…`, `group WHO TEXT…`, `photo WHO`, `caption WHO TEXT…`,
 //! `file WHO NAME`, `video WHO`, `poster WHO`, `voice WHO`, `remote WHO`,
@@ -24,6 +26,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 pub const ME: &str = "phone-ada";
+/// The pairing attempt a sign-in through the Google account names, for a sign-out to revoke.
+pub const PAIRING_ATTEMPT: &str = "attempt-1";
 pub const GRACE: &str = "phone-grace";
 pub const ALAN: &str = "phone-alan";
 pub const CLUB: &str = "phone-club";
@@ -1404,6 +1408,10 @@ impl Drive for Fake {
 pub struct FakeLinker;
 
 impl FakeLinker {
+    /// Pairs through the Google account when the test says the phone confirmed the matching
+    /// emoji. The session names a pairing attempt, as a real one through a Google account does,
+    /// so a sign-out after it asks the phone to revoke something. A QR pairing
+    /// ([`Self::link_qr`]) names none.
     pub fn link(show: &dyn Fn(String), cancelled: &AtomicBool) -> Result<String, String> {
         let control = script::control("messages.signin.ctl");
         show(EMOJI.to_owned());
@@ -1415,7 +1423,7 @@ impl FakeLinker {
             }
             match line.map(str::trim) {
                 Some("confirm") => {
-                    let session = serde_json::json!({ "account": ME, "name": "Ada Quill" });
+                    let session = serde_json::json!({ "account": ME, "name": "Ada Quill", "pairing_id": PAIRING_ATTEMPT });
                     outcome = Some(Ok(session.to_string()));
                     false
                 }

@@ -3312,8 +3312,8 @@ pub enum Request {
     /// Forgets the account's session and everything stored for it. Waits up to 5 s for the
     /// network to end the session first. A Tiny server's encrypted history stays on this device
     /// (sealed, its key in the keychain) for a later sign-in there, unless `erase` is set.
-    /// The account is signed out whatever the network said; when it could not be told, the
-    /// answer's `notice` says so.
+    /// The account is signed out whatever the network said; when it could not be told or did
+    /// not answer in time, the answer's `notice` says so.
     SignOut {
         account: AccountKey,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4974,8 +4974,8 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session: String,
         /// Something the person should know about the request this answers, in words. A sign-out
-        /// sets it when the network could not be told to end the session, so it may still list
-        /// this device. Empty on every other answer.
+        /// sets it when the network could not be told to end the session, or did not answer in
+        /// time, so it may still list this device. Empty on every other answer.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         notice: String,
     },

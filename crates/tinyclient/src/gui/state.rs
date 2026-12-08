@@ -580,6 +580,8 @@ impl Shell {
                 .iter()
                 .map(|a| (a.key.clone(), a.link))
                 .collect::<Vec<_>>();
+        // Signed in again since the last answer: what that network's sign-out had to say is history.
+        self.sign_out_said = sign_out_said_left(std::mem::take(&mut self.sign_out_said), &links_before, &accounts);
         let arrived = had.then(|| {
             accounts
                 .iter()
@@ -1324,6 +1326,20 @@ fn sign_out_notice(answer: &io::Result<Response>) -> Option<&str> {
     }
 }
 
+/// The lines sign-outs left, without those of a network an account of which is signed in now
+/// and was not at the last answer. A workspace that stayed signed in while another was signed
+/// out is no reason to drop what that sign-out had to say.
+fn sign_out_said_left(said: Vec<(Network, String)>, before: &[(AccountKey, Link)], now: &[AccountStatus]) -> Vec<(Network, String)> {
+    let signed_in = |link: &Link| matches!(link, Link::Connected | Link::Offline);
+    said.into_iter()
+        .filter(|(network, _)| {
+            !now.iter().any(|account| {
+                account.key.network == *network && signed_in(&account.link) && !before.iter().any(|(key, link)| key == &account.key && signed_in(link))
+            })
+        })
+        .collect()
+}
+
 /// The open conversation's row follows who is in it when that is all that changed: the header's
 /// pill and the bar under it read them from there. As a row read again would say it, so a call
 /// that is only scheduled is not dropped.
@@ -1402,6 +1418,49 @@ mod tests {
         assert_eq!(sign_out_notice(&other), None);
         let failed: io::Result<Response> = Err(io::Error::other("down"));
         assert_eq!(sign_out_notice(&failed), None);
+    }
+
+    #[test]
+    fn a_line_a_sign_out_left_goes_when_that_network_is_signed_in_again() {
+        fn account(network: Network, name: &str, link: Link) -> AccountStatus {
+            AccountStatus {
+                key: AccountKey { network, account: name.into() },
+                name: String::new(),
+                link,
+                detail: String::new(),
+                me: String::new(),
+                attention: 0,
+                unread: false,
+                reconnecting: false,
+                required: String::new(),
+                avatar: None,
+                presence: Presence::Unknown,
+                status: String::new(),
+                status_emoji: String::new(),
+                status_until: None,
+                can: Default::default(),
+                send_as: Vec::new(),
+            }
+        }
+        let links = |accounts: &[AccountStatus]| accounts.iter().map(|a| (a.key.clone(), a.link)).collect::<Vec<_>>();
+        let said = vec![(Network::Messages, "Remove it there.".to_owned())];
+        // The answer to the sign-out itself: the account is signed out, so the line stays.
+        let out = [account(Network::Messages, "ada", Link::SignedOut)];
+        assert_eq!(sign_out_said_left(said.clone(), &links(&out), &out), said);
+        // Another network's sign-in is not this one's.
+        let other = [account(Network::Messages, "ada", Link::SignedOut), account(Network::Slack, "acme", Link::Connected)];
+        assert_eq!(sign_out_said_left(said.clone(), &links(&out), &other), said);
+        // Signed in again, even only as far as connecting: nothing to warn about any more.
+        let again = [account(Network::Messages, "ada", Link::Offline)];
+        assert!(sign_out_said_left(said.clone(), &links(&out), &again).is_empty());
+        let back = [account(Network::Messages, "ada", Link::Connected)];
+        assert!(sign_out_said_left(said, &[], &back).is_empty());
+        // A second workspace of the network, signed in all along, keeps the line.
+        let slack = vec![(Network::Slack, "Remove it there.".to_owned())];
+        let two = [account(Network::Slack, "acme", Link::SignedOut), account(Network::Slack, "inc", Link::Connected)];
+        assert_eq!(sign_out_said_left(slack.clone(), &links(&two), &two), slack);
+        let reentered = [account(Network::Slack, "acme", Link::Connected), account(Network::Slack, "inc", Link::Offline)];
+        assert!(sign_out_said_left(slack, &links(&two), &reentered).is_empty());
     }
 
     #[test]
