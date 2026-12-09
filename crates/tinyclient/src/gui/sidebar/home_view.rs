@@ -923,10 +923,16 @@ impl Shell {
             }
             Item::Section { which, open, first } => {
                 let chevron = if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" };
-                let mut row = section_header(which.label(), first)
+                let phone = crate::gui::phone::active();
+                let label = which.label();
+                let mut row = section_header(label, first)
                     .id(("home-section", ix))
                     .pr(px(theme::PANE_PAD))
                     .cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{} section, {}", label, if open { "expanded" } else { "collapsed" }))
+                    .aria_expanded(open)
+                    .tab_index(0)
                     .child(glyph(chevron, 12., theme::text_faint()))
                     .child(div().flex_1());
                 if which == Section::Dms && network == Some(Network::Discord) {
@@ -946,14 +952,15 @@ impl Shell {
                     }
                 }
                 let row = row
-                    .on_drag(MovedSection(which), |dragged, _, _, cx| cx.new(|_| MoveGhost(SharedString::from(dragged.0.label()))))
-                    .drag_over::<MovedSection>(|style, _, _, _| style.bg(theme::accent_soft()))
-                    .on_drop(cx.listener(move |this, dragged: &MovedSection, _, cx| {
-                        if dragged.0 != which {
-                            this.sidebar_state.home.move_section(dragged.0, which);
-                            this.rebuild_home(cx);
-                        }
-                    }));
+                    .when(!phone, |row| row
+                        .on_drag(MovedSection(which), |dragged, _, _, cx| cx.new(|_| MoveGhost(SharedString::from(dragged.0.label()))))
+                        .drag_over::<MovedSection>(|style, _, _, _| style.bg(theme::accent_soft()))
+                        .on_drop(cx.listener(move |this, dragged: &MovedSection, _, cx| {
+                            if dragged.0 != which {
+                                this.sidebar_state.home.move_section(dragged.0, which);
+                                this.rebuild_home(cx);
+                            }
+                        })));
                 click(row, cx).into_any_element()
             }
             Item::Chat(c) => {

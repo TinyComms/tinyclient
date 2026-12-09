@@ -57,6 +57,7 @@ const DRAFTS_HELD: usize = 256;
 struct MovedSlackSection {
     space: Key,
     id: String,
+    name: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2167,7 +2168,7 @@ impl Shell {
                     && *kind == GroupKind::Section
                     && id != tree::APPS_GROUP
                     && id != protocol::STARS_SECTION;
-                let moved_section = MovedSlackSection { space: space.clone(), id: id.clone() };
+                let moved_section = MovedSlackSection { space: space.clone(), id: id.clone(), name: name.clone() };
                 let mattermost = !phone && space.network == Network::Mattermost;
                 let moved_mattermost_group = MovedMattermostGroup { space: space.clone(), id: id.clone(), name: name.clone() };
                 let drop_space = space.clone();
@@ -2230,7 +2231,7 @@ impl Shell {
                         )
                     })
                     .when(slack, |row| row
-                        .on_drag(moved_section, |dragged, _, _, cx| cx.new(|_| home_view::MoveGhost(SharedString::from(dragged.id.clone()))))
+                        .on_drag(moved_section, |dragged, _, _, cx| cx.new(|_| home_view::MoveGhost(SharedString::from(dragged.name.clone()))))
                         .drag_over::<MovedSlackSection>(|style, _, _, _| style.bg(theme::accent_soft()))
                         .on_drop(cx.listener(move |this, dragged: &MovedSlackSection, _, cx| {
                             if dragged.space == drop_space {
@@ -3205,7 +3206,8 @@ impl Shell {
         );
     }
 
-    /// Reorders Slack's custom sidebar sections (`Request::SectionReorder`).
+    /// Reorders Slack's custom sidebar sections (`Request::SectionReorder`) using
+    /// remove-then-insert so dragging the 4th onto the 1st shifts the 1st down.
     fn move_slack_section(&mut self, space: Key, moved: String, target: String, cx: &mut Context<Self>) {
         if moved == target {
             return;
@@ -3224,26 +3226,28 @@ impl Shell {
         if stars_present {
             section_ids.insert(0, protocol::STARS_SECTION.to_owned());
         }
-        let (Some(from), Some(to)) = (
-            section_ids.iter().position(|id| id == &moved),
-            section_ids.iter().position(|id| id == &target),
-        ) else {
-            return;
-        };
-        section_ids.swap(from, to);
-        let request = Request::SectionReorder { space, section_ids };
-        self.off_thread(
-            cx,
-            move || crate::client::ask(&request),
-            |this, answer, cx| {
-                if let Some(why) = refused(&answer) {
-                    this.toast(None, why, cx);
-                }
-            },
-        );
+        if let Some(from) = section_ids.iter().position(|id| id == &moved) {
+            let id = section_ids.remove(from);
+            if let Some(to) = section_ids.iter().position(|id| id == &target) {
+                section_ids.insert(to, id);
+            } else {
+                section_ids.push(id);
+            }
+            let request = Request::SectionReorder { space, section_ids };
+            self.off_thread(
+                cx,
+                move || crate::client::ask(&request),
+                |this, answer, cx| {
+                    if let Some(why) = refused(&answer) {
+                        this.toast(None, why, cx);
+                    }
+                },
+            );
+        }
     }
 
-    /// Reorders the synthetic team groups in Mattermost's workspace locally.
+    /// Reorders the synthetic team groups in Mattermost's workspace locally using
+    /// remove-then-insert so dragging the 4th onto the 1st shifts the 1st down.
     fn move_mattermost_group(&mut self, space: Key, moved: String, target: String, cx: &mut Context<Self>) {
         if moved == target {
             return;
@@ -3261,12 +3265,16 @@ impl Shell {
                 order.push(group.id.clone());
             }
         }
-        let (Some(from), Some(to)) = (order.iter().position(|id| id == &moved), order.iter().position(|id| id == &target)) else {
-            return;
-        };
-        order.swap(from, to);
-        self.sidebar_state.mattermost_group_order.insert(space, order);
-        self.rebuild_rows(cx);
+        if let Some(from) = order.iter().position(|id| id == &moved) {
+            let id = order.remove(from);
+            if let Some(to) = order.iter().position(|id| id == &target) {
+                order.insert(to, id);
+            } else {
+                order.push(id);
+            }
+            self.sidebar_state.mattermost_group_order.insert(space, order);
+            self.rebuild_rows(cx);
+        }
     }
 
     /// The Slack or Mattermost header's menu on a phone: the same rows as a bottom sheet over the screen.

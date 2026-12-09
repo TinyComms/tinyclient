@@ -263,6 +263,8 @@ impl Home {
 
     pub fn for_network(network: Network) -> Home {
         let section_order = if network == Network::Discord {
+            // Order is intentional: In voice, then Servers, then Direct messages (changed from
+            // the previous In voice, Direct messages, Servers).
             vec![Section::Voice, Section::Servers, Section::Dms]
         } else {
             Vec::new()
@@ -270,7 +272,8 @@ impl Home {
         Home { network: Some(network), section_order, ..Home::default() }
     }
 
-    /// Move a Discord home section into the other section's place.
+    /// Move a Discord home section into the other section's place (remove-then-insert so
+    /// dragging the 4th onto the 1st shifts the 1st down rather than swapping it to the bottom).
     pub fn move_section(&mut self, moved: Section, target: Section) {
         if moved == target {
             return;
@@ -280,11 +283,13 @@ impl Home {
                 self.section_order.push(section);
             }
         }
-        if let (Some(from), Some(to)) = (
-            self.section_order.iter().position(|section| *section == moved),
-            self.section_order.iter().position(|section| *section == target),
-        ) {
-            self.section_order.swap(from, to);
+        if let Some(from) = self.section_order.iter().position(|section| *section == moved) {
+            let section = self.section_order.remove(from);
+            if let Some(to) = self.section_order.iter().position(|section| *section == target) {
+                self.section_order.insert(to, section);
+            } else {
+                self.section_order.push(section);
+            }
         }
     }
 }
@@ -770,16 +775,19 @@ mod tests {
             ..Home::for_network(Network::Discord)
         };
         let at = |home: &Home| shape(&discord(home, &spaces, None, false), &spaces);
+        // New default order: In voice, Servers, Direct messages
         assert_eq!(at(&home), ["<Friends>", "<Discover>", "[In voice]", "v0", "v1", "v2", "<1 more>", "[Servers]", "moss", "[Direct messages]", "ines"]);
 
         home.voice_folded = true;
         assert_eq!(at(&home), ["<Friends>", "<Discover>", "[In voice+]", "[Servers]", "moss", "[Direct messages]", "ines"]);
 
         home.voice_folded = false;
+        // Move Voice to Dms position (remove-then-insert): [Voice, Servers, Dms] -> remove Voice -> [Servers, Dms] -> insert at Dms (idx 1) -> [Servers, Voice, Dms]
         home.move_section(Section::Voice, Section::Dms);
-        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[Direct messages]", "ines", "[Servers]", "moss", "[In voice]", "v0", "v1", "v2", "<1 more>"]);
+        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[Servers]", "moss", "[In voice]", "v0", "v1", "v2", "<1 more>", "[Direct messages]", "ines"]);
+        // Move Voice to Servers position: [Servers, Voice, Dms] -> remove Voice -> [Servers, Dms] -> insert at Servers (idx 0) -> [Voice, Servers, Dms]
         home.move_section(Section::Voice, Section::Servers);
-        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[Direct messages]", "ines", "[In voice]", "v0", "v1", "v2", "<1 more>", "[Servers]", "moss"]);
+        assert_eq!(at(&home), ["<Friends>", "<Discover>", "[In voice]", "v0", "v1", "v2", "<1 more>", "[Servers]", "moss", "[Direct messages]", "ines"]);
     }
 
     #[test]
