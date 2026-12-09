@@ -3,7 +3,7 @@
 //! row is its final height before any file arrives.
 
 use palette::IntoColor;
-use super::actions::reactor_words;
+use super::actions::{reactor_words, reactors_asked};
 use super::emoji;
 use super::icons::{icon, Icon};
 use super::images::Picture;
@@ -210,6 +210,53 @@ fn code_highlights(text: &str, runs: &[super::highlight::Paint]) -> Vec<(std::op
 const CARDS: usize = 3;
 /// Reaction chips drawn before the rest are counted.
 const CHIPS: usize = 12;
+
+/// What a reaction chip's tooltip shows: the emoji (a custom one as its picture) with a `✦` for a
+/// super reaction, who reacted, and one faint line saying what a click does.
+#[derive(Clone)]
+struct ReactionTip {
+    image: Option<Arc<RenderImage>>,
+    emoji: SharedString,
+    burst: bool,
+    /// "Ada, Bo and 3 others reacted", or "Loading…". `None` for a chip that is only a count.
+    who: Option<SharedString>,
+    hint: SharedString,
+}
+
+impl Render for ReactionTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let face = match &self.image {
+            Some(image) => div().size(px(18.)).flex_none().child(anim::picture(image.clone(), ObjectFit::Contain, 0., Play::Inline)).into_any_element(),
+            None => div().flex_none().text_size(px(18.)).line_height(px(22.)).child(self.emoji.clone()).into_any_element(),
+        };
+        div()
+            .max_w(px(260.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(theme::R_CONTROL))
+            .bg(theme::tooltip())
+            .border_1()
+            .border_color(theme::border())
+            .shadow(theme::shadow_tooltip())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .font_family(theme::FONT)
+            .type_small()
+            .text_color(theme::text())
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .when(self.burst, |row| row.child(div().flex_none().type_micro().text_color(theme::accent()).child("✦")))
+                    .child(face)
+                    .children(self.who.clone().map(|who| div().flex_1().min_w_0().whitespace_normal().font_weight(theme::MEDIUM).child(who))),
+            )
+            .when(!self.hint.is_empty(), |card| card.child(div().type_micro().text_color(theme::text_faint()).child(self.hint.clone())))
+    }
+}
+
 
 /// Where files are linked under their own names to be opened: `open/` in the support
 /// directory, emptied at each start. The cache names files by a hash with no extension, which
@@ -3012,7 +3059,7 @@ impl Pane {
 
     /// Settings › Privacy › Load images (P3) off: a picture not on disk waits for a click, so
     /// nothing is fetched until then.
-    fn held_back(&self, file: &MediaFile) -> bool {
+    pub(super) fn held_back(&self, file: &MediaFile) -> bool {
         !crate::gui::app::prefs::choices().images && file.path.is_none() && !self.known.contains_key(&file.id) && !self.shown.contains(&file.id)
     }
 
@@ -3148,6 +3195,24 @@ impl Pane {
         let edge = media::decode_edge(natural, width, height, fit, window.scale_factor());
         let size = media::fetch_size(natural, width, height, fit, window.scale_factor());
         let crop = (fit == Fit::CoverTop).then_some(height / width);
+        // The file itself, when it is what the box should show: an MP4 GIF plays from its file
+        // (the poster stands in until it decodes), and a still sharpens from its thumbnail as
+        // soon as its file is on disk or lands. Its own size, not the thumbnail's, is what it
+        // is decoded at.
+        let known = attachment.file.path.is_some() || self.known.contains_key(&attachment.file.id);
+        let own = (attachment.file.width, attachment.file.height);
+        let plays = media::plays_in_tile(attachment) && anim::wants_frames(Play::Inline);
+        let sharper = if plays || media::prefers_file(attachment, known) {
+            let edge = media::decode_edge(own, width, height, fit, window.scale_factor());
+            let size = media::fetch_size(own, width, height, fit, window.scale_factor());
+            match self.still(&attachment.file, size, edge, crop, cx) {
+                Picture::Ready(image) => Some(image),
+                Picture::Loading | Picture::Failed => None,
+            }
+        } else {
+            None
+        };
+        let live = plays && sharper.is_some();
         // Whether the picture moves, and whether its frames are here to move in place.
         let (mut moves, mut frames) = (false, false);
         // A picture smaller than its box sits in the middle at its own size. Its preview takes
@@ -3166,8 +3231,14 @@ impl Pane {
                 ),
             )
         };
-        let tile = match still {
-            Some(still) => match self.still(&still, size, edge, crop, cx) {
+        let tile = match (sharper, still) {
+            (Some(image), _) => {
+                let object_fit = if fit == Fit::Contain { ObjectFit::Contain } else { ObjectFit::Cover };
+                frames = image.frame_count() > 1;
+                moves = self.images.moves(&image);
+                placed(tile, image, object_fit)
+            }
+            (None, Some(still)) => match self.still(&still, size, edge, crop, cx) {
                 Picture::Ready(image) => {
                     let object_fit = if fit == Fit::Contain { ObjectFit::Contain } else { ObjectFit::Cover };
                     frames = image.frame_count() > 1;
@@ -3190,7 +3261,7 @@ impl Pane {
                     }
                 }
             },
-            None => match self.preview(attachment, crop, cx) {
+            (None, None) => match self.preview(attachment, crop, cx) {
                 Some(preview) => placed(tile, preview, ObjectFit::Cover),
                 None => {
                     let label = (!attachment.name.is_empty() && width >= 140.).then(|| {
@@ -3222,7 +3293,8 @@ impl Pane {
             MediaShape::Video => self.moving(message, attachment, tile, false, cx),
             // A GIF Discord also sends as video, whose poster is an animated image: it is playing
             // already, so there is nothing for a play button to offer.
-            MediaShape::Gif if media::is_video(attachment) => self.moving(message, attachment, tile, frames, cx),
+            // One that plays in its tile (`live`) is drawn like a GIF: no player, no play badge.
+            MediaShape::Gif if media::is_video(attachment) && !live => self.moving(message, attachment, tile, frames, cx),
             _ => {
                 // A GIF says so where it does not play by itself. One held still (the setting
                 // is Never, the network sent a still, or there was no room) shows that a click
@@ -3293,6 +3365,12 @@ impl Pane {
         let sticker = div().id(("sticker", index)).size(px(128.)).flex_none().relative();
         if self.held_back(&still) {
             return self.load_box(sticker.rounded(px(theme::R_CARD)).bg(tokens::media_fill()), &still, "Sticker", 0, false, cx).into_any_element();
+        }
+        // A WebM sticker animates from its file; its thumbnail stands in until that decodes.
+        if media::is_webm_sticker(attachment) && !attachment.spoiler && anim::wants_frames(Play::Inline) {
+            if let Picture::Ready(image) = self.still(&attachment.file, edge, edge, None, cx) {
+                return sticker.child(anim::picture(image, ObjectFit::Contain, 0., Play::Inline)).into_any_element();
+            }
         }
         match self.still(&still, edge, edge, None, cx) {
             Picture::Ready(image) => sticker.child(anim::picture(image, ObjectFit::Contain, 0., Play::Inline)),
@@ -5419,6 +5497,7 @@ impl Pane {
         let acts = self.can(message).react;
         // A phone's chip is a thumb's target: 32 tall, its glyph and count a step larger.
         let phone = self.metrics == Metrics::PHONE;
+        let me = self.open.as_ref().map(|open| open.me.clone()).unwrap_or_default();
         let mine_hover_bg = theme::over(theme::hover(), theme::over(theme::accent_soft(), theme::canvas()));
         let chip = |id: ElementId, mine: bool| {
             let chip = div()
@@ -5500,9 +5579,13 @@ impl Pane {
         });
         for (chip_ix, (ix, is_burst)) in entries.into_iter().take(CHIPS).enumerate() {
             let reaction = &message.reactions[ix];
+            let mut tip_image: Option<Arc<RenderImage>> = None;
             let picture = match &reaction.file {
                 Some(file) => match self.still(file, edge, edge, None, cx) {
-                    Picture::Ready(image) => Some(div().size(px(18.)).flex_none().child(anim::picture(image, ObjectFit::Contain, 0., Play::Inline)).into_any_element()),
+                    Picture::Ready(image) => {
+                        tip_image = Some(image.clone());
+                        Some(div().size(px(18.)).flex_none().child(anim::picture(image, ObjectFit::Contain, 0., Play::Inline)).into_any_element())
+                    }
                     _ => None,
                 },
                 None => None,
@@ -5528,49 +5611,62 @@ impl Pane {
             } else {
                 (!mine).then(|| self.refusal_kind(message, &toggled, is_burst)).flatten()
             };
-            // Who reacted, where the network said or after an on-demand fetch; a chip that is
-            // only a count keeps its own words.
+            let joins = !is_paid_star && acts && refused.is_none();
+            let can_reactors = self.open.as_ref().is_some_and(|open| open.can.reactors);
+            // Who reacted: the people fetched for it, else the names the message carried, else
+            // just me. A chip the account cannot list, with none of them mine, names nobody.
             let named = !is_burst && !reaction.who.is_empty();
-            let names = if named {
+            let cache = (message.id.clone(), toggled.clone(), is_burst);
+            let fetched = self.fetched_reactors.get(&cache);
+            let names = if let Some((reactors, _)) = fetched {
+                let ids: Vec<String> = reactors.iter().map(|one| one.key.id.clone()).collect();
+                reactor_words(&ids, shown_count, mine, &me, |id| {
+                    reactors.iter().find(|one| one.key.id == id).map(|one| one.name.clone()).unwrap_or_default()
+                })
+            } else if named {
                 let said = |id: &str| match self.person(id) {
                     Some(person) => self.who(&person, cx).0,
                     None => String::new(),
                 };
-                reactor_words(&reaction.who, said)
+                reactor_words(&reaction.who, shown_count, mine, &me, said)
             } else {
-                self.fetched_reactors
-                    .get(&(message.id.clone(), toggled.clone(), is_burst))
-                    .and_then(|(reactors, _)| {
-                        let ids: Vec<String> = reactors.iter().map(|r| r.name.clone()).collect();
-                        reactor_words(&ids, |name| name.to_owned())
-                    })
+                reactor_words(&[], shown_count, mine, &me, |_| String::new())
             };
-            let words = if is_paid_star {
-                match &names {
-                    Some(top) if paid_allowed => format!("Paid Star reaction · {top} · Click to send Stars"),
-                    Some(top) => format!("Paid Star reaction · {top}"),
-                    None if paid_allowed => "Paid Star reaction · Click to send Stars".to_owned(),
-                    None => "Paid Star reaction".to_owned(),
-                }
+            let asked = reactors_asked(reaction, is_burst, can_reactors);
+            let who = match (names, asked && fetched.is_none()) {
+                (Some(names), _) => Some(SharedString::from(names)),
+                (None, true) => Some(SharedString::from("Loading…")),
+                (None, false) => None,
+            };
+            // One faint line: why not, or what a click does and what a right-click lists.
+            let custom = reaction.file.is_some() || reaction.emoji.starts_with(':');
+            let list_hint = if named || can_reactors { "Right-click for list" } else { "" };
+            let hint = if let Some(why) = &refused {
+                why.clone()
+            } else if is_paid_star {
+                (if paid_allowed { "Paid Star reaction · Click to send Stars" } else { "Paid Star reaction" }).to_owned()
             } else {
-                match (&refused, &names) {
-                    (Some(why), _) => why.clone(),
-                    (None, Some(names)) if is_burst => format!("Super reaction · {names}"),
-                    (None, Some(names)) => names.clone(),
-                    (None, None) if is_burst && mine => "Take back your super reaction".to_owned(),
-                    (None, None) if is_burst => "Super react with this too".to_owned(),
-                    (None, None) if mine => "Take back your reaction".to_owned(),
-                    (None, None) if can_big => "React with this too (Shift+click for big)".to_owned(),
-                    (None, None) => "React with this too".to_owned(),
-                }
+                let click = match (joins, mine, custom) {
+                    (true, true, _) => "Click to remove",
+                    (_, _, true) => reaction.emoji.as_str(),
+                    (true, false, false) if can_big && !is_burst => "Click to react (Shift+click for big)",
+                    (true, false, false) => "Click to react",
+                    _ => "",
+                };
+                [click, list_hint].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
             };
-            let joins = !is_paid_star && acts && refused.is_none();
+            let card = (who.is_some() || !hint.is_empty()).then(|| ReactionTip {
+                image: tip_image,
+                emoji: SharedString::from(emoji::display(&reaction.emoji)),
+                burst: is_burst,
+                who,
+                hint: SharedString::from(hint),
+            });
             let clickable = joins || paid_allowed;
             let already_mine = reaction.mine;
             // Right-click names them in a list, where one was sent or the account can fetch them.
             // Left-click keeps its work: joining or taking the reaction back (or opening the
             // paid Star confirm sheet for ⭐).
-            let can_reactors = self.open.as_ref().is_some_and(|open| open.can.reactors);
             let list = (!phone && (named || can_reactors)).then(|| {
                 let open = message.clone();
                 cx.listener(move |this: &mut Pane, event: &gpui::MouseDownEvent, window, cx| {
@@ -5605,7 +5701,17 @@ impl Pane {
             };
             row = row.child(
                 built
-                    .when((acts || is_paid_star) && !phone, |chip| chip.tooltip(tip(words, None)))
+                    // A read-only channel names who reacted too: only the actions below need `acts`.
+                    .when_some(card.filter(|_| !phone), |chip, card| {
+                        chip.tooltip(move |_, cx| {
+                            let card = card.clone();
+                            cx.new(move |_| card).into()
+                        })
+                    })
+                    // The people behind it are asked for once the pointer has rested on the chip.
+                    .when(!phone && asked, |chip| {
+                        chip.on_hover(cx.listener(move |this, over: &bool, _, cx| this.hover_reactors(*over, cache.clone(), cx)))
+                    })
                     .when(paid_allowed, |chip| {
                         let id = id.clone();
                         chip.on_click(cx.listener(move |this, _, _, cx| this.open_paid_react(&id, already_mine, cx)))
@@ -6083,7 +6189,7 @@ fn megabytes(bytes: u64) -> String {
 }
 
 /// The size the network gave for an attachment's picture: the file's, or its still's.
-fn natural(attachment: &Attachment) -> (u32, u32) {
+pub(super) fn natural(attachment: &Attachment) -> (u32, u32) {
     let still = attachment.thumb.as_ref().unwrap_or(&attachment.file);
     if attachment.file.width > 0 && attachment.file.height > 0 {
         (attachment.file.width, attachment.file.height)

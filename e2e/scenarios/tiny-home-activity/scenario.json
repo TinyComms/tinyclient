@@ -1,0 +1,16 @@
+{
+  "id": "tiny-home-activity",
+  "title": "A Tiny server's Home activity leads with what people did and keeps passkey and setup chatter under Admin",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window; the phone walks a Tiny server from its own sidebar.",
+    "ios": "The phone proof build does not run the desktop window; the phone walks a Tiny server from its own sidebar."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

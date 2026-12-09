@@ -227,7 +227,7 @@ fn workspace(s: &mut Seeder, space: &Workspace, tag: char) -> Fallible<Who> {
                 call: CallSupport::Handoff,
                 topic: topic.to_owned(),
                 private,
-                ..ConversationRow::new(id, ConversationKind::Channel, *channel)
+                ..super::demo_row(id, ConversationKind::Channel, *channel)
             });
         }
     }
@@ -245,7 +245,7 @@ fn workspace(s: &mut Seeder, space: &Workspace, tag: char) -> Fallible<Who> {
             avatar: who.avatar.as_ref().map(|file| file.id.clone()),
             peer: Some(who.id.clone()),
             call: CallSupport::Handoff,
-            ..ConversationRow::new(format!("D0{tag}DIRECT{at:03}"), ConversationKind::Direct, who.name.clone())
+            ..super::demo_row(format!("D0{tag}DIRECT{at:03}"), ConversationKind::Direct, who.name.clone())
         });
     }
     s.store.replace_tree(&Key::new(account, account.account.clone()), &groups, &rows)?;
@@ -290,7 +290,7 @@ fn harbor_extras(s: &mut Seeder) -> Fallible<()> {
         position: 3,
         parent: Some(platform.id.clone()),
         root: Some(root.id.clone()),
-        ..ConversationRow::new("C04CHANNEL03-thread", ConversationKind::Thread, "Thread in eng-platform")
+        ..super::demo_row("C04CHANNEL03-thread", ConversationKind::Thread, "Thread in eng-platform")
     })?;
     s.say(&thread, &dev, 1400, "Do we need the consumers paused for the whole run?")?;
     s.say(&thread, &mara, 1395, "Only for the backfill step, about ten minutes.")?;
@@ -302,6 +302,7 @@ fn harbor_extras(s: &mut Seeder) -> Fallible<()> {
         participants: vec![Key::new(&account, dev.id.clone()), Key::new(&account, mara.id.clone())],
         unread: 1,
     });
+    root.reactions = vec![protocol::Reaction { emoji: "👍".to_owned(), count: 2, mine: true, who: vec![ME_HARBOR.to_owned(), dev.id.clone()], ..protocol::Reaction::default() }];
     s.post(&platform, &root)?;
 
     let text = "@channel the pager test at 16:00 is real. Acknowledge within five minutes. Details in #eng-incidents.";
@@ -314,6 +315,7 @@ fn harbor_extras(s: &mut Seeder) -> Fallible<()> {
             style: Style::Mention { kind, id: id.to_owned() },
         });
     }
+    everyone.reactions = vec![protocol::Reaction { emoji: "🙏".to_owned(), count: 1, mine: false, who: vec![dev.id.clone()], ..protocol::Reaction::default() }];
     s.post(&platform, &everyone)?;
     // Older messages were added after the counts were set; they do not change them.
 
@@ -322,7 +324,7 @@ fn harbor_extras(s: &mut Seeder) -> Fallible<()> {
         group: Some(directs('4')),
         position: 99,
         call: CallSupport::Handoff,
-        ..ConversationRow::new("G04GROUP001", ConversationKind::Group, "Mara Okafor, Dev Patel")
+        ..super::demo_row("G04GROUP001", ConversationKind::Group, "Mara Okafor, Dev Patel")
     })?;
     let said = [
         s.say(&group, &mara, 500, "Who is writing the incident note?")?,

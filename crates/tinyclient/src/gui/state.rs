@@ -259,6 +259,8 @@ pub struct Shell {
     pub(super) playing_state: super::playing::State,
     /// The Tiny server on show.
     pub(super) tiny_state: super::tiny::State,
+    /// Per-network / space Home timeline filter state.
+    pub(super) network_home_state: super::network_home::State,
     /// Discord server settings overlay, when open.
     pub(super) discord_settings: super::discord_settings::State,
     /// Discord admin modals (permissions, audit log, AutoMod & safety).
@@ -362,6 +364,7 @@ impl Shell {
             meeting_form: None,
             playing_state: super::playing::State::default(),
             tiny_state: super::tiny::State::new(cx),
+            network_home_state: super::network_home::State::default(),
             discord_settings: super::discord_settings::State::default(),
             discord_admin_state: super::discord_admin::State::default(),
             discord_admin: super::discord_manage::State::default(),
@@ -387,7 +390,8 @@ impl Shell {
         shell.layout_state.details_directs = prefs.details_directs;
         shell.sidebar_state.pins = prefs.pins;
         shell.sidebar_state.remember_telegram_folder(prefs.telegram_folder.clone());
-        shell.tiny_state.set_members_open(prefs.tiny_members);
+        // Opening a Tiny server always opens its right drawer by default.
+        shell.tiny_state.set_members_open(true);
         shell.call_state.popout_frame = prefs.call_popout_frame;
         shell.call_state.picture_height = prefs.call_picture_height;
         app::prefs::set_me(prefs.me.clone());

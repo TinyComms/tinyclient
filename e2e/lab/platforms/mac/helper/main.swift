@@ -17,6 +17,7 @@
 //   key   --pid P --combo alt-down      post a key press (modifiers: cmd alt ctrl shift) to P only
 //   click --pid P --x X --y Y           post a click at X,Y points inside P's first window
 //   text  --pid P --out F              read visible text from P's first window into F
+//   shot  --pid P --out F.png          save P's first window as a PNG
 import AppKit
 import AVFoundation
 import CoreGraphics
@@ -73,17 +74,22 @@ func status() {
 }
 
 @available(macOS 14.0, *)
-func windowText(pid: pid_t) async throws -> [String] {
-    guard let target = windows(of: pid).first else { return [] }
+func windowImage(pid: pid_t) async throws -> CGImage? {
+    guard let target = windows(of: pid).first else { return nil }
     let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
     guard let window = content.windows.first(where: { $0.windowID == target.id && $0.owningApplication?.processID == pid }) else {
-        return []
+        return nil
     }
     let config = SCStreamConfiguration()
     config.width = Int(window.frame.width) * 2
     config.height = Int(window.frame.height) * 2
     let filter = SCContentFilter(desktopIndependentWindow: window)
-    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+}
+
+@available(macOS 14.0, *)
+func windowText(pid: pid_t) async throws -> [String] {
+    guard let image = try await windowImage(pid: pid) else { return [] }
     let request = VNRecognizeTextRequest()
     request.usesLanguageCorrection = false
     try VNImageRequestHandler(cgImage: image).perform([request])
@@ -304,6 +310,24 @@ case "text":
         } catch {
             try? encoder.encode("Could not read the window: \(error)").write(to: url, options: .atomic)
             exit(1)
+        }
+    }
+    app.run()
+case "shot":
+    guard #available(macOS 14.0, *) else { die("Window capture requires macOS 14", 77) }
+    guard let p = option("pid").flatMap({ Int32($0) }), let out = option("out") else { die("--pid --out", 64) }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task {
+        do {
+            guard CGPreflightScreenCaptureAccess() else { die("Screen Recording is not granted to TinyLabHelper", 77) }
+            guard let image = try await windowImage(pid: p) else { die("the app has no window") }
+            guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { die("could not encode the window") }
+            try png.write(to: URL(fileURLWithPath: out), options: .atomic)
+            say("ok shot")
+            exit(0)
+        } catch {
+            die("could not capture the window: \(error)")
         }
     }
     app.run()

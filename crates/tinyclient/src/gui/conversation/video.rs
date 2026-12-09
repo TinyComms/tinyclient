@@ -3,11 +3,12 @@
 //! tile that already draws the still (the network's poster), it adds what says the picture moves
 //! and what a click does with it.
 //!
-//! The shell links no video decoder. mediad's H.264 decode is annex-b for a call, not an MP4
-//! demuxer, and a message does not open a call to play. An MP4 gifv stays this poster. A click
-//! opens the viewer, which is the player: play, scrub, and volume move a [`Reel`], and one byte
-//! window is read through the media cache. Nothing is handed to the system's player. One GIF at
-//! a time, stopped when it scrolls away, waits on frames the shell cannot decode yet.
+//! The shell links no video decoder. A GIF that is an MP4 or WebM and is small enough is
+//! fetched and decoded to frames by `mediad --frames`, and plays in its tile like a GIF: it
+//! never gets here (see `draw::tile`). What does is the poster while that file is on its way,
+//! and a GIF that is too large, held by the autoplay setting, or whose file will not decode: a
+//! click opens the viewer, which is the player: play, scrub, and volume move a [`Reel`], and one
+//! byte window is read through the media cache. Nothing is handed to the system's player.
 //!
 //! A round video message plays in the circle: mediad demuxes the MP4, decodes H.264 and hands
 //! each frame over as a JPEG. A click pauses, the ring is how far along it is, and the speed is

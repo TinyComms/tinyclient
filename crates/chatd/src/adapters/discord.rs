@@ -3978,7 +3978,11 @@ impl Discord {
     fn renew(&self) {
         let waiting = std::mem::take(&mut crate::hub::lock(&self.state).renewing);
         let plain = |url: &str| -> (String, String) {
-            let cut = url.find("&format=webp&width=").or_else(|| url.find("?format=webp&width="));
+            let cut = url
+                .find("&format=webp&width=")
+                .or_else(|| url.find("?format=webp&width="))
+                .or_else(|| url.find("&width="))
+                .or_else(|| url.find("?width="));
             cut.map_or_else(|| (url.to_owned(), String::new()), |cut| (url[..cut].to_owned(), url[cut + 1..].to_owned()))
         };
         for batch in waiting.chunks(RENEWED_TOGETHER) {

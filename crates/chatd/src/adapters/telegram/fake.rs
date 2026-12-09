@@ -639,7 +639,7 @@ fn crew_photo() -> tl::enums::Photo {
 }
 
 fn is_crew_thumb(location: &tl::enums::InputFileLocation) -> bool {
-    matches!(location, tl::enums::InputFileLocation::InputPhotoFileLocation(photo) if photo.id == CREW_PHOTO && photo.thumb_size == "m")
+    matches!(location, tl::enums::InputFileLocation::InputPhotoFileLocation(photo) if photo.id == CREW_PHOTO && matches!(photo.thumb_size.as_str(), "m" | "x"))
 }
 
 
@@ -2256,8 +2256,9 @@ pub struct Fake {
     /// `TINYCLIENT_TELEGRAM_PEER_HOLD`), until a line steers it through.
     hold_pages: bool,
     hold_peer_dialogs: bool,
-    /// And the row's size of `photo-preview`'s photo (`TINYCLIENT_TELEGRAM_FILE_HOLD`), until
-    /// `file-go`: what a slow download looks like while the stripped preview is on screen.
+    /// And some files (`TINYCLIENT_TELEGRAM_FILE_HOLD`, [`held_file`]) until `file-go`: the
+    /// row's size of `photo-preview`'s photo, which is what a slow download looks like while
+    /// the stripped preview is on screen, and the document `big-file` posts, which is one to stop.
     hold_files: bool,
     /// Wakes an answer held at the wire when the test steers.
     wake: Arc<Condvar>,
@@ -2329,13 +2330,20 @@ impl Fake {
         // asked again until the `peer-go`.
         (self.hold_pages && asked::<f::messages::GetDialogs>(body).is_some_and(|request| !matches!(request.offset_peer, tl::enums::InputPeer::Empty)) && !world.dialogs_go)
             || (self.hold_peer_dialogs && asked::<f::messages::GetPeerDialogs>(body).is_some() && !world.peer_go)
-            || (self.hold_files && asked::<f::upload::GetFile>(body).is_some_and(|request| is_ridge_thumb(&request.location)) && !world.file_go)
+            || (self.hold_files && asked::<f::upload::GetFile>(body).is_some_and(|request| held_file(&request.location)) && !world.file_go)
     }
+}
+
+/// The files `TINYCLIENT_TELEGRAM_FILE_HOLD` holds at the wire until `file-go`: the row's size
+/// of `photo-preview`'s photo, and the document `big-file` posts.
+fn held_file(location: &tl::enums::InputFileLocation) -> bool {
+    is_ridge_thumb(location)
+        || matches!(location, tl::enums::InputFileLocation::InputDocumentFileLocation(document) if document.id == 9_400)
 }
 
 /// The row's size of `photo-preview`'s photo.
 fn is_ridge_thumb(location: &tl::enums::InputFileLocation) -> bool {
-    matches!(location, tl::enums::InputFileLocation::InputPhotoFileLocation(photo) if photo.id == RIDGE && photo.thumb_size == "m")
+    matches!(location, tl::enums::InputFileLocation::InputPhotoFileLocation(photo) if photo.id == RIDGE && matches!(photo.thumb_size.as_str(), "m" | "x"))
 }
 
 impl Drop for Fake {

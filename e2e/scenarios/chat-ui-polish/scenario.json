@@ -1,0 +1,16 @@
+{
+  "id": "chat-ui-polish",
+  "title": "Clicking a messenger opens its Home timeline instead of leaving the last chat on screen",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window; the phone has its own network pages.",
+    "ios": "The phone proof build does not run the desktop window; the phone has its own network pages."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

@@ -1,0 +1,12 @@
+{
+  "id": "signal-announcements-only",
+  "title": "A Signal group where only admins send is read-only for everyone who is not an admin, and stays so for a member added back to it",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run desktop chatd. The read-only row is the desktop adapter's, on the scripted Signal wire.",
+    "ios": "The phone proof build does not run desktop chatd. The read-only row is the desktop adapter's, on the scripted Signal wire."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

@@ -257,12 +257,40 @@ pub fn conversation_width(window: f32, plan: &Plan) -> f32 {
     window - RAIL_WIDTH - plan.sidebar.unwrap_or(0.) - beside
 }
 
+/// Decides whether the Tiny right drawer (`People`: DMs + Members) sits beside the center pane,
+/// replaces it when explicitly asked on a narrow desktop, or auto-tucks.
+pub fn tiny_drawer_plan(
+    window: f32,
+    sidebar: Option<f32>,
+    inline_directory: bool,
+    conv_right: Option<(f32, bool)>,
+    eligible: bool,
+    open: bool,
+    asked: bool,
+) -> Option<(f32, bool)> {
+    if !eligible || conv_right.is_some() || phone(window) {
+        return None;
+    }
+    let drawer = super::tiny::members::MEMBERS_WIDTH;
+    let left = RAIL_WIDTH + sidebar.unwrap_or(0.) + if inline_directory { 260. } else { 0. };
+    if open && window - left - drawer >= CONVERSATION_MIN {
+        Some((drawer, false))
+    } else if asked {
+        let slot = (window - RAIL_WIDTH - sidebar.unwrap_or(0.)).max(0.);
+        Some((slot, true))
+    } else {
+        None
+    }
+}
+
 impl Shell {
     // The right pane.
 
     /// Opens the right pane with this view, replacing what was there.
     pub(super) fn open_right(&mut self, pane: RightPane, cx: &mut Context<Self>) {
         self.layout_state.right = Some(pane);
+        self.tiny_state.card = None;
+        self.tiny_state.drawer_asked = false;
         cx.notify();
     }
 
@@ -299,44 +327,9 @@ impl Shell {
         })
     }
 
-    /// For the conversation strip, after the panel button: back and forward through the
-    /// places that were open, as one pair. A button that leads nowhere is dimmed and inert;
-    /// one that leads somewhere says where in its tooltip.
-    pub(super) fn travel_buttons(&self, cx: &mut Context<Self>) -> Div {
-        let button = |back: bool| {
-            let (id, icon, keys) = if back { ("travel-back", "icons/chevron-left.svg", "⌘[") } else { ("travel-forward", "icons/chevron-right.svg", "⌘]") };
-            if !self.can_travel(back) {
-                return div()
-                    .id(id)
-                    .flex_none()
-                    .size(px(28.))
-                    .rounded(px(theme::R_CONTROL))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .opacity(0.32)
-                    .child(glyph(icon, 16., theme::text_soft()))
-                    .into_any_element();
-            }
-            let words = match (self.peek_travel_label(back), back) {
-                (Some(place), true) => format!("Back to {place}"),
-                (Some(place), false) => format!("Forward to {place}"),
-                (None, true) => "Back".to_owned(),
-                (None, false) => "Forward".to_owned(),
-            };
-            icon_button(id, icon, false)
-                .aria_label(words.clone())
-                .size(px(28.))
-                .tooltip(tip(words, Some(keys)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| this.travel(back, cx)))
-                .into_any_element()
-        };
-        div().flex_none().flex().items_center().gap(px(2.)).child(button(true)).child(button(false))
-    }
-
-    /// The controls that start the conversation strip, in order: the panel button when the
-    /// sidebar is out of the row, then back and forward.
+    /// The controls that start the conversation strip: only the sidebar button when the
+    /// sidebar is hidden or collapsed. Back/forward uses `Alt+Left`/`Alt+Right`, `⌘[`/`⌘]`,
+    /// and mouse navigation buttons rather than occupying header chrome.
     pub(super) fn strip_controls(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         div()
             .flex_none()
@@ -344,7 +337,6 @@ impl Shell {
             .items_center()
             .gap(px(6.))
             .children(self.panel_button(window, cx))
-            .child(self.travel_buttons(cx))
     }
 
     /// `cmd-\`: in a window wide enough to hold the sidebar it hides or shows it; in a narrower
@@ -525,7 +517,24 @@ impl Shell {
         let right_open = self.layout_state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| self.layout_state.right_width);
         let overview = discord_overview_width(viewport, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden, right_open, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
         let current_plan = plan(viewport - overview, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden, right_open);
-        let right_in_row = current_plan.right.filter(|&(_, replaces)| !replaces).map(|(w, _)| w).unwrap_or(0.);
+        let tiny_drawer_w = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                let eligible = self.tiny_drawer_context(snapshot);
+                tiny_drawer_plan(
+                    viewport - overview,
+                    current_plan.sidebar,
+                    false,
+                    current_plan.right,
+                    eligible,
+                    self.tiny_state.members_open(),
+                    self.tiny_state.drawer_asked,
+                )
+            })
+            .filter(|&(_, replaces)| !replaces)
+            .map_or(0., |(w, _)| w);
+        let right_in_row = current_plan.right.filter(|&(_, replaces)| !replaces).map(|(w, _)| w).unwrap_or(0.) + tiny_drawer_w;
         let sidebar_in_row = current_plan.sidebar.unwrap_or(0.);
         let state = &mut self.layout_state;
         match edge {
@@ -640,7 +649,7 @@ impl Shell {
             .when(!replaces, |row| row.child(close))
             .when(pane.kind == RightKind::Thread && !super::phone::active() && self.thread_is_open(), |row| {
                 row.child(
-                    icon_button("open-thread-window", "icons/picture-in-picture-2.svg", false)
+                    icon_button("open-thread-window", "icons/external-link.svg", false)
                         .tooltip(tip("Open in New Window", None))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| this.pop_out_open_thread(cx))),
@@ -1715,7 +1724,7 @@ impl Shell {
                 }
                 if !super::phone::active() {
                     items.push(
-                        menu_item("open-window", Some("icons/picture-in-picture-2.svg"), "Open in New Window", None)
+                        menu_item("open-window", Some("icons/external-link.svg"), "Open in New Window", None)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_menu(cx);
                                 this.pop_out_conversation(window_key.clone(), cx);
@@ -2343,6 +2352,22 @@ impl Render for Shell {
             .type_ui()
             .font_family(theme::FONT)
             .on_mouse_move(cx.listener(Self::resize))
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| {
+                    if !super::hotkeys::side_button_taken(protocol::hotkey::Key::Mouse4) {
+                        this.travel(true, cx)
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| {
+                    if !super::hotkeys::side_button_taken(protocol::hotkey::Key::Mouse5) {
+                        this.travel(false, cx)
+                    }
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -2433,9 +2458,26 @@ impl Render for Shell {
         if call_view && plan.right.is_some_and(|(_, replaces)| replaces) {
             plan.right = None;
         }
-        self.note_room(self.pane_narrow(), Some(conversation_width(width - overview, &plan)));
         let floating = plan.sidebar.is_none() && state.floating;
-        let replaced = plan.right.is_some_and(|(_, replaces)| replaces);
+        let inline_dir = self.tiny_open()
+            && super::tiny::pane::inline_directory_shown(
+                plan.sidebar.is_some() || floating,
+                phone(width),
+                state.sidebar_hidden,
+                (width - overview - RAIL_WIDTH - plan.sidebar.unwrap_or(0.)).max(0.),
+            );
+        let tiny_drawer = tiny_drawer_plan(
+            width - overview,
+            plan.sidebar,
+            inline_dir,
+            plan.right,
+            !call_view && self.tiny_drawer_context(snapshot),
+            self.tiny_state.members_open(),
+            self.tiny_state.drawer_asked,
+        );
+        let center_w = conversation_width(width - overview, &plan) - tiny_drawer.filter(|&(_, replaces)| !replaces).map_or(0., |(w, _)| w);
+        self.note_room(self.pane_narrow(), Some(center_w));
+        let replaced = plan.right.is_some_and(|(_, replaces)| replaces) || tiny_drawer.is_some_and(|(_, replaces)| replaces);
         // With nothing open on a phone, the list is the whole screen: there is no sidebar
         // column to fall back to, and the conversation only exists when something is open.
         let list_alone = if call_view {
@@ -2447,7 +2489,7 @@ impl Render for Shell {
         };
         // Where the window's own buttons sit, on Windows and a Linux that leaves them to us.
         let end = match () {
-            _ if plan.right.is_some() => End::Right,
+            _ if plan.right.is_some() || tiny_drawer.is_some() => End::Right,
             _ if list_alone && !(matches!(self.sidebar_state.mode, super::sidebar::Mode::Network(Network::Tiny)) && self.tiny_open()) => End::List,
             _ => End::Conversation,
         };
@@ -2503,11 +2545,13 @@ impl Render for Shell {
                     (_, None) if call_view => self.call_view_pane(snapshot, window, cx),
                     (Some(_), None) => self.conversation(snapshot, window, cx),
                     (None, None) if self.tiny_open() => self.tiny_page(plan.sidebar.is_some() || floating, window, cx),
+                    (None, None) if self.sidebar_state.mode.network().is_some() => self.network_home(snapshot, window, cx),
                     (None, None) => self.nothing_open(window, cx),
                 };
                 row.child(div().flex_1().min_w_0().h_full().child(pane))
             })
             .children(plan.right.and_then(|(width, replaces)| self.right_pane(width, replaces, window, cx)))
+            .children(tiny_drawer.and_then(|(width, replaces)| self.tiny_members_drawer(width, replaces, window, cx)))
             .when(floating, |row| {
                 row.child(
                     deferred(

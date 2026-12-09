@@ -199,11 +199,13 @@ pub struct MemberList {
     waiting_since: Option<Instant>,
     refused: Option<String>,
     epoch: u64,
+    media_seen: u64,
     scroll: UniformListScrollHandle,
 }
 
 impl MemberList {
     pub fn new(shell: WeakEntity<Shell>, hub: Hub, _: &mut Context<Self>) -> MemberList {
+        let media_seen = hub.media_rev();
         MemberList {
             shell,
             hub,
@@ -220,6 +222,7 @@ impl MemberList {
             waiting_since: None,
             refused: None,
             epoch: 0,
+            media_seen,
             scroll: UniformListScrollHandle::new(),
         }
     }
@@ -232,6 +235,11 @@ impl MemberList {
 
     pub fn see(&mut self, scene: Scene, cx: &mut Context<Self>) {
         let moved = self.conversation != scene.open;
+        let media_rev = self.hub.media_rev();
+        let media_changed = media_rev != self.media_seen;
+        if media_changed {
+            self.media_seen = media_rev;
+        }
         self.scene = scene;
         if moved || self.requests.wanted.is_empty() {
             self.conversation = self.scene.open.clone();
@@ -240,6 +248,8 @@ impl MemberList {
             // presence watch cannot unsubscribe the bootstrap window.
             self.hub.watch_members(self.conversation.as_ref().map(|_| (0, PAGE)), cx);
             self.pump(cx);
+        } else if media_changed {
+            cx.notify();
         }
     }
 

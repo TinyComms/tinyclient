@@ -236,7 +236,8 @@ pub fn presence_row(line: &PresenceLine, surface: Rgba, lines: usize) -> Option<
     )
 }
 
-/// A section's label: 11/500 `text_faint`, 28 high with the label at its foot (24 when first).
+/// A section's label: 11/500 capitals in `text_faint`, as the member list's group headers, 28
+/// high with the label at its foot (24 when first).
 pub fn label(words: &'static str, first: bool) -> Div {
     div()
         .h(px(if first { theme::SECTION_FIRST } else { theme::SECTION }))
@@ -245,7 +246,26 @@ pub fn label(words: &'static str, first: bool) -> Div {
         .items_end()
         .type_micro()
         .text_color(theme::text_faint())
-        .child(words)
+        .child(words.to_uppercase())
+}
+
+/// A quiet row at the pane's foot: glyph 16, words, hover fill, as "Open in Slack" is drawn.
+pub fn foot_action(id: impl Into<ElementId>, icon: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(theme::ROW_ONE))
+        .mx(px(-8.))
+        .px(px(8.))
+        .rounded(px(theme::R_CONTROL))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .type_ui()
+        .cursor_pointer()
+        .hover(|row| row.bg(theme::hover()))
+        .active(|row| row.bg(theme::pressed()))
+        .child(glyph(icon, 16., theme::text_soft()))
+        .child(div().min_w_0().truncate().child(words.into()))
 }
 
 /// A fact row: glyph 16 at 0, words at 24, softer words after; wraps.
@@ -451,6 +471,11 @@ pub fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
 
 /// "Notifications" left, the control right, wrapping cleanly when narrow.
 pub fn notifications_row(control: impl IntoElement) -> Div {
+    setting_row("Notifications", control)
+}
+
+/// A setting's name left and its control right, wrapping cleanly when narrow.
+pub fn setting_row(words: &'static str, control: impl IntoElement) -> Div {
     div()
         .min_h(px(theme::ROW_ONE))
         .flex()
@@ -459,7 +484,7 @@ pub fn notifications_row(control: impl IntoElement) -> Div {
         .justify_between()
         .gap(px(6.))
         .type_ui()
-        .child("Notifications")
+        .child(words)
         .child(control)
 }
 

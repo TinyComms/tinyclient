@@ -1,0 +1,12 @@
+{
+  "id": "signal-settings-kept",
+  "title": "The read receipts and typing a Signal phone shared are kept over a chatd restart, until the phone says otherwise",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run desktop chatd. The kept settings are desktop chatd's Signal adapter and its file.",
+    "ios": "The phone proof build does not run desktop chatd. The kept settings are desktop chatd's Signal adapter and its file."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

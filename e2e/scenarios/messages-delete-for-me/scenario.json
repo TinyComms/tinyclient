@@ -1,0 +1,12 @@
+{
+  "id": "messages-delete-for-me",
+  "title": "A Google Messages account offers Delete for me alone, and the phone is asked for that delete only",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build bypasses chatd and cannot run the scripted Messages phone.",
+    "ios": "The lab's phone demo build bypasses chatd and cannot run the scripted Messages phone."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

@@ -30,6 +30,7 @@ mod live_location;
 pub(crate) mod lock;
 mod logs;
 mod meetings;
+mod network_home;
 mod pane;
 mod people;
 mod phone;
@@ -829,9 +830,19 @@ pub(crate) fn prove_cross_messenger_video_playback() -> Result<(), String> {
                 if (width, height) != (32, 32) || generation <= last_gen {
                     return Err(format!("unexpected frame ({width}x{height}, gen={generation})"));
                 }
-                let jpeg = std::fs::read(&path).map_err(|e| format!("read decoded JPEG {path}: {e}"))?;
-                if !jpeg.starts_with(&[0xFF, 0xD8]) {
-                    return Err("decoded video frame was not a valid JPEG".into());
+                if let Some(rest) = path.strip_prefix("bgra://") {
+                    let (file, meta) = rest.rsplit_once('#').ok_or_else(|| format!("malformed bgra path {path}"))?;
+                    let (off_s, _) = meta.split_once(':').ok_or_else(|| format!("malformed bgra meta {path}"))?;
+                    let offset: usize = off_s.parse().map_err(|e| format!("bad bgra offset in {path}: {e}"))?;
+                    let ring = std::fs::read(file).map_err(|e| format!("read BGRA ring {file}: {e}"))?;
+                    if ring.len() < offset + 32 + 32 * 32 * 4 || &ring[offset..offset + 4] != b"TCBG" {
+                        return Err("decoded video frame slot was not a valid TCBG BGRA frame".into());
+                    }
+                } else {
+                    let jpeg = std::fs::read(&path).map_err(|e| format!("read decoded JPEG {path}: {e}"))?;
+                    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+                        return Err("decoded video frame was not a valid JPEG".into());
+                    }
                 }
                 last_gen = generation;
                 frames_before_seek += 1;
@@ -979,6 +990,7 @@ impl Shell {
             .on_key_down(cx.listener(Self::typed))
             .on_key_down(cx.listener(Self::page_sidebar))
             .on_action(cx.listener(|this, _: &CloseRight, window, cx| this.close_right(Some(window), cx)))
+            .on_action(cx.listener(|this, _: &ShowDetails, _, cx| this.toggle_details(cx)))
             .on_action(cx.listener(|this, _: &SearchConversation, window, cx| this.search_here(window, cx)))
             .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.search_everywhere(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTop, window, cx| {
@@ -1202,6 +1214,7 @@ pub(crate) fn dispatch_binding(id: &str, window: &mut gpui::Window, cx: &mut App
 /// can be looked at without clicking:
 /// `--size WxH` / `--narrow`, `--mode inbox|people|discord|slack|space` (`--space N` picks
 /// which), `--filter unread|mentions`, `--open-first` / `--open N` (a row of the list on show),
+/// `--open-id ID` (a held conversation by its id),
 /// `--cursor N`, `--switcher [letters]`, `--menu add|own|network|space|row`, `--float`,
 /// `--hide-sidebar`, `--right thread|members`, `--pin N`, `--toast`, `--components`,
 /// `--walk N` (N presses of the unread walk), `--back N` (N steps back in history),
@@ -1299,6 +1312,13 @@ mod shot {
                 let row = if has("--open-first") { Some(0) } else { flag("--open").and_then(|n| n.parse::<usize>().ok()) };
                 if let Some(row) = row {
                     shell.open_listed(row, cx);
+                }
+                // A conversation by its id, from whichever list holds it (a Tiny server's column has no rows).
+                if let Some(id) = flag("--open-id") {
+                    let held = shell.held_rows().find(|row| row.key.id == id).map(|row| (row.key.clone(), row.title.clone()));
+                    if let Some((key, title)) = held {
+                        shell.select(key, &title, cx);
+                    }
                 }
             }
             _ => {
@@ -1752,6 +1772,7 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
             if (url.starts_with("tinyclient://join#") && protocol::parse_invite_link(&url).is_some())
                 || protocol::parse_room_link(&url).is_some()
                 || protocol::parse_message_link(&url).is_some()
+                || protocol::parse_signin_link(&url).is_some()
             {
                 let mut queue = received.borrow_mut();
                 if queue.len() < 8 && !queue.contains(&url) { queue.push_back(url); }
@@ -1928,6 +1949,12 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                                 shell.tiny_open_message_link(&origin, &conv_id, &msg_id, cx);
                             });
                             cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
+                        } else if let Some(origin) = protocol::parse_signin_link(&next) {
+                            // Waits in line until the accounts are known, or the sheet is free.
+                            if window.update(cx, |shell, _, cx| shell.tiny_open_signin_link(&origin, cx)).unwrap_or(false) {
+                                links.borrow_mut().pop_front();
+                                cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });
+                            }
                         } else if cx.update(|cx| signin::open_invite(&next, cx)) {
                             links.borrow_mut().pop_front();
                             cx.update(|cx| { cx.refresh_windows(); attention::come_forward(cx); });

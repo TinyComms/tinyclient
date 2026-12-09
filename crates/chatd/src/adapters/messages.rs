@@ -1112,7 +1112,9 @@ pub(crate) fn capability_ceiling() -> Capabilities {
         voice_notes: true,
         // Deleting a chat removes it on the phone, so it is the confirmed "Delete chat", not a close.
         clear_history: true,
-        delete: true,
+        // An SMS cannot be unsent: the phone deletes a text on this side only, and `Delete` for
+        // everyone is refused. So `delete` stays off. With it on, the window offered "Delete for
+        // everyone" on our own texts and said they leave for both sides.
         delete_for_me: true,
         reactions: true,
         // An RCS chat carries the quote. The shell offers Reply there only.
@@ -1423,7 +1425,10 @@ fn apply(account: &Account, event: Event) {
             name,
             started,
         } => {
-            let (person_id, resolved_name) = resolve_typist(account, &conversation, &by, &name);
+            // The phone also reports our own typing, which is nobody else's.
+            let Some((person_id, resolved_name)) = resolve_typist(account, &conversation, &by, &name) else {
+                return;
+            };
             if started {
                 account
                     .ctx
@@ -1454,7 +1459,10 @@ fn looks_like_number(text: &str) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' ' | '.'))
 }
 
-fn resolve_typist(account: &Account, conversation: &str, by: &str, name: &str) -> (String, String) {
+fn resolve_typist(account: &Account, conversation: &str, by: &str, name: &str) -> Option<(String, String)> {
+    if by == account.me {
+        return None;
+    }
     let chat = account
         .chats
         .lock()
@@ -1462,6 +1470,17 @@ fn resolve_typist(account: &Account, conversation: &str, by: &str, name: &str) -
         .get(conversation)
         .cloned();
     if let Some(chat) = chat {
+        let by_digits = digits_only(by);
+        let found = chat.participants.iter().find(|p| {
+            (!p.id.is_empty() && p.id == by)
+                || (!p.number.is_empty() && p.number == by)
+                || (!by_digits.is_empty()
+                    && !p.number.is_empty()
+                    && digits_only(&p.number) == by_digits)
+        });
+        if found.is_some_and(|p| p.is_me) {
+            return None;
+        }
         if !chat.group {
             let display = if !chat.title.is_empty() && !looks_like_number(&chat.title) {
                 chat.title.clone()
@@ -1476,16 +1495,11 @@ fn resolve_typist(account: &Account, conversation: &str, by: &str, name: &str) -
             } else {
                 "Someone".to_owned()
             };
-            return (chat.id, display);
+            // Under the peer's participant id, as their messages are, so one arriving clears it.
+            let id = if chat.peer.is_empty() { chat.id } else { chat.peer };
+            return Some((id, display));
         }
-        let by_digits = digits_only(by);
-        if let Some(participant) = chat.participants.iter().find(|p| {
-            (!p.id.is_empty() && p.id == by)
-                || (!p.number.is_empty() && p.number == by)
-                || (!by_digits.is_empty()
-                    && !p.number.is_empty()
-                    && digits_only(&p.number) == by_digits)
-        }) {
+        if let Some(participant) = found {
             let pid = if !participant.id.is_empty() {
                 participant.id.clone()
             } else {
@@ -1496,7 +1510,7 @@ fn resolve_typist(account: &Account, conversation: &str, by: &str, name: &str) -
             } else {
                 "Someone".to_owned()
             };
-            return (pid, display);
+            return Some((pid, display));
         }
     }
     let display = if !name.is_empty() && !looks_like_number(name) {
@@ -1504,7 +1518,7 @@ fn resolve_typist(account: &Account, conversation: &str, by: &str, name: &str) -
     } else {
         "Someone".to_owned()
     };
-    (by.to_owned(), display)
+    Some((by.to_owned(), display))
 }
 
 fn saw(account: &Account, note: &bugle::Note) {
@@ -4737,6 +4751,46 @@ mod tests {
             send_tx: std::sync::mpsc::channel().0,
             bg_tx: std::sync::mpsc::channel().0,
         }
+    }
+
+    #[test]
+    fn a_typist_is_filed_under_the_id_their_messages_carry_and_our_own_typing_is_nobodys() {
+        let hub = Arc::new(crate::hub::Hub::new(
+            crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store"),
+        ));
+        let account_key = protocol::AccountKey { network: protocol::Network::Messages, account: "phone-test".into() };
+        let (_adapter, ctx, _inbox) = crate::adapters::local(account_key, hub);
+        let account = stub_account(&ctx);
+        let person = |id: &str, number: &str, name: &str, is_me: bool| bugle::Participant {
+            id: id.into(),
+            name: name.into(),
+            number: number.into(),
+            is_me,
+            ..bugle::Participant::default()
+        };
+        let me = person("me-1", "+1 555 0100", "Ada", true);
+        let direct = Chat {
+            id: "conv-1".into(),
+            title: "Grace".into(),
+            peer: "p-grace".into(),
+            participants: vec![me.clone(), person("p-grace", "+1 555 0101", "Grace", false)],
+            ..Chat::default()
+        };
+        let group = Chat {
+            id: "conv-2".into(),
+            title: "Crew".into(),
+            group: true,
+            participants: vec![me, person("p-lin", "+1 555 0102", "Lin", false)],
+            ..Chat::default()
+        };
+        account.chats.lock().unwrap().insert("conv-1".into(), direct);
+        account.chats.lock().unwrap().insert("conv-2".into(), group);
+        let typist = |conversation: &str, by: &str| resolve_typist(&account, conversation, by, by);
+        assert_eq!(typist("conv-1", "+15550101"), Some(("p-grace".into(), "Grace".into())));
+        assert_eq!(typist("conv-2", "+1 555 0102"), Some(("p-lin".into(), "Lin".into())));
+        assert_eq!(typist("conv-1", "+15550100"), None);
+        assert_eq!(typist("conv-2", "+1 555 0100"), None);
+        assert_eq!(typist("conv-2", "me-1"), None);
     }
 
     #[test]

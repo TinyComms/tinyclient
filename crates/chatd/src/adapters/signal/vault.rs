@@ -81,6 +81,16 @@ impl From<VaultError> for SignalProtocolError {
 
 type Held<T> = Result<T, VaultError>;
 
+/// A stored group as this vault reads it back for itself. Everything else in the record is
+/// presage's reading of the group, which has no place for who may send.
+#[derive(serde::Deserialize)]
+struct KeptGroup {
+    revision: u32,
+    /// Whether only the admins may send, when that was read for `revision`. Absent otherwise.
+    #[serde(default)]
+    announcements_only: Option<bool>,
+}
+
 struct Inner {
     db: Mutex<Connection>,
     cipher: Aes256GcmSiv,
@@ -385,6 +395,35 @@ impl Vault {
         }
         Ok(groups)
     }
+
+    fn kept(&self, master_key: GroupMasterKeyBytes) -> Held<Option<KeptGroup>> {
+        self.json(&format!("group.{}", hex(&master_key)))
+    }
+
+    /// Whether only the group's admins may send, as read for the revision now stored. `None` when
+    /// nothing says: presage stores a group without it, and so did this vault before it kept it.
+    pub fn announcements_only(&self, master_key: GroupMasterKeyBytes) -> Option<bool> {
+        self.kept(master_key).ok().flatten().and_then(|kept| kept.announcements_only)
+    }
+
+    /// Keeps a group libsignal has just decrypted, whole: everything presage reads of it, and
+    /// whether only admins may send. Presage's own reading of a group has no place for that and
+    /// drops it, so this is the one place it is read.
+    pub async fn keep_decrypted_group(&self, master_key: GroupMasterKeyBytes, group: &presage::libsignal_service::groups_v2::Group) -> Held<()> {
+        self.write_group(master_key, group.clone().into(), Some(group.announcements_only)).await
+    }
+
+    /// Writes a stored group. Who may send is written only when it is known for this revision.
+    async fn write_group(&self, master_key: GroupMasterKeyBytes, group: Group, announcements_only: Option<bool>) -> Held<()> {
+        let mut value = serde_json::to_value(&group)?;
+        let serde_json::Value::Object(record) = &mut value else {
+            return Err(VaultError("a group was not written as a record".into()));
+        };
+        if let Some(announcements_only) = announcements_only {
+            record.insert("announcements_only".to_owned(), announcements_only.into());
+        }
+        self.put(&format!("group.{}", hex(&master_key)), &serde_json::to_vec(&value)?)
+    }
 }
 
 /// Computes the exclusive lexicographical upper bound for a UTF-8 prefix so SQLite can satisfy
@@ -569,8 +608,12 @@ impl ContentsStore for Vault {
         Ok(())
     }
 
+    /// A group presage read itself. Who may send belongs to the revision it was read for, so it
+    /// stays only while this is that revision.
     async fn save_group(&self, master_key: GroupMasterKeyBytes, group: impl Into<Group>) -> Held<()> {
-        self.put_json(&format!("group.{}", hex(&master_key)), &group.into())
+        let group = group.into();
+        let announcements_only = self.kept(master_key).ok().flatten().filter(|kept| kept.revision == group.revision).and_then(|kept| kept.announcements_only);
+        self.write_group(master_key, group, announcements_only).await
     }
 
     async fn groups(&self) -> Held<Self::GroupsIter> {
@@ -1131,6 +1174,58 @@ mod tests {
         assert_eq!(vault.get("group/").unwrap().as_deref(), Some(&b"after"[..]));
         assert_eq!(vault.get("group0").unwrap().as_deref(), Some(&b"after2"[..]));
         assert_eq!(vault.get("session.1").unwrap().as_deref(), Some(&b"s1"[..]));
+        remove(&path);
+    }
+
+    /// A group as libsignal decrypts it, at `version` with `announcements_only`.
+    fn decrypted(version: u32, announcements_only: bool) -> presage::libsignal_service::groups_v2::Group {
+        presage::libsignal_service::groups_v2::Group {
+            title: "Bridge club".into(),
+            avatar: String::new(),
+            disappearing_messages_timer: None,
+            access_control: None,
+            version,
+            members: Vec::new(),
+            members_pending_profile_key: Vec::new(),
+            members_pending_admin_approval: Vec::new(),
+            invite_link_password: Vec::new(),
+            description_text: None,
+            announcements_only,
+            members_banned: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_decrypted_group_keeps_who_may_send_for_as_long_as_its_revision_is_stored() {
+        let path = std::env::temp_dir().join(format!("tinyclient-vault-group-{}.state", std::process::id()));
+        remove(&path);
+        let vault = Vault::open(&path, &new_key().unwrap()).unwrap();
+        let key = [0x5au8; 32];
+        // Presage's reading of the stored group, at the revision named: what it hands back.
+        let stored = |revision: u32| Group { revision, ..vault.group_by_key(key).unwrap().unwrap() };
+        futures::executor::block_on(async {
+            // The group presage stores after it fetches it, handed over as libsignal decrypted
+            // it: nothing is read for it, so nothing says who may send.
+            vault.save_group(key, decrypted(7, true)).await.unwrap();
+            assert_eq!(vault.announcements_only(key), None);
+
+            // Decrypted here, the group is kept whole, and presage still reads it.
+            vault.keep_decrypted_group(key, &decrypted(7, true)).await.unwrap();
+            assert_eq!(vault.announcements_only(key), Some(true));
+            assert_eq!(vault.group_by_key(key).unwrap().map(|group| (group.revision, group.title)), Some((7, "Bridge club".into())));
+
+            // Presage storing the same revision again keeps it.
+            vault.save_group(key, stored(7)).await.unwrap();
+            assert_eq!(vault.announcements_only(key), Some(true));
+
+            // Presage storing another revision leaves it behind: it was read for the old one.
+            vault.save_group(key, stored(8)).await.unwrap();
+            assert_eq!(vault.announcements_only(key), None);
+
+            // A group read as open to everyone says so, which is not the same as nothing said.
+            vault.keep_decrypted_group(key, &decrypted(8, false)).await.unwrap();
+            assert_eq!(vault.announcements_only(key), Some(false));
+        });
         remove(&path);
     }
 }
