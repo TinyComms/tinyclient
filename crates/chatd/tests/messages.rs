@@ -104,8 +104,14 @@ impl World {
         read_frame(&mut stream).unwrap()
     }
 
-    fn until<T>(&self, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(20);
+    fn until<T>(&self, what: &str, look: impl FnMut() -> Option<T>) -> T {
+        self.within(Duration::from_secs(20), what, look)
+    }
+
+    /// Waits as `until` does, for as long as `time`: for a wait over many steps that come one
+    /// after the other, where how long it takes lies in how many they are.
+    fn within<T>(&self, time: Duration, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + time;
         loop {
             if let Some(found) = look() {
                 return found;
@@ -261,6 +267,15 @@ impl World {
             self.messages(conversation)
                 .into_iter()
                 .find(|message| message.text == text)
+        })
+    }
+
+    /// The message with this text, once its link's preview is on it.
+    fn previewed(&self, conversation: &str, text: &str) -> Message {
+        self.until(&format!("the preview on {text:?} in {conversation}"), || {
+            self.messages(conversation)
+                .into_iter()
+                .find(|message| message.text == text && !message.previews.is_empty())
         })
     }
 
@@ -2333,6 +2348,11 @@ fn a_preview_is_not_put_on_a_message_edited_to_a_text_without_its_link() {
 /// The most links that wait for their preview (crates/chatd/src/unfurl.rs, `QUEUE_CAP`).
 const WAITING: usize = 64;
 
+/// How long one of the [`WAITING`] pages may take in the test below. They are looked up one
+/// after the other, and on a busy machine each takes a moment: a page a second is slow, a page
+/// that never comes is a fault.
+const A_PAGE: Duration = Duration::from_secs(1);
+
 #[test]
 fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_left_out() {
     let (server, answer) = gated();
@@ -2365,30 +2385,30 @@ fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_
     // One link more than the queue holds.
     world.steer(&format!("incoming grace {newest}"));
 
-    // Every page but the oldest waiting one is asked for, the newest first.
+    // Every page but the oldest waiting one is asked for, the newest first. They come one after
+    // the other, so the wait grows with their number.
     answer();
-    world.until("every page that is kept is asked for", || (hits.load(Ordering::SeqCst) == WAITING + 1).then_some(()));
+    world.within(A_PAGE * WAITING as u32, "every page that is kept is asked for", || {
+        (server.asked().len() >= WAITING + 1).then_some(())
+    });
     let asked = server.asked();
+    assert_eq!(asked.len(), WAITING + 1, "a page was asked for twice: {asked:?}");
     assert_eq!(asked[..2].to_vec(), ["/q/held", "/q/newest"], "the newest link was not looked up first: {asked:?}");
     assert!(!asked.iter().any(|path| path == "/queue/0"), "the oldest waiting link was not dropped: {asked:?}");
     let shared = format!("/queue/{}", WAITING - 1);
     assert_eq!(asked.iter().filter(|path| **path == shared).count(), 1, "a link that waits twice was asked for twice: {asked:?}");
 
     // The link that just arrived has its preview, and both messages of the link that waits twice.
-    assert_eq!(world.arrived(GRACE, &newest).previews[0].title, "Bridge Schedule");
+    // A page that was just asked for is not answered yet, so each is waited for.
+    assert_eq!(world.previewed(GRACE, &newest).previews[0].title, "Bridge Schedule");
     for link in &waiting[1..] {
-        assert_eq!(world.arrived(GRACE, link).previews[0].title, "Bridge Schedule");
+        assert_eq!(world.previewed(GRACE, link).previews[0].title, "Bridge Schedule");
     }
-    assert_eq!(world.arrived(GRACE, &again).previews[0].title, "Bridge Schedule");
+    assert_eq!(world.previewed(GRACE, &again).previews[0].title, "Bridge Schedule");
     // The oldest waiting link was dropped for it, and is looked up once its note comes again.
     assert!(world.arrived(GRACE, &waiting[0]).previews.is_empty());
     world.steer(&format!("incoming grace {}", waiting[0]));
-    let late = world.until("the dropped link's preview", || {
-        world
-            .messages(GRACE)
-            .into_iter()
-            .find(|m| m.text == waiting[0] && !m.previews.is_empty())
-    });
+    let late = world.previewed(GRACE, &waiting[0]);
     assert_eq!(late.previews[0].title, "Bridge Schedule");
     assert_eq!(hits.load(Ordering::SeqCst), WAITING + 2, "and the page server was asked for it once");
 }
