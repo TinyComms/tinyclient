@@ -43,6 +43,10 @@ const SEARCH_PAUSE: Duration = Duration::from_millis(400);
 const SEARCH_AGAIN: Duration = Duration::from_secs(60);
 /// How long sign-out waits for the adapter to end the session on the network.
 const SIGN_OUT: Duration = Duration::from_secs(5);
+/// Said when a sign-out stopped waiting for the network: it was asked to end the session and
+/// did not answer in time, so it may still list this computer.
+const SIGN_OUT_UNANSWERED: &str =
+    "This computer signed out before the network answered. It may still be listed as a device there. Remove it there if it is.";
 /// The largest pixel size a `Fetch` may ask a picture in.
 const LARGEST: u32 = 4_096;
 
@@ -836,6 +840,11 @@ impl Chat {
     }
 
     fn status(&self) -> Response {
+        self.status_saying("")
+    }
+
+    /// The status, with `notice` as the one thing to tell the person about the request it answers.
+    fn status_saying(&self, notice: &str) -> Response {
         let (call, running, ring) = if let Some(sim) = crate::demo::sim_call_status() {
             sim
         } else {
@@ -912,6 +921,7 @@ impl Chat {
             keychain,
             started: self.hub.started,
             session: protocol::log_policy::session_id().to_owned(),
+            notice: notice.to_owned(),
         }
     }
 
@@ -4168,11 +4178,14 @@ impl Chat {
         // Taken out of the map first, so nothing else is asked of it; kept until it has had
         // its time to end the session on the network, since dropping it stops its threads.
         let adapter = lock(&self.adapters).remove(&account);
+        // What the network would not do, in words for the person. The account is signed out
+        // either way, so it rides on the answer instead of failing the request.
+        let mut notice = String::new();
         if let Some(adapter) = adapter {
             let (reply, done) = channel();
             adapter.command(Command::SignOut(reply));
             // Answered, or dropped unanswered by an adapter with nothing to end, or too slow.
-            let _ = done.recv_timeout(SIGN_OUT);
+            notice = sign_out_notice(done.recv_timeout(SIGN_OUT));
         }
         let stored = match session::read(account.network) {
             session::Stored::Found(session) => Some(session),
@@ -4205,7 +4218,7 @@ impl Chat {
         self.forget(&account);
         self.hub.set_link(&account, Link::SignedOut, "");
         self.hub.changed(Change::Status);
-        self.status()
+        self.status_saying(&notice)
     }
 
     /// A device transfer moved this account to another device: it is forgotten here without
@@ -8465,6 +8478,17 @@ impl Drop for ConnectionPermit {
     }
 }
 
+/// What a sign-out tells the person about the network's answer to ending its session: the
+/// adapter's words when it could not, a warning when it did not answer in time, and nothing
+/// when the session ended or an adapter with nothing to end dropped the question.
+fn sign_out_notice(answer: Result<Result<(), Refusal>, RecvTimeoutError>) -> String {
+    match answer {
+        Ok(Err(Refusal::Refused(words))) => words,
+        Err(RecvTimeoutError::Timeout) => SIGN_OUT_UNANSWERED.to_owned(),
+        Ok(Ok(())) | Ok(Err(Refusal::Unsupported)) | Err(RecvTimeoutError::Disconnected) => String::new(),
+    }
+}
+
 /// Answers requests until the process is killed. A connection may send many requests, and a
 /// slow one (a sign-in, a wait) holds up only its own connection. The sessions are read once
 /// the socket is answering (`Chat::read_sessions`). Active connection threads are capped at
@@ -9576,6 +9600,19 @@ mod tests {
         super::clip_join_request(&mut request);
         let lengths = (request.user_id.chars().count(), request.name.chars().count(), request.handle.chars().count(), request.about.chars().count());
         assert_eq!(lengths, (128, 100, 64, 200));
+    }
+
+    #[test]
+    fn a_sign_out_says_when_the_network_did_not_answer_in_time() {
+        use super::{RecvTimeoutError, Refusal, SIGN_OUT_UNANSWERED, sign_out_notice};
+        // The adapter had the five seconds and said nothing: it may not have ended the session.
+        assert_eq!(sign_out_notice(Err(RecvTimeoutError::Timeout)), SIGN_OUT_UNANSWERED);
+        // It could not: its own words, which say where on the phone to look.
+        assert_eq!(sign_out_notice(Ok(Err(Refusal::Refused("Remove it there.".into())))), "Remove it there.");
+        // It ended the session; it has nothing to end and dropped the question; it does not do this.
+        assert_eq!(sign_out_notice(Ok(Ok(()))), "");
+        assert_eq!(sign_out_notice(Err(RecvTimeoutError::Disconnected)), "");
+        assert_eq!(sign_out_notice(Ok(Err(Refusal::Unsupported))), "");
     }
 
     #[test]

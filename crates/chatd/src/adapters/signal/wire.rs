@@ -239,6 +239,9 @@ pub struct GroupInfo {
     pub members: u32,
     /// Whether this account is currently a member of the group.
     pub member: bool,
+    /// This account is not a member yet, and is on the way in: invited, or waiting for an admin
+    /// to let it in. Not someone who left or was removed.
+    pub waiting: bool,
     /// Account ids of the members, including us. Empty when the wire has not said who.
     pub member_ids: Vec<String>,
     /// Account ids of the group's administrators.
@@ -878,7 +881,8 @@ pub enum Event {
     /// One group changed after that snapshot. `changes` is one system line each.
     GroupChanged {
         peer: Peer,
-        /// Who did it, when the change names them. Empty when it does not.
+        /// Who made the change, as an account id, when the wire can say who did. Empty when it
+        /// cannot. The lines name the same person.
         by: String,
         changes: Vec<String>,
         /// Set when the name changed, so the row can take it without reading the line.

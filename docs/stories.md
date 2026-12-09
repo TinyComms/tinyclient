@@ -33,7 +33,7 @@ Discord voice, screen share, Slack huddles, Telegram 1:1 calls, and Teams meetin
 
 ## Not built yet
 
-These open in the official app until they ship. A Tiny server has its own settings screens for roles, members, bans, invites, channels, and the audit log; that does not extend to Discord, Slack, Teams, or Telegram admin.
+These open in the official app until they ship. A Tiny server has its own settings screens for roles, members, bans, invites, channels, and the audit log; that does not extend to Discord, Slack, Teams, or Telegram admin. On Teams, a channel can be renamed and deleted in the app where the team's settings allow (`docs/product/05-navigation.md`, N24).
 
 - Admin and moderation on Discord, Slack, Teams, and Telegram.
 - App directories, bot buttons, menus, and modals. The message's text, images, and links already render.

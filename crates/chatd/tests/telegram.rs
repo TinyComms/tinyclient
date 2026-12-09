@@ -748,11 +748,17 @@ fn a_picture_asked_for_before_its_page_is_read_goes_ahead_once_the_page_names_it
 #[test]
 fn the_original_the_viewer_waits_on_goes_before_the_pictures_on_screen() {
     let world = channel_fetching(12);
+    // Every channel thumbnail is asked for first. Then the next piece Telegram is asked for is the
+    // group's photo, as soon as the group is read, so the pause lands on it for certain. Set while
+    // thumbnails were still waiting, the pause depended on one being left by then: on a busy
+    // machine the queue was empty, nothing was refused, and the test waited for a pause that
+    // never came.
+    all_channel_thumbs(&world, 12);
+    world.steer("flood-file 2");
     world.messages("g8001");
     world.until("the group's photo", || world.message("g8001", "90"));
     // Telegram asks for a pause on the next piece: nothing is fetched while both are asked for,
     // so their order is the line's and not the order they arrived in.
-    world.steer("flood-file 2");
     world.until("Telegram to ask for a pause", || world.calls().iter().any(|call| call.ends_with(" refused 2")).then_some(()));
     let paused = Instant::now();
     // The group's photo on screen, then the viewer opened on the channel's newest post.
@@ -763,7 +769,9 @@ fn the_original_the_viewer_waits_on_goes_before_the_pictures_on_screen() {
     world.within(Duration::from_secs(60), "the original", || (world.called("GetFile photo 7111 y at 0") > 0).then_some(()));
     all_channel_thumbs(&world, 12);
     let calls = world.calls();
+    // The pause was on the group's photo, asked for as the group was read.
     let refused = calls.iter().position(|call| call.ends_with(" refused 2")).unwrap();
+    assert_eq!(calls[refused], "GetFile photo 6020 x refused 2", "{calls:#?}");
     let after = &calls[refused + 1..];
     assert!(after.iter().any(|c| c == "GetFile photo 7111 y at 0"), "{calls:#?}");
     assert!(after.iter().any(|c| c == "GetFile photo 6020 x at 0"), "{calls:#?}");

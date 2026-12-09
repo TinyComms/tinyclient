@@ -203,6 +203,8 @@ struct Fake {
     extra_teams: Mutex<Vec<Value>>,
     /// Channels created inside teams (for #629).
     extra_channels: Mutex<HashMap<String, Vec<Value>>>,
+    /// Channels whose delete Teams refuses with a 403 (for #629).
+    refused_deletes: Mutex<Vec<String>>,
     /// Team ids left by the user (for #629).
     left_teams: Mutex<Vec<String>>,
     /// Thread ids for which `GET /v1/threads/{id}` returns 500 (for transient-failure tests).
@@ -257,6 +259,7 @@ impl Fake {
             ]),
             extra_teams: Mutex::default(),
             extra_channels: Mutex::default(),
+            refused_deletes: Mutex::default(),
             left_teams: Mutex::default(),
             fail_describe: Mutex::default(),
             teams_override: Mutex::default(),
@@ -1323,6 +1326,9 @@ impl Fake {
             }
             if call.method == "DELETE" && rest.contains("/channels/") {
                 if let Some((tid, cid)) = rest.split_once("/channels/") {
+                    if self.refused_deletes.lock().unwrap().iter().any(|id| id == cid) {
+                        return answer("403 Forbidden", json!({"errorCode": 403, "message": "policy forbids deleting this channel"}));
+                    }
                     if let Some(list) = self.extra_channels.lock().unwrap().get_mut(tid) {
                         list.retain(|c| c["id"].as_str() != Some(cid));
                     }
@@ -4956,6 +4962,200 @@ fn team_and_channel_browse_join_create_rename_delete_members_leave_and_manage_li
         Response::Error { detail, .. } => assert!(detail.contains("last owner"), "detail: {detail}"),
         other => panic!("expected last owner refusal, got {other:?}"),
     }
+}
+
+#[test]
+fn a_team_channel_is_renamed_where_the_person_may_and_general_keeps_its_name() {
+    let world = World::start();
+    world.ready();
+
+    // 1. Every channel of a team that is not archived may be renamed, except General.
+    let deploys = key(DEPLOYS);
+    assert!(world.conversation(&deploys).unwrap().rights.rename);
+    assert!(!world.conversation(&key(GENERAL)).unwrap().rights.rename, "General keeps its name");
+
+    // 2. The rename is the thread's topic on the chat service, and the row and the tree follow.
+    assert_eq!(
+        world.ask(Request::ConversationUpdate {
+            conversation: deploys.clone(),
+            title: Some("Deploy Ops".into()),
+            topic: None,
+            description: None,
+        }),
+        Response::Ok
+    );
+    let sent = world.fake.calls("PUT", &format!("/{DEPLOYS}/properties")).pop().expect("the rename was sent");
+    assert_eq!(sent.query, "name=topic");
+    assert_eq!(sent.json(), json!({"topic": "Deploy Ops"}));
+    assert_eq!(world.conversation(&deploys).unwrap().title, "Deploy Ops");
+    let (_, rows) = world.tree(GENERAL).unwrap();
+    assert!(rows.iter().any(|row| row.key == deploys && row.title == "Deploy Ops"), "the tree shows the new name: {rows:?}");
+
+    // 3. General is refused in words, and nothing is sent for it.
+    match world.ask(Request::ConversationUpdate {
+        conversation: key(GENERAL),
+        title: Some("Main".into()),
+        topic: None,
+        description: None,
+    }) {
+        Response::Error { detail, .. } => assert!(detail.contains("The General channel cannot be renamed"), "detail: {detail}"),
+        other => panic!("expected General to keep its name, got {other:?}"),
+    }
+    assert!(!world.fake.calls("PUT", &format!("/{GENERAL}/properties")).iter().any(|call| call.query == "name=topic"));
+    assert_eq!(world.conversation(&key(GENERAL)).unwrap().title, "General");
+}
+
+#[test]
+fn a_team_channel_is_deleted_where_the_person_may_and_kept_where_not() {
+    let world = World::start();
+    world.ready();
+    // Deletes the middle tier was asked for, by channel.
+    let deletes = |channel: &str| {
+        world.fake.calls.lock().unwrap().iter().filter(|call| call.method == "DELETE" && call.path.ends_with(&format!("/channels/{channel}"))).count()
+    };
+
+    // Two more teams: one whose members may not delete channels, with a channel of its own, and
+    // one that is archived. A lost push message makes chatd read the teams again.
+    const LOCKED: &str = "19:locked0general@thread.tacv2";
+    const PLANS: &str = "19:locked0plans@thread.tacv2";
+    const RETIRED: &str = "19:retired0general@thread.tacv2";
+    const NOTES: &str = "19:retired0notes@thread.tacv2";
+    let mut listing = world.fake.fixture("teams.users.me").unwrap();
+    listing["teams"].as_array_mut().unwrap().extend([
+        json!({
+            "id": LOCKED,
+            "displayName": "Locked",
+            "isFavorite": true,
+            "isDeleted": false,
+            "isArchived": false,
+            "tenantId": HOME,
+            "memberSettings": {"allowDeleteChannels": false},
+            "channels": [{
+                "id": PLANS,
+                "displayName": "Plans",
+                "parentTeamId": LOCKED,
+                "isGeneral": false,
+                "isFavorite": true,
+                "isMember": true,
+                "isDeleted": false,
+                "isArchived": false,
+                "channelType": 0
+            }]
+        }),
+        json!({
+            "id": RETIRED,
+            "displayName": "Retired",
+            "isFavorite": true,
+            "isDeleted": false,
+            "isArchived": true,
+            "tenantId": HOME,
+            "channels": [{
+                "id": NOTES,
+                "displayName": "Notes",
+                "parentTeamId": RETIRED,
+                "isGeneral": false,
+                "isFavorite": true,
+                "isMember": true,
+                "isDeleted": false,
+                "isArchived": false,
+                "channelType": 0
+            }]
+        }),
+    ]);
+    *world.fake.teams_override.lock().unwrap() = Some(listing);
+    world.fake.socket.lock().unwrap().as_ref().unwrap().send("5:99+::{\"name\":\"trouter.message_loss\"}".to_owned()).unwrap();
+    let plans = world.until("the locked team's channel is listed", || world.conversation(&key(PLANS)));
+    let notes = world.until("the archived team's channel is listed", || world.conversation(&key(NOTES)));
+
+    // 1. The right to delete follows the team's settings: an archived team's channels and General never have it.
+    let deploys = key(DEPLOYS);
+    assert!(world.conversation(&deploys).unwrap().rights.delete_channel, "Platform lets its members delete channels");
+    assert!(!plans.rights.delete_channel, "Locked does not let its members delete channels");
+    assert!(notes.read_only && !notes.rights.delete_channel, "an archived team's channel is read-only and stays");
+    assert!(!world.conversation(&key(GENERAL)).unwrap().rights.delete_channel, "General is never deleted");
+
+    // 2. A channel the person may delete, with a reply chain hanging off its post: the middle
+    //    tier is asked with the call that creates a channel's other half, and both go.
+    let chain = key(&format!("{DEPLOYS};messageid=1760000400400"));
+    let reply = message(DEPLOYS, Some("1760000400400"), 1_760_009_100_100, BEN, "Ben Okafor", "<p>on it</p>");
+    world.fake.push("NewMessage", reply, false);
+    world.until("the reply chain is known", || world.conversation(&chain));
+    assert_eq!(world.ask(Request::DeleteChannel { conversation: deploys.clone() }), Response::Ok);
+    assert_eq!(deletes(DEPLOYS), 1, "the middle tier was asked once");
+    assert!(world.conversation(&deploys).is_none(), "the channel left the store");
+    assert!(world.conversation(&chain).is_none(), "its reply chain went with it");
+    let (_, rows) = world.tree(GENERAL).unwrap();
+    assert!(!rows.iter().any(|row| row.key == deploys), "the channel left the tree: {rows:?}");
+
+    // 3. A channel of a team whose members may not delete: refused in words, Teams is not
+    //    asked, and the channel stays.
+    match world.ask(Request::DeleteChannel { conversation: key(PLANS) }) {
+        Response::Error { detail, .. } => assert!(detail.contains("Only team owners"), "detail: {detail}"),
+        other => panic!("expected a refusal where the person may not delete, got {other:?}"),
+    }
+    assert_eq!(deletes(PLANS), 0, "Teams was not asked");
+    assert!(world.conversation(&key(PLANS)).is_some(), "the channel stays");
+    assert!(world.tree(LOCKED).unwrap().1.iter().any(|row| row.key.id == PLANS), "the tree keeps it");
+
+    // 4. General is never deleted: refused in words, Teams is not asked, and it stays.
+    match world.ask(Request::DeleteChannel { conversation: key(GENERAL) }) {
+        Response::Error { detail, .. } => assert!(detail.contains("The General channel cannot be deleted"), "detail: {detail}"),
+        other => panic!("expected General to be kept, got {other:?}"),
+    }
+    assert_eq!(deletes(GENERAL), 0, "nothing was sent for General");
+    assert!(world.conversation(&key(GENERAL)).is_some(), "General stays");
+
+    // 5. A channel of an archived team is read-only: refused in words, Teams is not asked.
+    match world.ask(Request::DeleteChannel { conversation: key(NOTES) }) {
+        Response::Error { detail, .. } => assert!(detail.contains("archived"), "detail: {detail}"),
+        other => panic!("expected an archived channel to be kept, got {other:?}"),
+    }
+    assert_eq!(deletes(NOTES), 0, "nothing was sent for the archived channel");
+    assert!(world.conversation(&key(NOTES)).is_some(), "the archived channel stays");
+
+    // 6. A chat and a reply chain are not channels: refused in the words each has, as the window
+    //    shows a refusal Teams' adapter words itself, and nothing leaves or is sent.
+    for (kept, words) in [
+        (key(CHAT_ANA), "Teams refused (400: Only team channels can be deleted here.)."),
+        (key(&format!("{GENERAL};messageid={ROOT}")), "Teams refused (400: Channel reply threads cannot be deleted here.)."),
+    ] {
+        match world.ask(Request::DeleteChannel { conversation: kept.clone() }) {
+            Response::Error { detail, .. } => assert_eq!(detail, words, "{}", kept.id),
+            other => panic!("expected {} to be kept, got {other:?}", kept.id),
+        }
+        assert_eq!(deletes(&kept.id), 0, "nothing was sent for {}", kept.id);
+    }
+    assert!(world.conversation(&key(CHAT_ANA)).is_some(), "the chat stays");
+
+    // 7. A channel nobody listed any more is said to be gone.
+    match world.ask(Request::DeleteChannel { conversation: key("19:nowhere0gone@thread.tacv2") }) {
+        Response::Error { detail, .. } => assert_eq!(detail, "Teams cannot find that any more."),
+        other => panic!("expected a missing channel to be refused, got {other:?}"),
+    }
+
+    // 8. What Teams itself refuses stays: a channel just made, whose delete Teams answers 403.
+    let created = match world.ask(Request::CreateChannel {
+        space: key(GENERAL),
+        name: "Sandbox".into(),
+        kind: ConversationKind::Channel,
+        private: false,
+        group: None,
+        description: None,
+        username: None,
+    }) {
+        Response::Conversation { conversation } => conversation,
+        other => panic!("unexpected create channel: {other:?}"),
+    };
+    assert!(created.rights.delete_channel, "whoever made the channel is offered its deletion");
+    world.fake.refused_deletes.lock().unwrap().push(created.key.id.clone());
+    match world.ask(Request::DeleteChannel { conversation: created.key.clone() }) {
+        Response::Error { detail, .. } => {
+            assert_eq!(detail, "Only team owners or members permitted by your organization's policy can delete this channel.")
+        }
+        other => panic!("expected the refusal Teams gave, got {other:?}"),
+    }
+    assert_eq!(deletes(&created.key.id), 1);
+    assert!(world.conversation(&created.key).is_some(), "a refused delete removes nothing");
 }
 
 #[test]

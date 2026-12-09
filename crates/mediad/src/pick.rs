@@ -8,7 +8,9 @@
 //! What is never picked for the user: a virtual device (Krisp, VB-Cable, Voicemeeter, NVIDIA
 //! Broadcast, Steam Streaming, ...). Those carry sound only while their app runs and routes it,
 //! so a call that lands on one by itself is a call nobody hears. They are used when the user
-//! picked one, or picked "System default" while one is the default.
+//! picked one, or picked "System default" while one is the default. A real headset that says
+//! "virtual" is told from them by what follows: it is named for the surround its own dongle
+//! simulates ("Virtual Surround Sound", "Virtual 7.1 Ch Sound"). Any other "virtual" is software.
 //!
 //! Everything here is pure over a [`Host`], so the choice, the fallback and the switch back
 //! when a device returns are tested against a fake one.
@@ -86,11 +88,16 @@ const VIRTUAL: &[&str] = &[
     "monitor of ",
 ];
 
+/// What a real device says after "virtual": the surround its own dongle simulates. A HyperX
+/// Cloud II is "HyperX Virtual Surround Sound", a USB sound adapter "Virtual 7.1 Ch Sound".
+/// Software says what it is ("Line 1 (Virtual Audio Cable)", "Headset Microphone (Oculus
+/// Virtual Audio Device)"), so "virtual" with any other word stays software: a call must never
+/// land on one of those by itself.
+const VIRTUAL_HARDWARE: &[&str] = &["virtual surround", "virtual 7.1", "virtual 5.1"];
+
 /// True for software devices: a call never lands on one unless the user picked it.
 pub fn is_virtual(name: &str) -> bool {
-    // "Virtual surround" is a feature of real headsets (a common USB gaming headset is named
-    // for it), not a software device.
-    let name = name.to_lowercase().replace("virtual surround", "");
+    let name = VIRTUAL_HARDWARE.iter().fold(name.to_lowercase(), |name, hardware| name.replace(hardware, " "));
     VIRTUAL.iter().any(|mark| name.contains(mark))
 }
 
@@ -268,6 +275,10 @@ mod tests {
 
     const HEADSET_MIC: &str = "Headset Microphone (CORSAIR HS55 Wireless Core Receiver)";
     const HEADSET_EAR: &str = "Headset Earphone (CORSAIR HS55 Wireless Core Receiver)";
+    /// A USB sound adapter with a headset on it, as Linux lists it. Hardware, by any word.
+    const ADAPTER: &str = "Virtual 7.1 Ch Sound, USB Audio";
+    const CABLE_IN: &str = "CABLE Input (VB-Audio Virtual Cable)";
+    const CABLE_OUT: &str = "CABLE Output (VB-Audio Virtual Cable)";
 
     fn fake() -> Fake {
         Fake {
@@ -304,12 +315,41 @@ mod tests {
 
     #[test]
     fn the_krisp_and_cable_kinds_are_virtual_and_hardware_is_not() {
-        for name in ["Krisp Speaker (Krisp Audio)", "CABLE Input (VB-Audio Virtual Cable)", "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", "Microphone (NVIDIA Broadcast)", "Speakers (Steam Streaming Speakers)"] {
+        for name in ["Krisp Speaker (Krisp Audio)", CABLE_IN, "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", "Microphone (NVIDIA Broadcast)", "Speakers (Steam Streaming Speakers)", "Line 1 (Virtual Audio Cable)", "Headset Microphone (Oculus Virtual Audio Device)", "Speakers (NVIDIA Virtual Audio Device (Wave Extensible) (WDM))", "Virtual Bus (A Mixer)"] {
             assert!(is_virtual(name), "{name}");
         }
-        for name in [HEADSET_MIC, HEADSET_EAR, "Headset Earphone (HyperX Virtual Surround Sound)", "Speakers (2- USB Audio Device)", "LG ULTRAGEAR (NVIDIA High Definition Audio)", "Realtek Digital Output (Realtek(R) Audio)"] {
+        for name in [HEADSET_MIC, HEADSET_EAR, "Headset Earphone (HyperX Virtual Surround Sound)", ADAPTER, "Speakers (2- USB Audio Device)", "LG ULTRAGEAR (NVIDIA High Definition Audio)", "Realtek Digital Output (Realtek(R) Audio)"] {
             assert!(!is_virtual(name), "{name}");
         }
+    }
+
+    /// Before, "virtual" by itself marked software, so the adapter was passed over for the
+    /// webcam and the speakers. A cable is software still: never chosen for the user, and used
+    /// when the user picked "System default" while it is the default.
+    #[test]
+    fn a_headset_whose_name_says_virtual_is_kept_when_nobody_chose_and_a_cable_is_not() {
+        let host = Fake {
+            inputs: RefCell::new(vec![
+                endpoint("in-adapter", ADAPTER, 5),
+                endpoint("in-webcam", "Microphone (USB Video Device)", 5),
+                endpoint("in-cable", CABLE_IN, 0),
+            ]),
+            outputs: RefCell::new(vec![
+                endpoint("out-adapter", ADAPTER, 5),
+                endpoint("out-realtek", "Speakers (Realtek(R) Audio)", 2),
+                endpoint("out-cable", CABLE_OUT, 0),
+            ]),
+            default_input: RefCell::new(Some("in-adapter".into())),
+            default_output: RefCell::new(Some("out-adapter".into())),
+        };
+        assert_eq!(id(&host, &DeviceChoice::Auto, true), "in-adapter");
+        assert_eq!(id(&host, &DeviceChoice::Auto, false), "out-adapter");
+        *host.default_input.borrow_mut() = Some("in-cable".into());
+        *host.default_output.borrow_mut() = Some("out-cable".into());
+        assert_eq!(id(&host, &DeviceChoice::Auto, true), "in-adapter", "the best hardware there is");
+        assert_eq!(id(&host, &DeviceChoice::Auto, false), "out-realtek", "ranked over the adapter of the same list");
+        assert_eq!(id(&host, &DeviceChoice::System, true), "in-cable");
+        assert_eq!(id(&host, &DeviceChoice::System, false), "out-cable");
     }
 
     #[test]

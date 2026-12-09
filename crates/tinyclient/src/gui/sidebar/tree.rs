@@ -69,7 +69,7 @@ pub enum Row {
     Threads { space: Key, count: u32, mention: bool },
     /// A Slack workspace's Drafts: conversations with unsent drafts.
     Drafts { space: Key, count: u32 },
-    Group { space: Key, id: String, name: String, collapsed: bool, muted: bool, rollup: Rollup, depth: u8 },
+    Group { space: Key, id: String, name: String, kind: GroupKind, collapsed: bool, muted: bool, rollup: Rollup, depth: u8 },
     Conversation { conversation: Rc<Conversation>, depth: u8 },
     Occupant { channel: Rc<Conversation>, occupant: Occupant, depth: u8 },
     /// `+4` under a voice channel.
@@ -256,6 +256,7 @@ pub fn flatten(space: &Key, groups: &[Group], conversations: &[Rc<Conversation>]
             space: space.clone(),
             id: group.id.clone(),
             name: display_name,
+            kind: group.kind,
             collapsed,
             muted: group.muted,
             rollup: if collapsed { rollup } else { Rollup::default() },
@@ -274,7 +275,7 @@ pub fn flatten(space: &Key, groups: &[Group], conversations: &[Rc<Conversation>]
         apps.sort_by_key(|app| std::cmp::Reverse(app.updated));
         let opened = rules.opened.is_some_and(|opened| opened.contains(APPS_GROUP));
         let rollup = Rollup::of(apps.iter().map(|c| &***c));
-        rows.push(Row::Group { space: space.clone(), id: APPS_GROUP.into(), name: "Apps".into(), collapsed: !opened, muted: false, rollup: if opened { Rollup::default() } else { rollup }, depth });
+        rows.push(Row::Group { space: space.clone(), id: APPS_GROUP.into(), name: "Apps".into(), kind: GroupKind::Section, collapsed: !opened, muted: false, rollup: if opened { Rollup::default() } else { rollup }, depth });
         // Folded apps stay folded unless one names me: their plain unread is the header's dot.
         if !opened {
             apps.retain(|app| app.mentions > 0 || open == Some(&app.key));

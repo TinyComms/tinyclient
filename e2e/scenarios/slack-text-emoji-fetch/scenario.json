@@ -1,0 +1,12 @@
+{
+  "id": "slack-text-emoji-fetch",
+  "title": "An unfetched Slack custom emoji in a message is requested and shown when opened",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop GPUI window used by the message renderer.",
+    "ios": "The phone proof build does not run the desktop GPUI window used by the message renderer."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 35
+}

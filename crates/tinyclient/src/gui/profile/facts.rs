@@ -889,6 +889,11 @@ pub fn can_edit_picture(conversation: &Conversation) -> bool {
     conversation.kind != ConversationKind::Direct && conversation.rights.edit_picture
 }
 
+/// Whether this account may delete this channel (`Request::DeleteChannel`).
+pub fn can_delete_channel(conversation: &Conversation) -> bool {
+    conversation.kind != ConversationKind::Direct && conversation.rights.delete_channel
+}
+
 /// Whether this account may ban, unban, or restrict members of this group or channel.
 pub fn can_ban_members(conversation: &Conversation) -> bool {
     conversation.kind != ConversationKind::Direct && conversation.rights.ban_members
@@ -923,6 +928,7 @@ pub fn can_manage_conversation(conversation: &Conversation) -> bool {
         || can_manage_settings(conversation)
         || can_view_admin_log(conversation)
         || can_transfer_ownership(conversation)
+        || can_delete_channel(conversation)
 }
 
 /// Moderation actions offered in a member's menu for this conversation.
@@ -1787,6 +1793,20 @@ mod tests {
         assert!(can_transfer_ownership(&owner));
         let owner_acts = member_mod_actions(&owner);
         assert!(owner_acts.remove && owner_acts.ban && owner_acts.promote && owner_acts.transfer);
+    }
+
+    #[test]
+    fn a_channel_is_offered_for_deletion_only_where_its_right_says_so() {
+        // A row with no right offers nothing: General, and a channel of a team whose members may not.
+        let mut channel = row(Network::Teams, ConversationKind::Channel);
+        assert!(!can_delete_channel(&channel) && !can_manage_conversation(&channel));
+        channel.rights.delete_channel = true;
+        assert!(can_delete_channel(&channel));
+        assert!(can_manage_conversation(&channel), "the delete right alone shows the Manage section");
+        // A direct chat is never deleted as a channel, whatever right it carries.
+        let mut dm = row(Network::Teams, ConversationKind::Direct);
+        dm.rights.delete_channel = true;
+        assert!(!can_delete_channel(&dm) && !can_manage_conversation(&dm));
     }
 
     #[test]

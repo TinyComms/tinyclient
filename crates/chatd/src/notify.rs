@@ -322,7 +322,7 @@ pub fn app_locked() -> bool {
     protocol::support_dir().join(SHELL_LOCK_FILE).is_file()
 }
 
-/// A message notification while the app lock is held: the words "New message",
+/// A notification while the app lock is held: the words "New message",
 /// no sender, no text, and no reply. A ring is left alone.
 pub fn redact_for_app_lock(title: String, subtitle: String, body: String, can_reply: bool, locked: bool) -> (String, String, String, bool) {
     if locked { ("New message".to_owned(), String::new(), String::new(), false) } else { (title, subtitle, body, can_reply) }
@@ -542,19 +542,22 @@ impl Notes {
 
     /// A reminder the user asked for: what the message said and where it sits, silent, with no
     /// buttons. Reading the conversation does not withdraw it; the click opens the conversation.
-    /// The id is the message's, so a second reminder on it replaces this one.
+    /// The id is the message's, so a second reminder on it replaces this one. While the app lock
+    /// is held it says "New message" and nothing else, as a message's notification does.
     pub fn reminder(&mut self, conversation: &Key, message_id: &str, title: &str, subtitle: &str, text: &str) {
         let id = reminder_id(conversation, message_id);
         let said = if text.trim().is_empty() { "Saved message".to_owned() } else { text.chars().take(120).collect() };
+        let locked = app_locked();
+        let (title, subtitle, body, _) = redact_for_app_lock(title.to_owned(), subtitle.to_owned(), said, false, locked);
         let note = Note {
             id: id.clone(),
-            title: title.to_owned(),
-            subtitle: subtitle.to_owned(),
-            body: said,
+            title,
+            subtitle,
+            body,
             kind: Kind::Plain,
             reply_hint: String::new(),
             sound: None,
-            locked_body: "Reminder".to_owned(),
+            locked_body: if locked { "New message".to_owned() } else { "Reminder".to_owned() },
             copy_code: None,
         };
         if let Err(err) = self.sink.post(&note) {
@@ -709,7 +712,8 @@ impl Notes {
     }
 
     /// A scheduled event the user marked interested in has started. Respects global notification,
-    /// quiet-hours, pause, and Do Not Disturb settings.
+    /// quiet-hours, pause, and Do Not Disturb settings. While the app lock is held it says "New
+    /// message" and nothing else, as a message's notification does.
     pub fn scheduled_event(
         &mut self,
         values: &Values,
@@ -735,15 +739,17 @@ impl Notes {
         } else {
             format!("Live in {place}")
         };
+        let locked = app_locked();
+        let (title, subtitle, body, _) = redact_for_app_lock(name.to_owned(), subtitle, body, false, locked);
         let note = Note {
             id: format!("event:{}:{}:{}", space.network.label(), space.id, event_id),
-            title: name.to_owned(),
+            title,
             subtitle,
             body,
             kind: Kind::Plain,
             reply_hint: String::new(),
             sound: sound.as_deref().filter(|word| system_plays(word)).and_then(sound_file),
-            locked_body: "Event started".to_owned(),
+            locked_body: if locked { "New message".to_owned() } else { "Event started".to_owned() },
             copy_code: None,
         };
         if let Err(err) = self.sink.post(&note) {

@@ -127,6 +127,7 @@ impl Mediad {
             .env_remove("TINYCLIENT_DIR")
             .env_remove("TINYCLIENT_VOICE_TRUST")
             .env_remove("TINYCLIENT_MEDIAD_SCREEN")
+            .env_remove("TINYCLIENT_MEDIAD_DEVICES")
             .env_remove("TINYCLIENT_SHARE_AUDIO")
             .env(home, tls().dir.join("home"))
             .env("TINYCLIENT_MEDIAD_AUDIO", hears)
@@ -1431,6 +1432,46 @@ fn devices_are_listed_at_start_and_the_meter_runs_only_while_asked_for() {
     sleep(Duration::from_millis(400));
     assert!(mediad.frames.try_recv().is_err(), "the menu closed and something is still reported");
     assert_eq!(mediad.hang_up().0.code(), Some(0));
+}
+
+/// A headset whose name says "virtual" is hardware, so with nobody choosing it is what a call
+/// uses, and the cable beside it is software still. No test machine has such a headset, so the
+/// devices come from a file (`TINYCLIENT_MEDIAD_DEVICES`): a USB sound adapter with a headset on
+/// it, which Linux lists as "Virtual 7.1 Ch Sound", is the system default on both sides; a
+/// webcam and a VB-Audio cable are beside it. A build that does not read the file lists the
+/// stand-in alone and never names the headset.
+#[test]
+fn a_headset_whose_name_says_virtual_is_what_a_call_uses_when_nobody_chose() {
+    let file = tls().dir.join("devices.json");
+    std::fs::write(&file, r#"{
+        "inputs": [
+            {"id": "adapter", "name": "Virtual 7.1 Ch Sound, USB Audio", "driver": "hw:CARD=1,DEV=0"},
+            {"id": "webcam", "name": "Microphone (USB Video Device)"},
+            {"id": "cable-in", "name": "CABLE Input (VB-Audio Virtual Cable)", "driver": "VB-Audio Virtual Cable"}
+        ],
+        "outputs": [
+            {"id": "adapter", "name": "Virtual 7.1 Ch Sound, USB Audio", "driver": "hw:CARD=1,DEV=0"},
+            {"id": "cable-out", "name": "CABLE Output (VB-Audio Virtual Cable)", "driver": "VB-Audio Virtual Cable"}
+        ],
+        "default_input": "adapter",
+        "default_output": "adapter"
+    }"#).unwrap();
+    let mut mediad = Mediad::start_in("null", None, &[("TINYCLIENT_MEDIAD_DEVICES", &file)]);
+    let hardware = |id: &str, name: &str, default: bool| AudioDevice { id: id.into(), name: name.into(), default, auto: default, ..AudioDevice::default() };
+    let software = |id: &str, name: &str| AudioDevice { id: id.into(), name: name.into(), is_virtual: true, ..AudioDevice::default() };
+    let adapter = "Virtual 7.1 Ch Sound, USB Audio";
+    let listed = MediaResponse::DeviceList {
+        inputs: vec![hardware("adapter", adapter, true), hardware("webcam", "Microphone (USB Video Device)", false), software("cable-in", "CABLE Input (VB-Audio Virtual Cable)")],
+        outputs: vec![hardware("adapter", adapter, true), software("cable-out", "CABLE Output (VB-Audio Virtual Cable)")],
+        cameras: Vec::new(),
+    };
+    // At start, and again when the device menu opens.
+    mediad.event("DeviceList", |e| *e == listed);
+    assert_eq!(mediad.ask(MediaRequest::Meter { on: true }), MediaResponse::Done);
+    mediad.event("DeviceList", |e| *e == listed);
+    assert_eq!(mediad.ask(MediaRequest::Meter { on: false }), MediaResponse::Done);
+    assert_eq!(mediad.hang_up().0.code(), Some(0));
+    let _ = std::fs::remove_file(file);
 }
 
 /// The soft start of a word is under the gate. It is sent anyway, ahead of the frame that

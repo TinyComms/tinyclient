@@ -20,6 +20,11 @@ const GRACE: &str = "phone-grace";
 const ALAN: &str = "phone-alan";
 const CLUB: &str = "phone-club";
 const SESSION: &str = r#"{"account":"phone-ada","name":"Ada Quill"}"#;
+/// The same account paired through its Google account, which names a pairing attempt to revoke.
+/// `SESSION` alone is a QR pairing, which has none.
+const GOOGLE_SESSION: &str = r#"{"account":"phone-ada","name":"Ada Quill","pairing_id":"attempt-1"}"#;
+/// What a sign-out says when the phone was not asked to drop this computer.
+const STILL_LISTED: &str = "This computer may still be listed under Device pairing on your phone. Remove it there.";
 
 fn key(id: &str) -> Key {
     Key {
@@ -44,6 +49,11 @@ struct World {
 impl World {
     fn linked() -> World {
         World::start(Some(SESSION))
+    }
+
+    /// Paired through the Google account, so a sign-out has a pairing attempt to revoke.
+    fn google() -> World {
+        World::start(Some(GOOGLE_SESSION))
     }
 
     /// A scripted conversation of 100 messages, so a scroll can ask for the pages under the newest.
@@ -300,6 +310,26 @@ impl World {
         };
         match self.ask(asked) {
             Response::Sent { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Signs the account out and answers with what the answer tells the person: empty when the
+    /// phone was asked to drop this computer, a sentence when it was not.
+    fn sign_out(&self) -> String {
+        match self.ask(Request::SignOut {
+            account: account(),
+            erase: false,
+        }) {
+            Response::Status { accounts, notice, .. } => {
+                assert!(
+                    accounts
+                        .iter()
+                        .all(|status| status.key != account() || status.link != Link::Connected),
+                    "{accounts:?}"
+                );
+                notice
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -1522,22 +1552,10 @@ fn three_texts_count_as_three_and_a_chat_read_on_the_phone_clears() {
 
 #[test]
 fn signing_out_asks_the_phone_to_drop_this_computer_once() {
-    let world = World::linked();
+    let world = World::google();
     world.connected();
-    match world.ask(Request::SignOut {
-        account: account(),
-        erase: false,
-    }) {
-        Response::Status { accounts, .. } => {
-            assert!(
-                accounts
-                    .iter()
-                    .all(|status| status.key != account() || status.link != Link::Connected),
-                "{accounts:?}"
-            );
-        }
-        other => panic!("{other:?}"),
-    }
+    // Asked and answered: there is nothing to tell the person.
+    assert_eq!(world.sign_out(), "");
     world.heard("unpair");
     assert_eq!(
         world.calls().iter().filter(|call| *call == "unpair").count(),
@@ -1550,23 +1568,54 @@ fn signing_out_offline_says_the_phone_may_still_list_this_computer() {
     let world = World::offline_phone();
     // The socket answers before the account's threads exist. Wait until the phone is unreachable.
     world.heard("offline");
-    match world.ask(Request::SignOut {
-        account: account(),
-        erase: false,
-    }) {
-        Response::Status { accounts, .. } => {
-            assert!(
-                accounts
-                    .iter()
-                    .all(|status| status.key != account() || status.link != Link::Connected),
-                "{accounts:?}"
-            );
-        }
-        other => panic!("{other:?}"),
-    }
-    world.heard(
-        "This computer may still be listed under Device pairing on your phone. Remove it there.",
+    assert_eq!(world.sign_out(), STILL_LISTED);
+    world.heard(STILL_LISTED);
+}
+
+#[test]
+fn signing_out_a_qr_pairing_says_the_phone_may_still_list_this_computer() {
+    // Paired by QR code: there is no pairing attempt to revoke, so the phone is never asked.
+    let world = World::linked();
+    world.connected();
+    assert_eq!(world.sign_out(), STILL_LISTED);
+    assert!(
+        !world.calls().iter().any(|call| call == "unpair"),
+        "the phone was asked: {:#?}",
+        world.calls()
     );
+}
+
+#[test]
+fn signing_out_to_a_phone_that_does_not_answer_says_the_phone_may_still_list_this_computer() {
+    let world = World::google();
+    world.connected();
+    // The phone stops answering, as one that is off or out of reach does.
+    world.steer("silent");
+    world.heard("silent");
+    assert_eq!(world.sign_out(), STILL_LISTED);
+}
+
+#[test]
+fn signing_in_again_gives_the_unpair_an_attempt_only_through_the_google_account() {
+    // One chatd, as the window has: signed out, then signed in again, each way once.
+    let world = World::start(None);
+    // Through the Google account: the pairing names an attempt, so the phone is asked to
+    // revoke it, and it answers.
+    assert!(matches!(world.sign_in(None), SignInStep::Browser { waiting: false, .. }));
+    world.sign_in(Some(SignInInput::OpenBrowser));
+    world.until("the emoji challenge", || matches!(world.sign_in(None), SignInStep::Emoji { .. }).then_some(()));
+    world.steer_link("confirm");
+    world.connected();
+    assert_eq!(world.sign_out(), "");
+    world.heard("unpair");
+    // Through a QR code: no attempt, so the phone is not asked, and the sign-out says so.
+    assert!(matches!(world.sign_in(None), SignInStep::Browser { waiting: false, .. }));
+    world.sign_in(Some(SignInInput::UseQr));
+    world.until("the QR code", || matches!(world.sign_in(None), SignInStep::Qr { link, .. } if !link.is_empty()).then_some(()));
+    world.steer_link("confirm");
+    world.connected();
+    assert_eq!(world.sign_out(), STILL_LISTED);
+    assert_eq!(world.calls().iter().filter(|call| *call == "unpair").count(), 1, "{:#?}", world.calls());
 }
 
 #[test]

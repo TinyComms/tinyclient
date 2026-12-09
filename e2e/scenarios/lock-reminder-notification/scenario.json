@@ -1,0 +1,13 @@
+{
+  "id": "lock-reminder-notification",
+  "title": "While tinyclient is locked, a due reminder's notification says only New message",
+  "platforms": ["windows", "linux"],
+  "not_applicable": {
+    "macos": "Only the app that posted may ask the notification center what it delivered, so no other program can read the banner back, and the macOS lab films the tinyclient window alone. The redaction is chatd's and the same code on every desktop; crates/chatd/tests/app_lock.rs holds it.",
+    "android": "Notifications post nothing on a phone yet: the notifier refuses every post on Android (crates/notifier/src/lib.rs), so there is no banner to read. The redaction is desktop chatd's; crates/chatd/tests/app_lock.rs holds it.",
+    "ios": "Notifications post nothing on a phone yet: the notifier refuses every post on iOS (crates/notifier/src/lib.rs), so there is no banner to read. The redaction is desktop chatd's; crates/chatd/tests/app_lock.rs holds it."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}
