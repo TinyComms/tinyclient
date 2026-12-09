@@ -24,9 +24,12 @@ shows the app: the Mac's recorder films the one process `app.pid` names and no o
 first chatd is gone, the window starts the second one itself, as it does when chatd dies;
 without a window the driver starts it. The pages, what chatd asked the phone for and how many it
 asked at once are in no text the app prints, so they are read from the page server's count and
-from chatd over its socket. Three steps are red on `main`: a page that said it has no preview is
-fetched again after a restart, a kept preview is fetched again, and six links are looked up at
-once. That a chat is not asked for a page again is on `main` since #1028, and passes there too.
+from chatd over its socket. Three steps are red on `main`. "a page that said it has no preview is
+not fetched again after a restart" and "six links are looked up one at a time, not a thread
+each" because of chatd's code. "an unchanged chat is not asked for a page again" only because
+`main`'s scripted phone does not say when a chat last changed, so chatd must ask: the fix itself
+is on `main` since #1028, and this change teaches the phone to say it. A kept preview is not
+fetched again on `main` either, so that step shows nothing new.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
