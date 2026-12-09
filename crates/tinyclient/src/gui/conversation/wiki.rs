@@ -154,6 +154,7 @@ impl Pane {
                     for (ix, item) in this.items.iter().enumerate() {
                         if item.message().is_some_and(|message| message.previews.iter().any(|p| article(&p.url).is_some_and(|(key, _)| key == endpoint))) {
                             this.list.splice(ix..ix + 1, 1);
+                            this.estimate_rows();
                         }
                     }
                     if !pinned {

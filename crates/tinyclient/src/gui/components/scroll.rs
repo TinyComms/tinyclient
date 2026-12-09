@@ -6,6 +6,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, RenderOnce, ScrollHandle, Stateful,
     UniformListScrollHandle, Window,
 };
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone)]
 pub enum ScrollTarget {
@@ -73,15 +74,82 @@ impl ScrollTarget {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Drag {
+    horizontal: bool,
+    start_mouse: f32,
+    start_offset: f32,
+}
+
 #[derive(Default)]
 struct Pointer {
-    grab: Option<(bool, f32)>,
+    drag: Option<Drag>,
     hovered: bool,
     drag_target: Option<ScrollTarget>,
 }
+
+#[derive(Clone, Copy)]
+struct Track {
+    horizontal: bool,
+    track: Bounds<Pixels>,
+    at: f32,
+    length: f32,
+    limit: f32,
+    page: f32,
+}
+
+fn compute_tracks(
+    bounds: Bounds<Pixels>,
+    offset: Point<Pixels>,
+    max: Point<Pixels>,
+    viewport: Bounds<Pixels>,
+) -> Vec<Track> {
+    let mut tracks = Vec::new();
+    for horizontal in [false, true] {
+        let (extent, page, limit, current) = if horizontal {
+            (bounds.size.width, viewport.size.width, max.x, offset.x)
+        } else {
+            (bounds.size.height, viewport.size.height, max.y, offset.y)
+        };
+        if limit <= px(0.) || extent <= px(8.) {
+            continue;
+        }
+        let track_len = f32::from(extent)
+            - 6.
+            - if horizontal || max.x > px(0.) {
+                14.
+            } else {
+                0.
+            };
+        if track_len <= 0. {
+            continue;
+        }
+        let (at, length) = thumb(track_len, page.into(), limit.into(), current.into());
+        let track = if horizontal {
+            Bounds::new(
+                point(bounds.left() + px(3.), bounds.bottom() - px(14.)),
+                size(px(track_len), px(14.)),
+            )
+        } else {
+            Bounds::new(
+                point(bounds.right() - px(14.), bounds.top() + px(3.)),
+                size(px(14.), px(track_len)),
+            )
+        };
+        tracks.push(Track {
+            horizontal,
+            track,
+            at,
+            length,
+            limit: f32::from(limit),
+            page: f32::from(page),
+        });
+    }
+    tracks
+}
 impl Pointer {
     fn finish_drag(&mut self) {
-        self.grab = None;
+        self.drag = None;
         if let Some(target) = self.drag_target.take() {
             target.dragging(false);
         }
@@ -101,6 +169,7 @@ pub struct ScrollFrame {
     target: ScrollTarget,
     natural_height: bool,
     keyboard: bool,
+    thumb_released: Option<Rc<Cell<bool>>>,
 }
 pub fn scroll_frame(
     id: impl Into<ElementId>,
@@ -113,10 +182,17 @@ pub fn scroll_frame(
         content: content.into_any_element(),
         natural_height: false,
         keyboard: true,
+        thumb_released: None,
     }
 }
 
 impl ScrollFrame {
+    /// Records a thumb release for the owner to consume after the input event is dispatched.
+    pub fn on_thumb_release(mut self, released: Rc<Cell<bool>>) -> Self {
+        self.thumb_released = Some(released);
+        self
+    }
+
     pub fn fit_content(mut self) -> Self {
         self.natural_height = true;
         self
@@ -205,6 +281,7 @@ impl RenderOnce for ScrollFrame {
             .read(cx)
             .clone();
         let target = self.target;
+        let thumb_released = self.thumb_released;
         let keyboard = target.clone();
         let key_focus = focus.clone();
         let bar_focus = self.keyboard.then_some(focus.clone());
@@ -213,49 +290,27 @@ impl RenderOnce for ScrollFrame {
             move |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hitbox, window, cx| {
                 let (offset, max, viewport) = target.geometry();
-                let mut tracks = Vec::new();
-                for horizontal in [false, true] {
-                    let (extent, page, limit, current) = if horizontal {
-                        (bounds.size.width, viewport.size.width, max.x, offset.x)
-                    } else {
-                        (bounds.size.height, viewport.size.height, max.y, offset.y)
-                    };
-                    if limit <= px(0.) || extent <= px(8.) {
-                        continue;
-                    }
-                    let track_len = f32::from(extent)
-                        - 6.
-                        - if horizontal || max.x > px(0.) {
-                            14.
-                        } else {
-                            0.
-                        };
-                    if track_len <= 0. {
-                        continue;
-                    }
-                    let (at, length) = thumb(track_len, page.into(), limit.into(), current.into());
-                    let track = if horizontal {
-                        Bounds::new(
-                            point(bounds.left() + px(3.), bounds.bottom() - px(14.)),
-                            size(px(track_len), px(14.)),
-                        )
-                    } else {
-                        Bounds::new(
-                            point(bounds.right() - px(14.), bounds.top() + px(3.)),
-                            size(px(14.), px(track_len)),
-                        )
-                    };
-                    let active = pointer.read(cx).hovered || pointer.read(cx).grab.is_some();
+                let tracks = compute_tracks(bounds, offset, max, viewport);
+                let drag = pointer.read(cx).drag;
+                let hovered = pointer.read(cx).hovered;
+                let active = hovered || drag.is_some();
+                for track in &tracks {
                     let width = if active { 8. } else { 6. };
-                    let painted = if horizontal {
+                    let painted = if track.horizontal {
                         Bounds::new(
-                            point(track.left() + px(at), track.top() + px((14. - width) / 2.)),
-                            size(px(length), px(width)),
+                            point(
+                                track.track.left() + px(track.at),
+                                track.track.top() + px((14. - width) / 2.),
+                            ),
+                            size(px(track.length), px(width)),
                         )
                     } else {
                         Bounds::new(
-                            point(track.left() + px((14. - width) / 2.), track.top() + px(at)),
-                            size(px(width), px(length)),
+                            point(
+                                track.track.left() + px((14. - width) / 2.),
+                                track.track.top() + px(track.at),
+                            ),
+                            size(px(width), px(track.length)),
                         )
                     };
                     window.paint_quad(
@@ -267,14 +322,6 @@ impl RenderOnce for ScrollFrame {
                             })
                             .corner_radii(px(width / 2.)),
                     );
-                    tracks.push((
-                        horizontal,
-                        track,
-                        at,
-                        length,
-                        f32::from(limit),
-                        f32::from(page),
-                    ));
                 }
                 let down_target = target.clone();
                 let down_pointer = pointer.clone();
@@ -287,36 +334,46 @@ impl RenderOnce for ScrollFrame {
                     {
                         return;
                     }
-                    for &(horizontal, track, at, length, limit, page) in &down_tracks {
-                        if !track.contains(&event.position) {
+                    for track in &down_tracks {
+                        if !track.track.contains(&event.position) {
                             continue;
                         }
-                        let position = f32::from(if horizontal {
-                            event.position.x - track.left()
+                        let position = f32::from(if track.horizontal {
+                            event.position.x - track.track.left()
                         } else {
-                            event.position.y - track.top()
+                            event.position.y - track.track.top()
                         });
-                        if position >= at && position <= at + length {
+                        if position >= track.at && position <= track.at + track.length {
                             down_target.dragging(true);
                             window.capture_pointer(hitbox.id);
+                            let (offset, _, _) = down_target.geometry();
+                            let (start_offset, start_mouse) = if track.horizontal {
+                                (f32::from(offset.x), f32::from(event.position.x))
+                            } else {
+                                (f32::from(offset.y), f32::from(event.position.y))
+                            };
                             down_pointer.update(cx, |state, _| {
-                                state.grab = Some((horizontal, position - at));
+                                state.drag = Some(Drag {
+                                    horizontal: track.horizontal,
+                                    start_mouse,
+                                    start_offset,
+                                });
                                 state.drag_target = Some(down_target.clone());
                             });
                         } else {
                             let (mut offset, _, _) = down_target.geometry();
-                            let value = if horizontal {
+                            let value = if track.horizontal {
                                 &mut offset.x
                             } else {
                                 &mut offset.y
                             };
                             *value = px((f32::from(*value)
-                                + if position < at {
-                                    page * 0.9
+                                + if position < track.at {
+                                    track.page * 0.9
                                 } else {
-                                    -page * 0.9
+                                    -track.page * 0.9
                                 })
-                            .clamp(-limit, 0.));
+                            .clamp(-track.limit, 0.));
                             down_target.set(offset);
                         }
                         // Thumb and track presses scroll; they must not steal focus onto the
@@ -334,58 +391,76 @@ impl RenderOnce for ScrollFrame {
                 });
                 let move_target = target.clone();
                 let move_pointer = pointer.clone();
+                let move_thumb_released = thumb_released.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if !phase.capture() {
                         return;
                     }
-                    let hovered = tracks
-                        .iter()
-                        .any(|(_, track, ..)| track.contains(&event.position));
-                    let grab = move_pointer.read(cx).grab;
+                    let drag = move_pointer.read(cx).drag;
+                    let hovered = if drag.is_some() {
+                        true
+                    } else {
+                        let (offset, max, viewport) = move_target.geometry();
+                        compute_tracks(bounds, offset, max, viewport)
+                            .iter()
+                            .any(|track| track.track.contains(&event.position))
+                    };
                     if move_pointer.read(cx).hovered != hovered {
                         move_pointer.update(cx, |state, _| state.hovered = hovered);
                         window.refresh();
                     }
-                    if let Some((axis, grab)) = grab {
+                    if let Some(drag) = drag {
                         if event.pressed_button != Some(MouseButton::Left) {
                             move_pointer.update(cx, |state, _| state.finish_drag());
+                            if let Some(released) = &move_thumb_released {
+                                released.set(true);
+                            }
                             window.release_pointer();
                             window.refresh();
                             return;
                         }
-                        for &(horizontal, track, _, length, limit, _) in &tracks {
-                            if horizontal != axis {
-                                continue;
-                            }
-                            let (position, extent) = if horizontal {
-                                (event.position.x - track.left(), track.size.width)
-                            } else {
-                                (event.position.y - track.top(), track.size.height)
-                            };
-                            let travel = f32::from(extent) - length;
-                            if travel <= 0. {
-                                continue;
-                            }
-                            let value =
-                                -((f32::from(position) - grab) / travel).clamp(0., 1.) * limit;
-                            let (mut offset, _, _) = move_target.geometry();
-                            if horizontal {
-                                offset.x = px(value);
-                            } else {
-                                offset.y = px(value);
-                            }
-                            move_target.set(offset);
-                            window.refresh();
-                            cx.stop_propagation();
+                        let (offset, max, viewport) = move_target.geometry();
+                        let tracks = compute_tracks(bounds, offset, max, viewport);
+                        let Some(track) = tracks.iter().find(|track| track.horizontal == drag.horizontal) else {
+                            return;
+                        };
+                        let travel = f32::from(if drag.horizontal {
+                            track.track.size.width
+                        } else {
+                            track.track.size.height
+                        }) - track.length;
+                        if travel <= 0. || track.limit <= 0. {
+                            return;
                         }
+                        let mouse = f32::from(if drag.horizontal {
+                            event.position.x
+                        } else {
+                            event.position.y
+                        });
+                        let delta = mouse - drag.start_mouse;
+                        let value = (drag.start_offset - (delta / travel) * track.limit)
+                            .clamp(-track.limit, 0.);
+                        let (mut offset, _, _) = move_target.geometry();
+                        if drag.horizontal {
+                            offset.x = px(value);
+                        } else {
+                            offset.y = px(value);
+                        }
+                        move_target.set(offset);
+                        window.refresh();
+                        cx.stop_propagation();
                     }
                 });
+                let up_thumb_released = thumb_released.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase.capture()
                         && event.button == MouseButton::Left
-                        && pointer.read(cx).grab.is_some()
+                        && pointer.read(cx).drag.is_some()
                     {
                         pointer.update(cx, |state, _| state.finish_drag());
+                        if let Some(released) = &up_thumb_released {
+                            released.set(true);
+                        }
                         // capture_pointer on thumb-down must clear here. The move path
                         // releases when the button is already up, but a mouse-up with no
                         // further move leaves the scroll hitbox owning every later click.
@@ -787,6 +862,58 @@ mod interaction_tests {
         window.simulate_mouse_up(end, MouseButton::Left);
         window.draw();
         window.read(|page, _| assert_eq!(page.list.is_scrolled_to_end(), Some(true)));
+    }
+
+    #[test]
+    fn a_height_estimate_keeps_the_thumb_usable_before_rows_are_measured() {
+        struct EstimatedPage {
+            list: ListState,
+        }
+        impl Render for EstimatedPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                scroll_frame(
+                    "estimated-page",
+                    self.list.clone(),
+                    list(self.list.clone(), |ix, _, _| {
+                        div().id(ix).h(px(40.)).into_any_element()
+                    })
+                    .size_full(),
+                )
+                .keyboard(false)
+            }
+        }
+
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| EstimatedPage {
+            // 200 rows of 40 px: the estimate is the only thing that knows the height of every
+            // row the first frame has not drawn yet.
+            list: ListState::new(200, ListAlignment::Bottom, px(200.)).with_uniform_item_height(px(40.)),
+        });
+        window.draw();
+        let bounds = window.read(|page, _| page.list.viewport_bounds());
+        let x = bounds.right() - px(7.);
+        // Every row has a height before it is drawn, so the thumb describes the whole list.
+        let whole = (px(200. * 40.) - bounds.size.height).max(px(0.));
+        window.read(|page, _| assert_eq!(page.list.max_offset_for_scrollbar().y, whole));
+        window.simulate_mouse_down(point(x, bounds.bottom() - px(10.)), MouseButton::Left);
+        window.read(|page, _| assert!(page.list.is_scrollbar_dragging()));
+        let end = point(x, bounds.top() + px(f32::from(bounds.size.height) * 0.4));
+        window.simulate_event(MouseMoveEvent {
+            position: end,
+            modifiers: Default::default(),
+            pressed_button: Some(MouseButton::Left),
+        });
+        window.draw();
+        // The grab froze the content height: the thumb's length cannot change while it moves.
+        window.read(|page, _| assert_eq!(page.list.max_offset_for_scrollbar().y, whole));
+        window.simulate_mouse_up(end, MouseButton::Left);
+        window.draw();
+        window.read(|page, _| {
+            assert!(!page.list.is_scrollbar_dragging());
+            assert_eq!(page.list.is_scrolled_to_end(), Some(false));
+            let top = page.list.logical_scroll_top().item_ix;
+            assert!((40..160).contains(&top), "a drag to 40% landed at row {top}");
+        });
     }
 
     struct HorizontalPage {

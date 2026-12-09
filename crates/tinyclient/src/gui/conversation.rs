@@ -398,6 +398,9 @@ pub struct Pane {
     window: pages::Window,
     items: Vec<Item>,
     list: ListState,
+    /// A height assumed for rows that have not been drawn yet, so the thumb describes every
+    /// held row instead of only those measured so far.
+    row_estimate: Pixels,
     focus: FocusHandle,
 
     loading_older: bool,
@@ -577,6 +580,15 @@ pub struct Pane {
     /// After an older page: the message that was on screen and how far below the top of the
     /// viewport it was, to put it back there once the rows above it can be measured.
     hold: Option<(String, f32)>,
+    /// Set by the message scrollbar on release; consumed by the next pane layout.
+    thumb_released: Rc<Cell<bool>>,
+    /// The thumb was let go at the very top and the page it asked for has not landed yet.
+    release_top: bool,
+    /// That page landed with the view still on the very top: step it down on the next layout.
+    nudge: bool,
+    /// A step off the top was taken: no automatic page until the reader leaves the overdraw,
+    /// so the step cannot pull page after page while nobody is scrolling.
+    parked: bool,
     /// The first page put a "New" line in: it is placed a third of the way down once the rows
     /// can be measured, when what is unread does not fit.
     land: bool,
@@ -678,6 +690,7 @@ impl Pane {
             window: pages::Window::default(),
             items: Vec::new(),
             list: ListState::new(0, alignment, px(AHEAD)),
+            row_estimate: px(64.),
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             loading_older: false,
             loading_newer: false,
@@ -765,6 +778,10 @@ impl Pane {
             translating: HashSet::new(),
             hold: None,
             land: false,
+            thumb_released: Rc::new(Cell::new(false)),
+            release_top: false,
+            nudge: false,
+            parked: false,
             places: crate::gui::pane::Memory::default(),
             around: None,
             landing: None,
@@ -1277,6 +1294,10 @@ impl Pane {
         self.tag_popover = None;
         self.hold = None;
         self.land = false;
+        self.thumb_released.set(false);
+        self.release_top = false;
+        self.nudge = false;
+        self.parked = false;
         self.opening = false;
         self.gated_open = None;
         self.uploads.clear();
@@ -1481,6 +1502,9 @@ impl Pane {
         if self.key() != Some(conversation) {
             return;
         }
+        // A page the thumb asked for at the very top: once it lands, step off the top so the
+        // thumb does not sit there pulling page after page.
+        let from_release = purpose == Purpose::Older && std::mem::take(&mut self.release_top);
         match purpose {
             Purpose::Older | Purpose::Open | Purpose::Restore(..) => self.loading_older = false,
             Purpose::Newer => self.loading_newer = false,
@@ -1568,6 +1592,11 @@ impl Pane {
             _ => self.window.messages.len().saturating_sub(1),
         };
         self.window.trim(keep);
+        // A thread keeps its root at the very top; stepping off it would hide what the thread is.
+        // Only ever set here: a later page landing must not wipe a step this release still owes.
+        if from_release && !self.is_thread() {
+            self.nudge = true;
+        }
 
         // What arrives under the reader's eyes is read: the marker moves on with it, so no "New"
         // line is drawn above a message that came in while they were looking.
@@ -1704,6 +1733,16 @@ impl Pane {
         self.list.logical_scroll_top().item_ix >= self.items.len()
     }
 
+    /// Gives rows that have never been drawn the height estimate; a real height replaces it
+    /// once the row is drawn. `splice` adds rows with no height at all, which makes the window
+    /// look shorter than it is: the thumb fills the track and a small drag reaches the first
+    /// row, then the rows measure and the thumb jumps.
+    fn estimate_rows(&self) {
+        if self.list.item_count() > 0 {
+            self.list.clone().with_uniform_item_height(self.row_estimate);
+        }
+    }
+
     /// Lays the held messages out again and tells the list which rows changed, keeping what the
     /// user is reading where it is.
     fn relay(&mut self, pinned: bool, top: ListOffset) {
@@ -1719,6 +1758,7 @@ impl Pane {
         });
         if let Some((range, count)) = rows::changed(&self.items, &new) {
             self.list.splice(range, count);
+            self.estimate_rows();
             if pinned {
                 self.list.scroll_to_end();
             } else if let Some((item_ix, offset)) = rows::anchor(&self.items, &new, top.item_ix, top.offset_in_item.into()) {
@@ -2318,23 +2358,67 @@ impl Pane {
             cx.notify();
         }
         let seen = self.seen.borrow().clone();
+        // Rows that have not been drawn take this height. Take a new estimate only when what is
+        // on screen is far from it, so the thumb does not breathe with every scroll.
+        if !self.list.is_scrollbar_dragging() {
+            let drawn: Vec<f32> = seen
+                .iter()
+                .map(|(_, bounds)| f32::from(bounds.size.height))
+                .filter(|height| *height > 0.)
+                .collect();
+            if !drawn.is_empty() {
+                let average = drawn.iter().sum::<f32>() / drawn.len() as f32;
+                let current = f32::from(self.row_estimate);
+                if (average - current).abs() > current * 0.5 {
+                    self.row_estimate = px(average.clamp(24., 480.));
+                    self.estimate_rows();
+                }
+            }
+        }
         self.settle_open(&seen, viewport);
         let on_screen = |bounds: &Bounds<Pixels>| bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom();
 
         let built = |ix: usize| seen.iter().any(|(seen, _)| *seen == ix);
-        if self.window.older && !self.loading_older && self.older_failed.is_none() && built(0) {
+        // While the thumb is held, no history page: rows arriving under a held thumb change
+        // the content height and make it jump. The release is the moment to ask, and only
+        // when the thumb was let go on the very first row.
+        let scrollbar_dragging = self.list.is_scrollbar_dragging();
+        let released = self.thumb_released.replace(false) && !scrollbar_dragging;
+        let top = self.list.logical_scroll_top();
+        let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.5);
+        if released {
+            // A release away from the top must not turn into an automatic overdraw page on
+            // the following layout. Wait until the reader leaves the overdraw first.
+            self.parked = !at_top;
+        }
+        // The page a release asked for landed with the view still on the very top: step it
+        // down, so the thumb leaves the first row and the page it just fetched is reachable.
+        if std::mem::take(&mut self.nudge) && at_top {
+            self.scroll_by(viewport.size.height);
+            self.parked = true;
+            cx.notify();
+        }
+        let older_ask = asks_older(scrollbar_dragging, released, at_top, self.parked, built(0));
+        if older_ask && self.window.older && !self.loading_older && self.older_failed.is_none() {
             match self.window.messages.first() {
-                Some(first) => self.load(Page::Before { id: first.id.clone() }, Purpose::Older, cx),
+                Some(first) => {
+                    self.release_top = released;
+                    self.load(Page::Before { id: first.id.clone() }, Purpose::Older, cx);
+                }
                 // The first page never came: Retry asks for it again.
                 None => self.load(Page::Newest, Purpose::Open, cx),
             }
+        }
+        if !built(0) {
+            // Away from the overdraw: the next visit to the top may page again.
+            self.parked = false;
         }
         let last = self.items.len().saturating_sub(1);
         let newer_held = self
             .history_miss
             .as_ref()
             .is_some_and(|miss| miss.purpose == Purpose::Newer);
-        if self.window.newer && !self.loading_newer && !newer_held && built(last) {
+        if !scrollbar_dragging && self.window.newer && !self.loading_newer && !newer_held && built(last) {
             if let Some(newest) = self.window.messages.last() {
                 self.load(Page::After { id: newest.id.clone() }, Purpose::Newer, cx);
             }
@@ -4227,7 +4311,11 @@ impl Render for Pane {
                     .flex_1()
                     .min_h_0()
                     .when(self.metrics != Metrics::PHONE, |body| body.pb(px(12.)))
-                    .child(crate::gui::components::scroll_frame("message-scroll-frame", self.list.clone(), rows).keyboard(false))
+                    .child(
+                        crate::gui::components::scroll_frame("message-scroll-frame", self.list.clone(), rows)
+                            .keyboard(false)
+                            .on_thumb_release(self.thumb_released.clone()),
+                    )
                     .child(after)
                     .children(self.history_banner(cx))
                     .children(self.unread_jump_buttons(cx))
@@ -4759,6 +4847,20 @@ fn stale_page(purpose: &Purpose, asked: u64, newest: u64) -> bool {
     replaces_window(purpose) && asked < newest
 }
 
+/// Whether this layout asks for the page above the first row. A held thumb never pages: rows
+/// arriving under it change the content height and make it jump. Its release asks only with the
+/// first row at the very top. A wheel or trackpad scroll pages ahead of the first row, as the
+/// overdraw is what makes paging smooth, unless a step off the top is still parked.
+fn asks_older(dragging: bool, released: bool, at_top: bool, parked: bool, first_built: bool) -> bool {
+    if dragging {
+        false
+    } else if released {
+        at_top
+    } else {
+        !parked && first_built
+    }
+}
+
 /// The lab's stale-page driver. A late empty newest page does not clear a newer read.
 pub(crate) fn prove_selection_clamp() -> Result<(), &'static str> {
     text::prove_selection_clamp()
@@ -5099,6 +5201,23 @@ mod tests {
         assert_eq!(is_away(true, false, false, 600., 600., Some(750.)), Some(false));
         assert_eq!(is_away(true, false, false, 600., 600., Some(850.)), Some(true));
         assert_eq!(is_away(false, false, false, 600., 600., None), Some(false));
+    }
+
+    #[test]
+    fn a_held_thumb_never_pages_and_a_release_asks_only_at_the_very_top() {
+        // Held: nothing, however close the first row is.
+        assert!(!asks_older(true, false, true, false, true));
+        // Let go away from the first row: nothing, even within the overdraw.
+        assert!(!asks_older(false, true, false, false, true));
+        // Let go on the first row: the page the thumb was dragged to.
+        assert!(asks_older(false, true, true, false, false));
+        // A wheel or trackpad scroll keeps paging ahead of the first row.
+        assert!(asks_older(false, false, false, false, true));
+        // A step off the top holds that back until the reader leaves the overdraw.
+        assert!(!asks_older(false, false, true, true, true));
+        assert!(asks_older(false, false, true, false, true));
+        // The step is not needed to page again: the first row is drawn.
+        assert!(!asks_older(false, false, false, false, false));
     }
 
     /// Who is in a huddle, by name.
