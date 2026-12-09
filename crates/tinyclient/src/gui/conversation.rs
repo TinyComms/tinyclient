@@ -4596,9 +4596,8 @@ impl Shell {
     }
 
     /// The network's own account (Telegram's service notifications) takes no messages: a line
-    /// says so where the composer would be. The card and the sweep the composer hosts still run.
+    /// says so where the composer would be. The card is hosted at the window root.
     fn no_composer(&self, open: &Conversation, cx: &mut Context<Self>) -> Div {
-        let floating = self.floating(cx);
         self.sweep(cx);
         let network = open.key.network.label();
         div()
@@ -4613,7 +4612,6 @@ impl Shell {
             .type_ui()
             .text_color(theme::text_faint())
             .child(format!("Only {network} posts here."))
-            .children(floating)
     }
 }
 

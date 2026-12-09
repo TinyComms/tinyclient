@@ -7649,7 +7649,7 @@ impl Shell {
         let dock = div().flex_none();
         #[cfg(feature = "gui-shot")]
         let dock = dock.children(self.stage_held(&open.key, cx));
-        let dock = dock.child(composer).children(self.floating(cx));
+        let dock = dock.child(composer);
         #[cfg(feature = "gui-shot")]
         let dock = dock.children(super::people::shot::sheet());
         self.sweep(cx);
