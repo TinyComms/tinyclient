@@ -81,6 +81,14 @@ debug-assertions = false
 # mediad played a pitch loop instead, which is the "underwater" voice. libopus 1.3.1's
 # silk/PLC.c:374 and silk/CNG.c:176 are the reference. Drop this when a release fixes it.
 unsafe-libopus = { path = "vendor/unsafe-libopus" }
+# gpui_ce_parley 0.3.0 with one fix (vendor/gpui_ce_parley, `parley_layout`, marked "tinyclient
+# patch"): it never set parley's `OverflowWrap`, which defaults to breaking only at a space, so a
+# word wider than its line (a URL, a token, a run of emoji or digits in a display name) had no
+# break opportunity and ran out past the right edge of its column, drawn over the pane beside it
+# and out of reach of a selection. `BreakWord` is CSS's `overflow-wrap: break-word`: break inside
+# a word only when it would overrun. Every desktop and phone text backend shapes through this
+# crate, so it is the one place to say it. Drop this when a gpui_ce_parley release sets it.
+gpui_ce_parley = { path = "vendor/gpui_ce_parley" }
 # gpui_ce_wgpu 0.3.0 with one fix (vendor/gpui_ce_wgpu, `WgpuRenderer::destroy`, marked "tinyclient
 # patch"): it dropped the GPU resources but left the surface marked configured, so the next frame
 # after an Android app went to the background panicked ("GPU resources not available") and the
