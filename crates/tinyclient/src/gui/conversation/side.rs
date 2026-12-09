@@ -479,14 +479,24 @@ impl Shell {
             self.take_in(cx);
             return;
         }
+        let in_tiny_drawer = self.in_tiny_drawer(to.as_ref());
         let side = &mut self.conversation_state.side;
+        // Tiny's right pane is its own drawer: Discord/Slack's sticky switches must not cover it.
+        let switches = if in_tiny_drawer { pane::Switches::default() } else { side.switches };
         if let Some(previous) = side.before_search.as_mut() {
-            *previous = pane::follow(previous, side.switches, to.as_ref(), &mut side.threads, side.narrow.get());
+            *previous = pane::follow(previous, switches, to.as_ref(), &mut side.threads, side.narrow.get());
         }
-        side.stack = pane::follow(&side.stack, side.switches, to.as_ref(), &mut side.threads, side.narrow.get());
+        side.stack = pane::follow(&side.stack, switches, to.as_ref(), &mut side.threads, side.narrow.get());
         side.fitted = to;
         side.asked = false;
         self.install(cx);
+    }
+
+    /// Whether `to` is a Tiny conversation shown inside Tiny's own home (its right pane is the
+    /// Tiny drawer there, not the shared sticky Details/Members switches).
+    fn in_tiny_drawer(&self, to: Option<&pane::Open>) -> bool {
+        matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(Network::Tiny))
+            && to.is_some_and(|open| open.key.network == Network::Tiny)
     }
 
     /// Reads the two switches from what the window remembers, once, before anything uses them:
@@ -760,9 +770,15 @@ impl Shell {
         let Some(open) = self.snapshot.as_ref().and_then(|snapshot| snapshot.open.as_ref()).map(pane_open) else {
             return;
         };
+        let in_tiny_drawer = self.in_tiny_drawer(Some(&open));
         let side = &mut self.conversation_state.side;
         let wanted = if open.direct.is_some() { pane::ChannelSwitch::Off } else { pane::ChannelSwitch::Details };
-        if !side.reveal_once(wanted, &open) {
+        if in_tiny_drawer {
+            // Transient: the drawer's own layer, with the sticky switches left untouched.
+            let before = side.stack.clone();
+            (side.stack, _) = pane::toggle_details(&side.stack, side.switches, &open);
+            pane::keep_thread(&before, &side.stack, &mut side.threads);
+        } else if !side.reveal_once(wanted, &open) {
             let before = side.stack.clone();
             (side.stack, side.switches) = pane::toggle_details(&side.stack, side.switches, &open);
             pane::keep_thread(&before, &side.stack, &mut side.threads);
@@ -1580,7 +1596,6 @@ impl Shell {
     }
 
     /// For slice D's Details: the open conversation's pinned messages, over Details.
-    #[allow(dead_code)]
     pub(in crate::gui) fn open_pins(&mut self, cx: &mut Context<Self>) {
         let Some(conversation) = self.open_key().cloned() else {
             return;

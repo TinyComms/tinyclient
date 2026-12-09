@@ -302,11 +302,14 @@ pub(super) fn shared_kind(name: &str) -> MediaKind {
 
 /// The size Teams draws a Giphy GIF at, about: what the small copy is asked for.
 const GIPHY_TALL: u32 = 200;
+/// A Giphy GIF whose longest side is no more than this plays from the original in its row: it is
+/// small already, and Giphy's 200 px copy would be drawn soft on a 2x screen.
+const GIPHY_WHOLE: u32 = 480;
 
 /// A GIF from Teams' Giphy button as an attachment: the original GIF for opening, and for the
-/// row Giphy's own 200 px tall WebP of it (`200.webp`, its "fixed height" copy), so the row
-/// plays for a fraction of the original. An address not in Giphy's usual shape has no smaller
-/// copy and is shown as it is.
+/// row the original too when it is small (`GIPHY_WHOLE`), else Giphy's own 200 px tall WebP of it
+/// (`200.webp`, its "fixed height" copy), so the row plays for a fraction of the original. An
+/// address not in Giphy's usual shape has no smaller copy and is shown as it is.
 fn giphy_gif(gif: &html::Image, media: &mut Vec<(MediaFile, String)>) -> Attachment {
     let path = gif.src.split(['?', '#']).next().unwrap_or(&gif.src);
     let object = path.trim_end_matches("/giphy.gif").rsplit('/').next().unwrap_or(path);
@@ -316,7 +319,8 @@ fn giphy_gif(gif: &html::Image, media: &mut Vec<(MediaFile, String)>) -> Attachm
         ..MediaFile::new(format!("giphy:{}", escaped(object)), MediaKind::Gif)
     };
     media.push((file.clone(), gif.src.clone()));
-    let thumb = path.strip_suffix("/giphy.gif").filter(|_| path.contains("/media/")).map(|base| {
+    let small = gif.width > 0 && gif.height > 0 && gif.width.max(gif.height) <= GIPHY_WHOLE;
+    let thumb = path.strip_suffix("/giphy.gif").filter(|_| path.contains("/media/") && !small).map(|base| {
         let (width, height) = match (gif.width, gif.height) {
             (w, h) if w > 0 && h > 0 => ((u64::from(w) * u64::from(GIPHY_TALL) / u64::from(h)).max(1) as u32, GIPHY_TALL),
             _ => (0, 0),
@@ -874,10 +878,25 @@ impl Teams {
                 height: image.height,
                 ..MediaFile::new(format!("img:{}", escaped(object)), MediaKind::Image)
             };
-            media.push((file.clone(), image.src.clone()));
+            // A thumbnail view (`imgt1`, `imgt1_anim`) is what the row draws until the picture's
+            // full-size view (`imgo`, `imgpsh_fullsize_anim`) is here, and the full one is the file.
+            let (full, view) = match image.src.split_once("/views/imgt1") {
+                Some((root, rest)) => {
+                    let tail = rest.find(['?', '#']).map_or("", |at| &rest[at..]);
+                    let full = if rest.starts_with("_anim") { "imgpsh_fullsize_anim" } else { "imgo" };
+                    (format!("{root}/views/{full}{tail}"), Some(image.src.clone()))
+                }
+                None => (image.src.clone(), None),
+            };
+            media.push((file.clone(), full));
+            let thumb = view.map(|view| {
+                let thumb = MediaFile { width: image.width, height: image.height, ..MediaFile::new(format!("{}:thumb", file.id), MediaKind::Image) };
+                media.push((thumb.clone(), view));
+                thumb
+            });
             let named = if image.name.trim().is_empty() { "image" } else { image.name.trim() };
             message.attachments.push(Attachment {
-                thumb: Some(file.clone()),
+                thumb: Some(thumb.unwrap_or_else(|| file.clone())),
                 ..Attachment::new(named, file)
             });
         }
@@ -2571,9 +2590,18 @@ mod tests {
         let attached = giphy_gif(&gif, &mut media);
         let thumb = attached.thumb.clone().unwrap();
         assert_eq!((attached.file.kind, attached.mime.as_str(), attached.name.as_str()), (MediaKind::Gif, "image/gif", "happy dance"));
-        assert_eq!((thumb.width, thumb.height), (273, 200));
+        // Small already: it plays from the original, sharp.
+        assert_eq!(thumb.id, attached.file.id);
         let urls: Vec<&str> = media.iter().map(|(_, url)| url.as_str()).collect();
-        assert_eq!(urls, [gif.src.as_str(), "https://media4.giphy.com/media/abc123/200.webp"]);
+        assert_eq!(urls, [gif.src.as_str()]);
+        // A large one plays from Giphy's 200 px copy.
+        let big = html::Image { src: "https://media4.giphy.com/media/abc123/giphy.gif?cid=1".into(), width: 800, height: 600, name: String::new() };
+        let mut media = Vec::new();
+        let attached = giphy_gif(&big, &mut media);
+        let thumb = attached.thumb.clone().unwrap();
+        assert_eq!((thumb.width, thumb.height), (266, 200));
+        let urls: Vec<&str> = media.iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(urls, [big.src.as_str(), "https://media4.giphy.com/media/abc123/200.webp"]);
         // An address of another shape is shown as it is.
         let odd = html::Image { src: "https://i.giphy.com/abc123.gif".into(), width: 0, height: 0, name: String::new() };
         let mut media = Vec::new();

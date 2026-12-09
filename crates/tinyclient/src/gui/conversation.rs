@@ -77,6 +77,8 @@ pub struct State {
     /// Overflow `…` menu in the conversation header when narrow (< 520 px usable).
     header_overflow: Cell<bool>,
     header_overflow_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The Tiny channel whose header line was last logged, so it is logged once per channel.
+    tiny_line_logged: std::cell::RefCell<Option<Key>>,
     /// Live top/bounds of the main conversation body (below header & any live location bar).
     body_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
@@ -490,9 +492,17 @@ pub struct Pane {
     /// if it holds still (`actions::LONG_PRESS`). Dropping the task cancels it.
     press: Option<(gpui::Task<()>, (f32, f32))>,
     menu: Option<actions::Menu>,
-    /// Where the Apps row and its submenu were painted, so a click on the submenu is not outside.
-    apps_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
-    apps_menu: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the open submenu's row (Seen by, Remind me, Apps) and the submenu itself were
+    /// painted, so a click on either is not outside the menu.
+    sub_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    sub_menu: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Who read my message, asked when a menu opens, keyed by `(conversation, message id)`.
+    /// The last answer stays up while a fresh one is on its way.
+    fetched_read_by: HashMap<(Key, String), Result<Vec<protocol::ReadBy>, String>>,
+    read_by_loading: HashSet<(Key, String)>,
+    /// The pending 250 ms wait before a reaction chip's people are fetched for its tooltip.
+    /// Dropping it cancels the fetch.
+    hover_reactors_task: Option<gpui::Task<()>>,
     picker: Option<actions::Picking>,
     /// The message the delete dialog asks about.
     confirm: Option<Rc<Message>>,
@@ -713,8 +723,11 @@ impl Pane {
             hover: None,
             press: None,
             menu: None,
-            apps_anchor: Rc::default(),
-            apps_menu: Rc::default(),
+            sub_anchor: Rc::default(),
+            sub_menu: Rc::default(),
+            fetched_read_by: HashMap::new(),
+            read_by_loading: HashSet::new(),
+            hover_reactors_task: None,
             picker: None,
             confirm: None,
             paid_react: None,
@@ -1138,6 +1151,9 @@ impl Pane {
         self.translations.clear();
         self.fetched_reactors.clear();
         self.reactors_loading = None;
+        self.hover_reactors_task = None;
+        self.fetched_read_by.clear();
+        self.read_by_loading.clear();
         self.poll_results.clear();
         self.poll_voting.clear();
         self.poll_voters = None;
@@ -1568,6 +1584,13 @@ impl Pane {
         let pin_on_load = pinned || mine || (purpose == Purpose::Open && !self.is_thread());
         self.relay(pin_on_load, top);
         self.watch_reactors(cx);
+        // The pictures the reader is about to see are asked for now, nearest first, not once
+        // the rows are measured.
+        match &purpose {
+            Purpose::Open | Purpose::Newest => self.prefetch_media(None, cx),
+            Purpose::Jump(id) => self.prefetch_media(Some(id), cx),
+            _ => {}
+        }
         match &purpose {
             Purpose::Jump(id) => self.reveal(id, cx),
             Purpose::Bottom => self.snap_to_end(),
@@ -1691,6 +1714,11 @@ impl Pane {
             }
         }
         self.items = new;
+        // A reaction that moved makes the people fetched for it stale: ask again on the next hover.
+        let held = &self.window.messages;
+        self.fetched_reactors.retain(|(id, emoji, burst), (shown, more)| {
+            held.iter().find(|message| &message.id == id).is_none_or(|message| !actions::reactors_stale(message, emoji, *burst, shown.len(), *more))
+        });
     }
 
     /// Scrolls by a distance. Following the newest message, the list counts from the end of
@@ -1962,10 +1990,65 @@ impl Pane {
             return;
         }
         let wanted = pages::unasked(std::mem::take(&mut self.want), &mut self.asked);
-        for (size, ids) in wanted {
-            self.fetch(ids, Some(size), false, cx);
+        if self.key().is_some_and(|key| key.network == Network::Telegram) {
+            // A Telegram file is `tg://file/<id>` whatever the size: one ask, in the order wanted.
+            let size = wanted.iter().map(|(size, _)| *size).max();
+            let ids: Vec<String> = wanted.into_iter().flat_map(|(_, ids)| ids).collect();
+            if !ids.is_empty() {
+                self.fetch(ids, size, false, cx);
+            }
+        } else {
+            for (size, ids) in wanted {
+                self.fetch(ids, Some(size), false, cx);
+            }
         }
         self.fetch_text_previews(cx);
+    }
+
+    /// Asks for the thumbnails and small stills of the newest rows (or those around `around`)
+    /// at the size a lone picture is drawn at, nearest the reader first. [`Pane::after_layout`]
+    /// asks again at the exact sizes; a size asked for here is not asked for twice.
+    fn prefetch_media(&mut self, around: Option<&str>, cx: &mut Context<Self>) {
+        const NEAR: usize = 15;
+        if self.is_gated() {
+            return;
+        }
+        let messages = &self.window.messages;
+        let near: Vec<Rc<Message>> = match around.and_then(|id| self.window.position(id)) {
+            Some(at) => {
+                let mut spot: Vec<usize> = (at.saturating_sub(NEAR / 2)..(at + NEAR / 2 + 1).min(messages.len())).collect();
+                spot.sort_by_key(|spot| spot.abs_diff(at));
+                spot.into_iter().map(|spot| messages[spot].clone()).collect()
+            }
+            None => messages.iter().rev().take(NEAR).cloned().collect(),
+        };
+        let scale = if self.scale > 0. { self.scale } else { 2. };
+        for message in near {
+            for attachment in &message.attachments {
+                let shape = media::shape(attachment);
+                if (!shape.is_visual() && shape != media::Shape::Sticker) || attachment.spoiler {
+                    continue;
+                }
+                let still = if media::is_video(attachment) {
+                    attachment.thumb.as_ref()
+                } else {
+                    Some(attachment.thumb.as_ref().unwrap_or(&attachment.file))
+                };
+                let Some(still) = still else { continue };
+                if still.path.is_some() || still.failed.is_some() || self.known.contains_key(&still.id) || self.held_back(still) {
+                    continue;
+                }
+                let size = if shape == media::Shape::Sticker {
+                    media::square_size(128., scale)
+                } else {
+                    let natural = draw::natural(attachment);
+                    let alone = media::single(natural.0, natural.1, 400.);
+                    media::fetch_size(natural, alone.width, alone.height, alone.fit, scale)
+                };
+                self.want(still, size);
+            }
+        }
+        self.fetch_wanted(cx);
     }
 
     /// Requests ranged head previews (capped at 100 KB) for text/code attachments currently drawn

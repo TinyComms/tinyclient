@@ -2248,7 +2248,7 @@ fn a_channel_reads_as_it_does_in_slack_and_stays_current() {
     assert_eq!((image.file.id.as_str(), image.file.kind), ("F0IMG", MediaKind::Image));
     assert_eq!((image.file.width, image.file.height, image.file.bytes), (1600, 900, 48211));
     let thumb = image.thumb.as_ref().unwrap();
-    assert_eq!((thumb.width, thumb.height, thumb.kind), (480, 270, MediaKind::Image), "the size a row shows at 1x");
+    assert_eq!((thumb.width, thumb.height, thumb.kind), (720, 405, MediaKind::Image), "the size a row shows at 1x");
     let reactions: Vec<(&str, u32, bool, bool)> = shipping
         .reactions
         .iter()
@@ -2266,17 +2266,17 @@ fn a_channel_reads_as_it_does_in_slack_and_stays_current() {
         panic!("no media");
     };
     let known: Vec<(&str, MediaKind, u32, u32)> = files.iter().map(|file| (file.id.as_str(), file.kind, file.width, file.height)).collect();
-    assert_eq!(known, [("F0IMG", MediaKind::Image, 1600, 900), ("F0IMG:thumb", MediaKind::Image, 480, 270)]);
+    assert_eq!(known, [("F0IMG", MediaKind::Image, 1600, 900), ("F0IMG:thumb", MediaKind::Image, 720, 405)]);
 
     // The thumbnail is fetched at the size it is drawn: as registered when the shell names no
     // size or a small one, and the smallest of Slack's other sizes that is large enough for a
     // 2x screen (400 points wide is 800 pixels), never one that would be blurry.
     let small = world.fetched(&general, "F0IMG:thumb", Some(400));
-    assert!(world.fake.file("/files-tmb/T01ALPHA-F0IMG-0a1b2c/diagram_480.png").is_some());
+    assert!(world.fake.file("/files-tmb/T01ALPHA-F0IMG-0a1b2c/diagram_720.png").is_some());
     let sharp = world.fetched(&general, "F0IMG:thumb", Some(800));
     assert!(world.fake.file("/files-tmb/T01ALPHA-F0IMG-0a1b2c/diagram_960.png").is_some(), "{:?}", world.fake.files());
     assert_eq!((small.id.as_str(), sharp.id.as_str()), ("F0IMG:thumb", "F0IMG:thumb"), "one file, whatever its size");
-    assert!(world.fake.file("/files-tmb/T01ALPHA-F0IMG-0a1b2c/diagram_720.png").is_none(), "too small for 800, so never asked for");
+    assert!(world.fake.file("/files-tmb/T01ALPHA-F0IMG-0a1b2c/diagram_480.png").is_none(), "smaller than the row shows, so never asked for");
     assert!(world.fake.file("/files-tmb/T01ALPHA-F0IMG-0a1b2c/diagram_1024.png").is_none(), "larger than needed");
     // A screen that wants more than Slack made a thumbnail for gets the picture itself.
     world.fetched(&general, "F0IMG:thumb", Some(1500));
@@ -2339,7 +2339,7 @@ fn a_channel_reads_as_it_does_in_slack_and_stays_current() {
     assert_eq!((arrived.text.as_str(), arrived.sender.name.as_str()), ("from the offsite", "Ben Ito"));
     let shown = arrived.attachments[0].thumb.as_ref().unwrap();
     assert_eq!((arrived.attachments[0].file.width, arrived.attachments[0].file.height), (1200, 900));
-    assert_eq!((shown.id.as_str(), shown.width, shown.height), ("F0NEW:thumb", 480, 360));
+    assert_eq!((shown.id.as_str(), shown.width, shown.height), ("F0NEW:thumb", 1200, 900)); // No 720 thumb, so the small upload itself is the row's size.
     let row = world.conversation(&general).unwrap();
     assert_eq!((row.unread, row.preview.as_str()), (before + 1, "from the offsite"));
 

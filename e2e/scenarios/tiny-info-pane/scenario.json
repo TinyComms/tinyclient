@@ -1,0 +1,16 @@
+{
+  "id": "tiny-info-pane",
+  "title": "A Tiny server's channel Details says what the channel is and where, in plain words",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window; the phone has its own channel pages.",
+    "ios": "The phone proof build does not run the desktop window; the phone has its own channel pages."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

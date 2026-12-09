@@ -306,6 +306,8 @@ struct Inner {
     watch: WatchSet,
     watch_pending: bool,
     idle_pending: bool,
+    /// The one timer that clears typing lines when they have had their time.
+    typing_pending: bool,
     presence: HashMap<Key, Seen>,
     /// Counts the times anyone's presence changed, for lists that group by it.
     presence_rev: u64,
@@ -320,6 +322,10 @@ struct Inner {
     file_order: VecDeque<(AccountKey, String)>,
     wanted_files: Vec<(AccountKey, String)>,
     fetch_pending: bool,
+    /// Counts avatar/file arrivals so open views (`Composer`, `MemberList`, `InfoPane`) repaint.
+    media_rev: u64,
+    /// Disk paths for Tiny server member avatars learned from `TinyCommunity`.
+    tiny_pictures: HashMap<Key, std::path::PathBuf>,
     /// Per-person active story rings (Telegram #540).
     story_rings: HashMap<Key, protocol::PeerStoryRing>,
     /// Repaints the window when something a view looks up has changed.
@@ -463,11 +469,14 @@ impl Hub {
                     Due::Wait(wait) => cx.background_executor().timer(wait).await,
                     Due::Nothing => break,
                     Due::Send(watching) => {
+                        // The typists answer for the conversation asked about, not the one open
+                        // by the time the answer comes.
+                        let asked = watching.conversation.clone();
                         let request = Request::Watch(watching);
                         let answer = ask_async(request).await;
                         match answer {
                             Ok(Response::Watching { people, typists }) => {
-                                cx.update(|cx| hub.watching(people, typists, cx));
+                                cx.update(|cx| hub.watching(people, asked, typists, cx));
                             }
                             // chatd is away. The shell reads everything again when it is back,
                             // and that is when this is sent again.
@@ -481,18 +490,51 @@ impl Hub {
         .detach();
     }
 
-    fn watching(&self, people: Vec<Person>, typists: Vec<Typist>, cx: &mut App) {
+    fn watching(&self, people: Vec<Person>, asked: Option<Key>, typists: Vec<Typist>, cx: &mut App) {
         {
             let mut inner = self.0.borrow_mut();
             // What is no longer on screen is no longer kept current, so it is not kept.
             let Inner { watch, presence, .. } = &mut *inner;
             presence.retain(|person, _| watch.is_watching(person));
-            if let Some(open) = watch.conversation.clone() {
-                inner.typing.insert(open, (typists, now()));
+            if let Some(asked) = asked {
+                inner.typing.insert(asked, (typists, now()));
             }
         }
         self.learn(&people);
+        self.ensure_typing_timer(cx);
         self.notify(cx);
+    }
+
+    /// Typing lines time out without a word from chatd, so one timer repaints the window as each
+    /// ends: the sidebar row and header of a conversation that is no longer open clear too.
+    fn ensure_typing_timer(&self, cx: &mut App) {
+        {
+            let mut inner = self.0.borrow_mut();
+            if inner.typing_pending || inner.typing.is_empty() {
+                return;
+            }
+            inner.typing_pending = true;
+        }
+        let hub = self.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                // Lines end on whole seconds, so a second's tick is as soon as any can end.
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let (dropped, empty) = {
+                    let mut inner = hub.0.borrow_mut();
+                    let dropped = prune_typing(&mut inner.typing, now());
+                    (dropped, inner.typing.is_empty())
+                };
+                if dropped {
+                    cx.update(|cx| hub.notify(cx));
+                }
+                if empty {
+                    break;
+                }
+            }
+            hub.0.borrow_mut().typing_pending = false;
+        })
+        .detach();
     }
 
     /// Takes the ephemeral changes; the stored kinds are for whoever holds the list.
@@ -524,10 +566,10 @@ impl Hub {
                     inner.typing.insert(conversation.clone(), (typists.clone(), now()));
                 }
                 // Other conversations' lines have had their time by now.
-                let now = now();
-                inner.typing.retain(|_, (typists, heard)| live(typists, *heard, now).next().is_some());
+                prune_typing(&mut inner.typing, now());
                 let visible = inner.watch.shows_row(conversation);
                 drop(inner);
+                self.ensure_typing_timer(cx);
                 if visible {
                     self.notify(cx);
                 }
@@ -539,7 +581,13 @@ impl Hub {
             }
             Change::Media { account, file } => {
                 let fetched = Fetched::of(file, Instant::now()).unwrap_or(Fetched::Failed(Instant::now()));
-                self.0.borrow_mut().files.insert((account.clone(), file.id.clone()), fetched);
+                let landed = matches!(fetched, Fetched::Here(_));
+                let mut inner = self.0.borrow_mut();
+                inner.files.insert((account.clone(), file.id.clone()), fetched);
+                if landed {
+                    inner.media_rev += 1;
+                }
+                drop(inner);
                 self.notify(cx);
             }
             // The links may have dropped and come back, and chatd may have restarted.
@@ -603,6 +651,31 @@ impl Hub {
 
     pub fn presence_rev(&self) -> u64 {
         self.0.borrow().presence_rev
+    }
+
+    pub fn media_rev(&self) -> u64 {
+        self.0.borrow().media_rev
+    }
+
+    /// Records the on-disk avatar paths loaded with a Tiny server's `TinyCommunity` page so
+    /// `@` mention completion, channel Members, and Details reuse them without waiting on a fetch.
+    pub fn learn_tiny_pictures(&self, account: &AccountKey, members: &[protocol::TinyMember]) {
+        let mut inner = self.0.borrow_mut();
+        let mut changed = false;
+        let before = inner.tiny_pictures.len();
+        inner.tiny_pictures.retain(|key, _| key.account() != *account);
+        if inner.tiny_pictures.len() != before {
+            changed = true;
+        }
+        for member in members {
+            if !member.avatar_path.is_empty() {
+                inner.tiny_pictures.insert(Key::new(account, &member.user_id), std::path::PathBuf::from(&member.avatar_path));
+                changed = true;
+            }
+        }
+        if changed {
+            inner.media_rev += 1;
+        }
     }
 
     /// People a list or an answer just showed us: their presence as chatd had it, and who they
@@ -765,6 +838,20 @@ impl Hub {
         file.map(|file| self.file(account, file, cx))
     }
 
+    /// A person's avatar path on disk: checks `person.avatar` (or what `Hub` already learned for
+    /// `person.key`), triggers a fetch when missing, and falls back to Tiny's cached member file.
+    pub fn person_picture(&self, person: &Person, cx: &mut App) -> Option<std::path::PathBuf> {
+        let learned = person.avatar.is_none().then(|| self.0.borrow().people.get(&person.key).and_then(|known| known.avatar.clone())).flatten();
+        let file = person.avatar.as_ref().or(learned.as_ref());
+        let picture = self.avatar(&person.key.account(), file, cx);
+        picture
+            .as_ref()
+            .and_then(|file| file.path.as_deref())
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| self.0.borrow().tiny_pictures.get(&person.key).cloned())
+    }
+
     fn fetch(&self, cx: &mut App) {
         let wanted = {
             let mut inner = self.0.borrow_mut();
@@ -796,6 +883,7 @@ impl Hub {
                     hub.0.borrow_mut().files.insert((account.clone(), file.id), fetched);
                 }
                 if landed {
+                    hub.0.borrow_mut().media_rev += 1;
                     hub.notify(cx);
                 }
             });
@@ -826,6 +914,17 @@ impl Leaves for RelateAction {
 
 fn live(typists: &[Typist], heard: i64, now: i64) -> impl Iterator<Item = &Typist> {
     typists.iter().filter(move |typist| now < typist.until.min(heard + TYPING_SECONDS))
+}
+
+/// Drops the conversations nobody is typing in any more; true when one that showed a line did.
+fn prune_typing(typing: &mut HashMap<Key, (Vec<Typist>, i64)>, now: i64) -> bool {
+    let mut dropped = false;
+    typing.retain(|_, (typists, heard)| {
+        let keep = live(typists, *heard, now).next().is_some();
+        dropped |= !keep && !typists.is_empty();
+        keep
+    });
+    dropped
 }
 
 #[cfg(test)]
@@ -1021,6 +1120,23 @@ mod tests {
         assert_eq!(names(105), ["tomasz"]);
         assert_eq!(names(111), ["tomasz"]);
         assert!(names(112).is_empty());
+    }
+
+    #[test]
+    fn a_conversation_whose_typists_have_had_their_time_is_dropped_wherever_it_is() {
+        let typist = |name: &str, until: i64| Typist { id: name.into(), name: name.into(), until, activity: protocol::Compose::Typing };
+        let mut typing = HashMap::new();
+        typing.insert(key("left"), (vec![typist("ines", 105)], 100));
+        typing.insert(key("open"), (vec![typist("tomasz", 200)], 100));
+        typing.insert(key("quiet"), (Vec::new(), 100));
+        assert!(!prune_typing(&mut typing, 104), "nobody's line ended yet; an empty answer is no repaint");
+        assert!(!typing.contains_key(&key("quiet")));
+        assert!(prune_typing(&mut typing, 105));
+        assert!(!typing.contains_key(&key("left")));
+        assert!(typing.contains_key(&key("open")));
+        assert!(prune_typing(&mut typing, 112));
+        assert!(typing.is_empty());
+        assert!(!prune_typing(&mut typing, 113));
     }
 
     #[test]

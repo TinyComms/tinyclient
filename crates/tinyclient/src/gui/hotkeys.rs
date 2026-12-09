@@ -123,6 +123,13 @@ pub fn side_buttons() -> bool {
     platform::SIDE_BUTTONS
 }
 
+/// Whether a voice key is bound to this mouse side button, so the window leaves it to the call
+/// instead of also going Back or Forward.
+pub fn side_button_taken(key: Key) -> bool {
+    let values = prefs::values();
+    Action::ALL.into_iter().any(|action| values.hotkey(action.key()).is_some_and(|binding| binding.key == key))
+}
+
 /// Set while Settings records a key, so pressing it there does not also talk or mute.
 static PAUSED: AtomicBool = AtomicBool::new(false);
 /// The push-to-talk keys held right now: talk, and talk with priority. Set by the watching

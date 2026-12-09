@@ -771,6 +771,7 @@ pub struct Composer {
     typing: Entity<TypingRow>,
     shell: WeakEntity<Shell>,
     hub: Hub,
+    media_seen: u64,
     thread: bool,
     target: Option<Target>,
     drafts: HashMap<Key, Draft>,
@@ -1053,6 +1054,7 @@ impl Composer {
             subject,
             typing: cx.new(|_| TypingRow::new(hub.clone())),
             shell,
+            media_seen: hub.media_rev(),
             hub,
             thread,
             target: None,
@@ -1237,8 +1239,16 @@ impl Composer {
     /// conversation's row, which is what a conversation not visited before opens with.
     fn aim(&mut self, target: Target, stored: &str, cx: &mut Context<Self>) {
         let formatted = supports_formatting(target.key.network).then_some(target.key.network);
+        let media_rev = self.hub.media_rev();
+        let media_changed = media_rev != self.media_seen;
+        if media_changed {
+            self.media_seen = media_rev;
+        }
         if self.target.as_ref() == Some(&target) && self.offered == stored {
             self.input.update(cx, |input, cx| input.set_format_network(formatted, cx));
+            if media_changed && self.list.is_some() {
+                cx.notify();
+            }
             return;
         }
         let moved = self.target.as_ref().map(|old| &old.key) != Some(&target.key);
@@ -6095,6 +6105,11 @@ impl Composer {
                 field.text_size(px(scaled(16.))).line_height(px(scaled(22.)))
             })
             .text_color(theme::text())
+            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                if this.input.update(cx, |input, cx| input.scroll_wheel(event, cx)) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(self.input.clone());
         let has_leading = leading.is_some();
         let has_sim = sim_btn.is_some();
@@ -6109,6 +6124,11 @@ impl Composer {
                 .px(px(if phone { 10. } else { 12. }))
                 .pt(px(if phone { 8. } else { 9. }))
                 .pb(px(if phone { 4. } else { 7. }))
+                .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    if this.input.update(cx, |input, cx| input.scroll_wheel(event, cx)) {
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(field);
             if unified_row {
                 div()

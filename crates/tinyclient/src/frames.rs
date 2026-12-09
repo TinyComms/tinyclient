@@ -4,11 +4,15 @@
 //! animation never passes its [`Limits`]. Frames are scaled down one at a time as they are
 //! decoded, so a large GIF is never held whole.
 //!
+//! An MP4 or WebM that is really a GIF (Telegram animations, Discord's Tenor and Giphy, WebM
+//! stickers) is decoded by `mediad --frames`, which hands back the frames in the same shape.
+//!
 //! Plain Rust, no window: the shell turns what this returns into GPUI's multi-frame image.
 
 use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::{imageops, AnimationDecoder, RgbaImage};
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// What one animation may cost decoded.
@@ -153,6 +157,95 @@ fn apng(bytes: &[u8]) -> Option<Sniff> {
         at += 12 + size;
     }
     None
+}
+
+/// Whether a file starts like an MP4 or a WebM (EBML): a video that `mediad --frames` can turn
+/// into frames. HEIC and AVIF share the `ftyp` box with MP4 and are stills, so their brands are
+/// left out.
+pub fn is_video(head: &[u8]) -> bool {
+    if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return true;
+    }
+    head.get(4..8) == Some(b"ftyp".as_slice())
+        && !matches!(
+            head.get(8..12),
+            Some(b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"hevm" | b"hevs" | b"mif1" | b"msf1" | b"avif" | b"avis")
+        )
+}
+
+/// [`is_video`] for the file at `path`.
+pub fn is_video_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 12];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read(&mut head)).unwrap_or(0);
+    is_video(&head[..read])
+}
+
+/// The frames `mediad --frames` is asked for at most, and the longest side it is asked to scale
+/// to: a pack of 120 frames at 400 px is 40 MB through a pipe, which is as much as is sensible.
+const VIDEO_FRAMES: usize = 120;
+const VIDEO_EDGE: u32 = 400;
+
+/// `TINYCLIENT_MEDIAD`, the `mediad` beside this program, or the one on the path.
+fn mediad_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("TINYCLIENT_MEDIAD") {
+        return path.into();
+    }
+    let name = format!("mediad{}", std::env::consts::EXE_SUFFIX);
+    match std::env::current_exe().map(|exe| exe.with_file_name(&name)) {
+        Ok(beside) if beside.exists() => beside,
+        _ => name.into(),
+    }
+}
+
+/// Decodes the MP4 or WebM at `path` through mediad, within `limits`. `None` when mediad is
+/// missing, will not read the file, or it has no motion.
+pub fn decode_video(path: &Path, edge: u32, limits: Limits) -> Option<Animation> {
+    let mut command = std::process::Command::new(mediad_path());
+    command.arg("--frames").arg(path).arg(edge.clamp(1, VIDEO_EDGE).to_string()).arg(VIDEO_FRAMES.to_string());
+    command.stderr(std::process::Stdio::null());
+    let pack = protocol::media_host::output(protocol::launch::no_console(&mut command)).ok()?;
+    parse_pack(&pack, edge, limits)
+}
+
+/// Reads mediad's frame pack: `TCFR`, then width, height and count as little-endian `u32`, then
+/// per frame its delay in ms (`u32`) and `width * height * 4` bytes of BGRA, the byte order the
+/// window takes. Fitted to `limits` like any animation: smaller, then fewer frames. `None` for a
+/// pack that is cut short or does not move.
+pub fn parse_pack(pack: &[u8], edge: u32, limits: Limits) -> Option<Animation> {
+    let word = |at: usize| pack.get(at..at + 4).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    if pack.get(..4)? != b"TCFR" {
+        return None;
+    }
+    let (width, height, count) = (word(4)?, word(8)?, word(12)? as usize);
+    let sniff = Sniff { width, height, frames: count, plays: None };
+    if width == 0 || height == 0 || count < 2 {
+        return None;
+    }
+    let plan = plan(&sniff, edge, None, limits)?;
+    let size = width as usize * height as usize * 4;
+    let mut kept: Vec<(Vec<u8>, Duration)> = Vec::with_capacity(count.div_ceil(plan.step));
+    let mut at = 16;
+    for number in 0..count {
+        let delay = Duration::from_millis(u64::from(word(at)?.max(16)));
+        let pixels = pack.get(at + 4..at + 4 + size)?;
+        at += 4 + size;
+        if number % plan.step != 0 {
+            if let Some((_, held)) = kept.last_mut() {
+                *held += delay;
+            }
+            continue;
+        }
+        let pixels = if (plan.width, plan.height) == (width, height) {
+            pixels.to_vec()
+        } else {
+            // Channel order does not matter to a resize: each channel is scaled alone.
+            let frame = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, pixels.to_vec())?;
+            imageops::resize(&frame, plan.width, plan.height, imageops::FilterType::Triangle).into_raw()
+        };
+        kept.push((pixels, delay));
+    }
+    (kept.len() >= 2).then_some(Animation { width: plan.width, height: plan.height, frames: kept, plays: None })
 }
 
 /// The size an animation is decoded at and which of its frames are kept.
@@ -357,5 +450,55 @@ mod tests {
         let delays: Vec<u64> = gif.frames.iter().map(|(_, held)| held.as_millis() as u64).collect();
         assert_eq!(delays, [100, 200]);
         assert_eq!(gif.bytes(), 2 * 16 * 8 * 4);
+    }
+
+    /// A pack of `count` frames, each one color, as mediad writes it.
+    fn pack(width: u32, height: u32, count: u32) -> Vec<u8> {
+        let mut pack = b"TCFR".to_vec();
+        pack.extend([width, height, count].iter().flat_map(|word| word.to_le_bytes()));
+        for number in 0..count {
+            pack.extend((40 + number).to_le_bytes());
+            pack.extend(std::iter::repeat([number as u8, 20, 30, 255]).take((width * height) as usize).flatten());
+        }
+        pack
+    }
+
+    #[test]
+    fn mp4_and_webm_are_videos_and_heic_is_not() {
+        assert!(is_video(b"\0\0\0\x18ftypmp42\0\0\0\0"));
+        assert!(is_video(b"\0\0\0\x1cftypisom\0\0\x02\0"));
+        assert!(is_video(&[0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42]));
+        assert!(!is_video(b"\0\0\0\x18ftypheic\0\0\0\0"));
+        assert!(!is_video(b"\0\0\0\x1cftypavif\0\0\0\0"));
+        assert!(!is_video(b"GIF89a"));
+        assert!(!is_video(b""));
+        // Videos are not drawn by the image decoders' header reader.
+        assert_eq!(sniff(b"\0\0\0\x18ftypmp42\0\0\0\0"), None);
+    }
+
+    #[test]
+    fn a_frame_pack_becomes_an_animation_in_the_windows_byte_order() {
+        let found = parse_pack(&pack(8, 4, 3), 8, MESSAGE).unwrap();
+        assert_eq!((found.width, found.height, found.frames.len(), found.plays), (8, 4, 3, None));
+        // Blue, green, red, alpha as mediad wrote them: not swapped.
+        assert_eq!(&found.frames[2].0[..4], &[2, 20, 30, 255]);
+        let delays: Vec<u64> = found.frames.iter().map(|(_, held)| held.as_millis() as u64).collect();
+        assert_eq!(delays, [40, 41, 42]);
+        // Drawn smaller than the clip: scaled down to the plan.
+        let small = parse_pack(&pack(8, 4, 3), 4, MESSAGE).unwrap();
+        assert_eq!((small.width, small.height, small.frames[0].0.len()), (4, 2, 4 * 2 * 4));
+        // Fewer frames kept when over the limit; each holds for those it stands for.
+        let thin = parse_pack(&pack(8, 4, 4), 8, Limits { bytes: 1 << 20, frames: 2 }).unwrap();
+        assert_eq!(thin.frames.len(), 2);
+        assert_eq!(thin.frames[0].1.as_millis(), 81);
+    }
+
+    #[test]
+    fn a_pack_that_is_cut_short_or_does_not_move_is_not_an_animation() {
+        let whole = pack(8, 4, 3);
+        assert!(parse_pack(&whole[..whole.len() - 1], 8, MESSAGE).is_none());
+        assert!(parse_pack(&pack(8, 4, 1), 8, MESSAGE).is_none());
+        assert!(parse_pack(b"TCFR", 8, MESSAGE).is_none());
+        assert!(parse_pack(b"GIF89a not a pack at all", 8, MESSAGE).is_none());
     }
 }

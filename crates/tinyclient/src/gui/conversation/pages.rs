@@ -173,22 +173,30 @@ impl Window {
 }
 
 /// Which of the files the rows want must be asked for, by size: those never asked for, and
-/// those now shown larger than they were asked for at. `asked` remembers the largest.
-pub fn unasked(want: Vec<(String, u32)>, asked: &mut std::collections::HashMap<String, u32>) -> std::collections::BTreeMap<u32, Vec<String>> {
-    let mut by_size: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
-    let mut largest: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+/// those now shown larger than they were asked for at. `asked` remembers the largest. Files keep
+/// the order the rows wanted them in (the newest, nearest the reader, first), and sizes the
+/// order of their first file, so what is on screen is fetched before what is not.
+pub fn unasked(want: Vec<(String, u32)>, asked: &mut std::collections::HashMap<String, u32>) -> Vec<(u32, Vec<String>)> {
+    let mut order: Vec<(String, u32)> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (id, size) in want {
-        let most = largest.entry(id).or_default();
-        *most = (*most).max(size);
-    }
-    for (id, size) in largest {
-        if asked.get(&id).is_none_or(|before| *before < size) {
-            asked.insert(id.clone(), size);
-            by_size.entry(size).or_default().push(id);
+        match at.get(&id) {
+            Some(&place) => order[place].1 = order[place].1.max(size),
+            None => {
+                at.insert(id.clone(), order.len());
+                order.push((id, size));
+            }
         }
     }
-    for ids in by_size.values_mut() {
-        ids.sort_unstable();
+    let mut by_size: Vec<(u32, Vec<String>)> = Vec::new();
+    for (id, size) in order {
+        if asked.get(&id).is_none_or(|before| *before < size) {
+            asked.insert(id.clone(), size);
+            match by_size.iter_mut().find(|(same, _)| *same == size) {
+                Some((_, ids)) => ids.push(id),
+                None => by_size.push((size, vec![id])),
+            }
+        }
     }
     by_size
 }
@@ -380,6 +388,20 @@ mod tests {
         // The pane widened, or the window moved to a sharper screen.
         let again: Vec<_> = unasked(want(&[("a", 528)]), &mut asked).into_iter().collect();
         assert_eq!(again, [(528, vec!["a".to_owned()])]);
+    }
+
+    #[test]
+    fn files_are_asked_for_in_the_order_the_rows_wanted_them() {
+        let mut asked = std::collections::HashMap::new();
+        let want = |pairs: &[(&str, u32)]| pairs.iter().map(|(id, size)| ((*id).to_owned(), *size)).collect::<Vec<_>>();
+        // Newest first, not sorted by name; a repeat keeps its place and takes the larger size.
+        let found = unasked(want(&[("z", 400), ("m", 400), ("a", 400), ("z", 800), ("k", 200)]), &mut asked);
+        assert_eq!(
+            found,
+            [(800, vec!["z".to_owned()]), (400, vec!["m".to_owned(), "a".to_owned()]), (200, vec!["k".to_owned()])]
+        );
+        let same: Vec<_> = unasked(want(&[("q", 300), ("b", 300), ("c", 300), ("d", 300)]), &mut asked).into_iter().flat_map(|(_, ids)| ids).collect();
+        assert_eq!(same, ["q", "b", "c", "d"]);
     }
 
     #[test]

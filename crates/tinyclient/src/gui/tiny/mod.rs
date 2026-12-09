@@ -23,11 +23,11 @@ pub(super) mod feed;
 mod home;
 mod layer;
 mod loading;
-mod members;
+pub(in crate::gui) mod members;
 mod menus;
 mod modals;
 pub(super) mod model;
-mod pane;
+pub(in crate::gui) mod pane;
 pub(super) mod panel;
 pub(super) mod settings;
 mod setup;
@@ -249,6 +249,12 @@ pub struct State {
     /// Voice rooms whose seat list is expanded past [`model::SIDEBAR_SEAT_CAP`].
     expanded_rooms: HashSet<String>,
     members_open: bool,
+    /// The People drawer shows all of this server's DMs, not just the newest few.
+    pub(in crate::gui) directs_expanded: bool,
+    /// The drawer was asked for by hand where it does not fit beside the pane: it replaces the pane.
+    pub(in crate::gui) drawer_asked: bool,
+    /// The Home timeline's filter chip.
+    pub(super) home_filter: home::Filter,
 
     float: Option<Float>,
     sub: Option<Sub>,
@@ -257,7 +263,7 @@ pub struct State {
     modal: Option<Modal>,
     modal_error: Option<String>,
     /// The member list's hover card: whose, and how far down the window the row is.
-    card: Option<(String, f32)>,
+    pub(in crate::gui) card: Option<(String, f32)>,
     invite: InviteDraft,
     ban_days: Option<u32>,
     copied: bool,
@@ -305,7 +311,7 @@ impl State {
         let topic_input = cx.new(|cx| TextInput::new("Topic (optional)", cx));
         let label_input = cx.new(|cx| TextInput::new("Who it's for (optional)", cx));
         let reason_input = cx.new(|cx| TextInput::new("Reason (optional, goes in the audit log)", cx));
-        let search_input = cx.new(|cx| TextInput::new("Search members", cx));
+        let search_input = cx.new(|cx| TextInput::new("Search DMs & members", cx));
         let new_direct_input = cx.new(|cx| TextInput::new("Search members", cx));
         for input in [&name_input, &topic_input] {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| match event {
@@ -362,6 +368,9 @@ impl State {
             folded: HashSet::new(),
             expanded_rooms: HashSet::new(),
             members_open: true,
+            directs_expanded: false,
+            drawer_asked: false,
+            home_filter: home::Filter::default(),
             float: None,
             sub: None,
             sub_anchor: Rc::default(),
@@ -399,6 +408,9 @@ impl State {
         self.community = None;
         self.error = None;
         self.channel = None;
+        self.directs_expanded = false;
+        self.drawer_asked = false;
+        self.home_filter = home::Filter::default();
         self.call_error = None;
         self.drawn_ahead = false;
         self.float = None;
@@ -446,6 +458,20 @@ const WARM_EVERY: Duration = Duration::from_secs(4 * 60);
 
 pub(crate) fn call_accepts(busy: bool, leave: bool) -> bool {
     !busy || leave
+}
+
+/// The drawer belongs to a Tiny server's own screens: its home, its channels, its direct
+/// messages. Any other network's conversation has none.
+fn drawer_context(mode: &Mode, open: Option<&protocol::Conversation>) -> bool {
+    matches!(mode, Mode::Network(Network::Tiny)) && open.is_none_or(|open| open.key.network == Network::Tiny)
+}
+
+/// The narrowest the pane may get before the drawer gives way to it.
+pub(in crate::gui) const DRAWER_MAIN_MIN: f32 = crate::gui::layout::CONVERSATION_MIN;
+
+/// `width` is what the pane and the drawer share.
+pub(in crate::gui) fn drawer_fits(width: f32) -> bool {
+    width - members::MEMBERS_WIDTH >= DRAWER_MAIN_MIN
 }
 
 /// Why Join cannot be pressed now.
@@ -502,11 +528,14 @@ impl Shell {
     /// connection's numbers are read while one is up.
     pub(super) fn note_tiny_page(&mut self, cx: &mut Context<Self>) {
         self.note_tiny_call(cx);
-        if let Some(account) = self.tiny_shown() {
+        if let Some(account) = self.tiny_server_active() {
             if self.tiny_state.seen && self.tiny_state.account.as_ref() == Some(&account) {
                 return;
             }
             self.tiny_state.seen = true;
+            // Arriving at a server opens its People drawer, wherever it was last put away.
+            self.tiny_state.members_open = true;
+            self.tiny_state.drawer_asked = false;
             // Opening the server again asks the owner again what they put off.
             self.tiny_state.setup.put_off_ends();
             self.fetch(account, None, cx);
@@ -523,7 +552,7 @@ impl Shell {
         let Some(open) = self.snapshot.as_ref().and_then(|snapshot| snapshot.open.as_ref()) else {
             return;
         };
-        if open.key.network != Network::Tiny || open.peer.as_ref().is_none_or(|id| id.is_empty()) {
+        if open.key.network != Network::Tiny {
             return;
         }
         let account = open.key.account();
@@ -543,18 +572,10 @@ impl Shell {
         community.member(user_id).map(|member| member.avatar_path.clone()).filter(|path| !path.is_empty()).map(std::path::PathBuf::from)
     }
 
-    /// The role the header says for the other person of a Tiny direct conversation.
-    pub(in crate::gui) fn tiny_header_role(&self, open: &protocol::Conversation) -> Option<model::HeaderRole> {
-        if open.key.network != Network::Tiny || open.kind != protocol::ConversationKind::Direct {
-            return None;
-        }
-        let peer = open.peer.as_deref().filter(|id| !id.is_empty())?;
-        let community = self.tiny_state.community.as_ref().filter(|_| self.tiny_state.account.as_ref() == Some(&open.key.account()))?;
-        model::header_role(community, community.member(peer)?)
-    }
-
+    /// The server's own page (home or a voice channel) is what the pane shows. `seen` also holds
+    /// while a Tiny conversation is open, so the page is not drawn over it.
     pub(super) fn tiny_open(&self) -> bool {
-        self.tiny_state.seen || loading::shot_loading()
+        (self.tiny_state.seen && self.snapshot.as_ref().is_none_or(|snapshot| snapshot.open.is_none())) || loading::shot_loading()
     }
 
     /// The server the page is showing, when one has been chosen.
@@ -562,7 +583,9 @@ impl Shell {
         self.tiny_state.account.as_ref()
     }
 
-    fn tiny_shown(&self) -> Option<AccountKey> {
+    /// The server this window is on: its home or a voice channel, a text channel or a direct
+    /// message of it. A Tiny conversation names its own server.
+    fn tiny_server_active(&self) -> Option<AccountKey> {
         if self.shown().empty_state().is_some() {
             return None;
         }
@@ -570,11 +593,15 @@ impl Shell {
             return None;
         }
         let snapshot = self.snapshot.as_ref()?;
-        if snapshot.open.is_some() {
-            return None;
-        }
         let accounts: Vec<(AccountKey, Link)> = snapshot.accounts.iter().map(|status| (status.key.clone(), status.link)).collect();
-        preferred_tiny(&accounts, self.tiny_state.account.as_ref())
+        match snapshot.open.as_ref() {
+            None => preferred_tiny(&accounts, self.tiny_state.account.as_ref()),
+            Some(open) if open.key.network == Network::Tiny => {
+                let account = open.key.account();
+                accounts.iter().any(|(key, link)| *key == account && *link != Link::SignedOut).then_some(account)
+            }
+            Some(_) => None,
+        }
     }
 
     /// Remembers which server the page shows. When the page is up, it loads that server now.
@@ -585,6 +612,8 @@ impl Shell {
         let showing = matches!(self.sidebar_state.mode, Mode::Network(Network::Tiny)) && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.open.is_none());
         if showing {
             self.tiny_state.seen = true;
+            self.tiny_state.members_open = true;
+            self.tiny_state.drawer_asked = false;
             self.tiny_state.setup.put_off_ends();
             self.fetch(account, None, cx);
         } else {
@@ -684,6 +713,8 @@ impl Shell {
         let switched = self.tiny_state.account.as_ref() != Some(&account);
         if switched {
             self.tiny_state.forget_page();
+            self.tiny_state.members_open = true;
+            self.tiny_state.drawer_asked = false;
             self.tiny_state.invite = InviteDraft::default();
             self.tiny_state.action_epoch += 1;
             self.tiny_state.busy = false;
@@ -776,6 +807,9 @@ impl Shell {
             .as_ref()
             .is_some_and(|server| matches!(server.sign_in_methods.as_str(), "any" | "passkey"));
         let check_passkeys = passkeys_active && state.passkeys.list.is_none() && !state.passkeys.older;
+        if let Some(account) = state.account.as_ref() {
+            self.people_state.hub().learn_tiny_pictures(account, &community.members);
+        }
         state.community = Some(community);
         if callable {
             self.tiny_warm(cx);
@@ -1437,8 +1471,59 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn tiny_toggle_members(&mut self, cx: &mut Context<Self>) {
-        self.tiny_state.members_open = !self.tiny_state.members_open;
+    /// The People drawer can be drawn here: a Tiny server's home, a voice or text channel, or a
+    /// direct message of the server that is loaded.
+    pub(in crate::gui) fn tiny_drawer_context(&self, snapshot: &super::state::Snapshot) -> bool {
+        drawer_context(&self.sidebar_state.mode, snapshot.open.as_ref()) && self.tiny_state.community.is_some() && self.tiny_open_account_matches(snapshot.open.as_ref())
+    }
+
+    /// The same for one open conversation.
+    pub(in crate::gui) fn tiny_drawer_context_for(&self, open: &protocol::Conversation) -> bool {
+        drawer_context(&self.sidebar_state.mode, Some(open)) && self.tiny_state.community.is_some() && self.tiny_open_account_matches(Some(open))
+    }
+
+    fn tiny_open_account_matches(&self, open: Option<&protocol::Conversation>) -> bool {
+        open.is_none_or(|open| self.tiny_state.account.as_ref() == Some(&open.key.account()))
+    }
+
+    /// Whether the drawer is on screen now: beside the pane while it is open and fits, else only
+    /// when asked for by hand (it then replaces the pane). A pane pushed into the right slot, as
+    /// Details is, holds the place and hides it.
+    pub(in crate::gui) fn tiny_drawer_visible(&self, window: &Window) -> bool {
+        if self.layout_state.right.is_some() && !self.pane_tucked() {
+            return false;
+        }
+        if self.tiny_drawer_beside(Some(window)) {
+            self.tiny_state.members_open
+        } else {
+            self.tiny_state.drawer_asked
+        }
+    }
+
+    /// There is room for the drawer beside the pane, as `tiny_page` measures it.
+    pub(in crate::gui) fn tiny_drawer_beside(&self, window: Option<&Window>) -> bool {
+        let Some(window) = window else {
+            return !crate::gui::phone::active() && !self.pane_narrow();
+        };
+        if crate::gui::phone::active() {
+            return false;
+        }
+        let sidebar = if self.layout_state.sidebar_hidden { 0. } else { self.layout_state.sidebar_width };
+        drawer_fits(f32::from(window.viewport_size().width) - crate::gui::layout::RAIL_WIDTH - sidebar)
+    }
+
+    /// The header's People button. Where Details holds the right slot, it gives way; beside the
+    /// pane the drawer opens or closes; where there is no room it is the page, asked by hand.
+    pub(in crate::gui) fn tiny_toggle_drawer(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.layout_state.right.is_some() && !self.pane_tucked() {
+            // `take_in` clears the pane's own stack once the slot is closed.
+            self.close_right(window.as_deref_mut(), cx);
+            self.tiny_state.members_open = true;
+        } else if self.tiny_drawer_beside(window.as_deref()) {
+            self.tiny_state.members_open = !self.tiny_state.members_open;
+        } else {
+            self.tiny_state.drawer_asked = !self.tiny_state.drawer_asked;
+        }
         self.tiny_state.card = None;
         self.save_prefs(cx);
         cx.notify();
@@ -2218,6 +2303,20 @@ mod tests {
         let gone = [(second.clone(), Link::Connected)];
         assert_eq!(preferred_tiny(&gone, Some(&first)).as_ref(), Some(&second));
         assert_eq!(preferred_tiny(&[(first.clone(), Link::SignedOut)], Some(&first)), None);
+    }
+
+    #[test]
+    fn the_drawer_belongs_to_tiny_home_channels_and_direct_messages() {
+        let tiny = Mode::Network(Network::Tiny);
+        let tiny_dm = protocol::Conversation::new(Key::new(&tiny_key("one"), "dm"), protocol::ConversationKind::Direct, "Ada");
+        let discord_dm = protocol::Conversation::new(Key::new(&AccountKey { network: Network::Discord, account: "d".into() }, "dm"), protocol::ConversationKind::Direct, "Bo");
+        assert!(drawer_context(&tiny, None), "home and voice channels");
+        assert!(drawer_context(&tiny, Some(&tiny_dm)), "a Tiny text channel or DM");
+        assert!(!drawer_context(&tiny, Some(&discord_dm)));
+        assert!(!drawer_context(&Mode::People, None));
+        assert!(!drawer_context(&Mode::Inbox, Some(&tiny_dm)));
+        assert!(drawer_fits(248. + DRAWER_MAIN_MIN));
+        assert!(!drawer_fits(248. + DRAWER_MAIN_MIN - 1.));
     }
 
     #[test]

@@ -20,6 +20,11 @@ fn main() -> ExitCode {
         println!("mediad {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    // `mediad --frames <path> <max_edge> <max_frames>`: a short clip's frames as BGRA on stdout
+    // (`reel::FrameStrip`), for the window to play inline. Video only: no audio device is opened.
+    if args.first().map(String::as_str) == Some("--frames") {
+        return ExitCode::from(mediad::reel::frames_command(&args[1..]));
+    }
     // The lab's clean-ring-loops driver. A build without this opens the audio engine below.
     if env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("clean-ring-loops") {
         if let Err(err) = mediad::cue::prove_clean_ring_loops() {

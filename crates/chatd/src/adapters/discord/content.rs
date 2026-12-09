@@ -530,8 +530,16 @@ fn resized(proxy: &str, width: u32, height: u32, animated: bool) -> String {
     }
     let joiner = if proxy.contains('?') { '&' } else { '?' };
     let moving = if animated { "&animated=true" } else { "" };
-    format!("{proxy}{joiner}format=webp&width={width}&height={height}{moving}")
+    // A PNG is lossless on purpose (a screenshot, text, line art): WebP at the proxy's quality
+    // smears it, so it stays a PNG at the size asked for.
+    let path = proxy.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let format = if path.ends_with(".png") && !animated { "" } else { "format=webp&" };
+    format!("{proxy}{joiner}{format}width={width}&height={height}{moving}")
 }
+
+/// The longest side `larger` goes up to for a picture bigger than three times its row: a wide
+/// or tall grid tile, which crops, draws the whole picture much larger than its box.
+const LARGEST: u32 = 2048;
 
 /// Whether a proxied picture may move: a GIF, or a WebP, which can.
 fn may_move(address: &str) -> bool {
@@ -545,15 +553,27 @@ fn may_move(address: &str) -> bool {
 /// it is smaller than the next step.
 fn larger(proxy: &str, (width, height): (u32, u32), (full_width, full_height): (u32, u32), animated: bool) -> Vec<(u32, String)> {
     let mut sizes = Vec::new();
+    let mut whole = false;
     for (times, over) in [(3, 2), (2, 1), (3, 1)] {
         let (wide, high) = (width * times / over, height * times / over);
         if wide >= full_width || high >= full_height {
             if full_width > width {
                 sizes.push((full_width.max(full_height), resized(proxy, full_width, full_height, animated)));
             }
+            whole = true;
             break;
         }
         sizes.push((wide.max(high), resized(proxy, wide, high, animated)));
+    }
+    // A picture much larger than its row: one more step, up to LARGEST, for a crop that fills a tile.
+    let (long, most) = (full_width.max(full_height), sizes.last().map_or(width.max(height), |(side, _)| *side));
+    if !whole && long > most && most < LARGEST && full_width > 0 && full_height > 0 {
+        let side = long.min(LARGEST);
+        let (wide, high) = (
+            (u64::from(full_width) * u64::from(side) / u64::from(long)).max(1) as u32,
+            (u64::from(full_height) * u64::from(side) / u64::from(long)).max(1) as u32,
+        );
+        sizes.push((side, resized(proxy, wide, high, animated)));
     }
     sizes
 }
@@ -2216,11 +2236,17 @@ mod tests {
         let sides = |sizes: Vec<(u32, String)>| sizes.into_iter().map(|(side, _)| side).collect::<Vec<_>>();
         let proxy = "https://media.discordapp.net/attachments/1/2/a.png?ex=1";
         // A 2x screen showing the 400 pt picture asks for 800: there is a size that large.
-        assert_eq!(sides(larger(proxy, (400, 225), (1600, 900), false)), [600, 800, 1200]);
+        assert_eq!(sides(larger(proxy, (400, 225), (1600, 900), false)), [600, 800, 1200, 1600]);
+        // A wide picture crops in a tile: sizes go on to 2048, and no further.
+        assert_eq!(sides(larger(proxy, (400, 100), (4000, 1000), false)), [600, 800, 1200, 2048]);
+        assert_eq!(sides(larger(proxy, (400, 100), (1300, 325), false)), [600, 800, 1200, 1300]);
         // Never a size the picture does not have: its own is the last one.
         let small = larger(proxy, (400, 225), (700, 394), false);
         assert_eq!(sides(small.clone()), [600, 700]);
-        assert!(small[1].1.ends_with("&format=webp&width=700&height=394"), "{}", small[1].1);
+        // A PNG stays lossless; anything else is asked for as WebP.
+        assert!(small[1].1.ends_with("&width=700&height=394") && !small[1].1.contains("format=webp"), "{}", small[1].1);
+        let jpeg = larger("https://media.discordapp.net/attachments/1/2/a.jpg?ex=1", (400, 225), (700, 394), false);
+        assert!(jpeg[1].1.ends_with("&format=webp&width=700&height=394"), "{}", jpeg[1].1);
         assert_eq!(sides(larger(proxy, (320, 200), (320, 200), false)), Vec::<u32>::new());
         // A GIF is asked for moving at every size, never as its whole original.
         let gif = larger("https://media.discordapp.net/attachments/1/2/hop.gif?ex=1", (400, 225), (800, 450), true);

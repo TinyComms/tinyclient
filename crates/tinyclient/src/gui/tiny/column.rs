@@ -6,22 +6,16 @@
 
 use super::model::{self, Line};
 use super::{Dragged, Float, Modal, Page};
-use crate::gui::components::{badge_for, badge_look, glyph, list_row, network_icon, row_badge, section_header, tip, Avatar, Shape as AvatarShape};
-use crate::gui::sidebar::Mode;
+use crate::gui::components::{badge_for, badge_look, glyph, list_row, network_icon, tip, Avatar, Shape as AvatarShape};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, MouseButton, MouseDownEvent, Render, SharedString, Stateful, Window};
-use protocol::{
-    Call, CallState, CallSupport, Conversation, ConversationKind, Key, Network, TinyChannel, TinyLayoutItem, TinyLayoutItemKind, TinyRoom, TinySeat,
-    TINY_FEATURE_CHANNEL_LAYOUT, TINY_FEATURE_DIRECT_CALLS,
-};
+use protocol::{Conversation, ConversationKind, Key, Network, TinyChannel, TinyLayoutItem, TinyLayoutItemKind, TinyRoom, TinySeat, TINY_FEATURE_CHANNEL_LAYOUT};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-/// How many direct conversations are shown in the server column before offering "Show all".
-const DIRECT_CAP: usize = 20;
-
-/// Text channels and direct (or group) conversations that belong in the server column.
+/// Text channels and direct (or group) conversations of the server. The column lists the channels;
+/// the People drawer lists the direct ones.
 fn in_the_server(chats: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
     chats
         .iter()
@@ -33,86 +27,6 @@ fn in_the_server(chats: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
 /// Text channels only, in the tree's order.
 fn channels_in_server(chats: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
     chats.iter().filter(|chat| chat.kind == ConversationKind::Channel).cloned().collect()
-}
-
-/// Quick call action shown on hover for a direct or group row in the Tiny server column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DirectCallAction {
-    Call,
-    Join,
-}
-
-/// Live-call metadata derived for a Tiny direct or group conversation row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DirectRowCall {
-    live: bool,
-    mine: bool,
-    pill_label: Option<String>,
-    quick_action: Option<DirectCallAction>,
-}
-
-fn is_group_direct(chat: &Conversation) -> bool {
-    chat.kind == ConversationKind::Group
-}
-
-fn direct_row_call(chat: &Conversation, active_call: Option<&Call>, direct_calls_supported: bool) -> DirectRowCall {
-    let mine = active_call.is_some_and(|call| call.conversation == chat.key && !matches!(call.state, CallState::Failed { .. }));
-    let occupants = chat.occupants.as_ref().map_or(0, |occupants| occupants.total);
-    let live = mine || occupants > 0;
-    let pill_label = if live {
-        let count = occupants.max(if mine {
-            active_call.map_or(0, |call| call.participants.len() as u32)
-        } else {
-            0
-        });
-        Some(if count > 0 { count.to_string() } else { "Live".to_owned() })
-    } else {
-        None
-    };
-    let can_call = match chat.call {
-        CallSupport::Native | CallSupport::Handoff => true,
-        CallSupport::Restricted => false,
-        CallSupport::None => direct_calls_supported,
-    };
-    let quick_action = if mine || chat.call == CallSupport::Restricted {
-        None
-    } else if live {
-        Some(DirectCallAction::Join)
-    } else if can_call {
-        Some(DirectCallAction::Call)
-    } else {
-        None
-    };
-    DirectRowCall { live, mine, pill_label, quick_action }
-}
-
-fn direct_live_tooltip(chat: &Conversation, mine: bool) -> String {
-    let count = chat.occupants.as_ref().map_or(0, |occupants| occupants.total);
-    if mine {
-        if count > 1 {
-            format!("You're in this call · {count} in call")
-        } else {
-            "You're in this call".to_owned()
-        }
-    } else if count > 0 {
-        format!("{count} in call · Click to open")
-    } else {
-        "Active call".to_owned()
-    }
-}
-
-/// Direct and group conversations on this server, ordered newest-first by last activity and
-/// capped at [`DIRECT_CAP`]. The boolean is true when more exist than are shown.
-fn directs_in_server(chats: &[Rc<Conversation>]) -> (Vec<Rc<Conversation>>, bool) {
-    let mut rows: Vec<Rc<Conversation>> = chats
-        .iter()
-        .filter(|chat| matches!(chat.kind, ConversationKind::Direct | ConversationKind::Group))
-        .cloned()
-        .collect();
-    rows.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.title.cmp(&b.title)));
-    let has_more = rows.len() > DIRECT_CAP;
-    rows.truncate(DIRECT_CAP);
-    (rows, has_more)
 }
 
 /// A text channel row. Picking it opens the conversation pane in place; right-clicking opens its
@@ -309,8 +223,7 @@ impl Shell {
                 list = list.child(text_row(chat, self.open.as_ref(), false, cx));
             }
         }
-        list = self.direct_section(list, &page, &chats, self.open.as_ref(), cx);
-        if page.community.rooms.is_empty() && page.community.channels.is_empty() && chats.is_empty() {
+        if page.community.rooms.is_empty() && page.community.channels.is_empty() && text_channels.is_empty() {
             list = list.child(
                 div()
                     .px(px(theme::PANE_PAD))
@@ -380,189 +293,6 @@ impl Shell {
             return Vec::new();
         };
         in_the_server(&tree.conversations)
-    }
-
-    /// Direct and group conversations on this server, newest first, capped at [`DIRECT_CAP`].
-    /// The header is omitted when there are none.
-    fn direct_section(&self, mut list: Stateful<Div>, page: &Page, chats: &[Rc<Conversation>], open: Option<&Key>, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (rows, has_more) = directs_in_server(chats);
-        if rows.is_empty() {
-            return list;
-        }
-        let header = section_header("Direct messages", true)
-            .pl(px(theme::INSET + 2.))
-            .pr(px(theme::INSET + 4.))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("tiny-direct-add")
-                    .role(gpui::Role::Button)
-                    .aria_label("New direct message")
-                    .size(px(18.))
-                    .rounded(px(theme::R_CHIP))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .hover(|style| style.bg(theme::hover()))
-                    .focus_visible(|style| style.shadow(theme::focus_ring()))
-                    .tooltip(tip("New direct message", None))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.tiny_open_modal(Modal::NewDirect, window, cx);
-                    }))
-                    .child(glyph("icons/plus.svg", 14., theme::text_soft())),
-            );
-        list = list.child(header);
-        for chat in rows {
-            list = list.child(self.direct_row(page, &chat, open, cx));
-        }
-        if has_more {
-            let more = div()
-                .gap(px(8.))
-                .child(div().size(px(20.)).flex_none().flex().items_center().justify_center().child(glyph("icons/ellipsis.svg", 14., theme::text_faint())))
-                .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text_faint()).child("Show all"));
-            list = list.child(
-                list_row("tiny-direct-show-all", theme::row_height(theme::ROW_ONE), false, false, more)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.go(Mode::People, cx))),
-            );
-        }
-        list
-    }
-
-    /// A direct or group conversation row in the server column: picture (or group badge), presence
-    /// dot, live-call pill, hover quick Call/Join button, unread badge, and context menu.
-    fn direct_row(&self, page: &Page, chat: &Rc<Conversation>, open: Option<&Key>, cx: &mut Context<Self>) -> Stateful<Div> {
-        let selected = open.is_some_and(|open| open == &chat.key);
-        let badge = row_badge(chat);
-        let unread = badge.is_some();
-        let active_call = self.snapshot.as_ref().and_then(|snapshot| snapshot.call.as_ref());
-        let call_info = direct_row_call(chat, active_call, page.community.has(TINY_FEATURE_DIRECT_CALLS));
-        let group_chat = is_group_direct(chat);
-        let tone = if selected || unread || call_info.live { theme::text() } else { theme::text_soft() };
-        let peer_id = chat.peer.as_deref();
-        let avatar_key = peer_id.map(|id| page.key(id)).unwrap_or_else(|| chat.key.clone());
-        let picture = peer_id
-            .and_then(|id| page.picture(id))
-            .or_else(|| chat.avatar.as_ref().and_then(|file| file.path.as_deref()).map(std::path::PathBuf::from));
-        let has_picture = picture.is_some();
-        let avatar_el: AnyElement = if group_chat && !has_picture {
-            div()
-                .size(px(20.))
-                .flex_none()
-                .rounded_full()
-                .bg(theme::hover())
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(glyph("icons/users.svg", 12., theme::text_soft()))
-                .into_any_element()
-        } else {
-            let mut avatar = Avatar::new(&avatar_key, &chat.title, 20.).image_at(picture);
-            if let Some(presence) = peer_id.and_then(|id| page.online(id)) {
-                avatar = avatar.presence(presence, theme::row_surface(selected));
-            }
-            avatar.build().into_any_element()
-        };
-        let phone = crate::gui::phone::active();
-        let row_group: SharedString = format!("tiny-direct-row-{}", chat.key.id).into();
-        let live_pill = call_info.pill_label.map(|label| {
-            div()
-                .id(SharedString::from(format!("tiny-direct-live-{}", chat.key.id)))
-                .flex_none()
-                .px(px(5.))
-                .h(px(16.))
-                .rounded(px(theme::R_CHIP))
-                .bg(theme::positive_soft())
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .tooltip(tip(direct_live_tooltip(chat, call_info.mine), None))
-                .child(glyph("icons/volume-2.svg", 11., theme::positive()))
-                .child(div().type_micro().font_weight(theme::SEMIBOLD).text_color(theme::positive()).child(label))
-        });
-        let quick_button = call_info.quick_action.map(|action| {
-            let call_key = chat.key.clone();
-            let join = action == DirectCallAction::Join;
-            let tip_words = if join {
-                format!("Join call in {}", chat.title)
-            } else {
-                format!("Call {}", chat.title)
-            };
-            div()
-                .id(SharedString::from(format!("tiny-direct-call-{}", chat.key.id)))
-                .role(gpui::Role::Button)
-                .aria_label(tip_words.clone())
-                .flex_none()
-                .size(px(if phone { 32. } else { 22. }))
-                .rounded(px(theme::R_CHIP))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .when(!phone, |btn| btn.invisible().group_hover(row_group.clone(), |style| style.visible()))
-                .when(join, |btn| {
-                    btn.bg(theme::positive_soft())
-                        .hover(|style| style.bg(theme::over(theme::hover(), theme::positive_soft())))
-                })
-                .when(!join, |btn| btn.hover(|style| style.bg(theme::selected())))
-                .tooltip(tip(tip_words, None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.call_start(call_key.clone(), cx);
-                }))
-                .child(glyph("icons/phone.svg", if phone { 15. } else { 13. }, if join { theme::positive() } else { theme::text_soft() }))
-        });
-        let content = div()
-            .gap(px(8.))
-            .child(avatar_el)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .type_ui()
-                            .when(unread || call_info.live, |name| name.font_weight(theme::MEDIUM))
-                            .text_color(tone)
-                            .child(chat.title.clone()),
-                    )
-                    .when(group_chat && has_picture, |title| {
-                        title.child(
-                            div()
-                                .id(SharedString::from(format!("tiny-direct-group-{}", chat.key.id)))
-                                .flex_none()
-                                .tooltip(tip("Group chat", None))
-                                .child(glyph("icons/users.svg", 12., theme::text_faint())),
-                        )
-                    }),
-            )
-            .children(live_pill)
-            .children(quick_button)
-            .children(badge);
-        let key = chat.key.clone();
-        let title = chat.title.clone();
-        let menu_member = peer_id.filter(|id| page.community.member(id).is_some()).map(str::to_owned);
-        let menu_chat = Rc::clone(chat);
-        list_row(SharedString::from(format!("tiny-direct-{}", key.id)), theme::row_height(theme::ROW_ONE), selected, false, content)
-            .group(row_group)
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select(key.clone(), &title, cx)))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    if let Some(user_id) = menu_member.clone() {
-                        this.tiny_open_float(Float::Person { user_id, at: event.position }, cx);
-                    } else {
-                        this.open_menu(crate::gui::layout::Menu::Row(Rc::clone(&menu_chat), event.position), cx);
-                    }
-                }),
-            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -640,7 +370,8 @@ impl Shell {
     }
 
     fn room_row(&self, page: &Page, room: &TinyRoom, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.tiny_state.channel.as_deref() == Some(room.id.as_str());
+        // A text channel or DM open in the pane holds the highlight, not the voice room last picked.
+        let selected = self.open.is_none() && self.tiny_state.channel.as_deref() == Some(room.id.as_str());
         let mine = page.mine == Some(room.id.as_str());
         let empty = room.participants.is_empty();
         let tone = if mine || selected { theme::text() } else if empty { theme::text_soft() } else { theme::text() };
@@ -662,54 +393,63 @@ impl Shell {
         let phone = crate::gui::phone::active();
         let join_btn = joinable.then(|| {
             let join_id = room.id.clone();
-            let row_bg = if phone {
-                theme::row_surface(selected)
-            } else {
-                theme::over(if selected { theme::selected() } else { theme::hover() }, theme::sidebar())
-            };
-            div()
-                .absolute()
-                .right(px(6.))
-                .top_0()
-                .bottom_0()
-                .pl(px(8.))
-                .bg(row_bg)
+            let pill = div()
+                .id(SharedString::from(format!("tiny-room-join-{}", room.id)))
+                .role(gpui::Role::Button)
+                .aria_label(format!("Join {}", room.name))
+                .h(px(if phone { 28. } else { 22. }))
+                .px(px(if phone { 10. } else { 8. }))
+                .rounded(px(theme::R_CONTROL))
+                .bg(theme::accent_soft())
+                .hover(|style| style.bg(theme::accent()).text_color(theme::on_accent()))
                 .flex()
                 .items_center()
-                .when(!phone, |el| el.invisible().group_hover("list-row", |style| style.visible()))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("tiny-room-join-{}", room.id)))
-                        .role(gpui::Role::Button)
-                        .aria_label(format!("Join {}", room.name))
-                        .h(px(if phone { 28. } else { 22. }))
-                        .px(px(if phone { 10. } else { 8. }))
-                        .rounded(px(theme::R_CONTROL))
-                        .bg(theme::accent_soft())
-                        .hover(|style| style.bg(theme::accent()).text_color(theme::on_accent()))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .cursor_pointer()
-                        .type_micro()
-                        .font_weight(theme::SEMIBOLD)
-                        .text_color(theme::accent_text())
-                        .tooltip(tip(format!("Join {}", room.name), None))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.tiny_join(join_id.clone(), cx);
-                        }))
-                        .child("Join"),
-                )
+                .gap(px(4.))
+                .cursor_pointer()
+                .type_micro()
+                .font_weight(theme::SEMIBOLD)
+                .text_color(theme::accent_text())
+                .tooltip(tip(format!("Join {}", room.name), None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.tiny_join(join_id.clone(), cx);
+                }))
+                .child("Join");
+            if phone {
+                div().flex_none().child(pill)
+            } else {
+                let row_bg = theme::over(if selected { theme::selected() } else { theme::hover() }, theme::sidebar());
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .pl(px(8.))
+                    .bg(row_bg)
+                    .flex()
+                    .items_center()
+                    .invisible()
+                    .group_hover("list-row", |style| style.visible())
+                    .child(pill)
+            }
+        });
+        let trailing = (room.ptt_only || count.is_some()).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .when(joinable && !phone, |el| el.group_hover("list-row", |style| style.invisible()))
+                .when(room.ptt_only, |row| row.child(glyph("icons/radio.svg", 12., theme::text_faint())))
+                .children(count)
         });
         let content = div()
             .relative()
             .gap(px(8.))
             .child(glyph("icons/volume-2.svg", 16., icon_tone))
             .child(div().flex_1().min_w_0().truncate().type_ui().when(mine, |name| name.font_weight(theme::MEDIUM)).text_color(tone).child(room.name.clone()))
-            .when(room.ptt_only, |row| row.child(glyph("icons/radio.svg", 12., theme::text_faint())))
-            .children(count)
+            .children(trailing)
             .children(join_btn);
         let (pick, join, menu) = (room.id.clone(), room.id.clone(), room.id.clone());
         let mut row = list_row(SharedString::from(format!("tiny-room-{}", room.id)), theme::row_height(theme::ROW_ONE), selected, false, content)
@@ -894,60 +634,15 @@ mod tests {
     use protocol::Network;
 
     #[test]
-    fn channels_and_directs_both_appear_in_their_own_sections() {
+    fn the_column_lists_text_channels_only() {
         let account = AccountKey { network: Network::Tiny, account: "host".into() };
         let channel = Rc::new(Conversation::new(Key::new(&account, "c"), ConversationKind::Channel, "general"));
         let direct = Rc::new(Conversation::new(Key::new(&account, "d"), ConversationKind::Direct, "Ada"));
         let voice = Rc::new(Conversation::new(Key::new(&account, "v"), ConversationKind::Voice, "Lobby"));
         let shown = in_the_server(&[channel, direct, voice]);
-        assert_eq!(shown.len(), 2);
+        assert_eq!(shown.len(), 2, "channels and directs both belong to the server's chats");
         let channels = channels_in_server(&shown);
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].title, "general");
-        let (directs, has_more) = directs_in_server(&shown);
-        assert_eq!(directs.len(), 1);
-        assert_eq!(directs[0].title, "Ada");
-        assert!(!has_more);
-    }
-
-    #[test]
-    fn directs_are_ordered_newest_first_and_capped() {
-        let account = AccountKey { network: Network::Tiny, account: "host".into() };
-        let mut chats = Vec::new();
-        for i in 0..25 {
-            let mut dm = Conversation::new(Key::new(&account, format!("d-{i}")), ConversationKind::Direct, format!("User {i:02}"));
-            dm.updated = i as i64 * 100;
-            chats.push(Rc::new(dm));
-        }
-        let (directs, has_more) = directs_in_server(&chats);
-        assert!(has_more);
-        assert_eq!(directs.len(), DIRECT_CAP);
-        assert_eq!(directs[0].title, "User 24");
-        assert_eq!(directs[DIRECT_CAP - 1].title, "User 05");
-    }
-
-    #[test]
-    fn direct_row_call_reports_live_occupants_and_quick_actions() {
-        let account = AccountKey { network: Network::Tiny, account: "host".into() };
-        let mut dm = Conversation::new(Key::new(&account, "dm-1"), ConversationKind::Direct, "Ada");
-        dm.call = CallSupport::Native;
-        assert!(!is_group_direct(&dm));
-        let idle = direct_row_call(&dm, None, true);
-        assert!(!idle.live);
-        assert_eq!(idle.pill_label, None);
-        assert_eq!(idle.quick_action, Some(DirectCallAction::Call));
-
-        let mut group = Conversation::new(Key::new(&account, "grp-1"), ConversationKind::Group, "Crew");
-        group.occupants = Some(protocol::Occupants { people: Vec::new(), total: 3, ..protocol::Occupants::default() });
-        assert!(is_group_direct(&group));
-        let live = direct_row_call(&group, None, true);
-        assert!(live.live);
-        assert!(!live.mine);
-        assert_eq!(live.pill_label.as_deref(), Some("3"));
-        assert_eq!(live.quick_action, Some(DirectCallAction::Join));
-
-        dm.call = CallSupport::Restricted;
-        let restricted = direct_row_call(&dm, None, true);
-        assert_eq!(restricted.quick_action, None);
     }
 }

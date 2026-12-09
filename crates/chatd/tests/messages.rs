@@ -1711,7 +1711,8 @@ fn typing_resolves_a_raw_number_to_the_contact_name() {
         _ => None,
     });
     assert_eq!(direct_typists.len(), 1);
-    assert_eq!(direct_typists[0].id, GRACE);
+    // Under Grace's participant id, as her messages are, so one arriving clears the line.
+    assert_eq!(direct_typists[0].id, "participant-grace");
     assert_eq!(direct_typists[0].name, "Grace Ombra");
 
     let (_, since) = world.status();
@@ -1739,6 +1740,21 @@ fn typing_resolves_a_raw_number_to_the_contact_name() {
         !unknown_typists.iter().any(|t| t.name.contains("99999")),
         "raw phone number leaked into typist name: {unknown_typists:?}"
     );
+
+    // Our own number typing is us, not Grace: no line is drawn for it. Alan's line after it
+    // marks where the phone's events end.
+    let (_, since) = world.status();
+    world.steer(&format!("typing-raw {GRACE} +15550100001"));
+    world.steer(&format!("typing-raw {CLUB} +15550100001"));
+    world.steer(&format!("typing-raw {ALAN} +15550199999"));
+    let ours = world.changed(since, "Alan's line after ours", |change| match change {
+        Change::Typing { conversation, typists } if conversation.id == GRACE || conversation.id == CLUB => {
+            typists.iter().any(|t| t.name != "Grace Ombra" || conversation.id == GRACE).then_some(true)
+        }
+        Change::Typing { conversation, .. } if conversation.id == ALAN => Some(false),
+        _ => None,
+    });
+    assert!(!ours, "our own typing was drawn as someone else's");
 }
 
 #[test]

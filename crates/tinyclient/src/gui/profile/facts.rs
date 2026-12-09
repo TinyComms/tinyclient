@@ -1232,6 +1232,14 @@ pub fn conversation_line(conversation: &Conversation, info: Option<&Conversation
             }
             parts.join(" · ")
         }
+        // A Tiny server's channels sit in chatd's one "Rooms" bucket, which is not a place to name.
+        (Network::Tiny, ConversationKind::Channel | ConversationKind::Voice) => {
+            let noun = tiny_channel_noun(conversation).unwrap_or_default();
+            match conversation.space_title.trim() {
+                "" => noun.to_owned(),
+                server => format!("{noun} in {server}"),
+            }
+        }
         _ => {
             let path: Vec<&str> =
                 [conversation.space_title.as_str(), conversation.group_title.as_str()].into_iter().filter(|part| !part.is_empty()).collect();
@@ -1258,6 +1266,24 @@ pub fn members_shown(conversation: &Conversation, info: Option<&ConversationInfo
         (ConversationKind::Announcement, _) if conversation.key.network == Network::Telegram => MembersShown::None,
         (ConversationKind::Group, Some(count)) if count <= INLINE_MEMBERS => MembersShown::Inline,
         (_, Some(members)) => MembersShown::Row { members, online: info.and_then(|info| info.online).filter(|online| *online > 0) },
+    }
+}
+
+/// What a Tiny server's channel is, in words: "Text channel" or "Voice channel".
+pub fn tiny_channel_noun(conversation: &Conversation) -> Option<&'static str> {
+    match (conversation.key.network, conversation.kind) {
+        (Network::Tiny, ConversationKind::Channel) => Some("Text channel"),
+        (Network::Tiny, ConversationKind::Voice) => Some("Voice channel"),
+        _ => None,
+    }
+}
+
+/// Details' members row: "128 members · 12 online", "1 member".
+pub fn members_words(members: u32, online: Option<u32>) -> String {
+    let noun = if members == 1 { "member" } else { "members" };
+    match online {
+        Some(online) => format!("{} {noun} · {} online", thousands(members), thousands(online)),
+        None => format!("{} {noun}", thousands(members)),
     }
 }
 
@@ -1959,5 +1985,27 @@ mod tests {
         assert_eq!(contact_words_for(&email, false, true), "a•••@•••.org");
         assert_eq!(contact_words_for(&other, false, true), "https://example.org");
         assert_eq!(mask_email("not-an-email"), "••••••");
+    }
+
+    #[test]
+    fn a_tiny_channel_says_what_kind_of_channel_and_which_server_never_the_rooms_bucket() {
+        let mut text = row(Network::Tiny, ConversationKind::Channel);
+        text.space_title = "Premier".into();
+        text.group_title = "Rooms".into();
+        assert_eq!(conversation_line(&text, None), "Text channel in Premier");
+        let mut voice = row(Network::Tiny, ConversationKind::Voice);
+        voice.group_title = "Rooms".into();
+        assert_eq!(conversation_line(&voice, None), "Voice channel");
+        // Another network's channel keeps its place path.
+        let mut slack = row(Network::Slack, ConversationKind::Channel);
+        (slack.space_title, slack.group_title) = ("Harbor Labs".into(), "Engineering".into());
+        assert_eq!(conversation_line(&slack, None), "Harbor Labs › Engineering");
+    }
+
+    #[test]
+    fn the_members_row_counts_people_in_words() {
+        assert_eq!(members_words(1, None), "1 member");
+        assert_eq!(members_words(4, Some(3)), "4 members · 3 online");
+        assert_eq!(members_words(12_408, None), "12,408 members");
     }
 }
