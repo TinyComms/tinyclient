@@ -14,7 +14,7 @@ mod account;
 mod audit;
 mod automod;
 mod admin;
-mod content;
+pub(crate) mod content;
 mod events;
 mod expressions;
 
