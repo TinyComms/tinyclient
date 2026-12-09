@@ -1,0 +1,14 @@
+{
+  "id": "option-arrow-word-navigation",
+  "title": "Option+Left/Right move by word in the composer on macOS instead of triggering Back/Forward navigation",
+  "platforms": ["macos"],
+  "not_applicable": {
+    "windows": "Windows uses Ctrl+Left/Right for word navigation; the binding conflict does not exist.",
+    "linux": "Linux uses Ctrl+Left/Right for word navigation; the binding conflict does not exist.",
+    "android": "Desktop keyboard shortcut; mobile uses native touch input.",
+    "ios": "Desktop keyboard shortcut; mobile uses native touch input."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}
