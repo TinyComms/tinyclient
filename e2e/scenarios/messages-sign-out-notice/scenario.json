@@ -1,0 +1,12 @@
+{
+  "id": "messages-sign-out-notice",
+  "title": "Signing out of Google Messages says when the phone may still list this computer",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build bypasses chatd and cannot run the scripted Messages wire. The notice is the answer chatd gives a sign-out over its socket.",
+    "ios": "The lab's phone demo build bypasses chatd and cannot run the scripted Messages wire. The notice is the answer chatd gives a sign-out over its socket."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 90
+}

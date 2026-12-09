@@ -213,6 +213,9 @@ pub struct Shell {
     pub(super) signing_in: Option<Network>,
     /// What chatd said about the last sign-in that did not finish.
     pub(super) sign_in_failed: Option<(Network, String)>,
+    /// What chatd said when an account of a network was signed out: the network could not be
+    /// told to end the session (08 §6). One line a network, kept until dismissed.
+    pub(super) sign_out_said: Vec<(Network, String)>,
     pub(super) open: Option<Key>,
     /// The window is the one the user is working in. Only then is what is open read.
     pub(super) active: bool,
@@ -323,6 +326,7 @@ impl Shell {
             refused: None,
             signing_in: None,
             sign_in_failed: None,
+            sign_out_said: Vec::new(),
             open: None,
             active: window.is_window_active(),
             spaces: Vec::new(),
@@ -576,6 +580,8 @@ impl Shell {
                 .iter()
                 .map(|a| (a.key.clone(), a.link))
                 .collect::<Vec<_>>();
+        // Signed in again since the last answer: what that network's sign-out had to say is history.
+        self.sign_out_said = sign_out_said_left(std::mem::take(&mut self.sign_out_said), &links_before, &accounts);
         let arrived = had.then(|| {
             accounts
                 .iter()
@@ -1291,12 +1297,47 @@ impl Shell {
             }
             self.sync_popout_composers(cx);
         }
+        let network = account.network;
         let request = Request::SignOut { account, erase };
-        self.off_thread(cx, move || ask(&request), |this, _, cx| {
+        self.off_thread(cx, move || ask(&request), move |this, answer, cx| {
+            // Signed out either way; the status read below shows that.
+            if let Some(words) = sign_out_notice(&answer) {
+                this.sign_out_said.retain(|(at, _)| *at != network);
+                this.sign_out_said.push((network, words.to_owned()));
+            }
             this.load_status(cx);
             this.reload_all(cx);
         });
     }
+
+    /// Puts away what chatd said about a sign-out of `network`.
+    pub(super) fn dismiss_sign_out_said(&mut self, network: Network, cx: &mut Context<Self>) {
+        self.sign_out_said.retain(|(at, _)| *at != network);
+        cx.notify();
+    }
+}
+
+/// What a sign-out's answer has to tell the person: the notice chatd wrote, when it wrote one.
+/// chatd alone knows whether the network could be told to end the session; the window shows it.
+fn sign_out_notice(answer: &io::Result<Response>) -> Option<&str> {
+    match answer {
+        Ok(Response::Status { notice, .. }) if !notice.is_empty() => Some(notice),
+        _ => None,
+    }
+}
+
+/// The lines sign-outs left, without those of a network an account of which is signed in now
+/// and was not at the last answer. A workspace that stayed signed in while another was signed
+/// out is no reason to drop what that sign-out had to say.
+fn sign_out_said_left(said: Vec<(Network, String)>, before: &[(AccountKey, Link)], now: &[AccountStatus]) -> Vec<(Network, String)> {
+    let signed_in = |link: &Link| matches!(link, Link::Connected | Link::Offline);
+    said.into_iter()
+        .filter(|(network, _)| {
+            !now.iter().any(|account| {
+                account.key.network == *network && signed_in(&account.link) && !before.iter().any(|(key, link)| key == &account.key && signed_in(link))
+            })
+        })
+        .collect()
 }
 
 /// The open conversation's row follows who is in it when that is all that changed: the header's
@@ -1351,6 +1392,75 @@ mod tests {
         // Nothing open: nothing to follow.
         let mut none: Option<Conversation> = None;
         assert!(!following(&mut none, &channel, &two));
+    }
+
+    #[test]
+    fn only_a_sign_out_that_chatd_wrote_a_notice_for_has_something_to_say() {
+        let status = |notice: &str| -> io::Result<Response> {
+            Ok(Response::Status {
+                networks: Vec::new(),
+                accounts: Vec::new(),
+                media: protocol::Media::Stopped,
+                call: None,
+                ring: None,
+                seq: 1,
+                keychain: protocol::Keychain::default(),
+                started: 1,
+                session: String::new(),
+                notice: notice.to_owned(),
+            })
+        };
+        // The phone took the unpair: nothing to say.
+        assert_eq!(sign_out_notice(&status("")), None);
+        // It could not be asked: chatd's words, and nothing of the window's own.
+        assert_eq!(sign_out_notice(&status("Remove it there.")), Some("Remove it there."));
+        let other = Ok(Response::Ok);
+        assert_eq!(sign_out_notice(&other), None);
+        let failed: io::Result<Response> = Err(io::Error::other("down"));
+        assert_eq!(sign_out_notice(&failed), None);
+    }
+
+    #[test]
+    fn a_line_a_sign_out_left_goes_when_that_network_is_signed_in_again() {
+        fn account(network: Network, name: &str, link: Link) -> AccountStatus {
+            AccountStatus {
+                key: AccountKey { network, account: name.into() },
+                name: String::new(),
+                link,
+                detail: String::new(),
+                me: String::new(),
+                attention: 0,
+                unread: false,
+                reconnecting: false,
+                required: String::new(),
+                avatar: None,
+                presence: Presence::Unknown,
+                status: String::new(),
+                status_emoji: String::new(),
+                status_until: None,
+                can: Default::default(),
+                send_as: Vec::new(),
+            }
+        }
+        let links = |accounts: &[AccountStatus]| accounts.iter().map(|a| (a.key.clone(), a.link)).collect::<Vec<_>>();
+        let said = vec![(Network::Messages, "Remove it there.".to_owned())];
+        // The answer to the sign-out itself: the account is signed out, so the line stays.
+        let out = [account(Network::Messages, "ada", Link::SignedOut)];
+        assert_eq!(sign_out_said_left(said.clone(), &links(&out), &out), said);
+        // Another network's sign-in is not this one's.
+        let other = [account(Network::Messages, "ada", Link::SignedOut), account(Network::Slack, "acme", Link::Connected)];
+        assert_eq!(sign_out_said_left(said.clone(), &links(&out), &other), said);
+        // Signed in again, even only as far as connecting: nothing to warn about any more.
+        let again = [account(Network::Messages, "ada", Link::Offline)];
+        assert!(sign_out_said_left(said.clone(), &links(&out), &again).is_empty());
+        let back = [account(Network::Messages, "ada", Link::Connected)];
+        assert!(sign_out_said_left(said, &[], &back).is_empty());
+        // A second workspace of the network, signed in all along, keeps the line.
+        let slack = vec![(Network::Slack, "Remove it there.".to_owned())];
+        let two = [account(Network::Slack, "acme", Link::SignedOut), account(Network::Slack, "inc", Link::Connected)];
+        assert_eq!(sign_out_said_left(slack.clone(), &links(&two), &two), slack);
+        let reentered = [account(Network::Slack, "acme", Link::Connected), account(Network::Slack, "inc", Link::Offline)];
+        assert!(sign_out_said_left(slack, &links(&two), &reentered).is_empty());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! A scripted Messages account, so the adapter can be driven through chatd's socket with no phone.
 //!
-//! `messages.signin.ctl` while linking: `confirm`, `expire`, `fail`.
+//! `messages.signin.ctl` while linking: `confirm`, `expire`, `fail`. A confirmed pairing through
+//! the Google account names a pairing attempt, which a sign-out asks the phone to revoke; one
+//! through a QR code names none.
 //! `messages.ctl` once linked:
 //! `incoming WHO TEXT…`, `group WHO TEXT…`, `photo WHO`, `caption WHO TEXT…`,
 //! `file WHO NAME`, `video WHO`, `poster WHO`, `voice WHO`, `remote WHO`,
@@ -10,12 +12,12 @@
 //! `revoke`, `revoke-offline`, `auth`.
 //! `archive` files the chat as archived. `spam` files it as spam. `again` repeats the
 //! chat with a new title and no status, which must keep the folder it already had.
-//! `silent` makes the phone stop answering sends, history, and files. `answer` clears that
-//! and tells the adapter the phone is back.
+//! `silent` makes the phone stop answering sends, history, files and an unpair. `answer` clears
+//! that and tells the adapter the phone is back.
 //! `hold` pauses a file upload until `go`, so a cancel can land while it is still unsent.
 //! WHO is `grace` or `alan`. `status` reports that code on the last text this computer sent.
 
-use super::{Drive, Event, Saved};
+use super::{Drive, Event, Saved, STILL_LISTED};
 use crate::adapters::messages::bugle::{Chat, ContactEntry, Mark, MediaPart, Note, Participant, Piece, MESSAGE_PAGE, PHONE_QUIET, UNPAIRED};
 use crate::adapters::script;
 use std::io::Write;
@@ -24,6 +26,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 pub const ME: &str = "phone-ada";
+/// The pairing attempt a sign-in through the Google account names, for a sign-out to revoke.
+pub const PAIRING_ATTEMPT: &str = "attempt-1";
 pub const GRACE: &str = "phone-grace";
 pub const ALAN: &str = "phone-alan";
 pub const CLUB: &str = "phone-club";
@@ -71,10 +75,12 @@ pub struct Fake {
     last: Arc<Mutex<Option<SentCopy>>>,
     /// A scripted upload waits while this is set (`hold` / `go` on `messages.ctl`).
     hold: Arc<AtomicBool>,
+    /// The saved session's pairing attempt, empty for a QR pairing.
+    pairing_id: String,
 }
 
 impl Fake {
-    pub fn open(_saved: &Saved) -> Fake {
+    pub fn open(saved: &Saved) -> Fake {
         let revoked = protocol::support_dir().join("messages.revoked");
         if revoked.is_file() {
             let _ = std::fs::remove_file(&revoked);
@@ -90,6 +96,7 @@ impl Fake {
                 sent: AtomicU32::new(0),
                 last: Arc::default(),
                 hold: Arc::default(),
+                pairing_id: saved.pairing_id.clone(),
             };
         }
         let (events, heard) = channel();
@@ -177,6 +184,7 @@ impl Fake {
             sent: AtomicU32::new(0),
             last: Arc::default(),
             hold: Arc::default(),
+            pairing_id: saved.pairing_id.clone(),
         };
         let (events, closed, refuse, quiet, last, hold) = (
             fake.events.clone(),
@@ -1377,7 +1385,12 @@ impl Drive for Fake {
         record(&format!("delete-chat {conversation}"));
         Ok(())
     }
+    /// The real drive's rule: a QR pairing has no attempt to revoke, so nothing is asked.
     fn unpair(&self) -> Result<(), String> {
+        if self.pairing_id.is_empty() {
+            return Err(STILL_LISTED.to_owned());
+        }
+        self.unanswered()?;
         record("unpair");
         Ok(())
     }
@@ -1395,6 +1408,10 @@ impl Drive for Fake {
 pub struct FakeLinker;
 
 impl FakeLinker {
+    /// Pairs through the Google account when the test says the phone confirmed the matching
+    /// emoji. The session names a pairing attempt, as a real one through a Google account does,
+    /// so a sign-out after it asks the phone to revoke something. A QR pairing
+    /// ([`Self::link_qr`]) names none.
     pub fn link(show: &dyn Fn(String), cancelled: &AtomicBool) -> Result<String, String> {
         let control = script::control("messages.signin.ctl");
         show(EMOJI.to_owned());
@@ -1406,7 +1423,7 @@ impl FakeLinker {
             }
             match line.map(str::trim) {
                 Some("confirm") => {
-                    let session = serde_json::json!({ "account": ME, "name": "Ada Quill" });
+                    let session = serde_json::json!({ "account": ME, "name": "Ada Quill", "pairing_id": PAIRING_ATTEMPT });
                     outcome = Some(Ok(session.to_string()));
                     false
                 }
