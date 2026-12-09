@@ -33,6 +33,8 @@
 //!   with replies, and people who are Busy, presenting or out of office.
 //! - Signal (connected): a linked device's flat chat list: direct chats and two groups, with
 //!   replies, a mention, reactions and an edited message, and no presence and no calls.
+//! - Mattermost (connected): one server with Field Team and Product Team channels, public and
+//!   private channels, direct and group chats, unread counts, a threaded post and emoji examples.
 //! - Tiny server (connected): "Night Shift", with an icon, roles in colour, categories of
 //!   voice channels and people seated in calls in every state (`tiny`). The server answers its
 //!   Tiny requests from the demo, since there is no HTTP server behind it.
@@ -65,6 +67,7 @@
 mod adapter;
 mod discord;
 mod live;
+mod mattermost;
 mod photos;
 mod png;
 mod polish;
@@ -538,7 +541,16 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
         occupants: Vec::new(),
     };
     // Whatever an earlier run seeded goes first, files included, so ids never collide.
-    for account in [discord::account(), slack::harbor(), slack::fernhill(), telegram::account(), teams::account(), signal::account(), tiny::account()] {
+    for account in [
+        discord::account(),
+        slack::harbor(),
+        slack::fernhill(),
+        telegram::account(),
+        teams::account(),
+        signal::account(),
+        tiny::account(),
+        mattermost::account(),
+    ] {
         seeder.store.forget(&account)?;
         let _ = std::fs::remove_dir_all(crate::blobs::dir_under(&media, &account));
     }
@@ -552,6 +564,7 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
     // Last, so every id the others drew is what it was before Signal was in the demo.
     me.push((signal::account(), signal::seed(&mut seeder)?));
     me.push((tiny::account(), tiny::seed(&mut seeder)?));
+    me.push((mattermost::account(), mattermost::seed(&mut seeder)?));
     if mode.calls {
         sim_call::enable(dir);
     }
@@ -571,6 +584,7 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
             (teams::account(), Link::Connected, ""),
             (signal::account(), Link::Connected, ""),
             (tiny::account(), Link::Connected, ""),
+            (mattermost::account(), Link::Connected, ""),
         ],
         me,
         presence: seeder.presence,
