@@ -40,6 +40,7 @@ pub enum Icon {
     ZoomIn,
     ZoomOut,
     Fit,
+    Loader,
 }
 
 impl Icon {
@@ -76,6 +77,7 @@ impl Icon {
             Icon::Forward => r#"<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/>"#,
             Icon::ZoomIn => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6"/><path d="M8 11h6"/>"#,
             Icon::ZoomOut => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M8 11h6"/>"#,
+            Icon::Loader => r#"<path d="M21 12a9 9 0 1 1-6.219-8.56"/>"#,
             Icon::Fit => r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#,
         }
     }

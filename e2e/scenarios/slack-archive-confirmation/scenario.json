@@ -1,0 +1,12 @@
+{
+  "id": "slack-archive-confirmation",
+  "title": "The Slack archive-for-everyone confirmation stays centered and fully visible",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The clipping regression is in the desktop Slack channel-menu modal; the phone proof app does not use this desktop window layout.",
+    "ios": "The clipping regression is in the desktop Slack channel-menu modal; the phone proof app does not use this desktop window layout."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 35
+}

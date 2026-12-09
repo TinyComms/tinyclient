@@ -1099,8 +1099,8 @@ fn shell_bindings() -> Vec<KeyBinding> {
     }
     bind!("quit", Quit, None);
     bind!("quick-switcher", Switcher, None);
-    bind!("back", Back, None);
-    bind!("forward", Forward, None);
+    bind!("back", Back, shell);
+    bind!("forward", Forward, shell);
     bind!("up-level", UpLevel, shell);
     bind!("hide-sidebar", ToggleSidebar, None);
     bind!("close-right", CloseRight, None);

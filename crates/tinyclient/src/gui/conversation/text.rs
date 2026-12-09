@@ -58,6 +58,15 @@ pub struct Look<'a> {
 
 type Handler = Rc<dyn Fn(TextEvent, &mut Window, &mut App)>;
 
+/// The image to paint over a custom emoji's slot. The emoji is always asked for, because asking
+/// is what has the window request a file that is not on disk yet; but it is only painted once it
+/// is on disk, since until then the run is the `:name:` text and there is no slot to paint over.
+fn emoji_image(emoji: Option<&protocol::MediaFile>, find: Decoded<'_>) -> Found {
+    let file = emoji?;
+    let image = find(file);
+    image.filter(|_| file.path.is_some())
+}
+
 pub struct Rich {
     id: ElementId,
     text: StyledText,
@@ -160,7 +169,7 @@ impl Rich {
                     hot.push((range.clone(), ix));
                 }
             }
-            if let Some(image) = run.emoji.as_ref().filter(|file| file.path.is_some()).and_then(&mut *look.emoji) {
+            if let Some(image) = emoji_image(run.emoji.as_ref(), &mut *look.emoji) {
                 images.push((range.clone(), image));
             }
             runs.push(TextRun {
@@ -511,8 +520,25 @@ impl Element for Rich {
 
 #[cfg(test)]
 mod tests {
-    use super::{orphan_break, selection_part};
+    use super::{emoji_image, orphan_break, selection_part};
     use gpui::{point, px};
+    use protocol::{MediaFile, MediaKind};
+
+    #[test]
+    fn a_custom_emoji_not_on_disk_yet_is_still_asked_for_but_not_painted() {
+        let mut asked = Vec::new();
+        let mut find = |file: &MediaFile| {
+            asked.push(file.id.clone());
+            Some(std::sync::Arc::new(gpui::RenderImage::new(Vec::new())))
+        };
+        let waiting = MediaFile::new("emoji:parrot", MediaKind::Emoji);
+        assert!(emoji_image(Some(&waiting), &mut find).is_none(), "no slot to paint over yet");
+        let mut landed = waiting.clone();
+        landed.path = Some("/tmp/parrot.png".into());
+        assert!(emoji_image(Some(&landed), &mut find).is_some());
+        assert!(emoji_image(None, &mut find).is_none());
+        assert_eq!(asked, ["emoji:parrot", "emoji:parrot"], "asked even before it had a path");
+    }
 
     #[test]
     fn a_backwards_selection_caret_pair_does_not_paint_a_negative_width() {

@@ -19,14 +19,17 @@
 //! 440 Hz tone (`tone:550` another pitch, so two tones in one mix cannot cancel), `onset` hears that tone once a second, each time led in by 40 ms too quiet to
 //! count as speech, `unplugged` is a machine with no microphone at all, and none of them opens a
 //! device. `TINYCLIENT_MEDIAD_SINK` names a file that then takes
-//! what would have been played, as raw 48 kHz stereo `i16`.
+//! what would have been played, as raw 48 kHz stereo `i16`. `TINYCLIENT_MEDIAD_DEVICES` names a
+//! file that lists devices in the system's place, for a test that needs one no machine has.
 
 use crate::pick::{self, Backoff, Endpoint, Host, Pick};
 use crate::ring::{ring, Consumer, Producer};
 use crate::{rt, CHANNELS, FRAME_SAMPLES, RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{DeviceType, InterfaceType};
 use protocol::settings::DeviceChoice;
 use protocol::AudioDevice;
+use serde::Deserialize;
 use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -474,17 +477,11 @@ impl Host for Snapshot {
     }
 }
 
-/// What a device is, for choosing it. `None` for one that went while it was being read.
-fn endpoint(device: &cpal::Device) -> Option<Endpoint> {
-    use cpal::{DeviceType, InterfaceType};
-    let description = device.description().ok()?;
-    let name = description.name().to_owned();
-    // Without an id (a backend that has none) the name stands in, as it did before ids.
-    let id = device.id().map(|id| id.to_string()).unwrap_or_else(|_| name.clone());
-    let is_virtual = description.device_type() == DeviceType::Virtual
-        || pick::is_virtual(&name)
-        || description.driver().is_some_and(pick::is_virtual);
-    let rank = match (description.device_type(), description.interface_type()) {
+/// What a device is, for choosing it, from what the system says of it: its name, its driver,
+/// its form factor (`kind`) and how it connects (`via`).
+fn described(id: String, name: String, driver: Option<&str>, kind: DeviceType, via: InterfaceType) -> Endpoint {
+    let is_virtual = kind == DeviceType::Virtual || pick::is_virtual(&name) || driver.is_some_and(pick::is_virtual);
+    let rank = match (kind, via) {
         // A monitor's or receiver's digital input: often nothing is plugged into it.
         (_, InterfaceType::Hdmi | InterfaceType::DisplayPort | InterfaceType::Spdif) => 8,
         (DeviceType::Headset, _) => 0,
@@ -492,7 +489,16 @@ fn endpoint(device: &cpal::Device) -> Option<Endpoint> {
         (DeviceType::Speaker | DeviceType::Microphone, _) => 2,
         _ => 5,
     };
-    Some(Endpoint { id, name, is_virtual, rank })
+    Endpoint { id, name, is_virtual, rank }
+}
+
+/// What a device is, for choosing it. `None` for one that went while it was being read.
+fn endpoint(device: &cpal::Device) -> Option<Endpoint> {
+    let description = device.description().ok()?;
+    let name = description.name().to_owned();
+    // Without an id (a backend that has none) the name stands in, as it did before ids.
+    let id = device.id().map(|id| id.to_string()).unwrap_or_else(|_| name.clone());
+    Some(described(id, name, description.driver(), description.device_type(), description.interface_type()))
 }
 
 impl Host for System {
@@ -510,6 +516,71 @@ impl Host for System {
         let device = if input { self.host.default_input_device() } else { self.host.default_output_device() };
         device.as_ref().and_then(endpoint).map(|e| e.id)
     }
+}
+
+/// The devices a test lists in the system's place, from the file `TINYCLIENT_MEDIAD_DEVICES`
+/// names: `inputs` and `outputs`, each device by its `id` and `name` and, as Windows gives one
+/// in brackets, its `driver`; then the ids of `default_input` and `default_output`. No lab
+/// machine has a headset whose name says "virtual", and a test's file has one. The device menu
+/// and the automatic choice are made over it as over the system's own list. It says nothing of
+/// form factors, as ALSA says nothing of them, and a call's streams are not its: they are the
+/// system's devices, or what `TINYCLIENT_MEDIAD_AUDIO` stands in for them.
+#[derive(Deserialize)]
+struct StandIn {
+    #[serde(default)]
+    inputs: Vec<StandInDevice>,
+    #[serde(default)]
+    outputs: Vec<StandInDevice>,
+    #[serde(default)]
+    default_input: String,
+    #[serde(default)]
+    default_output: String,
+}
+
+#[derive(Deserialize)]
+struct StandInDevice {
+    id: String,
+    name: String,
+    #[serde(default)]
+    driver: Option<String>,
+}
+
+/// A [`StandIn`] from the text of its file. `Err` says what is wrong with the text, for the log.
+fn stand_in_file(text: &str) -> Result<StandIn, String> {
+    serde_json::from_str(text).map_err(|e| e.to_string())
+}
+
+impl Host for StandIn {
+    fn endpoints(&self, input: bool) -> Vec<Endpoint> {
+        let devices = if input { &self.inputs } else { &self.outputs };
+        devices
+            .iter()
+            .map(|device| described(device.id.clone(), device.name.clone(), device.driver.as_deref(), DeviceType::Unknown, InterfaceType::Unknown))
+            .collect()
+    }
+
+    fn default_id(&self, input: bool) -> Option<String> {
+        let id = if input { &self.default_input } else { &self.default_output };
+        (!id.is_empty()).then(|| id.clone())
+    }
+}
+
+/// The listing of the file `TINYCLIENT_MEDIAD_DEVICES` names; `None` when it names none. A file
+/// that cannot be read or understood lists nothing and the log says why: the system's devices
+/// are never put in its place.
+fn stand_in_listing() -> Option<Listing> {
+    let path = crate::out::var_os("TINYCLIENT_MEDIAD_DEVICES")?;
+    Some(match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|text| stand_in_file(&text)) {
+        Ok(listed) => {
+            let (inputs, default_input) = devices_of(&listed, true);
+            let (outputs, default_output) = devices_of(&listed, false);
+            Listing { inputs, outputs, default_input, default_output }
+        }
+        Err(why) => {
+            tracing::warn!("mediad: the file TINYCLIENT_MEDIAD_DEVICES names lists no device: {why}");
+            Listing::default()
+        }
+    })
 }
 
 /// One kind of device for the menu: what is listed, which is the default, which a call left to
@@ -534,6 +605,9 @@ fn devices_of(system: &dyn Host, input: bool) -> (Vec<AudioDevice>, String) {
 
 /// Asks the system what exists. Opens nothing.
 pub fn listing() -> Listing {
+    if let Some(listing) = stand_in_listing() {
+        return listing;
+    }
     if let Ok(kind) = crate::out::var("TINYCLIENT_MEDIAD_AUDIO").ok_or(()) {
         let stand_in = |name: &str| AudioDevice { id: name.to_owned(), name: name.to_owned(), default: true, auto: true, ..AudioDevice::default() };
         let unplugged = kind == "unplugged";
@@ -2090,5 +2164,38 @@ mod tests {
         assert!(quiet < 5, "{quiet}");
         assert!((55..75).contains(&speech), "{speech}");
         assert_eq!(full, 99);
+    }
+
+    /// A USB sound adapter with a headset on it is hardware, whatever its name and its driver
+    /// say: Linux lists one as "Virtual 7.1 Ch Sound". Before, "virtual" in either made it
+    /// software.
+    #[test]
+    fn a_device_is_software_by_its_driver_as_by_its_name_and_virtual_alone_is_not() {
+        let adapter = described("hw:CARD=1,DEV=0".into(), "Virtual 7.1 Ch Sound, USB Audio".into(), Some("hw:CARD=1,DEV=0"), DeviceType::Unknown, InterfaceType::Unknown);
+        assert!(!adapter.is_virtual, "{adapter:?}");
+        // A cable its person renamed: nothing in the name, the software in its driver.
+        let cable = described("cable".into(), "Microphone".into(), Some("VB-Audio Virtual Cable"), DeviceType::Unknown, InterfaceType::Unknown);
+        assert!(cable.is_virtual, "{cable:?}");
+        // What the system says a device is comes before any name.
+        assert!(described(String::new(), "Anything".into(), None, DeviceType::Virtual, InterfaceType::Virtual).is_virtual);
+    }
+
+    /// The stand-in file gives each side's devices by id, name and driver, and the default of
+    /// each side. The driver is read as the name is. Text that is not such a file is refused.
+    #[test]
+    fn a_stand_in_file_gives_the_devices_and_the_default_of_each_side() {
+        let file = r#"{
+            "inputs": [{"id": "cable-in", "name": "Microphone", "driver": "VB-Audio Virtual Cable"}],
+            "outputs": [{"id": "adapter", "name": "Virtual 7.1 Ch Sound, USB Audio"}],
+            "default_input": "cable-in"
+        }"#;
+        let listed = stand_in_file(file).unwrap();
+        assert!(listed.endpoints(true)[0].is_virtual, "by its driver, as by its name");
+        assert!(!listed.endpoints(false)[0].is_virtual, "a headset whose name says virtual");
+        assert_eq!(listed.default_id(true).as_deref(), Some("cable-in"));
+        assert_eq!(listed.default_id(false), None, "nothing is named");
+        // A device is at least an id and a name.
+        assert!(stand_in_file(r#"{"inputs": [{"id": "in"}]}"#).is_err());
+        assert!(stand_in_file("{").is_err());
     }
 }

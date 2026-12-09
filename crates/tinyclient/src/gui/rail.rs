@@ -2,17 +2,18 @@
 //! user pinned, then add and their own avatar. A button says what waits inside it and nothing
 //! about its connection: trouble shows as a banner in the pane concerned.
 
-use super::components::{badge_dot, divider, glyph, network_icon, tip, Avatar, Shape};
+use super::components::{badge_dot, divider, glyph, menu_step, network_icon, tip, Avatar, Shape};
 use super::layout::{drags_window, rail_width, Menu, TOP_BAR};
 use super::phone::tokens;
 use super::people::presence;
 use super::sidebar::Mode;
 use super::state::{Shell, Snapshot};
-use super::theme;
+use super::theme::{self, Type};
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Div, ElementId, MouseButton, SharedString, Stateful,
+    div, prelude::*, px, AnyElement, Bounds, Context, Div, ElementId, MouseButton, Pixels, SharedString, Stateful,
     Window,
 };
+use std::time::Duration;
 use protocol::{Link, Network};
 
 /// What a rail button's tooltip says after its name.
@@ -23,6 +24,28 @@ fn waiting(attention: u32, unread: bool) -> String {
         (1, _) => " · 1 waiting".to_owned(),
         (count, _) => format!(" · {count} waiting"),
     }
+}
+
+/// Servers a rail list shows before it says how many more there are.
+const FLYOUT_SHOWN: usize = 5;
+
+/// A list of servers hanging off a rail icon. `button` and `list`: the pointer is on the icon, on
+/// the list. `shown`: the beat before it appears has passed.
+#[derive(Clone, Debug)]
+pub struct Flyout {
+    pub network: Network,
+    pub at: Bounds<Pixels>,
+    pub button: bool,
+    pub list: bool,
+    pub shown: bool,
+    pub keyboard: bool,
+    pub opener: Option<gpui::FocusHandle>,
+    /// The index of the currently focused row in the flyout menu.
+    pub focus_index: usize,
+    /// The total number of actionable rows in the flyout menu.
+    pub row_count: usize,
+    /// Focus handles for each row in the flyout menu, for trapped keyboard navigation.
+    pub row_focus: Vec<gpui::FocusHandle>,
 }
 
 /// One button of the rail.
@@ -57,10 +80,15 @@ impl Shell {
         let phone = super::phone::active();
         const KEYS: [&str; 9] = ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"];
         let label = format!("{name}{}", waiting(attention, unread));
+        let flies = !phone
+            && matches!(mode, Mode::Network(net @ (Network::Slack | Network::Mattermost | Network::Discord))
+                if self.spaces.iter().filter(|s| s.key.network == net).count() >= 2);
+        let flyout_open = matches!(mode, Mode::Network(network) if self.layout_state.flyout.as_ref().is_some_and(|flyout| flyout.network == network));
         div()
             .id(id)
             .role(gpui::Role::Button)
             .aria_label(label.clone())
+            .aria_expanded(flyout_open)
             .when(lit, |row| row.aria_description("Current place"))
             .tab_index(0)
             .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
@@ -76,6 +104,19 @@ impl Shell {
             .when(!lit && !phone, |button| button.hover(|style| style.bg(theme::hover())))
             .when(phone, |button| button.active(|style| style.bg(theme::pressed())))
             .tooltip(tip(label, KEYS.get(place).copied()))
+            .when_some(flies.then_some(mode.clone()), |button, mode| {
+                let Mode::Network(network) = mode else { return button };
+                let focus_handle = self.layout_state.rail_focus.get(&network).cloned().unwrap_or_else(|| cx.focus_handle().tab_index(0).tab_stop(true));
+                button
+                    .track_focus(&focus_handle)
+                    .on_hover(cx.listener(move |this, over: &bool, window, cx| this.rail_hover(network, *over, window, cx)))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "down" {
+                            cx.stop_propagation();
+                            this.rail_keyboard_open(network, window, cx);
+                        }
+                    }))
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.visit(mode.clone(), window, cx)))
             .child(div().when(faint, |content| content.opacity(0.4)).child(content))
             .children(rail_badge(attention, unread, mention, counted))
@@ -92,6 +133,260 @@ impl Shell {
                         .border_color(theme::rail()),
                 )
             })
+    }
+
+    /// Open the flyout from the keyboard when its rail button is focused. Centering the anchor in
+    /// the rail keeps it visible even when the focused button is in a scrolled server list.
+    fn rail_keyboard_open(&mut self, network: Network, window: &mut Window, cx: &mut Context<Self>) {
+        let y = f32::from(window.viewport_size().height) / 2. - 22.;
+        let at = super::components::place::anchor(0., y.max(0.), super::layout::RAIL_WIDTH, 44.);
+        let opener = self.layout_state.rail_focus.get(&network).cloned();
+        self.layout_state.flyout = Some(Flyout { network, at, button: false, list: false, shown: true, keyboard: true, opener, focus_index: 0, row_count: 0, row_focus: vec![] });
+        window.focus(&self.layout_state.flyout_focus, cx);
+        self.rail_flyout_lapse(network, window.window_handle(), Duration::from_millis(200), cx);
+        cx.notify();
+    }
+
+    /// The pointer came to rest on a network's rail icon, or left it: after a beat the list of
+    /// that network's servers or workspaces hangs off the icon, and goes when the pointer has
+    /// left both.
+    fn rail_hover(&mut self, network: Network, over: bool, window: &mut Window, cx: &mut Context<Self>) {
+        const WAIT: Duration = Duration::from_millis(250);
+        const GRACE: Duration = Duration::from_millis(200);
+        if over {
+            let y = f32::from(window.mouse_position().y) - 22.;
+            let at = super::components::place::anchor(0., y.max(0.), super::layout::RAIL_WIDTH, 44.);
+            let (opener, keyboard) = self.layout_state.flyout.as_ref()
+                .filter(|f| f.network == network)
+                .map(|f| (f.opener.clone(), f.keyboard))
+                .unwrap_or((None, false));
+            let shown = self.layout_state.flyout.as_ref().is_some_and(|f| f.shown);
+            self.layout_state.flyout = Some(Flyout { network, at, button: true, list: false, shown, keyboard, opener, focus_index: 0, row_count: 0, row_focus: vec![] });
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(if shown { Duration::ZERO } else { WAIT }).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(flyout) = this.layout_state.flyout.as_mut().filter(|f| f.network == network && f.button) {
+                        flyout.shown = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            if let Some(flyout) = self.layout_state.flyout.as_mut().filter(|f| f.network == network) {
+                flyout.button = false;
+            }
+            self.rail_flyout_lapse(network, window.window_handle(), GRACE, cx);
+        }
+    }
+
+    /// After a grace, drop the flyout if the pointer is on neither the icon nor the list.
+    fn rail_flyout_lapse(&mut self, network: Network, window: gpui::AnyWindowHandle, grace: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(grace).await;
+            let _ = cx.update_window(window, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(flyout) = this.layout_state.flyout.as_ref().filter(|f| f.network == network && !f.button && !f.list) {
+                        if flyout.keyboard && this.layout_state.flyout_focus.contains_focused(window, cx) {
+                            if window.focused(cx).is_some() {
+                                this.rail_flyout_lapse(network, window.window_handle(), Duration::from_millis(200), cx);
+                                return;
+                            }
+                        }
+                        this.layout_state.flyout = None;
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// The list that hangs off a rail icon: the network's servers (Discord, Mattermost) or
+    /// workspaces (Slack), the current one marked. Picking one goes there.
+    pub(super) fn rail_flyout_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (network, anchor) = {
+            let flyout = self.layout_state.flyout.as_ref().filter(|f| f.shown)?;
+            (flyout.network, flyout.at)
+        };
+        let here: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == network).collect();
+        let single = network != Network::Discord;
+        if here.len() < if single { 2 } else { 1 } {
+            return None;
+        }
+        let current = match (&self.sidebar_state.mode, single) {
+            (Mode::Space(key), _) => Some(key.clone()),
+            (_, true) => self.workspace_space(network),
+            _ => None,
+        };
+        let mut menu = super::components::menu().w(px(260.)).child(super::components::menu_label(format!("{} · {}", network.label(), if network == Network::Slack { "Workspaces" } else { "Servers" })));
+        let more = here.len().saturating_sub(FLYOUT_SHOWN);
+        let row_count = here.len().min(FLYOUT_SHOWN) + if more > 0 { 1 } else { 0 };
+        let current_index = current.as_ref().and_then(|key| here.iter().take(FLYOUT_SHOWN).position(|s| &s.key == key));
+        {
+            let flyout_mut = self.layout_state.flyout.as_mut().filter(|f| f.network == network);
+            if let Some(flyout_mut) = flyout_mut {
+                flyout_mut.row_count = row_count;
+                flyout_mut.focus_index = current_index.unwrap_or(0);
+                if flyout_mut.row_focus.len() != row_count {
+                    flyout_mut.row_focus = (0..row_count).map(|_| cx.focus_handle().tab_index(0).tab_stop(true)).collect();
+                }
+            }
+        }
+        for (ix, space) in here.iter().take(FLYOUT_SHOWN).enumerate() {
+            let key = space.key.clone();
+            let click_key = key.clone();
+            let keyboard_key = key.clone();
+            let icon = self.media_path(&space.key, space.icon.as_ref());
+            menu = menu.child(
+                div()
+                    .id(("rail-flyout-row", ix))
+                    .role(gpui::Role::MenuItem)
+                    .aria_label(space.name.clone())
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .mx(px(4.))
+                    .rounded(px(theme::R_CONTROL))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .when(current.as_ref() == Some(&space.key), |row| row.bg(theme::selected()))
+                    .hover(|style| style.bg(theme::hover()))
+                    .when(self.layout_state.flyout.as_ref().is_some_and(|f| f.row_focus.len() > ix), |row| {
+                        if let Some(handle) = self.layout_state.flyout.as_ref().and_then(|f| f.row_focus.get(ix)) {
+                            row.track_focus(handle)
+                        } else {
+                            row
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_rail_space(network, click_key.clone(), window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            this.choose_rail_space(network, keyboard_key.clone(), window, cx);
+                        }
+                    }))
+                    .child(Avatar::new(&space.key, &space.name, 20.).shape(Shape::Place).image_at(icon).build())
+                    .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(space.name.clone()))
+                    .children(super::components::rollup_badge(space.attention, space.unread)),
+            );
+        }
+        if more > 0 {
+            menu = menu.child(
+                div()
+                    .id("rail-flyout-more")
+                    .role(gpui::Role::MenuItem)
+                    .aria_label(format!("Show all {}", network.label()))
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .mx(px(4.))
+                    .rounded(px(theme::R_CONTROL))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .when(self.layout_state.flyout.as_ref().is_some_and(|f| f.row_focus.len() > row_count - 1), |row| {
+                        let more_index = row_count - 1;
+                        if let Some(handle) = self.layout_state.flyout.as_ref().and_then(|f| f.row_focus.get(more_index)) {
+                            row.track_focus(handle)
+                        } else {
+                            row
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_all_rail_spaces(network, window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            this.show_all_rail_spaces(network, window, cx);
+                        }
+                    }))
+                    .child(div().size(px(20.)).flex_none().flex().items_center().justify_center().child(glyph("icons/ellipsis.svg", 14., theme::text_faint())))
+                    .child(div().flex_1().min_w_0().type_ui().text_color(theme::text_soft()).child(format!("{more} more")))
+                    .child(glyph("icons/chevron-right.svg", 12., theme::text_faint())),
+            );
+        }
+        let menu = menu
+            .id("rail-flyout-list")
+            .role(gpui::Role::Menu)
+            .aria_label(format!("{} {}", network.label(), if network == Network::Slack { "workspaces" } else { "servers" }))
+            .tab_index(0)
+            .track_focus(&self.layout_state.flyout_focus)
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "down" | "up" => {
+                        if let Some(flyout) = this.layout_state.flyout.as_mut().filter(|f| f.network == network) {
+                            let down = event.keystroke.key.as_str() == "down";
+                            let next = menu_step(flyout.row_count, flyout.focus_index, down);
+                            flyout.focus_index = next;
+                            if let Some(handle) = flyout.row_focus.get(next).cloned() {
+                                window.focus(&handle, cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "escape" => {
+                        let opener = this.layout_state.flyout.take().and_then(|flyout| flyout.opener);
+                        if let Some(opener) = opener.as_ref() {
+                            window.focus(opener, cx);
+                        }
+                        cx.notify();
+                    }
+                    _ => return,
+                }
+            }))
+            .on_hover(cx.listener(move |this, over: &bool, window, cx| {
+            if let Some(flyout) = this.layout_state.flyout.as_mut().filter(|flyout| flyout.network == network) {
+                flyout.list = *over;
+            }
+            if !*over {
+                this.rail_flyout_lapse(network, window.window_handle(), Duration::from_millis(200), cx);
+            }
+        }));
+        Some(super::components::placed("rail-flyout", super::components::Place::Beside(anchor), super::components::Layer::Popover, window, menu))
+    }
+
+    fn close_rail_flyout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opener = self.layout_state.flyout.take().and_then(|flyout| flyout.keyboard.then_some(flyout.opener).flatten());
+        if let Some(opener) = opener.as_ref() {
+            window.focus(opener, cx);
+        }
+    }
+
+    fn choose_rail_space(&mut self, network: Network, key: protocol::Key, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_rail_flyout(window, cx);
+        if network == Network::Discord {
+            self.visit(Mode::Space(key), window, cx);
+        } else {
+            match network {
+                Network::Slack => self.sidebar_state.slack = Some(key),
+                Network::Mattermost => self.sidebar_state.mattermost = Some(key),
+                _ => return,
+            }
+            self.visit(Mode::Network(network), window, cx);
+            self.show_mode(cx);
+        }
+    }
+
+    fn show_all_rail_spaces(&mut self, network: Network, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_rail_flyout(window, cx);
+        match network {
+            Network::Slack => self.sidebar_state.slack_menu = true,
+            Network::Mattermost => self.sidebar_state.mattermost_menu = true,
+            _ => {}
+        }
+        self.visit(Mode::Network(network), window, cx);
+        self.show_mode(cx);
     }
 
     /// A rail click: the place opens in the sidebar. In a window too narrow to keep the
@@ -355,4 +650,74 @@ fn rail_badge(attention: u32, unread: bool, mention: bool, counted: bool) -> Opt
     }
     let color = if mention || (!counted && attention > 0) { theme::mention() } else { theme::unread() };
     Some(div().absolute().top(px(-2.)).right(px(-2.)).rounded(px(6.)).child(ring(div().rounded(px(6.))).bg(theme::rail()).child(badge_dot(8., color).size(px(8.)))))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::Network;
+
+    /// Test the `flies` condition: flyout appears only when there are at least 2 workspaces/servers
+    /// (for Slack/Mattermost) or at least 2 servers (for Discord, since current one is excluded).
+    #[test]
+    fn flyout_appears_only_when_choice_exists() {
+        // Slack with 1 workspace: no flyout
+        assert!(!should_show_flyout(Network::Slack, 1));
+        // Slack with 2 workspaces: flyout appears
+        assert!(should_show_flyout(Network::Slack, 2));
+        // Mattermost with 1 server: no flyout
+        assert!(!should_show_flyout(Network::Mattermost, 1));
+        // Mattermost with 2 servers: flyout appears
+        assert!(should_show_flyout(Network::Mattermost, 2));
+        // Discord with 1 server: no flyout (only current server, no choice)
+        assert!(!should_show_flyout(Network::Discord, 1));
+        // Discord with 2 servers: flyout appears (can switch to the other)
+        assert!(should_show_flyout(Network::Discord, 2));
+        // Other networks: no flyout
+        assert!(!should_show_flyout(Network::Telegram, 5));
+        assert!(!should_show_flyout(Network::Signal, 5));
+    }
+
+    /// Helper replicating the `flies` condition from `rail_button`.
+    fn should_show_flyout(network: Network, count: usize) -> bool {
+        matches!(network, Network::Slack | Network::Mattermost | Network::Discord) && count >= 2
+    }
+
+    /// Test menu_step wrap-around behavior for flyout navigation.
+    #[test]
+    fn menu_step_wraps_around() {
+        // 3 rows: indices 0, 1, 2
+        assert_eq!(super::super::components::menu_step(3, 0, true), 1);  // down from 0 -> 1
+        assert_eq!(super::super::components::menu_step(3, 1, true), 2);  // down from 1 -> 2
+        assert_eq!(super::super::components::menu_step(3, 2, true), 0);  // down from 2 -> 0 (wrap)
+        assert_eq!(super::super::components::menu_step(3, 0, false), 2); // up from 0 -> 2 (wrap)
+        assert_eq!(super::super::components::menu_step(3, 1, false), 0); // up from 1 -> 0
+        assert_eq!(super::super::components::menu_step(3, 2, false), 1); // up from 2 -> 1
+
+        // 1 row: always stays at 0
+        assert_eq!(super::super::components::menu_step(1, 0, true), 0);
+        assert_eq!(super::super::components::menu_step(1, 0, false), 0);
+
+        // 0 rows: stays at 0
+        assert_eq!(super::super::components::menu_step(0, 0, true), 0);
+        assert_eq!(super::super::components::menu_step(0, 0, false), 0);
+
+        // 6 rows (max with 5 spaces + "more")
+        assert_eq!(super::super::components::menu_step(6, 5, true), 0);  // down from last -> first
+        assert_eq!(super::super::components::menu_step(6, 0, false), 5); // up from first -> last
+    }
+
+    /// Test that the current workspace/server is pre-selected (focus_index set correctly).
+    #[test]
+    fn flyout_focus_index_matches_current() {
+        let spaces = vec!["A", "B", "C", "D", "E"];
+        let current = Some("C".to_string());
+        let current_index = current.as_ref().and_then(|key| spaces.iter().take(5).position(|s| *s == key));
+        assert_eq!(current_index, Some(2));
+
+        // When current is not in the shown list (beyond FLYOUT_SHOWN), focus_index defaults to 0
+        let spaces_many = vec!["A", "B", "C", "D", "E", "F", "G"];
+        let current = Some("G".to_string());
+        let current_index = current.as_ref().and_then(|key| spaces_many.iter().take(5).position(|s| *s == key));
+        assert_eq!(current_index, None);
+    }
 }

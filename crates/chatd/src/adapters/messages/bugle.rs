@@ -4649,6 +4649,125 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_out_asks_the_phone_to_drop_a_pairing_attempt_and_says_when_it_has_none() {
+        use std::io::Write;
+
+        fn session(pairing_id: &str) -> Session {
+            let mut saved = Saved::default();
+            saved.pairing_id = pairing_id.to_owned();
+            Session {
+                live: Arc::new(Mutex::new(Live {
+                    saved,
+                    aes: vec![1u8; 32],
+                    hmac: vec![2u8; 32],
+                    token: Vec::new(),
+                    ttl: 0,
+                    session: "sess-1".into(),
+                    chats: Vec::new(),
+                    cookies: String::new(),
+                    token_refreshed: Instant::now(),
+                })),
+                events: channel().0,
+                heard: Mutex::new(None),
+                waiters: Arc::default(),
+                stop: Arc::default(),
+                inbox: Mutex::new(Inbox { next: None, done: true }),
+                http: agent(Duration::from_secs(30)),
+            }
+        }
+        // What the phone's answer looks like on the long-poll: route 19, and the request id echoed.
+        fn answer(echoed: &str) -> serde_json::Value {
+            let mut rpc = Buf::new();
+            rpc.text(1, echoed);
+            rpc.int(4, 46);
+            rpc.bytes(5, b"\x08\x01");
+            let mut data = vec![serde_json::Value::Null; 12];
+            data[1] = serde_json::json!(19);
+            data[11] = serde_json::json!(b64(&rpc.0));
+            serde_json::json!([serde_json::Value::Null, data])
+        }
+        // One request to a relay on this machine: its path and body.
+        fn relay(listener: std::net::TcpListener) -> (String, Vec<u8>) {
+            let (mut stream, _) = listener.accept().expect("the relay is asked once");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head = loop {
+                let got = stream.read(&mut buf).unwrap();
+                assert!(got > 0, "the request ended before its head");
+                raw.extend_from_slice(&buf[..got]);
+                if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let text = String::from_utf8_lossy(&raw[..head]).into_owned();
+            let path = text.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or_default().to_owned();
+            let length: usize = text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok()).flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < head + length {
+                let got = stream.read(&mut buf).unwrap();
+                assert!(got > 0, "the request ended before its body");
+                raw.extend_from_slice(&buf[..got]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json+protobuf\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").unwrap();
+            (path, raw[head..head + length].to_vec())
+        }
+
+        // Paired by QR code: there is no pairing attempt to revoke. The phone is not asked, and
+        // the sign-out says the phone may still list this computer.
+        let qr = session("");
+        assert_eq!(qr.unpair(), Err(super::super::STILL_LISTED.to_owned()));
+        assert!(qr.waiters.lock().unwrap().is_empty(), "nothing is left waiting on the phone");
+
+        // Paired through the Google account: the relay is asked to revoke the attempt, in the
+        // clear. The phone's answer arrives on the long-poll; here it is handed over as the
+        // poll hands it, and the sign-out ends well.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::env::set_var("TINYCLIENT_MESSAGES_RELAY", format!("http://{}/rpc", listener.local_addr().unwrap()));
+        let paired = Arc::new(session("attempt-1"));
+        let asking = {
+            let paired = paired.clone();
+            std::thread::spawn(move || paired.unpair())
+        };
+        let asked = std::thread::spawn(move || relay(listener));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let echoed = loop {
+            let waiting = paired.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(waiter) = waiting.first() {
+                break waiter.request.clone();
+            }
+            assert!(Instant::now() < deadline, "the unpair was never sent");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!on_payload(&answer(&echoed), &paired.live, &paired.events, &paired.waiters, &None::<Sender<Saved>>));
+        assert_eq!(asking.join().unwrap(), Ok(()));
+        let (path, body) = asked.join().unwrap();
+        assert!(path.ends_with("/rpc.Messaging/SendMessage"), "{path}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body[4], "300000000", "a pairing request is not sent encrypted");
+        let data = fields(&unb64(body[1][11].as_str().expect("the pairing data")).expect("the pairing data is base64"));
+        assert_eq!(field_int(&data, 2), 46);
+        let attempt = fields(&field_bytes(&data, 3));
+        assert_eq!(field_text(&attempt, 1), "attempt-1");
+
+        // Nobody answers, as when the relay cannot be reached or stays silent: the sign-out fails
+        // in words of its own, and not as a QR pairing does, and nothing is left waiting on the
+        // phone.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        std::env::set_var("TINYCLIENT_MESSAGES_RELAY", format!("http://{closed}/rpc"));
+        let unreachable = session("attempt-1");
+        let why = unreachable.unpair().expect_err("nobody took the unpair");
+        assert!(!why.is_empty() && why != super::super::STILL_LISTED, "{why}");
+        assert!(unreachable.waiters.lock().unwrap().is_empty());
+        std::env::remove_var("TINYCLIENT_MESSAGES_RELAY");
+    }
+
+    #[test]
     fn read_only_verified_alphanumeric_and_emergency_helpers() {
         assert!(is_alphanumeric_sender("BANKOTP"));
         assert!(is_alphanumeric_sender("FedEx"));
