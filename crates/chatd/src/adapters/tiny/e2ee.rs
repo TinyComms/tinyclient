@@ -1734,6 +1734,12 @@ pub(crate) fn resume(saved: &Saved) {
     }
 }
 
+/// Enrols again a device whose start failed, such as when the server was unreachable at launch.
+/// Without this it stays "not set up" until chatd restarts. True when it is ready now.
+pub(crate) fn retry_failed(saved: &Saved) -> bool {
+    started(saved).is_some_and(|shared| lock(&shared).retry_if_failed())
+}
+
 /// Signing out: the device is revoked on the server and its state forgotten here. What it opened
 /// stays, sealed under the cache key [`keep_history`] keeps in the keychain, unless the person
 /// chose to erase it ([`erase_history`]); a later sign-in here is a new device that reads it.
@@ -2124,6 +2130,15 @@ impl Device {
             }
         }
         self.meta.set_ready(self.ready());
+    }
+
+    /// [`retry_failed`] for this device.
+    fn retry_if_failed(&mut self) -> bool {
+        if !matches!(self.state, DeviceState::Failed { .. }) {
+            return false;
+        }
+        self.enrol();
+        self.ready()
     }
 
     fn enrol(&mut self) {

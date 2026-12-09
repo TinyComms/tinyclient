@@ -4,7 +4,7 @@
 //!
 // CONTRACT: these items have actions here but their handlers belong to other views, and stay
 // disabled until those views register them with `.on_action`: Attach File (`AttachFile`,
-// composer), Show Details (`ShowDetails`, pane), Mute… (`Mute`, profile), Start Call
+// composer), Mute… (`Mute`, profile), Start Call
 // (`StartCall`, call) and Open in <network> (`OpenInNetwork`, handoff). Items with nothing built
 // behind them are left out rather than shown dead: Mark Server as Read,
 // Copy Link, Release Notes and Report a Problem…. They come back with what they do, as Find

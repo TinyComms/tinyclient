@@ -226,7 +226,7 @@ no control.
 | PL | Confirm before opening links | Switch | On | G | s | A click on a web link in a message shows the site it really goes to (registrable domain, with punycode decoded and the `xn--` form beside it for an internationalised name) and offers Open, Copy link and Cancel, plus "Don't ask again for <domain>", kept on this device (`link_ok` lines in `shell.prefs`; "Forget all" is PF). Off: links open at once. A name that mixes alphabets or passes for Latin letters, or an address with a user name before the `@`, is always asked about, and never gets "Don't ask again". Only http and https are ever links | in |
 | PS | Strip tracking parameters when opening | Switch | Off | G | s | On: `utm_*`, `fbclid`, `gclid`, `mc_eid`, `igshid` and the like are taken out of the address as it opens; the rest of the address is untouched. The address is handed to the system's opener alone, so no page is the referrer | in |
 | PF | Sites that open without asking | Button "Forget all" | | G | s | Shown only when "Don't ask again" has been used. Clears the list | in |
-| P4 | Keep messages on this computer for | Segmented: "7 days" / "30 days" / "90 days" | 90 days | G | d | The age half of the retention rule (`store.rs`); the 2,000 per conversation cap stays. Pruned within 1 min of the change and daily | in |
+| P4 | Keep messages on this computer for | Segmented: "7 days" / "30 days" / "90 days" | 90 days | G | d | The age half of the retention rule (`store.rs`); the 2,000 per conversation cap stays. Neither touches Signal, which keeps its history whole. Pruned within 1 min of the change and daily | in |
 | PE | Only join end-to-end encrypted calls | Switch | Off | G | s | Off on purpose: a server or an app that cannot encrypt calls would stop working. Either way a Tiny call whose server turns encryption off stops sending and playing ("Encryption was turned off" on the call badge); off, the security panel offers "Carry on without encryption", on, it offers only leaving, and a server with no end-to-end calls is not joined. Incognito hosts (`incognito.tinyclient.io` and names under it) and `e2ee_required` rooms behave as on whatever the switch says. Read when a call is joined | in |
 | P5 | Hide tinyclient from screen sharing and recordings | Switch | | G | s | | Later (spike: macOS 15 capture may ignore `sharingType`) |
 | P6 | Lock tinyclient | Off, after 1 minute, after 5 minutes, after 1 hour, and when the screen locks | Off | G | s | Covers the window. A notification then says "New message" with no sender or text, and Reply is refused. A ring can still be answered. Unlock uses device approval; Linux keeps a passphrase hash in the window prefs. The cache is not encrypted. A phone hides the app switcher while the lock is on. | in |
@@ -409,6 +409,10 @@ the control is not shown on that platform.
   choices, a Teams admin's policy) is honoured live from the network's events and shown as a
   fixed row or caption, never stored as a tinyclient value. Signal's P1 and P2 switches are a
   local stop on top of that, stricter than the account, never the account's value itself.
+- Signal's receipt and typing choices are honoured from the phone's last word, and the Signal
+  adapter keeps that word in its own file (`signal/<account>.settings`) so a restart does not
+  turn them off until the phone answers again, which it is asked to at every connect (#738). It
+  stays the network's value, never a tinyclient one.
 - No setting is written to a network, except the mute that already exists (N12) and is the
   network's own.
 - No import from the official apps, browsers or other Macs. No export, no sync, no backup.

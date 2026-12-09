@@ -279,25 +279,102 @@ fn fetch_icon(saved: &Saved) -> Option<Vec<u8>> {
     (bytes.len() <= TINY_ICON_MAX && image_kind(&bytes).is_some()).then_some(bytes)
 }
 
+/// Valid 64-hex avatar hash advertised on a Tiny member.
+pub(crate) fn avatar_hash(member: &protocol::TinyMember) -> Option<&str> {
+    member.avatar.as_deref().filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Stable media id for a Tiny member's avatar revision; shared by disk blobs and SQLite `media`.
+pub(crate) fn avatar_media_id(user_id: &str, hash: &str) -> String {
+    format!("tiny-avatar-{user_id}-{hash}")
+}
+
+/// Builds a member's avatar `MediaFile` and server URL, attaching the local path if already cached.
+pub(crate) fn member_avatar_file(account: &AccountKey, saved: &Saved, member: &protocol::TinyMember) -> Option<(protocol::MediaFile, String)> {
+    if !safe_id(&member.user_id) {
+        return None;
+    }
+    let hash = avatar_hash(member)?;
+    let id = avatar_media_id(&member.user_id, hash);
+    let mut file = protocol::MediaFile::new(&id, protocol::MediaKind::Avatar);
+    let path = crate::blobs::path_of(&protocol::support_dir().join("media"), account, &id);
+    if path.is_file() {
+        file.path = Some(path.to_string_lossy().into_owned());
+        file.bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    }
+    let url = endpoint(&saved.base_url, &format!("/v1/users/{}/avatar", member.user_id));
+    Some((file, url))
+}
+
+/// Registers every member's avatar in `store`, marking files already on disk as landed so
+/// `Request::People` (`@` completion) and `Request::Members` (Members / Details panes) carry real
+/// pictures immediately or fetch them via `Command::Download`.
+pub(crate) fn register_member_avatars(
+    store: &mut crate::store::Store,
+    account: &AccountKey,
+    saved: &Saved,
+    members: &[protocol::TinyMember],
+) -> HashMap<String, protocol::MediaFile> {
+    let mut to_register = Vec::new();
+    let mut by_user = HashMap::new();
+    for member in members {
+        if let Some((file, url)) = member_avatar_file(account, saved, member) {
+            to_register.push((file.clone(), url));
+            by_user.insert(member.user_id.clone(), file);
+        }
+    }
+    if !to_register.is_empty() {
+        let _ = store.register_media(account, &to_register);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        for (file, _) in &to_register {
+            if let Some(path) = file.path.as_deref() {
+                let _ = store.media_landed(account, &file.id, path, file.bytes, now);
+            }
+        }
+    }
+    by_user
+}
+
+/// Registers member avatars in `store` and updates each member's `person` row to reference it
+/// (or clears it when the member has no avatar).
+pub(crate) fn sync_member_avatars_in_store(
+    store: &mut crate::store::Store,
+    account: &AccountKey,
+    saved: &Saved,
+    members: &[protocol::TinyMember],
+) -> HashMap<String, protocol::MediaFile> {
+    let by_user = register_member_avatars(store, account, saved, members);
+    for member in members {
+        if !safe_id(&member.user_id) {
+            continue;
+        }
+        let avatar_id = by_user.get(&member.user_id).map(|file| file.id.as_str()).unwrap_or("");
+        let _ = store.set_avatar(account, &member.user_id, avatar_id);
+    }
+    by_user
+}
+
 /// Fetches each member's picture once per hash, beside the server icon, and names the file on
 /// the member. A hash already on disk is not fetched again.
 pub(crate) fn remember_avatars(saved: &Saved, account: &AccountKey, members: &mut [protocol::TinyMember]) {
     for member in members {
-        let Some(hash) = member.avatar.as_deref().filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())) else {
+        let Some(hash) = avatar_hash(member).map(str::to_owned) else {
             member.avatar_path.clear();
             continue;
         };
         if !safe_id(&member.user_id) {
             continue;
         }
-        if let Some(path) = avatar_file(saved, account, &member.user_id, hash) {
+        if let Some(path) = avatar_file(saved, account, &member.user_id, &hash) {
             member.avatar_path = path.to_string_lossy().into_owned();
         }
     }
 }
 
 fn avatar_file(saved: &Saved, account: &AccountKey, user_id: &str, hash: &str) -> Option<PathBuf> {
-    let path = crate::blobs::path_of(&protocol::support_dir().join("media"), account, &format!("tiny-avatar-{user_id}-{hash}"));
+    let path = crate::blobs::path_of(&protocol::support_dir().join("media"), account, &avatar_media_id(user_id, hash));
     if path.is_file() {
         return Some(path);
     }

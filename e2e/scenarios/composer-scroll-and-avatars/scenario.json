@@ -1,0 +1,16 @@
+{
+  "id": "composer-scroll-and-avatars",
+  "title": "Multiline chat composer scrolls freely with the wheel and Tiny @ mentions and Members show real avatars",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "Desktop wheel scrolling and desktop right-side Members pane; mobile uses native scroll and sheets.",
+    "ios": "Desktop wheel scrolling and desktop right-side Members pane; mobile uses native scroll and sheets."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

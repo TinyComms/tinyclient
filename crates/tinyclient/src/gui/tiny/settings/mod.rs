@@ -44,6 +44,7 @@ use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, Entity, SharedString, Window};
 
 pub(in crate::gui) use bans::banned_name;
+pub(in crate::gui::tiny) use audit::{collapse as audit_collapse, icon as audit_icon, sentence as audit_sentence};
 #[cfg(feature = "gui-shot")]
 pub(in crate::gui) use channels::Sel;
 pub(in crate::gui) use danger::confirmed;

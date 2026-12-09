@@ -25,9 +25,13 @@ pub struct Want {
     /// while that row has scrolled away, and goes back in line when the row is on screen
     /// again. Only what `Watch` named as rows says so; a message's own pictures never wait.
     pub watched: bool,
-    /// A picture itself, for the viewer: kept until the shell asks for it, never fetched for a
-    /// row.
+    /// A file itself, for the viewer: the whole of it, not a row's size. It is held until the
+    /// shell asks for it unless [`Want::auto_fetch`] says the chat's rules fetch it now.
     pub original: bool,
+    /// An original the chat's auto-download rule fetches without being asked, in the background
+    /// behind every picture a row shows. It is still an original: it is not held to a row
+    /// picture's size, and it is remembered for the shell to ask for.
+    pub auto_fetch: bool,
     /// True when a video carries `supports_streaming` (`moov` atom at the start); false means
     /// a ranged reader must fetch the tail first to find the `moov` atom.
     pub supports_streaming: bool,
@@ -891,8 +895,18 @@ fn pick(sizes: &[PhotoSize], least: u32) -> Option<Size<'_>> {
     real.iter().find(|(_, w, h, ..)| (*w).max(*h) >= least).or(real.last()).copied()
 }
 
-/// What a row shows of a photo, and no more than a row needs: 320 on its longer side.
-const INLINE: u32 = 320;
+/// What a row shows of a photo: Telegram's `x` size, 800 on its longer side, so a picture stays
+/// crisp on a high-density screen. The stripped preview (`i`) stands in until it lands.
+const INLINE: u32 = 800;
+
+/// The size a row shows: the largest that fits [`INLINE`] on its longer side (Telegram's `x`),
+/// else the smallest there is. A photo with no `x` between its `m` and its `y` shows its `m`
+/// rather than a picture twice as large as a row needs.
+fn pick_inline(sizes: &[PhotoSize]) -> Option<Size<'_>> {
+    let mut real: Vec<_> = sizes.iter().filter_map(size_of).collect();
+    real.sort_by_key(|(_, w, h, ..)| (*w).max(*h));
+    real.iter().rev().find(|(_, w, h, ..)| (*w).max(*h) <= INLINE).or(real.first()).copied()
+}
 
 /// Most bytes of a stripped thumbnail's picture. Telegram's are a few hundred; one larger than
 /// this is not one.
@@ -964,6 +978,22 @@ pub(super) fn stripped_jpeg(stripped: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((u32::from(*width), u32::from(*height), jpeg))
 }
 
+/// The few pixels Telegram sends inside a message (`PhotoStrippedSize`), as a picture on disk
+/// with the page: `id` is the file's name without its size letter. Drawn until the row's own
+/// size lands, so a picture is never blank.
+fn stripped_want(sizes: &[PhotoSize], id: &str, dc: i32, location: &dyn Fn(&str) -> tl::enums::InputFileLocation, wants: &mut Vec<Want>) -> Option<MediaFile> {
+    let stripped = sizes.iter().find_map(|size| match size {
+        PhotoSize::PhotoStrippedSize(stripped) => Some(stripped),
+        _ => None,
+    })?;
+    let (width, height, jpeg) = stripped_jpeg(&stripped.bytes)?;
+    let mut preview = MediaFile::new(format!("{id}{}", stripped.r#type), MediaKind::Image);
+    (preview.width, preview.height, preview.bytes) = (width, height, jpeg.len() as u64);
+    let location = location(&stripped.r#type);
+    wants.push(Want { file: preview.clone(), dc, location, inline: Some(jpeg), row: None, watched: false, original: false, auto_fetch: false, supports_streaming: false, source: None });
+    Some(preview)
+}
+
 fn photo(photo: &tl::types::Photo, spoiler: bool, wants: &mut Vec<Want>, peer: Who, megagroup: bool, rules: DownloadRules) -> Option<Attachment> {
     let location = |kind: &str| -> tl::enums::InputFileLocation {
         tl::types::InputPhotoFileLocation {
@@ -974,24 +1004,13 @@ fn photo(photo: &tl::types::Photo, spoiler: bool, wants: &mut Vec<Want>, peer: W
         }
         .into()
     };
-    let (kind, width, height, bytes, inline) = pick(&photo.sizes, INLINE)?;
+    let (kind, width, height, bytes, inline) = pick_inline(&photo.sizes)?;
     // The few pixels Telegram sends inside the message: on disk with the page, and drawn until
     // the row's own size is. A row's size that came inside the message needs none.
-    let stripped = photo.sizes.iter().find_map(|size| match size {
-        PhotoSize::PhotoStrippedSize(stripped) if inline.is_none() => Some(stripped),
-        _ => None,
-    });
-    let preview = stripped.and_then(|stripped| {
-        let (width, height, jpeg) = stripped_jpeg(&stripped.bytes)?;
-        let mut preview = MediaFile::new(format!("p{}{}", photo.id, stripped.r#type), MediaKind::Image);
-        (preview.width, preview.height, preview.bytes) = (width, height, jpeg.len() as u64);
-        let location = location(&stripped.r#type);
-        wants.push(Want { file: preview.clone(), dc: photo.dc_id, location, inline: Some(jpeg), row: None, watched: false, original: false, supports_streaming: false, source: None });
-        Some(preview)
-    });
+    let preview = if inline.is_none() { stripped_want(&photo.sizes, &format!("p{}", photo.id), photo.dc_id, &location, wants) } else { None };
     let mut thumb = MediaFile::new(format!("p{}{kind}", photo.id), MediaKind::Image);
     (thumb.width, thumb.height, thumb.bytes) = (width, height, bytes);
-    wants.push(Want { file: thumb.clone(), dc: photo.dc_id, location: location(kind), inline: inline.map(<[u8]>::to_vec), row: None, watched: false, original: false, supports_streaming: false, source: None });
+    wants.push(Want { file: thumb.clone(), dc: photo.dc_id, location: location(kind), inline: inline.map(<[u8]>::to_vec), row: None, watched: false, original: false, auto_fetch: false, supports_streaming: false, source: None });
     // The picture itself is the largest size Telegram keeps: the viewer fills a screen with
     // it, at the screen's own pixels.
     let mut file = thumb.clone();
@@ -999,7 +1018,9 @@ fn photo(photo: &tl::types::Photo, spoiler: bool, wants: &mut Vec<Want>, peer: W
         file.id = format!("p{}{kind}", photo.id);
         (file.width, file.height, file.bytes) = (width, height, bytes);
         let fetch = rules.fetch_full(peer, megagroup, DownloadClass::Photo, bytes);
-        wants.push(Want { file: file.clone(), dc: photo.dc_id, location: location(kind), inline: inline.map(<[u8]>::to_vec), row: None, watched: false, original: !fetch, supports_streaming: false, source: None });
+        // Always an original (never held to a row's size); the chat's rule only decides whether
+        // it is fetched now, in the background, or waits for the viewer.
+        wants.push(Want { file: file.clone(), dc: photo.dc_id, location: location(kind), inline: inline.map(<[u8]>::to_vec), row: None, watched: false, original: true, auto_fetch: fetch, supports_streaming: false, source: None });
     }
     let mut attachment = Attachment::new("Photo", file);
     attachment.thumb = Some(thumb);
@@ -1064,7 +1085,7 @@ pub(super) fn story_media(
 /// picture stays with Telegram until someone opens it, and a card does not open it.
 fn preview_image(page: &tl::types::WebPage, wants: &mut Vec<Want>) -> Option<MediaFile> {
     if let Some(tl::enums::Photo::Photo(photo)) = &page.photo {
-        let (kind, width, height, bytes, inline) = pick(&photo.sizes, INLINE)?;
+        let (kind, width, height, bytes, inline) = pick_inline(&photo.sizes)?;
         let mut image = MediaFile::new(format!("p{}{kind}", photo.id), MediaKind::Image);
         (image.width, image.height, image.bytes) = (width, height, bytes);
         wants.push(Want {
@@ -1081,13 +1102,14 @@ fn preview_image(page: &tl::types::WebPage, wants: &mut Vec<Want>) -> Option<Med
             row: None,
             watched: false,
             original: false,
+            auto_fetch: false,
             supports_streaming: false,
             source: None,
         });
         return Some(image);
     }
     let tl::enums::Document::Document(document) = page.document.as_ref()? else { return None };
-    let (kind, width, height, bytes, inline) = document.thumbs.as_deref().and_then(|thumbs| pick(thumbs, INLINE))?;
+    let (kind, width, height, bytes, inline) = document.thumbs.as_deref().and_then(pick_inline)?;
     let mut image = MediaFile::new(format!("d{}{kind}", document.id), MediaKind::Image);
     (image.width, image.height, image.bytes) = (width, height, bytes);
     wants.push(Want {
@@ -1104,6 +1126,7 @@ fn preview_image(page: &tl::types::WebPage, wants: &mut Vec<Want>) -> Option<Med
         row: None,
         watched: false,
         original: false,
+        auto_fetch: false,
         supports_streaming: false,
         source: None,
     });
@@ -1138,8 +1161,26 @@ pub(super) fn document(media: &tl::types::MessageMediaDocument, document: &tl::t
             _ => {}
         }
     }
+    // The few pixels Telegram sends inside the message, when the still's own size did not come
+    // with it: on disk with the page and drawn at once, so a video, a GIF or a sticker is never
+    // blank while its still is fetched.
+    let preview = match (document.thumbs.as_deref(), document.thumbs.as_deref().and_then(pick_inline)) {
+        (Some(thumbs), Some((.., None))) => {
+            let location = |kind: &str| -> tl::enums::InputFileLocation {
+                tl::types::InputDocumentFileLocation {
+                    id: document.id,
+                    access_hash: document.access_hash,
+                    file_reference: document.file_reference.clone(),
+                    thumb_size: kind.to_owned(),
+                }
+                .into()
+            };
+            stripped_want(thumbs, &format!("d{}", document.id), document.dc_id, &location, wants)
+        }
+        _ => None,
+    };
     // A still of it, where Telegram made one: what a row shows of a video, a GIF or a sticker.
-    let still = document.thumbs.as_deref().and_then(|thumbs| pick(thumbs, INLINE)).map(|(kind, width, height, bytes, inline)| {
+    let still = document.thumbs.as_deref().and_then(pick_inline).map(|(kind, width, height, bytes, inline)| {
         let mut thumb = MediaFile::new(format!("d{}{kind}", document.id), MediaKind::Image);
         (thumb.width, thumb.height, thumb.bytes) = (width, height, bytes);
         wants.push(Want {
@@ -1156,6 +1197,7 @@ pub(super) fn document(media: &tl::types::MessageMediaDocument, document: &tl::t
             row: None,
             watched: false,
             original: false,
+            auto_fetch: false,
             supports_streaming: false,
             source: None,
         });
@@ -1195,7 +1237,7 @@ pub(super) fn document(media: &tl::types::MessageMediaDocument, document: &tl::t
     if moving {
         // `.tgs` arrives gzipped, like a custom emoji, so the fetch unpacks it for the Lottie player.
         file.kind = if mime == "application/x-tgsticker" { MediaKind::Emoji } else { MediaKind::Video };
-        wants.push(Want { file: file.clone(), dc: document.dc_id, location: location.into(), inline: None, row: None, watched: false, original: false, supports_streaming: false, source: None });
+        wants.push(Want { file: file.clone(), dc: document.dc_id, location: location.into(), inline: None, row: None, watched: false, original: false, auto_fetch: false, supports_streaming: false, source: None });
     } else if let (true, Some(still)) = (sticker, &still) {
         file = still.clone();
     } else if kind != MediaKind::Image || still.is_some() {
@@ -1209,7 +1251,7 @@ pub(super) fn document(media: &tl::types::MessageMediaDocument, document: &tl::t
             _ => DownloadClass::File,
         };
         let fetch = rules.fetch_full(peer, megagroup, class, file.bytes);
-        wants.push(Want { file: file.clone(), dc: document.dc_id, location: location.into(), inline: None, row: None, watched: false, original: !fetch, supports_streaming, source: None });
+        wants.push(Want { file: file.clone(), dc: document.dc_id, location: location.into(), inline: None, row: None, watched: false, original: true, auto_fetch: fetch, supports_streaming, source: None });
     }
     // Alternative video qualities (`alt_documents`): expose each variant for the viewer's quality
     // selector and register its location for on-demand ranged streaming.
@@ -1247,6 +1289,7 @@ pub(super) fn document(media: &tl::types::MessageMediaDocument, document: &tl::t
                 row: None,
                 watched: false,
                 original: true,
+                auto_fetch: false,
                 supports_streaming: alt_streaming,
                 source: None,
             });
@@ -1256,6 +1299,7 @@ pub(super) fn document(media: &tl::types::MessageMediaDocument, document: &tl::t
     }
     let mut attachment = Attachment::new(if name.is_empty() { label.to_owned() } else { name }, file);
     attachment.thumb = still;
+    attachment.preview = preview;
     attachment.mime = mime.to_owned();
     attachment.duration = duration;
     attachment.spoiler = media.spoiler;
@@ -3152,6 +3196,10 @@ pub fn map(dir: &Directory, raw: &tl::enums::Message) -> Option<Mapped> {
                 Some(MessageMedia::Photo(media)) if media.photo.is_some() && media.ttl_seconds.is_none() => {
                     if let Some(tl::enums::Photo::Photo(picture)) = &media.photo {
                         message.attachments.extend(photo(picture, media.spoiler, &mut wants, peer, megagroup, rules));
+                        // Where it came from, so an expired file reference is renewed from its message.
+                        for want in &mut wants {
+                            want.source.get_or_insert((peer, raw.id));
+                        }
                     }
                 }
                 Some(MessageMedia::Document(media)) if media.document.is_some() && media.ttl_seconds.is_none() => {
@@ -3820,6 +3868,7 @@ pub(super) fn prove_link_preview() -> Result<(), String> {
         date: 1_700_000_000,
         sizes: vec![
             tl::types::PhotoSize { r#type: "m".to_owned(), w: 320, h: 240, size: 4_000 }.into(),
+            tl::types::PhotoSize { r#type: "x".to_owned(), w: 800, h: 600, size: 40_000 }.into(),
             tl::types::PhotoSize { r#type: "y".to_owned(), w: 1_280, h: 960, size: 200_000 }.into(),
         ],
         video_sizes: None,
@@ -3843,10 +3892,10 @@ pub(super) fn prove_link_preview() -> Result<(), String> {
     }.into());
     let mapped = map(&Directory::new(7_001), &message.into()).ok_or("a link maps")?;
     let image = mapped.message.previews.first().and_then(|card| card.image.as_ref()).ok_or("a link card names no picture")?;
-    if image.id != "p8801m" || image.width != 320 {
+    if image.id != "p8801x" || image.width != 800 {
         return Err(format!("a link card's picture is the row-sized still, got {} at {}", image.id, image.width));
     }
-    if !mapped.wants.iter().any(|want| want.file.id == "p8801m" && !want.original) || mapped.wants.iter().any(|want| want.original) {
+    if !mapped.wants.iter().any(|want| want.file.id == "p8801x" && !want.original) || mapped.wants.iter().any(|want| want.original) {
         return Err("a link card fetches its still and not the full picture".into());
     }
     Ok(())
@@ -5193,24 +5242,24 @@ mod tests {
     #[test]
     fn a_photo_with_a_stripped_thumbnail_has_its_preview_on_disk_with_the_page() {
         let mut wants = Vec::new();
-        let attachment = photo(&a_photo(vec![stripped(RIDGE), sized("m", 320, 240), sized("y", 1_280, 960)]), false, &mut wants, Who::User(0), false, DownloadRules::default()).unwrap();
+        let attachment = photo(&a_photo(vec![stripped(RIDGE), sized("m", 320, 240), sized("x", 800, 600), sized("y", 1_280, 960)]), false, &mut wants, Who::User(0), false, DownloadRules::default()).unwrap();
         let preview = attachment.preview.as_ref().unwrap();
         assert_eq!((preview.id.as_str(), preview.kind, preview.width, preview.height), ("p6016i", MediaKind::Image, 40, 30));
-        assert_eq!(attachment.thumb.as_ref().map(|thumb| thumb.id.as_str()), Some("p6016m"));
+        assert_eq!(attachment.thumb.as_ref().map(|thumb| thumb.id.as_str()), Some("p6016x"));
         // Its bytes are in the want: nothing is asked of Telegram for it.
         let kept = wants.iter().find(|want| want.file.id == "p6016i").unwrap();
         assert_eq!(kept.inline.as_deref(), Some(stripped_jpeg(RIDGE).unwrap().2.as_slice()));
         assert_eq!(kept.file.bytes, kept.inline.as_ref().unwrap().len() as u64);
         assert!(!kept.original && !kept.watched && kept.row.is_none());
         // The row's size is still fetched, and the original still waits for the viewer.
-        let thumb = wants.iter().find(|want| want.file.id == "p6016m").unwrap();
+        let thumb = wants.iter().find(|want| want.file.id == "p6016x").unwrap();
         assert!(thumb.inline.is_none() && !thumb.original);
         assert!(wants.iter().any(|want| want.file.id == "p6016y" && want.original));
     }
 
     #[test]
     fn auto_download_fetches_a_full_photo_only_when_the_chat_and_the_cap_allow_it() {
-        let picture = a_photo(vec![sized("m", 320, 240), sized("y", 1_280, 960)]);
+        let picture = a_photo(vec![sized("m", 320, 240), sized("x", 800, 600), sized("y", 1_280, 960)]);
         let allow = DownloadRules {
             fetch_full_photos: true,
             private_chats: true,
@@ -5219,26 +5268,26 @@ mod tests {
         };
         let mut wants = Vec::new();
         photo(&picture, false, &mut wants, Who::User(7002), false, allow).unwrap();
-        assert!(wants.iter().any(|want| want.file.id == "p6016y" && !want.original), "under the cap, the full photo is fetched");
-        assert!(wants.iter().any(|want| want.file.id == "p6016m" && !want.original));
+        assert!(wants.iter().any(|want| want.file.id == "p6016y" && want.original && want.auto_fetch), "under the cap, the full photo is fetched in the background as an original");
+        assert!(wants.iter().any(|want| want.file.id == "p6016x" && !want.original && !want.auto_fetch));
 
         let mut held = Vec::new();
         photo(&picture, false, &mut held, Who::Channel(9001), false, allow).unwrap();
-        assert!(held.iter().any(|want| want.file.id == "p6016y" && want.original), "a channel stays held when only private chats are on");
+        assert!(held.iter().any(|want| want.file.id == "p6016y" && want.original && !want.auto_fetch), "a channel stays held when only private chats are on");
 
         let groups = DownloadRules { groups: true, photo_max: 8_192, fetch_full_photos: true, ..DownloadRules::default() };
         let mut supergroup = Vec::new();
         photo(&picture, false, &mut supergroup, Who::Channel(9001), true, groups).unwrap();
-        assert!(supergroup.iter().any(|want| want.file.id == "p6016y" && !want.original), "a megagroup follows the groups gate");
+        assert!(supergroup.iter().any(|want| want.file.id == "p6016y" && want.auto_fetch), "a megagroup follows the groups gate");
         let mut broadcast = Vec::new();
         photo(&picture, false, &mut broadcast, Who::Channel(9001), false, groups).unwrap();
-        assert!(broadcast.iter().any(|want| want.file.id == "p6016y" && want.original), "a broadcast channel stays on the channels gate");
+        assert!(broadcast.iter().any(|want| want.file.id == "p6016y" && want.original && !want.auto_fetch), "a broadcast channel stays on the channels gate");
 
         let over = DownloadRules { photo_max: 1_000, ..allow };
         assert!(!over.fetch_full(Who::User(7002), false, DownloadClass::Photo, 4_096));
         let mut refused = Vec::new();
         photo(&picture, false, &mut refused, Who::User(7002), false, over).unwrap();
-        assert!(refused.iter().any(|want| want.file.id == "p6016y" && want.original), "over the cap, the full photo waits for the viewer");
+        assert!(refused.iter().any(|want| want.file.id == "p6016y" && want.original && !want.auto_fetch), "over the cap, the full photo waits for the viewer");
 
         let off = DownloadRules::default();
         assert!(!off.fetch_full(Who::User(7002), false, DownloadClass::Photo, 4_096));
@@ -5411,6 +5460,7 @@ mod tests {
                 date: 1_700_000_000,
                 sizes: vec![
                     tl::types::PhotoSize { r#type: "m".to_owned(), w: 320, h: 240, size: 4_000 }.into(),
+                    tl::types::PhotoSize { r#type: "x".to_owned(), w: 800, h: 600, size: 40_000 }.into(),
                     tl::types::PhotoSize { r#type: "y".to_owned(), w: 1_280, h: 960, size: 200_000 }.into(),
                 ],
                 video_sizes: None,
@@ -5445,8 +5495,8 @@ mod tests {
     fn a_link_card_names_its_picture_and_asks_for_the_thumb_only() {
         let card = map(&Directory::new(7_001), &link_message(true, false)).expect("a link maps");
         let image = card.message.previews[0].image.as_ref().expect("the card names its picture");
-        assert_eq!(image.id, "p8801m");
-        assert!(card.wants.iter().any(|want| want.file.id == "p8801m" && !want.original));
+        assert_eq!(image.id, "p8801x");
+        assert!(card.wants.iter().any(|want| want.file.id == "p8801x" && !want.original));
         assert!(card.wants.iter().all(|want| !want.original));
         let video = map(&Directory::new(7_001), &link_message(false, true)).expect("a video card maps");
         assert_eq!(video.message.previews[0].image.as_ref().expect("a video card names its still").id, "d8802m");
@@ -6253,6 +6303,39 @@ mod tests {
         assert_eq!(attachment.thumb.as_ref().map(|thumb| thumb.id.as_str()), Some("d6411m"));
         let animation = wants.iter().find(|want| want.file.id == "d6411").expect("the webm is fetched for the row");
         assert!(!animation.original);
+    }
+
+    #[test]
+    fn a_video_has_its_stripped_preview_on_disk_and_its_file_is_an_original_the_rules_may_fetch() {
+        let (media, mut raw) = sticker_media(6_420, "video/mp4");
+        raw.attributes = vec![tl::types::DocumentAttributeVideo {
+            round_message: false,
+            supports_streaming: true,
+            nosound: false,
+            duration: 12.0,
+            w: 1_280,
+            h: 720,
+            preload_prefix_size: None,
+            video_start_ts: None,
+            video_codec: None,
+        }
+        .into()];
+        raw.size = 9 * 1024 * 1024;
+        raw.thumbs = Some(vec![stripped(RIDGE), sized("m", 320, 180)]);
+        let mut held = Vec::new();
+        let attachment = document(&media, &raw, &mut held, Who::User(0), false, DownloadRules::default());
+        let preview = attachment.preview.as_ref().expect("a video has its stripped preview");
+        assert_eq!(preview.id, "d6420i");
+        assert_eq!(attachment.thumb.as_ref().map(|thumb| thumb.id.as_str()), Some("d6420m"));
+        let kept = held.iter().find(|want| want.file.id == "d6420i").unwrap();
+        assert!(kept.inline.is_some() && !kept.original);
+        let file = held.iter().find(|want| want.file.id == "d6420").unwrap();
+        assert!(file.original && !file.auto_fetch, "off by default: the viewer asks for it");
+        let rules = DownloadRules { private_chats: true, video_max: 64 * 1024 * 1024, ..DownloadRules::default() };
+        let mut fetched = Vec::new();
+        document(&media, &raw, &mut fetched, Who::User(7_002), false, rules);
+        let file = fetched.iter().find(|want| want.file.id == "d6420").unwrap();
+        assert!(file.original && file.auto_fetch, "an auto-downloaded video is still an original, never held to a row's size");
     }
 
     #[test]

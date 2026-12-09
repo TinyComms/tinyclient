@@ -11,7 +11,7 @@
 //!   can cancel one on its way.
 
 use super::Who;
-use crate::adapters::{self, About, Adapter, CatalogPage, Command, Context, ConversationAbout, Download, Members, Refusal, SharedPage, SpaceAbout};
+use crate::adapters::{self, About, Adapter, CatalogPage, Command, Context, ConversationAbout, Download, Members, ReactorsPage, Refusal, SharedPage, SpaceAbout};
 use crate::hub::{lock, now, Hub};
 use crate::store::{ConversationRow, Filing, PreviewLine};
 use protocol::{
@@ -102,7 +102,83 @@ impl Demo {
     }
 
     fn send(&self, conversation_id: &str, client_id: &str, text: String, reply_to: Option<String>) {
+        let trimmed = text.trim();
+        if super::sim_call::active() || trimmed.to_ascii_lowercase().starts_with("/role") {
+            if let Some(note) = self.try_demo_trigger(conversation_id, trimmed) {
+                let mut msg = self.accepted(conversation_id, note, reply_to, Vec::new());
+                msg.kind = protocol::MessageKind::System;
+                self.ctx.sent(conversation_id, client_id, Ok(msg));
+                return;
+            }
+        }
         self.ctx.sent(conversation_id, client_id, Ok(self.accepted(conversation_id, text, reply_to, Vec::new())));
+    }
+
+    /// Triggers interactive demo UI states from any chat composer when `--seed-demo=...,calls` is on.
+    fn try_demo_trigger(&self, conversation_id: &str, trimmed: &str) -> Option<String> {
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let cmd = parts.next()?.to_ascii_lowercase();
+        let arg = parts.next().unwrap_or("").trim();
+        match cmd.as_str() {
+            "/ring" => {
+                let (key, caller) = if self.ctx.account.network == Network::Tiny {
+                    (Key::new(&super::tiny::account(), "dm-mara"), "Mara Okafor")
+                } else {
+                    (self.key(conversation_id), if arg.is_empty() { "Ines Marchetti" } else { arg })
+                };
+                super::sim_call::trigger_incoming(&self.hub, key, caller);
+                Some(format!("Demo: triggered incoming call from {caller}."))
+            }
+            "/call-state" => {
+                let state = if arg.is_empty() { "poor" } else { arg };
+                match super::sim_call::set_debug_state(&self.hub, state) {
+                    Ok(note) => Some(format!("Demo: {note}")),
+                    Err(err) => Some(format!("Demo: {err}")),
+                }
+            }
+            "/typing" => {
+                let name = if arg.is_empty() { "Mara Okafor" } else { arg };
+                let conv = self.key(conversation_id);
+                let typist = protocol::Typist {
+                    id: "demo-typist".into(),
+                    name: name.to_owned(),
+                    until: now() + 6,
+                    activity: protocol::Compose::Typing,
+                };
+                self.hub.set_typing(conv.clone(), typist.clone(), true);
+                let hub = self.hub.clone();
+                let _ = std::thread::Builder::new().name("demo-typing".into()).spawn(move || {
+                    std::thread::sleep(Duration::from_secs(6));
+                    hub.set_typing(conv, typist, false);
+                });
+                Some(format!("Demo: {name} is typing for 6 seconds…"))
+            }
+            "/incoming" => {
+                let body = if arg.is_empty() {
+                    "@Robin Vale checking in — here's a fresh simulated incoming message!".to_owned()
+                } else {
+                    arg.to_owned()
+                };
+                let conv = self.key(conversation_id);
+                let sent = now();
+                let mut incoming = Message::plain(self.message_id(sent), "Mara Okafor", body.clone(), sent, false);
+                incoming.sender.id = "demo-incoming".into();
+                if body.contains("@Robin") {
+                    incoming.mentions_me = true;
+                }
+                let _ = self.hub.store().ingest(&conv, &incoming, true);
+                self.hub.changed(protocol::Change::Messages { conversation: conv.clone() });
+                self.hub.changed(protocol::Change::Conversation { conversation: conv });
+                self.hub.changed(protocol::Change::Status);
+                Some("Demo: delivered an incoming message.".to_owned())
+            }
+            // Become a member, moderator, admin or owner of the Tiny server, to see each level.
+            "/role" => Some(match super::tiny::set_demo_role(&self.hub, arg) {
+                Ok(role) => format!("Demo: you are now {role} on Night Shift."),
+                Err(why) => format!("Demo: {why}"),
+            }),
+            _ => None,
+        }
     }
 
     /// Our message as the network would echo it.
@@ -242,10 +318,124 @@ impl Demo {
             file,
             count: if burst { 0 } else { 1 },
             mine: !burst,
-            who: Vec::new(),
+            who: vec![self.me.id.clone()],
             burst: u32::from(burst),
             mine_burst: burst,
             burst_colors: Vec::new(),
+        }
+    }
+
+    /// The other people of a conversation, as the demo's cast has them: the other side of a
+    /// direct one, a group's own, otherwise everyone the account owns. Never us.
+    fn others(&self, conversation_id: &str) -> Vec<protocol::Person> {
+        let row = self.ctx.known(conversation_id).ok().flatten();
+        let mut people = match &row {
+            Some(row) if row.kind == ConversationKind::Direct => row
+                .peer
+                .as_deref()
+                .and_then(|peer| self.hub.store().person(&self.key(peer)).ok().flatten())
+                .into_iter()
+                .collect(),
+            Some(row) if row.kind == ConversationKind::Group => self.group_people(conversation_id),
+            _ => {
+                let owned = self.hub.store().people(Some(self.ctx.account.network), None, None, 0, protocol::PAGE_LIMIT);
+                let mut people = owned.map(|(people, _)| people).unwrap_or_default();
+                people.retain(|person| person.key.account() == self.ctx.account);
+                people
+            }
+        };
+        people.retain(|person| person.key.id != self.me.id);
+        people
+    }
+
+    /// Who has read one of our messages, in the order they did: the people of the conversation,
+    /// a minute and a half apart after it was sent. A message that is not ours has no list.
+    fn read_by(&self, conversation_id: &str, message_id: &str) -> Result<Vec<protocol::ReadBy>, Refusal> {
+        let message = self.ctx.stored_message(conversation_id, message_id).ok().flatten().ok_or_else(|| Refusal::Refused("That message is gone.".to_owned()))?;
+        if !message.outgoing {
+            return Ok(Vec::new());
+        }
+        let at = now();
+        Ok(self
+            .others(conversation_id)
+            .into_iter()
+            .take(6)
+            .enumerate()
+            .map(|(place, person)| protocol::ReadBy {
+                person: person.key,
+                name: person.name,
+                avatar: person.avatar,
+                at: (message.sent + 90 * (place as i64 + 1)).min(at),
+            })
+            .collect())
+    }
+
+    /// A person who reacted, by id: as the store knows them, or us.
+    fn reactor(&self, id: &str) -> protocol::Reactor {
+        if id == self.me.id {
+            return protocol::Reactor { key: self.key(id), name: self.me.name.clone(), avatar: self.me.avatar.clone() };
+        }
+        match self.hub.store().person(&self.key(id)).ok().flatten() {
+            Some(person) => protocol::Reactor { key: person.key, name: person.name, avatar: person.avatar },
+            None => protocol::Reactor { key: self.key(id), name: id.to_owned(), avatar: None },
+        }
+    }
+
+    /// Who gave a reaction. The ids the message names, or when it names none (the network served
+    /// only a count) a cast picked from the conversation's people: the same people every time
+    /// for the same message and emoji, as many as it was given, us among them when it is ours.
+    fn reactors(&self, conversation_id: &str, message_id: &str, emoji: &str, burst: bool, after: Option<&str>, limit: u32) -> Result<ReactorsPage, Refusal> {
+        let message = self.ctx.stored_message(conversation_id, message_id).ok().flatten().ok_or_else(|| Refusal::Refused("That message is gone.".to_owned()))?;
+        let reaction = message.reactions.iter().find(|reaction| reaction.emoji == emoji).ok_or_else(|| Refusal::Refused("Nobody has reacted with that.".to_owned()))?;
+        let wanted = if burst { reaction.burst } else { reaction.count } as usize;
+        let mut ids = reaction.who.clone();
+        if ids.is_empty() {
+            let mut cast: Vec<String> = self.others(conversation_id).into_iter().map(|person| person.key.id).collect();
+            cast.sort();
+            let seed = message_id.bytes().chain(emoji.bytes()).fold(0usize, |sum, byte| sum.wrapping_mul(31).wrapping_add(usize::from(byte)));
+            if !cast.is_empty() {
+                let shift = seed % cast.len();
+                cast.rotate_left(shift);
+            }
+            if if burst { reaction.mine_burst } else { reaction.mine } {
+                ids.push(self.me.id.clone());
+            }
+            ids.extend(cast.into_iter().take(wanted.saturating_sub(ids.len())));
+        }
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        let start = after.and_then(|after| ids.iter().position(|id| id == after)).map_or(0, |at| at + 1);
+        let limit = if limit == 0 { 50 } else { limit as usize };
+        let reactors = ids.iter().skip(start).take(limit).map(|id| self.reactor(id)).collect();
+        Ok(ReactorsPage { reactors, more: start + limit < ids.len() })
+    }
+
+    /// A reaction taken away by a moderator: all of them, one emoji's, or one person's.
+    fn clear_reactions(&self, conversation_id: &str, message_id: &str, emoji: Option<&str>, user_id: Option<&str>) -> Result<(), Refusal> {
+        let mut message = self.ctx.stored_message(conversation_id, message_id).ok().flatten().ok_or_else(|| Refusal::Refused("That message is gone.".to_owned()))?;
+        match (emoji, user_id) {
+            (None, _) => message.reactions.clear(),
+            (Some(emoji), None) => message.reactions.retain(|reaction| reaction.emoji != emoji),
+            (Some(emoji), Some(user)) => {
+                let mine = user == self.me.id;
+                for reaction in message.reactions.iter_mut().filter(|reaction| reaction.emoji == emoji) {
+                    reaction.who.retain(|who| who != user);
+                    reaction.count = reaction.count.saturating_sub(1);
+                    reaction.mine &= !mine;
+                }
+                message.reactions.retain(|reaction| reaction.count > 0 || reaction.burst > 0);
+            }
+        }
+        self.ctx.message(conversation_id, &message).map_err(|err| Refusal::Refused(err.to_string()))
+    }
+
+    /// What the "network" makes of a text in another language: the language in brackets, then the
+    /// text, but for the demo's own Spanish line, which reads in English.
+    fn translated(original: &str, target_lang: &str) -> String {
+        if original == super::telegram::FERRY_ORIGINAL && target_lang == "en" {
+            super::telegram::FERRY_ENGLISH.to_owned()
+        } else {
+            format!("[{target_lang}] {original}")
         }
     }
 
@@ -955,10 +1145,30 @@ impl Demo {
                 let _ = reply.send(Err(Refusal::Unsupported));
             }
             Command::OpenLink { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
-            Command::TranslateMessages { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
+            Command::TranslateMessages { conversation_id, message_ids, to, reply } => {
+                let target_lang = protocol::normalize_language_tag(&to);
+                let translated = message_ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        let text = demo.ctx.stored_message(&conversation_id, &id).ok().flatten()?.text;
+                        (!text.trim().is_empty()).then(|| protocol::TranslatedMessage { message_id: id, text: Demo::translated(&text, &target_lang), spans: Vec::new() })
+                    })
+                    .collect();
+                let _ = reply.send(Ok(translated));
+            }
             Command::SendRules { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
-            Command::StarMessage { reply, .. } => {
-                let _ = reply.send(Err(Refusal::Unsupported));
+            Command::StarMessage { conversation_id, message_id, starred, reply } => {
+                let outcome = demo
+                    .ctx
+                    .stored_message(&conversation_id, &message_id)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| Refusal::Refused("That message is gone.".to_owned()))
+                    .and_then(|mut message| {
+                        message.starred = starred;
+                        demo.ctx.message(&conversation_id, &message).map_err(|err| Refusal::Refused(err.to_string()))
+                    });
+                let _ = reply.send(outcome);
             }
             Command::SetDisappearing { conversation_id, seconds, reply } => {
                 let outcome = demo
@@ -1057,7 +1267,9 @@ impl Demo {
             Command::MoveSpace { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::SetFolder { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::ReorderPinned { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
-            Command::ReadBy { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
+            Command::ReadBy { conversation_id, message_id, reply } => {
+                let _ = reply.send(demo.read_by(&conversation_id, &message_id));
+            }
             Command::BookmarkAdd { reply, .. }
             | Command::BookmarkEdit { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::BookmarkRemove { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
@@ -1198,6 +1410,78 @@ impl Demo {
                         built_in: false,
                     },
                 ];
+                if super::sim_call::active() {
+                    cmds.extend([
+                        protocol::AppCommand {
+                            id: "demo-ring".into(),
+                            application_id: "demo-bot".into(),
+                            version: "1".into(),
+                            kind: protocol::CommandKind::ChatInput,
+                            name: "ring".into(),
+                            description: "Trigger an incoming call ring (or waiting call strip)".into(),
+                            app_name: "Demo".into(),
+                            options: Vec::new(),
+                            built_in: true,
+                        },
+                        protocol::AppCommand {
+                            id: "demo-call-state".into(),
+                            application_id: "demo-bot".into(),
+                            version: "1".into(),
+                            kind: protocol::CommandKind::ChatInput,
+                            name: "call-state".into(),
+                            description: "Switch active call state (good, poor, reconnecting, e2ee-changed, failed, muted-talking)".into(),
+                            app_name: "Demo".into(),
+                            options: vec![protocol::CommandOption {
+                                name: "state".into(),
+                                description: "Target call state".into(),
+                                kind: protocol::CommandOptionKind::String,
+                                required: true,
+                                choices: [
+                                    ("Good (healthy)", "good"),
+                                    ("Poor network", "poor"),
+                                    ("Reconnecting", "reconnecting"),
+                                    ("E2EE key changed", "e2ee-changed"),
+                                    ("E2EE pending", "e2ee-pending"),
+                                    ("Muted while talking", "muted-talking"),
+                                    ("Failed (connection lost)", "failed"),
+                                ]
+                                .into_iter()
+                                .map(|(n, v)| protocol::CommandChoice { name: n.into(), value: v.into() })
+                                .collect(),
+                                ..Default::default()
+                            }],
+                            built_in: true,
+                        },
+                        protocol::AppCommand {
+                            id: "demo-typing".into(),
+                            application_id: "demo-bot".into(),
+                            version: "1".into(),
+                            kind: protocol::CommandKind::ChatInput,
+                            name: "typing".into(),
+                            description: "Show a live typing indicator in this chat for 6 seconds".into(),
+                            app_name: "Demo".into(),
+                            options: Vec::new(),
+                            built_in: true,
+                        },
+                        protocol::AppCommand {
+                            id: "demo-incoming".into(),
+                            application_id: "demo-bot".into(),
+                            version: "1".into(),
+                            kind: protocol::CommandKind::ChatInput,
+                            name: "incoming".into(),
+                            description: "Deliver a simulated incoming message / @mention in this chat".into(),
+                            app_name: "Demo".into(),
+                            options: vec![protocol::CommandOption {
+                                name: "text".into(),
+                                description: "Optional message text".into(),
+                                kind: protocol::CommandOptionKind::String,
+                                required: false,
+                                ..Default::default()
+                            }],
+                            built_in: true,
+                        },
+                    ]);
+                }
                 if let Some(k) = kind {
                     cmds.retain(|c| c.kind == k);
                 }
@@ -1281,6 +1565,18 @@ impl Demo {
                         ];
                         demo.ctx.message(&conversation_id, &msg).map_err(|err| Refusal::Refused(err.to_string()))
                     }
+                    "ring" | "call-state" | "typing" | "incoming" if super::sim_call::active() => {
+                        let arg = arguments.first().map(|a| a.value.trim()).unwrap_or("");
+                        let raw = if arg.is_empty() { format!("/{name}") } else { format!("/{name} {arg}") };
+                        match demo.try_demo_trigger(&conversation_id, &raw) {
+                            Some(note) => {
+                                let mut msg = demo.accepted(&conversation_id, note, None, Vec::new());
+                                msg.kind = protocol::MessageKind::System;
+                                demo.ctx.message(&conversation_id, &msg).map_err(|err| Refusal::Refused(err.to_string()))
+                            }
+                            None => Ok(()),
+                        }
+                    }
                     _ => Err(Refusal::Refused(format!("Unknown command /{name}."))),
                 };
                 let _ = reply.send(outcome);
@@ -1333,8 +1629,12 @@ impl Demo {
             Command::Remind { reply, .. } => {
                 drop(reply.send(Err(Refusal::Unsupported)));
             }
-            Command::Reactors { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
-            Command::ClearReactions { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
+            Command::Reactors { conversation_id, message_id, emoji, burst, after, limit, reply } => {
+                let _ = reply.send(demo.reactors(&conversation_id, &message_id, &emoji, burst, after.as_deref(), limit));
+            }
+            Command::ClearReactions { conversation_id, message_id, emoji, user_id, reply } => {
+                let _ = reply.send(demo.clear_reactions(&conversation_id, &message_id, emoji.as_deref(), user_id.as_deref()));
+            }
             Command::AddFriend { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::SetNote { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::SetFriendNickname { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
@@ -1424,7 +1724,13 @@ impl Demo {
             Command::SendScheduledNow { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::JumpToDate { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::SearchCalendar { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
-            Command::DeleteMany { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
+            Command::DeleteMany { conversation_id, message_ids, scope: _, reply } => {
+                let outcome = message_ids
+                    .iter()
+                    .try_for_each(|id| demo.ctx.deleted(&conversation_id, id))
+                    .map_err(|err| Refusal::Refused(err.to_string()));
+                let _ = reply.send(outcome);
+            }
             Command::DeleteParticipantHistory { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::ReportSpamMessages { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::Reschedule { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
@@ -1515,6 +1821,7 @@ impl Demo {
             | Command::Watch(_)
             | Command::Wanted(_)
             | Command::WantedSpan { .. }
+            | Command::CancelDownload { .. }
             | Command::TelegramCallSignal { .. }
             | Command::TelegramAcceptLoginToken { .. }
             | Command::TelegramCallSpeaking { .. }

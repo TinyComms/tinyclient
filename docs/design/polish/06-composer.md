@@ -123,12 +123,20 @@ show their thumbnail and never play. Click sends at once. Search filters loaded 
 | F | Star or unstar the selected GIF or sticker. |
 | Esc | Closes; focus returns to the composer (`07` R12). Typing in the grid goes to search. |
 
-## 4. `:`, `@`, `#` and the large ping (frames 10–11)
+## 4. `:`, `@`, `#`, `/` and the large ping (frames 10–11)
 
 One popover (P1§): above the card, left-aligned, 340 wide, pad 4, rows 28 (people 36). `:` opens after two letters,
 never in a link or after a digit (10:30): glyph 20, `:tada:` 13, custom rows add the Space 12 `text_soft` right; 8 rows;
 frecency, prefix, keyword. Return/Tab inserts; Esc or a space with no match closes. `@` adds roles and groups after
 people ("notifies 14 people"); `@here/@channel/@everyone` only where allowed; non-members last, "not in #ops".
+
+**`/` on Slack.** The same popover, 360 wide, while `/` is the field's first character and the caret is still in that
+word. At most 8 rows, whose name starts with what is typed after the `/`, either case: Slack's built-in commands, then
+the workspace's own (`commands.list`, kept by chatd for a day per workspace; the built-ins are there at once, the
+workspace's once chatd answers). A row is the command 12/600 `text` with its usage, where it has one, `text_faint`,
+and its description 12 `text_soft` below. ↑/↓ move and wrap; Tab, Return or a click completes the name and adds a space;
+Esc closes. Completing sends nothing. Return on the finished line hands the command to chatd, which runs it and never
+posts it as text (`09`, story 23).
 
 **Large ping.** Return on a message that reaches more than 25 people (sum of `@everyone`, `@here`, roles, groups, by
 member count) does not send. The card border turns `warning`, and the caption reads (triangle-alert `warning`, words
@@ -251,5 +259,5 @@ attachment limits and permissions still apply through the staging tray.
 
 Disabled or locked controls and upsells. A formatting bar. Uploading at staging. Locking the composer during upload.
 Autoplaying GIF grids and animated stickers. Our own GIPHY key. GIFs on Slack and Teams. Teams importance, Loop and
-Urgent. Slash commands (`/` posts as text with the caption from `09`). Voice recording (P2). Image editing or crop.
+Urgent. Voice recording (P2). Image editing or crop.
 Inline images in the field. A sticker button on the card. Per-emoji skin-tone long-press. A send sound. Spinners.

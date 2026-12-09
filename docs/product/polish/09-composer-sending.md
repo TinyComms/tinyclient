@@ -4,8 +4,8 @@ Files, images, emoji, GIFs, stickers, voice, formatting and mentions, per networ
 `--seed-demo` shots of `#showcase` with `--open-first` and `TINYCLIENT_SHOT_PICKER`; `composer.rs`,
 `composer/*`, `input.rs`, `conversation/emoji.rs`; each adapter's `send`. Tags: **[C]** in our code,
 **[W]** confirmed on the web (sources at the end), **[U]** unconfirmed, check on a live session.
-This file reverses the cut of the GIF picker and of stickers in `stories.md` and `03`; voice
-recording is in on Telegram and nowhere else.
+This file reverses the cut of the GIF picker and of stickers in `stories.md` and `03`, and of slash
+commands in `03` (story 23); voice recording is in on Telegram and nowhere else.
 
 ## 1. What is there today
 
@@ -137,7 +137,8 @@ recording is in on Telegram and nowhere else.
 | 20 | attach a file in a Teams chat | It lands in OneDrive "Microsoft Teams Chat Files" and opens for the other person | P1 |
 | 21 | send a Discord sticker; mention a role or user group; schedule a Slack or Telegram message (server-side) | Each visible in the official app | P2 |
 | 22 | record a Telegram voice note on the composer's mic (press, or hold with push-to-talk on) | Built. Recorded and encoded in `mediad` (it already has Opus), which exits after; chatd uploads the `.ogg` path | P2 |
-| — | GIFs on Slack/Teams until their client API is captured; slash commands (a `/` message on Discord or Slack shows "Commands run in the official app; this posts as text"); `/remind`; Teams Urgent and Loop; Telegram polls, location, self-destruct; animated sticker playback; inline images in the field | | cut |
+| 23 | type `/` in a Slack conversation, take a command from the list or finish its name, and press Return | Built. The list offers Slack's built-in commands and the workspace's own (`commands.list`, kept a day per workspace), each with its description and, where it has one, its usage. A line that starts with `/` and a name (up to 64 letters, digits, `_` or `-`, the first a letter) is a command and is never posted as text; a path such as `/usr/bin/env` is a message. Each built-in runs on Slack's own call for it (`/me` is `chat.meMessage`, `/topic` is `conversations.setTopic`), and every other command (`/remind`, an app's) goes to Slack through `chat.command`, the call Slack's own client makes. `/me` and `/shrug` post their message, as in Slack; the other built-ins leave no message in the channel, and what was done or what Slack answered is one line marked "Only visible to you", never stored as channel history. A refused command is a failed send with Slack's reason, which names the command when Slack itself was asked to run it. **[C]**. `chat.command` and `commands.list` are the web client's calls, not in Slack's published method list, and are **[U]** on a live session | P1 |
+| — | GIFs on Slack/Teams until their client API is captured; Teams Urgent and Loop; Telegram polls, location, self-destruct; animated sticker playback; inline images in the field | | cut |
 
 ## 7. What the contract needs
 

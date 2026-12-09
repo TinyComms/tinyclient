@@ -5,26 +5,40 @@
 //! - H.264 / AVC: platform hardware/system decoder first (Windows Media Foundation D3D11 or CPU,
 //!   macOS VideoToolbox, Linux FFmpeg VA-API/NVDEC, Android/iOS `platform`), falling back to
 //!   OpenH264 on desktop.
+//! - HEVC and VP9: Windows Media Foundation, when the machine has the codec's Store extension.
+//!   Other systems say the format can't be played here.
 //! - VP8: pure-Rust RFC 6386 decoder (`vp8-decoder`).
 //! - AV1: pure-Rust decoder (`rusty_av1d`).
 //!
 //! Container headers are inspected by streaming/seeking (skipping `mdat` / `Cluster` payloads),
-//! so arbitrarily large videos open in milliseconds with minimal memory. Painted frames are kept
-//! in a small JPEG ring buffer so the GUI never races frame deletion, and MP4 seeks snap to the
+//! so arbitrarily large videos open in milliseconds with minimal memory, and MP4 seeks snap to the
 //! preceding keyframe (`stss`) before decoding forward to the target timestamp.
+//!
+//! Decoded pictures stay as the decoder made them (NV12 / I420) until one is shown. Only a
+//! picture that is shown is converted to BGRA8 (and shrunk, when it is larger than the cap) and
+//! written into a ring file ([`crate::picture::BgraRing`]): no JPEG, no file made or deleted per
+//! frame.
+//!
+//! [`VideoThread`] runs the demux and decode on a thread of its own, paced by the
+//! [`MasterClock`] the audio loop keeps. A picture is shown when the container's own timestamp
+//! for it is reached, not on the audio loop's 20 ms beat. [`frames_command`] is `mediad --frames`:
+//! the whole of a short clip as BGRA frames on stdout, for the window to play inline.
 
 use crate::av1::Av1Decoder;
-use crate::picture::{self, Planes};
+use crate::picture::{self, BgraRing, Planes};
 use crate::platform::{PixelFormat, VideoFrame};
 use crate::vp8::Vp8Decoder;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use openh264::formats::YUVSource;
 use protocol::{annex_b_from_avcc, avc_config, AvcConfig, PlayerEvent};
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use symphonia::core::codecs::CODEC_TYPE_NULL;
 use symphonia::core::errors::Error;
@@ -35,19 +49,30 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
 const UNREADABLE: &str = "This video can't be played here.";
-/// How far ahead of the clock a packet may be decoded, and minimum spacing between emitted JPEGs
-/// (~30 fps).
-const SLACK_MS: u32 = 40;
-const FRAME_MS: u32 = 33;
-/// Maximum painted dimensions for video playback JPEGs so 4K/1080p clips stay smooth.
+/// Maximum painted dimensions for video playback so 4K/1080p clips stay smooth.
 const MAX_VIDEO_FRAME: (u32, u32) = (1280, 720);
-/// Recent JPEG files kept on disk before unlinking the oldest, avoiding GUI read races.
-const CANVAS_RING: usize = 4;
 /// Safety cap when reading a single MP4 `moov` box or MKV `Tracks` element into memory.
 const HEADER_LIMIT: u64 = 64 * 1024 * 1024;
-/// Maximum packets decoded past `heard + SLACK_MS` while priming the very first frame (reordered
-/// B-frames typically need 1–4 packets before the first picture emerges).
-const PRIME_PACKETS: usize = 16;
+/// Decoded pictures the video thread holds ahead of the clock.
+const QUEUE_MAX: usize = 6;
+/// Packets the video thread decodes without showing anything while every picture it holds is
+/// already late (after a seek), before it shows the newest anyway.
+const CATCH_UP_PACKETS: usize = 48;
+/// The longest the video thread sleeps before it looks at the clock again.
+const WAKE: Duration = Duration::from_millis(40);
+/// How far past the audio loop's last word the clock reads on its own. The loop speaks at least
+/// every 20 ms while it plays, so this only matters when it stalls.
+const CLOCK_LEAD_MS: u32 = 50;
+/// The most pictures a decoder holds back to reorder (H.264's DPB), so a packet that never
+/// produced one cannot skew every timestamp after it.
+const MAX_REORDER: usize = 16;
+/// `mediad --frames` stops before its frames, in BGRA, come to more than this (what the window
+/// takes for one message).
+const FRAMES_BUDGET: usize = 16 * 1024 * 1024;
+/// The most frames `mediad --frames` returns.
+const FRAMES_MAX: usize = 180;
+/// The first four bytes of `mediad --frames`' output.
+pub const FRAMES_MAGIC: [u8; 4] = *b"TCFR";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Container {
@@ -55,10 +80,21 @@ enum Container {
     Mkv,
 }
 
+/// An HEVC decoder configuration record (`hvcC`, or an MKV track's CodecPrivate), as Annex B.
+#[derive(Debug, Clone)]
+struct HevcConfig {
+    /// Bytes of each NAL's length in a sample.
+    nal_length: usize,
+    /// The VPS, SPS and PPS, each behind a start code.
+    parameter_sets: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 enum TrackCodec {
     H264(AvcConfig),
+    Hevc(HevcConfig),
     Vp8,
+    Vp9,
     Av1,
 }
 
@@ -74,56 +110,76 @@ struct TrackInfo {
     duration_ms: u32,
 }
 
-trait FrameDecode {
-    fn decode(&mut self, packet: &[u8], need_sets: bool) -> Result<Option<(u32, u32, Vec<u8>)>, String>;
-    fn flush(&mut self) {}
+/// One decoded picture, kept as the decoder produced it until it is shown.
+pub(crate) enum Raw {
+    /// Tightly packed NV12 or I420 (or BGRA / RGBA from a platform decoder).
+    Frame(VideoFrame),
+    /// I420 planes with the row strides of the decoder's own buffers (OpenH264's, so desktop only).
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    Planar { width: usize, height: usize, y: Vec<u8>, u: Vec<u8>, v: Vec<u8>, strides: (usize, usize, usize) },
+    /// The pure-Rust decoders' planes.
+    Planes(Planes),
 }
 
-fn rgb_of(frame: &VideoFrame) -> Option<(u32, u32, Vec<u8>)> {
-    if !frame.is_whole() || frame.width == 0 || frame.height == 0 {
-        return None;
+impl Raw {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Raw::Frame(frame) => (frame.width, frame.height),
+            Raw::Planar { width, height, .. } => (*width as u32, *height as u32),
+            Raw::Planes(planes) => (planes.width as u32, planes.height as u32),
+        }
     }
-    let (y, u, v) = match frame.format {
-        PixelFormat::I420 => {
-            let y_len = frame.width as usize * frame.height as usize;
-            let chroma = y_len / 4;
-            (
-                frame.data[..y_len].to_vec(),
-                frame.data[y_len..y_len + chroma].to_vec(),
-                frame.data[y_len + chroma..].to_vec(),
-            )
-        }
-        PixelFormat::Nv12 => {
-            let y_len = frame.width as usize * frame.height as usize;
-            let mut u = Vec::with_capacity(y_len / 4);
-            let mut v = Vec::with_capacity(y_len / 4);
-            for pair in frame.data[y_len..].chunks_exact(2) {
-                u.push(pair[0]);
-                v.push(pair[1]);
-            }
-            (frame.data[..y_len].to_vec(), u, v)
-        }
-        PixelFormat::Rgba | PixelFormat::Bgra => {
-            let bgra = frame.format == PixelFormat::Bgra;
-            let mut colors = Vec::with_capacity(frame.data.len() / 4 * 3);
-            for pixel in frame.data.chunks_exact(4) {
-                if bgra {
-                    colors.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
-                } else {
-                    colors.extend_from_slice(&pixel[..3]);
+
+    /// The picture as tightly packed BGRA8 at its own size. `None` for one that is not whole.
+    fn to_bgra(&self) -> Option<Vec<u8>> {
+        match self {
+            Raw::Frame(frame) => {
+                if !frame.is_whole() || frame.width == 0 || frame.height == 0 {
+                    return None;
+                }
+                let (width, height) = (frame.width as usize, frame.height as usize);
+                match frame.format {
+                    PixelFormat::Nv12 => picture::nv12_to_bgra(&frame.data, width, height),
+                    PixelFormat::I420 => {
+                        let (luma, chroma) = (width * height, (width / 2) * (height / 2));
+                        picture::i420_to_bgra(
+                            &frame.data[..luma],
+                            &frame.data[luma..luma + chroma],
+                            &frame.data[luma + chroma..],
+                            (width, width / 2, width / 2),
+                            width,
+                            height,
+                        )
+                    }
+                    PixelFormat::Bgra => Some(frame.data.clone()),
+                    PixelFormat::Rgba => Some(frame.data.chunks_exact(4).flat_map(|px| [px[2], px[1], px[0], px[3]]).collect()),
                 }
             }
-            return Some((frame.width, frame.height, colors));
+            Raw::Planar { width, height, y, u, v, strides } => picture::i420_to_bgra(y, u, v, *strides, *width, *height),
+            Raw::Planes(planes) => picture::planes_to_bgra(planes),
         }
-    };
-    let planes = Planes {
-        width: frame.width as usize,
-        height: frame.height as usize,
-        y,
-        u,
-        v,
-    };
-    Some((frame.width, frame.height, picture::rgb(&planes)))
+    }
+}
+
+/// One picture and when the container says it is shown.
+pub struct Decoded {
+    pts_ms: u32,
+    raw: Raw,
+}
+
+trait FrameDecode {
+    /// One packet in (`pts_us` is its timestamp in microseconds); every picture it released out,
+    /// in display order.
+    fn decode(&mut self, packet: &[u8], pts_us: i64, need_sets: bool) -> Result<Vec<Raw>, String>;
+    /// The pictures still held back at the end of the stream.
+    fn drain(&mut self) -> Vec<Raw> {
+        Vec::new()
+    }
+    fn flush(&mut self) {}
+    /// True when pictures come out later, and in another order, than their packets went in.
+    fn reorders(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -186,40 +242,42 @@ impl H264Backend {
         matches!(self, Self::OpenH264(_))
     }
 
-    fn decode_annex_b(&mut self, annex_b: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    /// Every picture this access unit released, as the decoder made them.
+    fn decode_annex_b(&mut self, annex_b: &[u8], pts_us: i64) -> Result<Vec<Raw>, String> {
         match self {
             #[cfg(windows)]
-            Self::MediaFoundation(decoder) => match decoder.decode(annex_b)? {
-                Some(frame) => Ok(rgb_of(&frame)),
-                None => Ok(None),
-            },
+            Self::MediaFoundation(decoder) => Ok(decoder.decode_frames(annex_b, pts_us.saturating_mul(10))?.into_iter().map(Raw::Frame).collect()),
             #[cfg(target_os = "macos")]
             Self::VideoToolbox(decoder) => {
                 use crate::platform::H264Decoder;
-                match decoder.decode(annex_b)? {
-                    Some(frame) => Ok(rgb_of(&frame)),
-                    None => Ok(None),
-                }
+                let _ = pts_us;
+                Ok(decoder.decode(annex_b)?.into_iter().map(Raw::Frame).collect())
             }
             #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
             Self::Ffmpeg(decoder) => {
                 use crate::platform::H264Decoder;
-                match decoder.decode(annex_b)? {
-                    Some(frame) => Ok(rgb_of(&frame)),
-                    None => Ok(None),
-                }
+                let _ = pts_us;
+                Ok(decoder.decode(annex_b)?.into_iter().map(Raw::Frame).collect())
             }
             Self::OpenH264(decoder) => {
+                let _ = pts_us;
                 let Some(decoded) = decoder.decode(annex_b).map_err(|err| err.to_string())? else {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 };
                 let (width, height) = decoded.dimensions();
                 if width == 0 || height == 0 {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
-                let mut colors = vec![0u8; width * height * 3];
-                decoded.write_rgb8(&mut colors);
-                Ok(Some((width as u32, height as u32, colors)))
+                // Copied as they are, with the decoder's strides: the conversion waits for the
+                // picture to be shown.
+                Ok(vec![Raw::Planar {
+                    width,
+                    height,
+                    y: decoded.y().to_vec(),
+                    u: decoded.u().to_vec(),
+                    v: decoded.v().to_vec(),
+                    strides: decoded.strides(),
+                }])
             }
         }
     }
@@ -229,6 +287,14 @@ impl H264Backend {
         if let Self::MediaFoundation(decoder) = self {
             decoder.flush();
         }
+    }
+
+    fn drain(&mut self) -> Vec<Raw> {
+        #[cfg(windows)]
+        if let Self::MediaFoundation(decoder) = self {
+            return decoder.drain().unwrap_or_default().into_iter().map(Raw::Frame).collect();
+        }
+        Vec::new()
     }
 }
 
@@ -251,20 +317,20 @@ impl H264TrackDecoder {
 }
 
 impl FrameDecode for H264TrackDecoder {
-    fn decode(&mut self, packet: &[u8], need_sets: bool) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    fn decode(&mut self, packet: &[u8], pts_us: i64, need_sets: bool) -> Result<Vec<Raw>, String> {
         let Some(annex) = annex_b_from_avcc(packet, self.config.nal_length, &self.config.parameter_sets, need_sets) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            match self.backend.decode_annex_b(&annex) {
-                Ok(frame) => Ok(frame),
+            match self.backend.decode_annex_b(&annex, pts_us) {
+                Ok(frames) => Ok(frames),
                 Err(why) if !self.backend.is_software() => {
                     tracing::warn!(%why, "mediad: hardware playback decoder failed; switching to OpenH264");
                     let mut sw = open_openh264_ready().map(H264Backend::OpenH264)?;
                     let with_sets = annex_b_from_avcc(packet, self.config.nal_length, &self.config.parameter_sets, true)
                         .unwrap_or(annex);
-                    let res = sw.decode_annex_b(&with_sets);
+                    let res = sw.decode_annex_b(&with_sets, pts_us);
                     self.backend = sw;
                     res
                 }
@@ -273,10 +339,19 @@ impl FrameDecode for H264TrackDecoder {
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            let Some(frame) = self.backend.decode(&annex)? else {
-                return Ok(None);
-            };
-            rgb_of(&frame).map(Some).ok_or_else(|| UNREADABLE.to_owned())
+            let _ = pts_us;
+            Ok(self.backend.decode(&annex)?.into_iter().map(Raw::Frame).collect())
+        }
+    }
+
+    fn drain(&mut self) -> Vec<Raw> {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.backend.drain()
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            Vec::new()
         }
     }
 
@@ -284,6 +359,63 @@ impl FrameDecode for H264TrackDecoder {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.backend.flush();
     }
+
+    fn reorders(&self) -> bool {
+        true
+    }
+}
+
+/// HEVC and VP9 through Media Foundation, which takes the codec's Store extension.
+#[cfg(windows)]
+struct MfTrackDecoder {
+    inner: crate::mf_decoder::Decoder,
+    /// HEVC only: a sample is length-prefixed and goes in as Annex B. VP9's goes in as it is.
+    hevc: Option<HevcConfig>,
+}
+
+#[cfg(windows)]
+impl FrameDecode for MfTrackDecoder {
+    fn decode(&mut self, packet: &[u8], pts_us: i64, need_sets: bool) -> Result<Vec<Raw>, String> {
+        let pts = pts_us.saturating_mul(10);
+        let frames = match &self.hevc {
+            Some(config) => {
+                let Some(annex) = annex_b_from_hvcc(packet, config.nal_length, &config.parameter_sets, need_sets) else {
+                    return Ok(Vec::new());
+                };
+                self.inner.decode_frames(&annex, pts)?
+            }
+            None => self.inner.decode_frames(packet, pts)?,
+        };
+        Ok(frames.into_iter().map(Raw::Frame).collect())
+    }
+
+    fn drain(&mut self) -> Vec<Raw> {
+        self.inner.drain().unwrap_or_default().into_iter().map(Raw::Frame).collect()
+    }
+
+    fn flush(&mut self) {
+        self.inner.flush();
+    }
+
+    fn reorders(&self) -> bool {
+        self.hevc.is_some()
+    }
+}
+
+#[cfg(windows)]
+fn open_mf_decoder(codec: TrackCodec) -> Result<Box<dyn FrameDecode>, String> {
+    let (kind, hevc) = match codec {
+        TrackCodec::Hevc(config) => (crate::mf_decoder::Codec::Hevc, Some(config)),
+        _ => (crate::mf_decoder::Codec::Vp9, None),
+    };
+    let inner = crate::mf_decoder::Decoder::open_playback_for(kind)?;
+    Ok(Box::new(MfTrackDecoder { inner, hevc }))
+}
+
+#[cfg(not(windows))]
+fn open_mf_decoder(_codec: TrackCodec) -> Result<Box<dyn FrameDecode>, String> {
+    tracing::warn!("mediad: HEVC and VP9 playback needs Windows Media Foundation");
+    Err("This video's format (HEVC or VP9) can't be played on this device yet.".to_owned())
 }
 
 struct Vp8TrackDecoder {
@@ -292,18 +424,15 @@ struct Vp8TrackDecoder {
 }
 
 impl FrameDecode for Vp8TrackDecoder {
-    fn decode(&mut self, packet: &[u8], _need_sets: bool) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    fn decode(&mut self, packet: &[u8], _pts_us: i64, _need_sets: bool) -> Result<Vec<Raw>, String> {
         if self.awaiting_key {
             if !crate::vp8::is_key(packet) {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             self.awaiting_key = false;
         }
-        let Some(planes) = self.inner.decode(packet).map_err(|()| UNREADABLE.to_owned())? else {
-            return Ok(None);
-        };
-        let (w, h) = (planes.width as u32, planes.height as u32);
-        Ok(Some((w, h, picture::rgb(&planes))))
+        let planes = self.inner.decode(packet).map_err(|()| UNREADABLE.to_owned())?;
+        Ok(planes.into_iter().map(Raw::Planes).collect())
     }
 
     fn flush(&mut self) {
@@ -315,12 +444,9 @@ impl FrameDecode for Vp8TrackDecoder {
 struct Av1TrackDecoder(Av1Decoder);
 
 impl FrameDecode for Av1TrackDecoder {
-    fn decode(&mut self, packet: &[u8], _need_sets: bool) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
-        let Some(planes) = self.0.decode(packet).map_err(|()| UNREADABLE.to_owned())? else {
-            return Ok(None);
-        };
-        let (w, h) = (planes.width as u32, planes.height as u32);
-        Ok(Some((w, h, picture::rgb(&planes))))
+    fn decode(&mut self, packet: &[u8], _pts_us: i64, _need_sets: bool) -> Result<Vec<Raw>, String> {
+        let planes = self.0.decode(packet).map_err(|()| UNREADABLE.to_owned())?;
+        Ok(planes.into_iter().map(Raw::Planes).collect())
     }
 
     fn flush(&mut self) {
@@ -333,6 +459,7 @@ impl FrameDecode for Av1TrackDecoder {
 fn open_decoder(codec: TrackCodec) -> Result<Box<dyn FrameDecode>, String> {
     match codec {
         TrackCodec::H264(config) => H264TrackDecoder::open(config).map(|d| Box::new(d) as Box<dyn FrameDecode>),
+        TrackCodec::Hevc(_) | TrackCodec::Vp9 => open_mf_decoder(codec),
         TrackCodec::Vp8 => Ok(Box::new(Vp8TrackDecoder { inner: Vp8Decoder::new(), awaiting_key: true })),
         TrackCodec::Av1 => Av1Decoder::new()
             .map(|d| Box::new(Av1TrackDecoder(d)) as Box<dyn FrameDecode>)
@@ -341,6 +468,71 @@ fn open_decoder(codec: TrackCodec) -> Result<Box<dyn FrameDecode>, String> {
                 UNREADABLE.to_owned()
             }),
     }
+}
+
+/// An `hvcC` record (ISO 14496-15) or an MKV HEVC CodecPrivate: the NAL length size and the VPS,
+/// SPS and PPS it carries, as Annex B.
+fn hevc_config(record: &[u8]) -> Option<HevcConfig> {
+    if record.len() < 23 || record[0] != 1 {
+        return None;
+    }
+    let nal_length = usize::from(record[21] & 3) + 1;
+    let mut parameter_sets = Vec::new();
+    let mut at = 23usize;
+    for _ in 0..record[22] {
+        let count = u16::from_be_bytes([*record.get(at + 1)?, *record.get(at + 2)?]);
+        at += 3;
+        for _ in 0..count {
+            let len = usize::from(u16::from_be_bytes([*record.get(at)?, *record.get(at + 1)?]));
+            at += 2;
+            parameter_sets.extend_from_slice(&[0, 0, 0, 1]);
+            parameter_sets.extend_from_slice(record.get(at..at + len)?);
+            at += len;
+        }
+    }
+    Some(HevcConfig { nal_length, parameter_sets })
+}
+
+/// Length-prefixed HEVC NALs (a sample of `hvc1` / `hev1`) as Annex B. `with_sets` puts the
+/// parameter sets in front, which a seek needs, and so does an intra random access picture
+/// (IDR, CRA, BLA). A buffer that is already Annex B is kept.
+fn annex_b_from_hvcc(packet: &[u8], nal_length: usize, parameter_sets: &[u8], with_sets: bool) -> Option<Vec<u8>> {
+    if packet.starts_with(&[0, 0, 0, 1]) || packet.starts_with(&[0, 0, 1]) {
+        let mut out = Vec::new();
+        if with_sets {
+            out.extend_from_slice(parameter_sets);
+        }
+        out.extend_from_slice(packet);
+        return Some(out);
+    }
+    if !matches!(nal_length, 1 | 2 | 4) || packet.is_empty() {
+        return None;
+    }
+    let mut nals = Vec::with_capacity(packet.len() + 8);
+    let (mut at, mut random_access) = (0usize, false);
+    while at + nal_length <= packet.len() {
+        let len = packet[at..at + nal_length].iter().fold(0usize, |len, byte| (len << 8) | usize::from(*byte));
+        at += nal_length;
+        if len == 0 || at + len > packet.len() {
+            return None;
+        }
+        let nal = &packet[at..at + len];
+        if (16..=23).contains(&((nal[0] >> 1) & 0x3f)) {
+            random_access = true;
+        }
+        nals.extend_from_slice(&[0, 0, 0, 1]);
+        nals.extend_from_slice(nal);
+        at += len;
+    }
+    if nals.is_empty() || packet[at..].iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parameter_sets.len() + nals.len());
+    if with_sets || random_access {
+        out.extend_from_slice(parameter_sets);
+    }
+    out.extend_from_slice(&nals);
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -574,6 +766,16 @@ fn parse_stsd(payload: &[u8]) -> Option<TrackCodec> {
                 }
                 at += 1;
             }
+        } else if matches!(&entry_kind, b"hvc1" | b"hev1") {
+            for (sub_kind, sub_payload) in mp4_children(entry.get(78..).unwrap_or(&[])) {
+                if &sub_kind == b"hvcC" {
+                    if let Some(cfg) = hevc_config(sub_payload) {
+                        return Some(TrackCodec::Hevc(cfg));
+                    }
+                }
+            }
+        } else if &entry_kind == b"vp09" {
+            return Some(TrackCodec::Vp9);
         } else if &entry_kind == b"av01" {
             return Some(TrackCodec::Av1);
         }
@@ -795,7 +997,9 @@ fn parse_mkv_tracks(tracks: &[u8]) -> Option<TrackInfo> {
         }
         let codec = match codec_id.as_str() {
             "V_MPEG4/ISO/AVC" => TrackCodec::H264(avc_config(codec_private?)?),
+            "V_MPEGH/ISO/HEVC" => TrackCodec::Hevc(hevc_config(codec_private?)?),
             "V_VP8" => TrackCodec::Vp8,
+            "V_VP9" => TrackCodec::Vp9,
             "V_AV1" => TrackCodec::Av1,
             _ => continue,
         };
@@ -833,6 +1037,37 @@ fn open_format(path: &Path, container: Container) -> Result<Box<dyn FormatReader
     Ok(probed.format)
 }
 
+/// When each picture is shown. A decoder with B-frames releases pictures later, and in another
+/// order, than their packets went in, but always in display order: the n-th picture out is the
+/// n-th earliest timestamp in. So the timestamps of the packets in are held sorted, and each
+/// picture out takes the smallest. A decoder that does not reorder (VP8, AV1, VP9) gives each
+/// picture the timestamp of the packet that made it.
+#[derive(Default)]
+struct Stamper {
+    reorders: bool,
+    held: BinaryHeap<Reverse<i64>>,
+}
+
+impl Stamper {
+    fn push(&mut self, pts_us: i64) {
+        if self.reorders {
+            self.held.push(Reverse(pts_us));
+            // A packet that never made a picture would stay the smallest forever.
+            while self.held.len() > MAX_REORDER {
+                self.held.pop();
+            }
+        }
+    }
+
+    fn take(&mut self, own: i64) -> i64 {
+        if self.reorders {
+            self.held.pop().map_or(own, |Reverse(pts_us)| pts_us)
+        } else {
+            own
+        }
+    }
+}
+
 pub struct Reel {
     path: PathBuf,
     container: Container,
@@ -843,24 +1078,12 @@ pub struct Reel {
     duration: u32,
     keyframes_ms: Vec<u32>,
     decoder: Box<dyn FrameDecode>,
-    pending: Option<(u32, Vec<u8>)>,
+    stamper: Stamper,
     /// The next sample after a seek carries the parameter sets again.
     need_sets: bool,
-    latest: Option<(u32, u32, Vec<u8>)>,
-    /// Set when `latest` is newer than the JPEG on disk.
-    fresh: bool,
-    generation: u64,
-    last_emit: Option<u32>,
-    /// Ring buffer of recent JPEG files so the GUI never races unlink.
-    recent: VecDeque<PathBuf>,
-}
-
-impl Drop for Reel {
-    fn drop(&mut self) {
-        while let Some(path) = self.recent.pop_front() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    eof: bool,
+    /// The newest packet's timestamp, which stamps what the decoder holds back at the end.
+    last_pts: i64,
 }
 
 impl Reel {
@@ -887,6 +1110,7 @@ impl Reel {
         let probed_ms = (time.seconds as f64 * 1000. + time.frac * 1000.).round() as u32;
         let duration = if probed_ms > 0 { probed_ms } else { info.duration_ms };
         let decoder = open_decoder(info.codec)?;
+        let stamper = Stamper { reorders: decoder.reorders(), held: BinaryHeap::new() };
         Ok(Reel {
             path: path.to_path_buf(),
             container: info.container,
@@ -896,13 +1120,10 @@ impl Reel {
             duration,
             keyframes_ms: info.keyframes_ms,
             decoder,
-            pending: None,
+            stamper,
             need_sets: true,
-            latest: None,
-            fresh: false,
-            generation: 0,
-            last_emit: None,
-            recent: VecDeque::new(),
+            eof: false,
+            last_pts: 0,
         })
     }
 
@@ -942,7 +1163,7 @@ impl Reel {
             if landed_past {
                 if self.container == Container::Mkv {
                     // A WebM/MKV without Cues cannot seek backwards in place: re-open from the start
-                    // so `catch_up` decodes cleanly from frame 0 to `at`.
+                    // so decoding runs cleanly from frame 0 to `at`.
                     self.format = open_format(&self.path, self.container)?;
                 } else if seeked.is_err() {
                     return Err(UNREADABLE.to_owned());
@@ -950,43 +1171,48 @@ impl Reel {
             }
         }
         self.decoder.flush();
-        self.pending = None;
+        self.stamper.held.clear();
         self.need_sets = true;
-        self.fresh = false;
-        self.last_emit = None;
+        self.eof = false;
         Ok(())
     }
 
-    /// Decodes up to where the clock has reached, and writes a JPEG when one is due.
-    pub fn catch_up(&mut self, heard: u32) -> Result<Option<PlayerEvent>, String> {
-        let mut primed = 0usize;
-        loop {
-            let (at, data) = if let Some(pending) = self.pending.take() {
-                pending
-            } else {
-                match self.next_sample()? {
-                    Some(sample) => sample,
-                    None => break,
-                }
-            };
-            let need_first = !self.fresh && self.last_emit.is_none();
-            if at > heard.saturating_add(SLACK_MS) {
-                if need_first && primed < PRIME_PACKETS {
-                    primed += 1;
-                } else {
-                    self.pending = Some((at, data));
-                    break;
-                }
-            }
-            self.decode_sample(&data)?;
-            if need_first && self.fresh && at >= heard {
-                break;
-            }
-        }
-        self.emit(heard)
+    /// True once the last packet was read and what the decoder held back came out.
+    pub(crate) fn is_eof(&self) -> bool {
+        self.eof
     }
 
-    fn next_sample(&mut self) -> Result<Option<(u32, Vec<u8>)>, String> {
+    /// Reads packets until the decoder releases pictures, and returns them in display order. At
+    /// the end of the file the decoder is drained once (the last reordered pictures), then every
+    /// call is empty and [`Self::is_eof`] is true.
+    pub(crate) fn next_frames(&mut self) -> Result<Vec<Decoded>, String> {
+        while !self.eof {
+            let Some((pts_us, data)) = self.next_sample()? else {
+                self.eof = true;
+                let held = self.decoder.drain();
+                let last = self.last_pts;
+                return Ok(self.stamped(held, last));
+            };
+            self.last_pts = pts_us;
+            self.stamper.push(pts_us);
+            let need_sets = std::mem::replace(&mut self.need_sets, false);
+            let released = self.decoder.decode(&data, pts_us, need_sets)?;
+            if !released.is_empty() {
+                return Ok(self.stamped(released, pts_us));
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn stamped(&mut self, pictures: Vec<Raw>, own: i64) -> Vec<Decoded> {
+        pictures
+            .into_iter()
+            .map(|raw| Decoded { pts_ms: ((self.stamper.take(own).max(0) + 500) / 1000) as u32, raw })
+            .collect()
+    }
+
+    /// The next packet of the video track and its timestamp in microseconds.
+    fn next_sample(&mut self) -> Result<Option<(i64, Vec<u8>)>, String> {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(packet) => packet,
@@ -998,63 +1224,387 @@ impl Reel {
                 continue;
             }
             let time = self.time_base.calc_time(packet.ts());
-            let at = (time.seconds as f64 * 1000. + time.frac * 1000.).round() as u32;
-            return Ok(Some((at, packet.data.to_vec())));
+            let us = (time.seconds as f64 * 1_000_000. + time.frac * 1_000_000.).round() as i64;
+            return Ok(Some((us, packet.data.to_vec())));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Showing a picture: BGRA8 into the ring file
+// ---------------------------------------------------------------------------
+
+/// Turns the pictures that are due into [`PlayerEvent::Frame`]s whose path names a slot of one
+/// ring file (`bgra://<path>#<offset>:<width>x<height>`), made once and written in place.
+#[derive(Default)]
+struct Presenter {
+    ring: Option<BgraRing>,
+    /// Frames written to rings before the current one, so a frame's generation only grows.
+    base: u64,
+    generation: u64,
+}
+
+impl Presenter {
+    fn present(&mut self, raw: &Raw) -> Option<PlayerEvent> {
+        let (width, height) = raw.size();
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let mut bgra = raw.to_bgra()?;
+        let (mut shown_w, mut shown_h) = (width, height);
+        if width > MAX_VIDEO_FRAME.0 || height > MAX_VIDEO_FRAME.1 {
+            (shown_w, shown_h) = picture::fit(width, height, MAX_VIDEO_FRAME.0, MAX_VIDEO_FRAME.1);
+            bgra = picture::scale_bgra(&bgra, width, height, shown_w, shown_h);
+        }
+        if !self.ring.as_ref().is_some_and(|ring| ring.fits(shown_w, shown_h)) {
+            // A new size that no longer fits makes a new ring; the old file goes with its ring.
+            self.ring = None;
+            self.base = self.generation;
+            self.ring = BgraRing::create(shown_w, shown_h).map_err(|err| tracing::warn!("mediad: no picture ring: {err}")).ok();
+        }
+        let ring = self.ring.as_mut()?;
+        match ring.write(&bgra, shown_w, shown_h) {
+            Ok((path, seq)) => {
+                self.generation = self.base + seq;
+                Some(PlayerEvent::Frame { path, width: shown_w, height: shown_h, generation: self.generation })
+            }
+            Err(err) => {
+                tracing::warn!("mediad: picture ring write failed: {err}");
+                None
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The master clock and the video thread
+// ---------------------------------------------------------------------------
+
+/// Where the listener is, in milliseconds of the file, as the audio loop last said, and carried
+/// forward by the time since at the playing speed. The audio loop moves it at least every 20 ms,
+/// but the picture reads it as often as it likes and never sees a step.
+///
+/// One `AtomicU64` holds the file position (low half) and the millisecond, on this clock's own
+/// timeline, at which it was said (high half), so a reader never sees one without the other.
+pub struct MasterClock {
+    epoch: Instant,
+    cell: AtomicU64,
+    /// The playing speed in percent.
+    rate: AtomicU32,
+}
+
+impl MasterClock {
+    pub fn new() -> Arc<MasterClock> {
+        Arc::new(MasterClock { epoch: Instant::now(), cell: AtomicU64::new(0), rate: AtomicU32::new(100) })
+    }
+
+    fn stamp(&self) -> u32 {
+        self.epoch.elapsed().as_millis() as u32
+    }
+
+    /// The audio loop's word: the listener is at `heard_ms` now.
+    pub fn set(&self, heard_ms: u32) {
+        self.cell.store((u64::from(self.stamp()) << 32) | u64::from(heard_ms), Ordering::Release);
+    }
+
+    pub fn set_rate(&self, percent: u16) {
+        self.rate.store(u32::from(percent.max(25)), Ordering::Relaxed);
+    }
+
+    pub fn rate(&self) -> u16 {
+        self.rate.load(Ordering::Relaxed) as u16
+    }
+
+    /// The listener's position now, in milliseconds of the file.
+    pub fn now(&self) -> u32 {
+        let cell = self.cell.load(Ordering::Acquire);
+        let (heard, said_at) = (cell as u32, (cell >> 32) as u32);
+        let age = self.stamp().wrapping_sub(said_at).min(CLOCK_LEAD_MS);
+        heard.saturating_add((u64::from(age) * u64::from(self.rate.load(Ordering::Relaxed)) / 100) as u32)
+    }
+}
+
+enum Control {
+    Seek(u32),
+    Stop,
+}
+
+/// How long to sleep, in real time, until a picture due at `pts_ms` when the clock reads `now_ms`
+/// and runs at `rate` percent. Never longer than [`WAKE`], so the clock is looked at again.
+fn wait_for(pts_ms: u32, now_ms: u32, rate: u16) -> Duration {
+    let ahead = u64::from(pts_ms.saturating_sub(now_ms));
+    Duration::from_micros(ahead * 100_000 / u64::from(rate.max(25))).min(WAKE)
+}
+
+/// A decode that fails ends the playback, as it always has: chatd is told, and mediad exits.
+fn video_fail(detail: String) -> ! {
+    crate::out::write(&PlayerEvent::Failed { detail });
+    crate::out::exit(2)
+}
+
+/// A picture file's demux and decode on a thread of its own, so neither waits for the audio loop
+/// and the audio loop never waits for a decode. Dropping it stops the thread and removes the
+/// ring file.
+pub struct VideoThread {
+    control: Sender<Control>,
+    join: Option<std::thread::JoinHandle<()>>,
+    duration: u32,
+}
+
+impl VideoThread {
+    /// Opens `path` on the new thread (a decoder lives and dies on the thread that made it) and
+    /// returns once it has, or says why it could not. The thread shows pictures as `clock` reaches
+    /// their timestamps, from the start of the file until [`Self::seek`] says otherwise.
+    pub fn spawn(path: &Path, clock: Arc<MasterClock>) -> Result<VideoThread, String> {
+        let (control, commands) = channel();
+        let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
+        let path = path.to_path_buf();
+        let join = crate::out::spawn(std::thread::Builder::new().name("video".to_owned()), move || {
+            let reel = match Reel::open(&path) {
+                Ok(reel) => reel,
+                Err(detail) => {
+                    let _ = ready_tx.send(Err(detail));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(reel.duration()));
+            video_loop(reel, &clock, &commands);
+        })
+        .map_err(|_| UNREADABLE.to_owned())?;
+        match ready_rx.recv() {
+            Ok(Ok(duration)) => Ok(VideoThread { control, join: Some(join), duration }),
+            Ok(Err(detail)) => {
+                let _ = join.join();
+                Err(detail)
+            }
+            Err(_) => Err(UNREADABLE.to_owned()),
         }
     }
 
-    fn decode_sample(&mut self, data: &[u8]) -> Result<(), String> {
-        let need_sets = self.need_sets;
-        self.need_sets = false;
-        if let Some(picture) = self.decoder.decode(data, need_sets)? {
-            self.latest = Some(picture);
-            self.fresh = true;
-        }
-        Ok(())
+    /// Milliseconds, or 0 when the container does not say.
+    pub fn duration(&self) -> u32 {
+        self.duration
     }
 
-    fn emit(&mut self, heard: u32) -> Result<Option<PlayerEvent>, String> {
-        if !self.fresh {
-            return Ok(None);
+    /// Jumps to `at`. Set the clock to `at` first.
+    pub fn seek(&self, at: u32) {
+        let _ = self.control.send(Control::Seek(at));
+    }
+}
+
+impl Drop for VideoThread {
+    fn drop(&mut self) {
+        let _ = self.control.send(Control::Stop);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
         }
-        if let Some(last) = self.last_emit {
-            if heard >= last && heard.saturating_sub(last) < FRAME_MS {
-                return Ok(None);
+    }
+}
+
+fn jump(reel: &mut Reel, queue: &mut VecDeque<Decoded>, last: &mut u32, behind: &mut usize, at: u32) {
+    if let Err(detail) = reel.seek(at) {
+        video_fail(detail);
+    }
+    queue.clear();
+    *last = at;
+    *behind = 0;
+}
+
+/// The video thread's loop: keep a few decoded pictures ahead of the clock, show the newest one
+/// that is due the moment it is, and sleep until the next one is.
+fn video_loop(mut reel: Reel, clock: &MasterClock, commands: &Receiver<Control>) {
+    let _timer = crate::rt::FineTimer::hold();
+    let mut presenter = Presenter::default();
+    // Decoded, in display order, not yet shown.
+    let mut queue: VecDeque<Decoded> = VecDeque::new();
+    let mut last = clock.now();
+    // Packets decoded since a picture was last shown.
+    let mut behind = 0usize;
+    loop {
+        loop {
+            match commands.try_recv() {
+                Ok(Control::Seek(at)) => jump(&mut reel, &mut queue, &mut last, &mut behind, at),
+                Ok(Control::Stop) | Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => break,
             }
         }
-        let Some((width, height, colors)) = self.latest.as_ref() else {
-            return Ok(None);
-        };
-        let (pw, ph, painted_rgb);
-        let rgb_slice = if *width > MAX_VIDEO_FRAME.0 || *height > MAX_VIDEO_FRAME.1 {
-            let (tw, th) = picture::fit(*width, *height, MAX_VIDEO_FRAME.0, MAX_VIDEO_FRAME.1);
-            painted_rgb = picture::scale_rgb(colors, *width, *height, tw, th);
-            pw = tw;
-            ph = th;
-            painted_rgb.as_slice()
-        } else {
-            pw = *width;
-            ph = *height;
-            colors.as_slice()
-        };
-        self.generation += 1;
-        let Some(path) = picture::paint_rgb(rgb_slice, pw, ph, self.generation) else {
-            return Ok(None);
-        };
-        self.recent.push_back(path.clone());
-        while self.recent.len() > CANVAS_RING {
-            if let Some(old) = self.recent.pop_front() {
-                let _ = std::fs::remove_file(old);
+        // The clock never runs backwards but by a seek.
+        let now = clock.now().max(last);
+        last = now;
+        let due = queue.iter().take_while(|picture| picture.pts_ms <= now).count();
+        // Everything held is late and more is coming: decode on, and show only the newest.
+        let catching_up = !reel.is_eof() && due == queue.len() && queue.len() < QUEUE_MAX && behind < CATCH_UP_PACKETS;
+        if due > 0 && !catching_up {
+            for _ in 1..due {
+                queue.pop_front();
             }
+            if let Some(picture) = queue.pop_front() {
+                if let Some(event) = presenter.present(&picture.raw) {
+                    crate::out::write(&event);
+                }
+            }
+            behind = 0;
         }
-        self.fresh = false;
-        self.last_emit = Some(heard);
-        Ok(Some(PlayerEvent::Frame {
-            path: path.display().to_string(),
-            width: pw,
-            height: ph,
-            generation: self.generation,
-        }))
+        if !reel.is_eof() && queue.len() < QUEUE_MAX {
+            match reel.next_frames() {
+                Ok(pictures) => {
+                    behind += 1;
+                    queue.extend(pictures);
+                }
+                Err(detail) => video_fail(detail),
+            }
+            continue;
+        }
+        let wait = queue.front().map_or(WAKE, |picture| wait_for(picture.pts_ms, now, clock.rate()));
+        match commands.recv_timeout(wait) {
+            Ok(Control::Seek(at)) => jump(&mut reel, &mut queue, &mut last, &mut behind, at),
+            Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `mediad --frames <path> <max_edge> <max_frames>`
+// ---------------------------------------------------------------------------
+
+/// The frames of a short clip, all one size, each with how long to show it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameStrip {
+    pub width: u32,
+    pub height: u32,
+    /// `(delay in milliseconds, width * height * 4 bytes of BGRA8)`.
+    pub frames: Vec<(u32, Vec<u8>)>,
+}
+
+impl FrameStrip {
+    /// `TCFR`, width, height and count (each `u32`, little-endian), then for each frame its delay
+    /// (`u32`, little-endian) and its BGRA8 pixels.
+    pub fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&FRAMES_MAGIC)?;
+        for word in [self.width, self.height, self.frames.len() as u32] {
+            out.write_all(&word.to_le_bytes())?;
+        }
+        for (delay, pixels) in &self.frames {
+            out.write_all(&delay.to_le_bytes())?;
+            out.write_all(pixels)?;
+        }
+        out.flush()
+    }
+
+    /// The other side of [`Self::write_to`].
+    pub fn read_from(input: &mut impl Read) -> io::Result<FrameStrip> {
+        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_owned());
+        let mut head = [0u8; 16];
+        input.read_exact(&mut head)?;
+        if head[..4] != FRAMES_MAGIC {
+            return Err(bad("not a frame stream"));
+        }
+        let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        let (width, height, count) = (word(4), word(8), word(12) as usize);
+        let size = (width as usize).checked_mul(height as usize).and_then(|px| px.checked_mul(4)).filter(|size| *size > 0 && count > 0 && count <= FRAMES_MAX && size.saturating_mul(count) <= FRAMES_BUDGET);
+        let Some(size) = size else {
+            return Err(bad("a frame stream of an impossible size"));
+        };
+        let mut frames = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut delay = [0u8; 4];
+            input.read_exact(&mut delay)?;
+            let mut pixels = vec![0u8; size];
+            input.read_exact(&mut pixels)?;
+            frames.push((u32::from_le_bytes(delay), pixels));
+        }
+        Ok(FrameStrip { width, height, frames })
+    }
+}
+
+/// How long to show each picture: the gap to the next one's timestamp, `16..=5000` ms, 33 where
+/// there is none (the last picture repeats the one before's delay).
+fn delays(pts_ms: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = pts_ms
+        .windows(2)
+        .map(|pair| match pair[1].saturating_sub(pair[0]) {
+            0 => 33,
+            gap => gap.clamp(16, 5000),
+        })
+        .collect();
+    out.push(out.last().copied().unwrap_or(33));
+    out
+}
+
+/// The even size inside `max_edge` that, four bytes a pixel, still fits `budget`.
+fn target_size(width: u32, height: u32, max_edge: u32, budget: usize) -> (u32, u32) {
+    let (mut shown_w, mut shown_h) = picture::fit(width, height, max_edge, max_edge);
+    while shown_w as usize * shown_h as usize * 4 > budget && shown_w.max(shown_h) > 2 {
+        let edge = shown_w.max(shown_h) * 3 / 4;
+        (shown_w, shown_h) = picture::fit(width, height, edge.max(2), edge.max(2));
+    }
+    (shown_w, shown_h)
+}
+
+/// Decodes up to `max_frames` pictures of `path`, video only, shrunk to fit `max_edge` and
+/// stopping before they come to more than `FRAMES_BUDGET` bytes.
+pub fn collect_frames(path: &Path, max_edge: u32, max_frames: usize) -> Result<FrameStrip, String> {
+    let max_frames = max_frames.clamp(1, FRAMES_MAX);
+    let mut reel = Reel::open(path)?;
+    let mut size: Option<(u32, u32)> = None;
+    let (mut pts, mut frames, mut used) = (Vec::new(), Vec::new(), 0usize);
+    'decode: while frames.len() < max_frames {
+        let pictures = reel.next_frames()?;
+        if pictures.is_empty() {
+            break;
+        }
+        for picture in pictures {
+            let (width, height) = picture.raw.size();
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let (shown_w, shown_h) = *size.get_or_insert_with(|| target_size(width, height, max_edge, FRAMES_BUDGET));
+            let Some(mut bgra) = picture.raw.to_bgra() else { continue };
+            if (width, height) != (shown_w, shown_h) {
+                bgra = picture::scale_bgra(&bgra, width, height, shown_w, shown_h);
+            }
+            if frames.len() >= max_frames || used + bgra.len() > FRAMES_BUDGET {
+                break 'decode;
+            }
+            used += bgra.len();
+            pts.push(picture.pts_ms);
+            frames.push(bgra);
+        }
+    }
+    let Some((width, height)) = size.filter(|_| !frames.is_empty()) else {
+        return Err(UNREADABLE.to_owned());
+    };
+    Ok(FrameStrip { width, height, frames: delays(&pts).into_iter().zip(frames).collect() })
+}
+
+/// `mediad --frames <path> <max_edge> <max_frames>`: the clip's frames on stdout (see
+/// [`FrameStrip::write_to`]). The exit code: 0 with at least one frame, 2 for a bad command, 1
+/// for a clip that will not decode.
+pub fn frames_command(args: &[String]) -> u8 {
+    let [path, edge, count] = args else {
+        eprintln!("usage: mediad --frames <path> <max_edge> <max_frames>");
+        return 2;
+    };
+    let (Ok(edge), Ok(count)) = (edge.parse::<u32>(), count.parse::<usize>()) else {
+        eprintln!("mediad --frames: max_edge and max_frames are whole numbers");
+        return 2;
+    };
+    let strip = match collect_frames(Path::new(path), edge.clamp(16, 4096), count) {
+        Ok(strip) => strip,
+        Err(detail) => {
+            eprintln!("mediad --frames: {detail}");
+            return 1;
+        }
+    };
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::with_capacity(1 << 20, stdout.lock());
+    match strip.write_to(&mut out) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("mediad --frames: {err}");
+            1
+        }
     }
 }
 
@@ -1142,5 +1692,233 @@ mod tests {
         assert_eq!(info.container, Container::Mkv);
         assert_eq!(info.track_id, 1);
         assert!(matches!(info.codec, TrackCodec::Vp8));
+    }
+
+    fn elem(id: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        assert!(data.len() < 127);
+        out.push(0x80 | data.len() as u8);
+        out.extend_from_slice(data);
+        out
+    }
+
+    /// An `hvcC` record: `nal_length_minus_one`, and one array a (type, NAL) each.
+    fn hvcc(nal_length_minus_one: u8, sets: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut record = vec![0u8; 22];
+        record[0] = 1;
+        record[21] = 0xfc | nal_length_minus_one;
+        record.push(sets.len() as u8);
+        for (kind, nal) in sets {
+            record.push(0x80 | kind);
+            record.extend_from_slice(&1u16.to_be_bytes());
+            record.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            record.extend_from_slice(nal);
+        }
+        record
+    }
+
+    const SETS: [(u8, &[u8]); 3] = [(32, &[0x40, 1, 0xaa]), (33, &[0x42, 1, 0xbb]), (34, &[0x44, 1, 0xcc])];
+
+    /// A moov with one video track whose sample description holds `entry`.
+    fn moov_with_entry(entry: Vec<u8>) -> Vec<u8> {
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&entry);
+        let stbl = box_of(b"stbl", &box_of(b"stsd", &stsd_payload));
+        let minf = box_of(b"minf", &stbl);
+        let mut hdlr_payload = vec![0u8; 12];
+        hdlr_payload[8..12].copy_from_slice(b"vide");
+        let mut mdia_payload = box_of(b"hdlr", &hdlr_payload);
+        mdia_payload.extend_from_slice(&minf);
+        box_of(b"trak", &box_of(b"mdia", &mdia_payload))
+    }
+
+    #[test]
+    fn an_hvcc_record_gives_its_nal_length_and_annex_b_parameter_sets() {
+        let config = hevc_config(&hvcc(3, &SETS)).unwrap();
+        assert_eq!(config.nal_length, 4);
+        assert_eq!(
+            config.parameter_sets,
+            [0, 0, 0, 1, 0x40, 1, 0xaa, 0, 0, 0, 1, 0x42, 1, 0xbb, 0, 0, 0, 1, 0x44, 1, 0xcc]
+        );
+        assert_eq!(hevc_config(&hvcc(1, &[])).unwrap().nal_length, 2);
+        assert!(hevc_config(&[1; 10]).is_none(), "too short for a record");
+        let mut cut = hvcc(3, &SETS);
+        cut.truncate(cut.len() - 2);
+        assert!(hevc_config(&cut).is_none(), "a NAL past the end of the record");
+        let mut wrong = hvcc(3, &SETS);
+        wrong[0] = 0;
+        assert!(hevc_config(&wrong).is_none(), "not configurationVersion 1");
+    }
+
+    #[test]
+    fn hevc_samples_become_annex_b_and_a_random_access_picture_brings_its_sets() {
+        let sets = hevc_config(&hvcc(3, &SETS)).unwrap().parameter_sets;
+        // IDR_W_RADL (type 19), then a trailing picture (type 1).
+        let idr = [&3u32.to_be_bytes()[..], &[0x26, 1, 0x11]].concat();
+        let trail = [&3u32.to_be_bytes()[..], &[0x02, 1, 0x22]].concat();
+        let out = annex_b_from_hvcc(&idr, 4, &sets, false).unwrap();
+        assert_eq!(&out[..sets.len()], &sets[..], "an IDR carries the sets");
+        assert_eq!(&out[sets.len()..], [0, 0, 0, 1, 0x26, 1, 0x11]);
+        assert_eq!(annex_b_from_hvcc(&trail, 4, &sets, false).unwrap(), [0, 0, 0, 1, 0x02, 1, 0x22]);
+        let seeked = annex_b_from_hvcc(&trail, 4, &sets, true).unwrap();
+        assert_eq!(&seeked[..sets.len()], &sets[..], "the first sample after a seek carries them");
+        let two = [&trail[..], &idr[..]].concat();
+        assert_eq!(annex_b_from_hvcc(&two, 4, &sets, false).unwrap().len(), sets.len() + 14);
+        assert!(annex_b_from_hvcc(&trail[..6], 4, &sets, false).is_none(), "a NAL longer than the sample");
+        assert!(annex_b_from_hvcc(&[], 4, &sets, false).is_none());
+        let annex = [0, 0, 0, 1, 0x02, 1];
+        assert_eq!(annex_b_from_hvcc(&annex, 4, &sets, false).unwrap(), annex, "Annex B is kept");
+    }
+
+    #[test]
+    fn mp4_hevc_and_vp9_tracks_are_detected() {
+        let mut hvc1 = vec![0u8; 78];
+        hvc1.extend_from_slice(&box_of(b"hvcC", &hvcc(3, &SETS)));
+        let info = parse_mp4_moov(&moov_with_entry(box_of(b"hvc1", &hvc1))).unwrap();
+        assert!(matches!(&info.codec, TrackCodec::Hevc(config) if config.nal_length == 4));
+        let info = parse_mp4_moov(&moov_with_entry(box_of(b"hev1", &hvc1))).unwrap();
+        assert!(matches!(info.codec, TrackCodec::Hevc(_)));
+        let info = parse_mp4_moov(&moov_with_entry(box_of(b"vp09", &[0u8; 78]))).unwrap();
+        assert!(matches!(info.codec, TrackCodec::Vp9));
+        assert!(parse_mp4_moov(&moov_with_entry(box_of(b"hvc1", &[0u8; 78]))).is_none(), "no hvcC, nothing to decode with");
+    }
+
+    #[test]
+    fn mkv_hevc_and_vp9_tracks_are_detected() {
+        let track = |number: u8, codec: &[u8], private: Option<&[u8]>| {
+            let mut entry = Vec::new();
+            entry.extend_from_slice(&elem(&[0xD7], &[number]));
+            entry.extend_from_slice(&elem(&[0x83], &[1]));
+            entry.extend_from_slice(&elem(&[0x86], codec));
+            if let Some(private) = private {
+                entry.extend_from_slice(&elem(&[0x63, 0xA2], private));
+            }
+            elem(&[0xAE], &entry)
+        };
+        let info = parse_mkv_tracks(&track(2, b"V_VP9", None)).unwrap();
+        assert!(matches!(info.codec, TrackCodec::Vp9));
+        assert_eq!(info.track_id, 2);
+        let record = hvcc(3, &SETS);
+        let info = parse_mkv_tracks(&track(1, b"V_MPEGH/ISO/HEVC", Some(&record[..]))).unwrap();
+        assert!(matches!(&info.codec, TrackCodec::Hevc(config) if config.nal_length == 4));
+        assert!(parse_mkv_tracks(&track(1, b"V_MPEGH/ISO/HEVC", None)).is_none());
+    }
+
+    #[test]
+    fn pictures_take_the_earliest_timestamps_in_display_order() {
+        let mut stamper = Stamper { reorders: true, held: BinaryHeap::new() };
+        // Packets in decode order carry 0, 40, 80, 120; two pictures come out after the third.
+        stamper.push(0);
+        assert_eq!(stamper.take(0), 0);
+        stamper.push(40);
+        stamper.push(80);
+        assert_eq!((stamper.take(80), stamper.take(80)), (40, 80));
+        assert_eq!(stamper.take(80), 80, "nothing held: the packet's own");
+        for pts in 0..20 {
+            stamper.push(pts);
+        }
+        assert_eq!(stamper.held.len(), MAX_REORDER);
+        assert_eq!(stamper.take(0), 4, "the oldest four were let go");
+        let mut plain = Stamper::default();
+        plain.push(10);
+        assert_eq!(plain.take(77), 77);
+    }
+
+    #[test]
+    fn the_video_thread_sleeps_until_the_next_pictures_own_time() {
+        assert_eq!(wait_for(1020, 1000, 100), Duration::from_millis(20));
+        assert_eq!(wait_for(1020, 1000, 200), Duration::from_millis(10), "twice the speed, half the wait");
+        assert_eq!(wait_for(1020, 1000, 50), Duration::from_millis(40));
+        assert_eq!(wait_for(2000, 1000, 100), WAKE, "never longer than a look at the clock");
+        assert_eq!(wait_for(900, 1000, 100), Duration::ZERO, "late");
+    }
+
+    #[test]
+    fn the_master_clock_carries_the_audio_position_forward_between_words() {
+        let clock = MasterClock::new();
+        clock.set(5000);
+        let first = clock.now();
+        assert!((5000..=5000 + CLOCK_LEAD_MS).contains(&first));
+        std::thread::sleep(Duration::from_millis(30));
+        let later = clock.now();
+        assert!(later >= first + 20 && later <= 5000 + CLOCK_LEAD_MS, "{first} then {later}");
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(clock.now(), 5000 + CLOCK_LEAD_MS, "an audio loop that stalls does not carry the picture off");
+        clock.set(100);
+        assert!(clock.now() < 200, "a seek moves it back at once");
+        clock.set_rate(200);
+        assert_eq!(clock.rate(), 200);
+        clock.set_rate(0);
+        assert_eq!(clock.rate(), 25);
+    }
+
+    fn frame(width: u32, height: u32, format: PixelFormat, data: Vec<u8>) -> Raw {
+        Raw::Frame(VideoFrame { width, height, format, data, timestamp_us: 0 })
+    }
+
+    #[test]
+    fn a_decoded_picture_stays_yuv_until_it_is_shown_and_then_is_bgra() {
+        let nv12 = frame(2, 2, PixelFormat::Nv12, vec![16, 16, 16, 16, 128, 128]);
+        assert_eq!(nv12.size(), (2, 2));
+        assert_eq!(nv12.to_bgra().unwrap(), [0, 0, 0, 255].repeat(4));
+        let i420 = frame(2, 2, PixelFormat::I420, vec![235, 235, 235, 235, 128, 128]);
+        assert_eq!(i420.to_bgra().unwrap(), [255, 255, 255, 255].repeat(4));
+        assert!(frame(2, 2, PixelFormat::I420, vec![16; 5]).to_bgra().is_none(), "a short picture is not shown");
+        let rgba = frame(1, 1, PixelFormat::Rgba, vec![1, 2, 3, 4]);
+        assert_eq!(rgba.to_bgra().unwrap(), [3, 2, 1, 4]);
+        let planar = Raw::Planar { width: 2, height: 2, y: vec![16, 16, 99, 99, 16, 16, 99, 99], u: vec![128, 99], v: vec![128, 99], strides: (4, 2, 2) };
+        assert_eq!(planar.to_bgra().unwrap(), [0, 0, 0, 255].repeat(4));
+    }
+
+    #[test]
+    fn a_delay_is_the_gap_to_the_next_timestamp_within_limits() {
+        assert_eq!(delays(&[0, 33, 66, 100]), [33, 33, 34, 34]);
+        assert_eq!(delays(&[0, 5]), [16, 16]);
+        assert_eq!(delays(&[0, 9999]), [5000, 5000]);
+        assert_eq!(delays(&[5, 5]), [33, 33], "the same instant twice is not a frame of no time");
+        assert_eq!(delays(&[7]), [33]);
+        assert!(delays(&[]).len() == 1);
+    }
+
+    #[test]
+    fn a_frame_size_fits_the_edge_and_the_budget() {
+        assert_eq!(target_size(1920, 1080, 1280, FRAMES_BUDGET), (1280, 720));
+        assert_eq!(target_size(100, 50, 1280, FRAMES_BUDGET), (100, 50));
+        let (width, height) = target_size(1280, 720, 1280, 100 * 100 * 4);
+        assert!(width as usize * height as usize * 4 <= 100 * 100 * 4 && width >= 2 && height >= 2);
+        assert_eq!((width % 2, height % 2), (0, 0));
+    }
+
+    #[test]
+    fn a_frame_stream_round_trips_and_refuses_what_is_not_one() {
+        let strip = FrameStrip { width: 2, height: 1, frames: vec![(33, vec![1, 2, 3, 4, 5, 6, 7, 8]), (5000, vec![9; 8])] };
+        let mut bytes = Vec::new();
+        strip.write_to(&mut bytes).unwrap();
+        assert_eq!(&bytes[..4], b"TCFR");
+        assert_eq!(bytes[4..16], [2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(bytes[16..20], [33, 0, 0, 0]);
+        assert_eq!(bytes.len(), 16 + 2 * (4 + 8));
+        assert_eq!(FrameStrip::read_from(&mut &bytes[..]).unwrap(), strip);
+        assert!(FrameStrip::read_from(&mut &bytes[..bytes.len() - 1]).is_err(), "cut short");
+        let mut other = bytes.clone();
+        other[0] = b'X';
+        assert!(FrameStrip::read_from(&mut &other[..]).is_err());
+        let mut huge = bytes.clone();
+        huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(FrameStrip::read_from(&mut &huge[..]).is_err(), "no allocation for a size that cannot be");
+    }
+
+    #[test]
+    fn the_frames_command_says_when_it_cannot_run() {
+        assert_eq!(frames_command(&[]), 2);
+        assert_eq!(frames_command(&["a.mp4".to_owned(), "x".to_owned(), "3".to_owned()]), 2);
+        assert_eq!(frames_command(&["no-such-file.mp4".to_owned(), "256".to_owned(), "3".to_owned()]), 1);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn hevc_and_vp9_say_so_where_there_is_no_decoder_for_them() {
+        assert!(open_decoder(TrackCodec::Vp9).is_err());
     }
 }

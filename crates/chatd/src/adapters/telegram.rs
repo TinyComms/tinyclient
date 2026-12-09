@@ -804,8 +804,46 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                                 .spawn(move || deliver_cancel(&account, &conversation_id));
                         }
                     }
+                    // Off `telegram-commands`, like a send's cancel: a history fetch held there
+                    // must not hold the stop too.
+                    Command::CancelDownload { id } => {
+                        if let Some(account) = account() {
+                            account.files.cancel(&id);
+                        }
+                    }
                     Command::Previews(ids) => {
                         let _ = preview_tx.send(ids);
+                    }
+                    // What the user is looking at is asked for here, never queued behind a
+                    // history page or its pacing on `telegram-commands`: a file the shell asks
+                    // for goes in line the moment it asks. With no connection yet the ask is
+                    // answered as before, by the command thread.
+                    Command::Wanted(ids) => match account() {
+                        Some(account) => drop(account.files.asked(&ids)),
+                        None => {
+                            if cmd_tx.send(Command::Wanted(ids)).is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    Command::WantedSpan { ids, span } => match account() {
+                        Some(account) => drop(account.files.asked_span(&ids, span)),
+                        None => {
+                            if cmd_tx.send(Command::WantedSpan { ids, span }).is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    // What is on screen changed: rows that scrolled back put their pictures back
+                    // in line now; the rest of the watch (more chats, the open chat's calls,
+                    // advertisements) is not urgent and goes on with the other commands.
+                    Command::Watch(watching) => {
+                        if let Some(account) = account() {
+                            account.files.look();
+                        }
+                        if cmd_tx.send(Command::Watch(watching)).is_err() {
+                            break;
+                        }
                     }
                     Command::EditMedia { conversation_id, message_id, file, text, spans, invert_media, reply } => {
                         match account() {
@@ -889,6 +927,10 @@ fn connect(
         pending: pending.clone(),
         dialog_pages: Mutex::default(),
     });
+    // Files are fetched over this connection from the moment it is open and signed in, not
+    // from the end of the sign-on below, which reads dialog pages, contacts and stories first:
+    // a picture the shell asks for has no reason to wait for those.
+    account.files.attach(&account);
     // Complete initial sign-on before announcing `Link::Connected`, so dialogs, contacts,
     // blocked list, unread channel checks, stories, and recovered live locations are all in place
     // when the account becomes connected; offload held backfills onto a background worker so live
@@ -914,7 +956,6 @@ fn connect(
             false => Failure::Dropped(fault.to_string()),
         };
     }
-    account.files.attach(&account);
     *current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(account.clone());
     // Dropped while signing on: the command thread has gone and will not close this wire.
     if ctx.stopped() {
@@ -1165,9 +1206,9 @@ fn offline(ctx: &Context, command: Command) {
 fn serve(account: &Arc<Account>, command: Command) {
     let ctx = &account.ctx;
     match command {
-        Command::History { conversation_id, before } => drop(sync::history(account, &conversation_id, sync::Around::Before(&before))),
-        Command::HistoryAfter { conversation_id, after } => drop(sync::history(account, &conversation_id, sync::Around::After(&after))),
-        Command::HistoryAround { conversation_id, around } => drop(sync::history(account, &conversation_id, sync::Around::At(&around))),
+        Command::History { conversation_id, before } => drop(sync::history_off(account, &conversation_id, sync::Around::Before(&before))),
+        Command::HistoryAfter { conversation_id, after } => drop(sync::history_off(account, &conversation_id, sync::Around::After(&after))),
+        Command::HistoryAround { conversation_id, around } => drop(sync::history_off(account, &conversation_id, sync::Around::At(&around))),
         // The chat list is current from updates; only a default mute changing needs it read
         // again, and then only when the user opens it.
         Command::OpenHome => {

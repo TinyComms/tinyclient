@@ -63,6 +63,7 @@ fn launch_invite(args: &[String]) -> Option<String> {
             (arg.starts_with("tinyclient://join#") && protocol::parse_invite_link(arg).is_some())
                 || protocol::parse_room_link(arg).is_some()
                 || protocol::parse_message_link(arg).is_some()
+                || protocol::parse_signin_link(arg).is_some()
         })
         .cloned()
 }
@@ -687,6 +688,22 @@ mod invite_launch_tests {
         let room = protocol::room_link("https://example.org", "lounge").unwrap();
         assert_eq!(launch_invite(&[room.clone()]), Some(room));
         assert_eq!(launch_invite(&[link, "tinyclient://join#broken".into(), "tinyclient://room?server=example.org&id=..".into()]), None);
+    }
+
+    #[test]
+    fn accepts_only_valid_signin_links() {
+        let signin = protocol::signin_link("https://chat.example").unwrap();
+        assert_eq!(launch_invite(&["--theme".into(), signin.clone()]), Some(signin));
+        assert_eq!(
+            launch_invite(&[
+                "tinyclient://signin#".into(),
+                "tinyclient://signin#chat.example".into(),
+                "tinyclient://signin#https://chat.example/x".into(),
+                "tinyclient://signin#https://user@chat.example".into(),
+                "https://chat.example".into(),
+            ]),
+            None
+        );
     }
 
     #[test]

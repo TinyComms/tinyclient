@@ -665,6 +665,240 @@ pub fn rgb(planes: &Planes) -> Vec<u8> {
     out
 }
 
+/// Runs `work(row, line)` for every `row_bytes`-wide row of `out`, in bands of rows on scoped
+/// threads (one thread when the picture is small). The same banding as [`i420`].
+fn par_rows(out: &mut [u8], row_bytes: usize, work: impl Fn(usize, &mut [u8]) + Sync) {
+    let rows = out.len().checked_div(row_bytes).unwrap_or(0);
+    if rows == 0 {
+        return;
+    }
+    let threads = if out.len() < 256 * 1024 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) };
+    if threads == 1 {
+        for (row, line) in out.chunks_exact_mut(row_bytes).enumerate() {
+            work(row, line);
+        }
+        return;
+    }
+    let per = rows.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (band, lines) in out.chunks_mut(per * row_bytes).enumerate() {
+            let work = &work;
+            scope.spawn(move || {
+                for (at, line) in lines.chunks_exact_mut(row_bytes).enumerate() {
+                    work(band * per + at, line);
+                }
+            });
+        }
+    });
+}
+
+/// One BGRA pixel from limited-range BT.601 Y'CbCr, the matrix [`rgb`] uses.
+#[inline(always)]
+fn put_bgra(pixel: &mut [u8], y: u8, u: u8, v: u8) {
+    let c = i32::from(y) - 16;
+    let (u, v) = (i32::from(u) - 128, i32::from(v) - 128);
+    pixel[0] = ((298 * c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+    pixel[1] = ((298 * c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+    pixel[2] = ((298 * c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+    pixel[3] = 255;
+}
+
+/// I420 planes, each with its own row stride, as tightly packed BGRA8. `None` when a plane is
+/// shorter than its size and stride say. Rows are converted on several threads.
+pub fn i420_to_bgra(y: &[u8], u: &[u8], v: &[u8], strides: (usize, usize, usize), width: usize, height: usize) -> Option<Vec<u8>> {
+    let (chroma_w, chroma_h) = (width.div_ceil(2), height.div_ceil(2));
+    if width == 0
+        || height == 0
+        || strides.0 < width
+        || strides.1 < chroma_w
+        || strides.2 < chroma_w
+        || y.len() < strides.0 * (height - 1) + width
+        || u.len() < strides.1 * (chroma_h - 1) + chroma_w
+        || v.len() < strides.2 * (chroma_h - 1) + chroma_w
+    {
+        return None;
+    }
+    let mut out = vec![0u8; width * height * 4];
+    par_rows(&mut out, width * 4, |row, line| {
+        let luma = &y[row * strides.0..row * strides.0 + width];
+        let (cu, cv) = (&u[(row / 2) * strides.1..], &v[(row / 2) * strides.2..]);
+        for (col, pixel) in line.chunks_exact_mut(4).enumerate() {
+            put_bgra(pixel, luma[col], cu[col / 2], cv[col / 2]);
+        }
+    });
+    Some(out)
+}
+
+/// A packed NV12 picture (`width * height` luma, then interleaved Cb/Cr rows of `width` bytes) as
+/// tightly packed BGRA8. `None` when `data` is shorter than that.
+pub fn nv12_to_bgra(data: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let chroma_w = width.div_ceil(2);
+    let luma_len = width * height;
+    if width == 0 || height == 0 || data.len() < luma_len + chroma_w * 2 * height.div_ceil(2) {
+        return None;
+    }
+    let (luma, chroma) = data.split_at(luma_len);
+    let mut out = vec![0u8; width * height * 4];
+    par_rows(&mut out, width * 4, |row, line| {
+        let ys = &luma[row * width..(row + 1) * width];
+        let uv = &chroma[(row / 2) * chroma_w * 2..];
+        for (col, pixel) in line.chunks_exact_mut(4).enumerate() {
+            put_bgra(pixel, ys[col], uv[(col / 2) * 2], uv[(col / 2) * 2 + 1]);
+        }
+    });
+    Some(out)
+}
+
+/// An I420 [`Planes`] as BGRA8.
+pub fn planes_to_bgra(planes: &Planes) -> Option<Vec<u8>> {
+    let chroma = planes.width.div_ceil(2);
+    i420_to_bgra(&planes.y, &planes.u, &planes.v, (planes.width, chroma, chroma), planes.width, planes.height)
+}
+
+/// `channels` interleaved bytes a pixel (3 for RGB24, 4 for BGRA8) scaled to `dst_w` × `dst_h` with
+/// a box filter: each destination pixel is the mean of the source pixels it covers, so a shrunken
+/// screen keeps the weight of its thin strokes and does not alias the way nearest-neighbour does.
+/// A destination larger than the source repeats source pixels (nothing here enlarges a picture).
+pub(crate) fn scale_box(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, channels: usize) -> Vec<u8> {
+    let (sw, sh) = (src_w.max(1) as usize, src_h.max(1) as usize);
+    let (dw, dh) = (dst_w.max(1) as usize, dst_h.max(1) as usize);
+    let mut out = vec![0u8; dw * dh * channels];
+    if src.len() < sw * sh * channels {
+        return out;
+    }
+    let span = |index: usize, to: usize, from: usize| {
+        let first = (index * from / to).min(from - 1);
+        (first, ((index + 1) * from).div_ceil(to).clamp(first + 1, from))
+    };
+    let columns: Vec<(usize, usize)> = (0..dw).map(|x| span(x, dw, sw)).collect();
+    par_rows(&mut out, dw * channels, |row, line| {
+        let (top, bottom) = span(row, dh, sh);
+        for (&(left, right), pixel) in columns.iter().zip(line.chunks_exact_mut(channels)) {
+            let mut sum = [0u32; 4];
+            for source_row in top..bottom {
+                let base = source_row * sw;
+                for sample in src[(base + left) * channels..(base + right) * channels].chunks_exact(channels) {
+                    for (total, value) in sum.iter_mut().zip(sample) {
+                        *total += u32::from(*value);
+                    }
+                }
+            }
+            let count = ((bottom - top) * (right - left)) as u32;
+            for (channel, total) in pixel.iter_mut().zip(sum) {
+                *channel = ((total + count / 2) / count) as u8;
+            }
+        }
+    });
+    out
+}
+
+/// BGRA8 scaled to `dst_w` × `dst_h` (see [`scale_box`]).
+pub(crate) fn scale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    scale_box(src, src_w, src_h, dst_w, dst_h, 4)
+}
+
+/// The first four bytes of a raw BGRA slot written by [`BgraRing`].
+pub const BGRA_MAGIC: [u8; 4] = *b"TCBG";
+/// A slot's header: magic, width, height and byte length (each `u32`, little-endian), the
+/// sequence number (`u64`), and eight reserved bytes. The BGRA8 pixels follow it.
+pub const BGRA_HEADER: usize = 32;
+/// Slots in one ring: the window reads the newest while the next is written and one more is spare.
+const BGRA_SLOTS: u64 = 3;
+
+/// A slot's header bytes.
+pub fn bgra_header(width: u32, height: u32, seq: u64) -> [u8; BGRA_HEADER] {
+    let mut head = [0u8; BGRA_HEADER];
+    head[..4].copy_from_slice(&BGRA_MAGIC);
+    head[4..8].copy_from_slice(&width.to_le_bytes());
+    head[8..12].copy_from_slice(&height.to_le_bytes());
+    head[12..16].copy_from_slice(&(width.saturating_mul(height).saturating_mul(4)).to_le_bytes());
+    head[16..24].copy_from_slice(&seq.to_le_bytes());
+    head
+}
+
+/// `(width, height, seq)` from a slot's header; `None` when it is not a whole, consistent one.
+pub fn parse_bgra_header(head: &[u8]) -> Option<(u32, u32, u64)> {
+    let head = head.get(..BGRA_HEADER)?;
+    if head[..4] != BGRA_MAGIC {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let (width, height, len) = (word(4), word(8), word(12));
+    let seq = u64::from_le_bytes(head[16..24].try_into().ok()?);
+    (width > 0 && height > 0 && u64::from(len) == u64::from(width) * u64::from(height) * 4).then_some((width, height, seq))
+}
+
+/// One file for a whole playback session holding [`BGRA_SLOTS`] raw BGRA8 pictures. Writing a picture is
+/// one write into the page cache at a fixed offset: no file is created or deleted per frame, and
+/// neither side encodes or decodes a JPEG. A slot's header is cleared before its pixels change
+/// and written again after, so a reader that sees the same header before and after reading the
+/// pixels has a whole picture.
+pub(crate) struct BgraRing {
+    file: std::fs::File,
+    path: PathBuf,
+    /// Bytes of pixels one slot holds.
+    capacity: usize,
+    next: u64,
+    seq: u64,
+}
+
+impl BgraRing {
+    /// A ring whose slots each hold a picture up to `width` × `height`.
+    pub(crate) fn create(width: u32, height: u32) -> io::Result<BgraRing> {
+        use std::fs::OpenOptions;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| sweep_stale(&picture_dir(), std::process::id(), std::time::Duration::from_secs(600)));
+        let capacity = width as usize * height as usize * 4;
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = picture_dir().join(format!("tinyclient-play-{}-{unique}.bgra", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
+        if let Err(err) = file.set_len((BGRA_HEADER + capacity) as u64 * BGRA_SLOTS) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        Ok(BgraRing { file, path, capacity, next: 0, seq: 0 })
+    }
+
+    /// True when a `width` × `height` picture fits a slot.
+    pub(crate) fn fits(&self, width: u32, height: u32) -> bool {
+        width as usize * height as usize * 4 <= self.capacity
+    }
+
+    /// Writes one tightly packed BGRA8 picture into the next slot. Returns what the window is told:
+    /// the descriptor (`bgra://<path>#<offset>:<width>x<height>`) and the sequence number.
+    pub(crate) fn write(&mut self, bgra: &[u8], width: u32, height: u32) -> io::Result<(String, u64)> {
+        use std::io::{Seek, SeekFrom, Write};
+        if bgra.len() != width as usize * height as usize * 4 || !self.fits(width, height) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the picture does not fit a slot"));
+        }
+        let offset = self.next * (BGRA_HEADER + self.capacity) as u64;
+        self.next = (self.next + 1) % BGRA_SLOTS;
+        self.seq += 1;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(&[0u8; BGRA_HEADER])?;
+        self.file.write_all(bgra)?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(&bgra_header(width, height, self.seq))?;
+        Ok((format!("bgra://{}#{offset}:{width}x{height}", self.path.display()), self.seq))
+    }
+}
+
+impl Drop for BgraRing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Where the watched picture is written. The system's temporary directory on a desktop. A phone
 /// app may not write there (Android's is `/data/local/tmp`), so it is the app's own data
 /// directory, which the shell reading the path shares.
@@ -684,7 +918,9 @@ fn sweep_stale(dir: &std::path::Path, own: u32, quiet: std::time::Duration) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("tinyclient-call-")).filter(|rest| rest.ends_with(".jpg")) else { continue };
+        let Some(rest) = name.to_str().and_then(|name| {
+            name.strip_prefix("tinyclient-call-").filter(|rest| rest.ends_with(".jpg")).or_else(|| name.strip_prefix("tinyclient-play-").filter(|rest| rest.ends_with(".bgra")))
+        }) else { continue };
         let theirs = rest.split('-').next().and_then(|pid| pid.parse::<u32>().ok()).is_some_and(|pid| pid != own);
         let old = entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= quiet));
         if theirs && old {
@@ -724,11 +960,6 @@ fn write_jpeg(rgb: &[u8], width: u32, height: u32, generation: u64) -> io::Resul
     Ok(path)
 }
 
-/// One RGB picture as a JPEG the window can read. The caller drops the file it replaces.
-pub(crate) fn paint_rgb(rgb: &[u8], width: u32, height: u32, generation: u64) -> Option<PathBuf> {
-    write_jpeg(rgb, width, height, generation).ok()
-}
-
 /// One picture on disk for the window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Painted {
@@ -741,23 +972,9 @@ pub struct Painted {
 /// Maximum painted dimensions for small multi-stream camera tiles.
 pub const SMALL_TILE: (u32, u32) = (320, 180);
 
-/// Scales an RGB24 buffer down to `(dst_w, dst_h)` using nearest-grid box sampling.
+/// Scales an RGB24 buffer down to `(dst_w, dst_h)` with a box filter (see [`scale_box`]).
 pub(crate) fn scale_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let (sw, sh) = (src_w.max(1) as usize, src_h.max(1) as usize);
-    let (dw, dh) = (dst_w.max(2) as usize, dst_h.max(2) as usize);
-    let mut out = vec![0u8; dw * dh * 3];
-    for y in 0..dh {
-        let sy = (y * sh / dh).min(sh - 1);
-        for x in 0..dw {
-            let sx = (x * sw / dw).min(sw - 1);
-            let si = (sy * sw + sx) * 3;
-            let di = (y * dw + x) * 3;
-            if si + 3 <= src.len() {
-                out[di..di + 3].copy_from_slice(&src[si..si + 3]);
-            }
-        }
-    }
-    out
+    scale_box(src, src_w, src_h, dst_w.max(2), dst_h.max(2), 3)
 }
 
 /// Whose picture a painted one is: what the window is told with it.
@@ -978,5 +1195,78 @@ mod tests {
         // The top-left corner was 255 beside 0 cells; blur moves it off the extreme.
         let corner = frame.pixels[0];
         assert!(corner > 0 && corner < 255, "corner pixel should be softened, got {corner}");
+    }
+
+    /// A 4x2 picture of arbitrary colours, in I420 planes (and, below, the same bytes as NV12).
+    fn sample_planes() -> Planes {
+        Planes { width: 4, height: 2, y: vec![81, 81, 145, 145, 41, 41, 235, 235], u: vec![90, 240], v: vec![240, 110] }
+    }
+
+    #[test]
+    fn i420_and_nv12_to_bgra_match_the_rgb_conversion() {
+        let planes = sample_planes();
+        let rgb24 = rgb(&planes);
+        let expect: Vec<u8> = rgb24.chunks_exact(3).flat_map(|px| [px[2], px[1], px[0], 255]).collect();
+        assert_eq!(planes_to_bgra(&planes).unwrap(), expect);
+        let mut nv12 = planes.y.clone();
+        for (u, v) in planes.u.iter().zip(&planes.v) {
+            nv12.extend_from_slice(&[*u, *v]);
+        }
+        assert_eq!(nv12_to_bgra(&nv12, 4, 2).unwrap(), expect);
+        assert!(nv12_to_bgra(&nv12[..nv12.len() - 1], 4, 2).is_none(), "a short picture is refused, not read past");
+        assert!(i420_to_bgra(&planes.y, &planes.u[..1], &planes.v, (4, 2, 2), 4, 2).is_none());
+    }
+
+    #[test]
+    fn a_strided_i420_picture_skips_its_padding() {
+        let (y, u, v) = (vec![16, 16, 99, 99, 16, 16, 99, 99], vec![128, 99], vec![128, 99]);
+        let packed = i420_to_bgra(&y, &u, &v, (4, 2, 2), 2, 2).unwrap();
+        assert_eq!(packed.len(), 2 * 2 * 4);
+        assert!(packed.chunks_exact(4).all(|px| px == [0, 0, 0, 255]), "limited-range black, padding never read");
+    }
+
+    /// A one-pixel line shrunk by a box filter keeps its weight in whichever row it falls, and a
+    /// flat picture stays flat.
+    #[test]
+    fn the_box_scaler_keeps_thin_lines_and_flat_colour() {
+        for line in 0..6 {
+            let mut bgra = vec![255u8; 6 * 6 * 4];
+            bgra[line * 6 * 4..(line + 1) * 6 * 4].fill(0);
+            let out = scale_bgra(&bgra, 6, 6, 4, 4);
+            assert_eq!(out.len(), 4 * 4 * 4);
+            assert!(out.iter().step_by(4).copied().min().unwrap() < 200, "line {line} vanished");
+        }
+        let flat = scale_bgra(&vec![0x7f; 1920 * 1080 * 4], 1920, 1080, 1280, 720);
+        assert_eq!(flat.len(), 1280 * 720 * 4);
+        assert!(flat.iter().all(|&b| b == 0x7f));
+        assert_eq!(scale_bgra(&[1, 2, 3, 4], 1, 1, 2, 2), [1, 2, 3, 4].repeat(4), "a larger target repeats pixels");
+    }
+
+    #[test]
+    fn the_bgra_ring_writes_whole_slots_in_turn_and_removes_its_file() {
+        let mut ring = BgraRing::create(4, 2).unwrap();
+        let mut slots = Vec::new();
+        for n in 0..4u8 {
+            let bgra = vec![n + 1; 4 * 2 * 4];
+            let (descriptor, seq) = ring.write(&bgra, 4, 2).unwrap();
+            assert_eq!(seq, u64::from(n) + 1);
+            let (path, at) = descriptor.strip_prefix("bgra://").unwrap().rsplit_once('#').unwrap();
+            let (offset, size) = at.split_once(':').unwrap();
+            assert_eq!(size, "4x2");
+            let bytes = std::fs::read(path).unwrap();
+            let offset: usize = offset.parse().unwrap();
+            assert_eq!(parse_bgra_header(&bytes[offset..]), Some((4, 2, seq)));
+            assert_eq!(&bytes[offset + BGRA_HEADER..offset + BGRA_HEADER + 32], &bgra[..]);
+            slots.push((path.to_owned(), offset));
+        }
+        assert_eq!(slots[0].1, slots[3].1, "the fourth picture takes the first slot again");
+        assert_ne!(slots[0].1, slots[1].1);
+        assert!(ring.write(&[0; 4], 1, 1).is_ok() && ring.write(&vec![0; 9 * 4], 9, 1).is_err(), "a picture past the slot is refused");
+        assert!(ring.write(&[0; 3], 1, 1).is_err(), "a short buffer is refused");
+        assert!(std::path::Path::new(&slots[0].0).exists());
+        drop(ring);
+        assert!(!std::path::Path::new(&slots[0].0).exists());
+        assert_eq!(parse_bgra_header(&bgra_header(0, 2, 1)), None);
+        assert_eq!(parse_bgra_header(&[0; BGRA_HEADER]), None, "a slot being rewritten reads as empty");
     }
 }

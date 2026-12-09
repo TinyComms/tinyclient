@@ -4,12 +4,15 @@
 //!
 //! The loop decodes only as far ahead as the speaker needs ([`AHEAD`]); the rest of the time it
 //! waits on chatd's next word or on the speaker draining. A round video message also demuxes its
-//! H.264 picture ([`crate::reel`]) and sends frames. Its sound is silence while it is muted, and
-//! when the file has no audio track. A track that will not decode is still a failure.
+//! picture ([`crate::reel`]) and sends frames. The picture is demuxed and decoded on a thread of
+//! its own, paced by a [`MasterClock`] this loop keeps (where the listener is), so it is shown on
+//! the container's own timestamps and never waits for the 20 ms beat of this loop. Its sound is
+//! silence while it is muted, and when the file has no audio track. A track that will not decode
+//! is still a failure.
 
 use crate::audio::Speaker;
 use crate::decode::Source;
-use crate::reel::Reel;
+use crate::reel::{MasterClock, VideoThread};
 use crate::stretch::Stretch;
 use crate::{CHANNELS, RATE};
 use protocol::{read_frame, PlayerEvent, PlayerRequest, RATES};
@@ -152,20 +155,21 @@ pub fn run() -> io::Result<()> {
     // an unsupported audio codec (e.g. AC-3 or AMR) still lets the picture play silently rather
     // than blocking playback completely; round notes keep the stricter check.
     let no_audio = opened.as_ref().is_err_and(|detail| detail == crate::decode::NO_AUDIO);
-    let mut reel = if decode_video && (opened.is_ok() || no_audio || video) {
-        Some(Reel::open(file).unwrap_or_else(|detail| fail(detail)))
+    let master = MasterClock::new();
+    let screen = if decode_video && (opened.is_ok() || no_audio || video) {
+        Some(VideoThread::spawn(file, master.clone()).unwrap_or_else(|detail| fail(detail)))
     } else {
         None
     };
     let mut sound = match opened {
         Ok(source) => Sound::File(source),
-        Err(_) if no_audio || video => match reel.as_ref() {
+        Err(_) if no_audio || video => match screen.as_ref() {
             Some(picture) => Sound::Silent { duration: picture.duration(), cursor: 0 },
             None => fail(crate::decode::NO_AUDIO.to_owned()),
         },
         Err(detail) => fail(detail),
     };
-    let duration = sound.duration().max(reel.as_ref().map_or(0, Reel::duration));
+    let duration = sound.duration().max(screen.as_ref().map_or(0, VideoThread::duration));
     let mut speaker = Speaker::open(output.as_deref()).unwrap_or_else(|err| {
         tracing::warn!("mediad: speaker: {err:?}");
         fail("The speaker could not be opened.")
@@ -175,16 +179,15 @@ pub fn run() -> io::Result<()> {
     let mut clock = Clock { from: 0, read: 0 };
     if at > 0 && (duration == 0 || at < duration) {
         clock.from = sound.seek(at).unwrap_or_else(|detail| fail(detail));
-        if let Some(reel) = &mut reel {
-            reel.seek(at).unwrap_or_else(|detail| fail(detail));
+    }
+    master.set_rate(current_rate);
+    master.set(clock.from);
+    if clock.from > 0 {
+        if let Some(screen) = &screen {
+            screen.seek(clock.from);
         }
     }
     send(&PlayerEvent::Playing { at: clock.from, duration, rate: stretch.rate() });
-    if let Some(reel) = &mut reel {
-        if let Some(frame) = reel.catch_up(clock.from).unwrap_or_else(|detail| fail(detail)) {
-            send(&frame);
-        }
-    }
 
     let ahead = (AHEAD.as_secs_f64() * f64::from(RATE)) as usize;
     let (mut piece, mut made) = (Vec::new(), Vec::new());
@@ -197,16 +200,13 @@ pub fn run() -> io::Result<()> {
                 speaker.clear();
                 stretch.reset(current_rate);
                 clock = Clock { from: sound.seek(at).unwrap_or_else(|detail| fail(detail)), read: 0 };
-                if let Some(reel) = &mut reel {
-                    reel.seek(clock.from).unwrap_or_else(|detail| fail(detail));
+                // The clock first: the picture reads it the moment it is told to jump.
+                master.set(clock.from);
+                if let Some(screen) = &screen {
+                    screen.seek(clock.from);
                 }
                 ended = false;
                 send(&PlayerEvent::Playing { at: clock.from, duration, rate: current_rate });
-                if let Some(reel) = &mut reel {
-                    if let Some(frame) = reel.catch_up(clock.from).unwrap_or_else(|detail| fail(detail)) {
-                        send(&frame);
-                    }
-                }
                 continue;
             }
             Ok(Some(PlayerRequest::Rate { rate })) => {
@@ -217,16 +217,12 @@ pub fn run() -> io::Result<()> {
                 current_rate = rate_of(rate);
                 stretch.reset(current_rate);
                 clock = Clock { from: sound.seek(at).unwrap_or_else(|detail| fail(detail)), read: 0 };
-                if let Some(reel) = &mut reel {
-                    reel.seek(clock.from).unwrap_or_else(|detail| fail(detail));
-                }
+                // Only the sound is read again. The picture keeps going: it follows the clock,
+                // which now runs at the new speed.
+                master.set_rate(current_rate);
+                master.set(clock.from);
                 ended = false;
                 send(&PlayerEvent::Playing { at: clock.from, duration, rate: current_rate });
-                if let Some(reel) = &mut reel {
-                    if let Some(frame) = reel.catch_up(clock.from).unwrap_or_else(|detail| fail(detail)) {
-                        send(&frame);
-                    }
-                }
                 continue;
             }
             Ok(Some(PlayerRequest::Volume { volume })) => {
@@ -245,10 +241,8 @@ pub fn run() -> io::Result<()> {
         if speaker.broken() {
             fail("The speaker stopped.");
         }
-        if let Some(reel) = &mut reel {
-            if let Some(frame) = reel.catch_up(clock.heard(&stretch, &speaker)).unwrap_or_else(|detail| fail(detail)) {
-                send(&frame);
-            }
+        if screen.is_some() {
+            master.set(clock.heard(&stretch, &speaker));
         }
         if ended {
             if speaker.queued() == 0 {
@@ -256,16 +250,12 @@ pub fn run() -> io::Result<()> {
                     speaker.clear();
                     stretch.reset(current_rate);
                     clock = Clock { from: sound.seek(0).unwrap_or_else(|detail| fail(detail)), read: 0 };
-                    if let Some(reel) = &mut reel {
-                        reel.seek(0).unwrap_or_else(|detail| fail(detail));
+                    master.set(0);
+                    if let Some(screen) = &screen {
+                        screen.seek(0);
                     }
                     ended = false;
                     send(&PlayerEvent::Playing { at: 0, duration, rate: current_rate });
-                    if let Some(reel) = &mut reel {
-                        if let Some(frame) = reel.catch_up(0).unwrap_or_else(|detail| fail(detail)) {
-                            send(&frame);
-                        }
-                    }
                     continue;
                 }
                 send(&PlayerEvent::Ended { duration: duration.max(clock.heard(&stretch, &speaker)) });

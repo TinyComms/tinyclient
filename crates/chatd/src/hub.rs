@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Changes remembered for a shell that is behind. One entry per thing that changed, so this is
 /// also the most a `Wait` answers with.
-const CHANGES: usize = 256;
+const CHANGES: usize = 1_024;
 /// Presence entries held: friends, direct partners and one visible member window.
 const PRESENCES: usize = 2_000;
 /// Voice channels whose occupants are held. A channel past this is simply not shown as occupied.
