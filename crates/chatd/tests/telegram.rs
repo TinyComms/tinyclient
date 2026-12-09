@@ -765,7 +765,8 @@ fn the_original_the_viewer_waits_on_goes_before_the_pictures_on_screen() {
     on_screen(&world, &["p6020x"]);
     on_screen(&world, &["p7111y"]);
     assert!(paused.elapsed() < Duration::from_millis(1_500), "asked for after the pause: {:?}", paused.elapsed());
-    world.within(Duration::from_secs(60), "the group's thumbnail", || (world.called(CREW_THUMB) > 0).then_some(()));
+    // Asked for again only once the pause has passed: `called` would count the refused ask itself.
+    world.within(Duration::from_secs(60), "the group's thumbnail after the pause", || (world.called("GetFile photo 6020 x at 0") > 0).then_some(()));
     world.within(Duration::from_secs(60), "the original", || (world.called("GetFile photo 7111 y at 0") > 0).then_some(()));
     all_channel_thumbs(&world, 12);
     let calls = world.calls();
