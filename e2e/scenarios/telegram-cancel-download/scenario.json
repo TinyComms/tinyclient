@@ -1,0 +1,12 @@
+{
+  "id": "telegram-cancel-download",
+  "title": "Stopping a Telegram download ends it at the piece on its way and leaves no part file behind",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build bypasses chatd and cannot run the scripted Telegram wire.",
+    "ios": "The lab's phone demo build bypasses chatd and cannot run the scripted Telegram wire."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

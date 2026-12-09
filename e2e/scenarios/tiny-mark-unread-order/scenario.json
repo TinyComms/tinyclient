@@ -1,0 +1,12 @@
+{
+  "id": "tiny-mark-unread-order",
+  "title": "Mark unread from a Tiny message counts by time and puts the marker on the message above it",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build uses demo chatd and never opens a Tiny server session, so no Tiny direct can arrive there to be marked unread.",
+    "ios": "The phone proof build uses demo chatd and never opens a Tiny server session, so no Tiny direct can arrive there to be marked unread."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

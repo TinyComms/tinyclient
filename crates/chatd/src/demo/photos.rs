@@ -7,10 +7,19 @@ use std::path::Path;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/demo/photos");
 
+/// The path of `name`, a plain file name in `photos/`, when it exists on disk.
+pub fn path(name: &str) -> Option<std::path::PathBuf> {
+    let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') && !name.starts_with('.');
+    if !plain {
+        return None;
+    }
+    let candidate = Path::new(DIR).join(name);
+    candidate.is_file().then_some(candidate)
+}
+
 /// The bytes of `name`, a plain file name in `photos/`.
 pub fn bytes(name: &str) -> Option<Vec<u8>> {
-    let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') && !name.starts_with('.');
-    plain.then(|| std::fs::read(Path::new(DIR).join(name)).ok()).flatten()
+    path(name).and_then(|file| std::fs::read(file).ok())
 }
 
 /// The content type a file in `photos/` is served with.

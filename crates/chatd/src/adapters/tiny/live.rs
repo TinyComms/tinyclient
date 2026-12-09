@@ -805,7 +805,8 @@ fn describe_self(ctx: &Context, saved: &Saved) {
     let _ = ctx.describe(&join_host(&saved.base_url), &saved.user_id);
     let named = ctx.hub.store().person(&ctx.key(&saved.user_id)).ok().flatten().is_some_and(|person| !person.name.is_empty());
     if !named && !saved.display_name.is_empty() {
-        let _ = ctx.people(&[PersonRow { id: saved.user_id.clone(), name: saved.display_name.clone(), ..PersonRow::default() }]);
+        let avatar = ctx.avatar_of(&saved.user_id);
+        let _ = ctx.people(&[PersonRow { id: saved.user_id.clone(), name: saved.display_name.clone(), avatar, ..PersonRow::default() }]);
     }
 }
 
@@ -1950,6 +1951,15 @@ fn heard_frame(
             live.connected(true);
             super::e2ee::set_ws_connected(saved, true);
             ctx.link(Link::Connected);
+            // The server answers again: a device that could not enrol at launch tries now, off
+            // this thread, and rereads what it showed as undecryptable.
+            let (ctx2, saved2) = (ctx.clone(), saved.clone());
+            let _ = std::thread::Builder::new().name("tiny-e2ee-retry".into()).spawn(move || {
+                if super::e2ee::retry_failed(&saved2) {
+                    tracing::info!("chatd: Tiny e2ee: enrolled after the server came back");
+                    super::messages::refresh(&ctx2, &saved2);
+                }
+            });
         }
         "resync" => return Some(End::Resync),
         "pong" => {}
@@ -2185,6 +2195,24 @@ fn ready_heard(ctx: &Context, saved: &Saved, live: &Live, seat: &mut Seat, heard
     }
     if fresh || !seat.described {
         if let Ok(members) = members_of(saved) {
+            let avatars = {
+                let mut store = ctx.hub.store();
+                super::manage::register_member_avatars(&mut store, &ctx.account, saved, &members)
+            };
+            let people: Vec<PersonRow> = members
+                .iter()
+                .take(NAMES)
+                .filter(|member| super::safe_id(&member.user_id))
+                .map(|member| PersonRow {
+                    id: member.user_id.clone(),
+                    name: member.display_name.clone(),
+                    avatar: avatars.get(&member.user_id).map(|file| file.id.clone()),
+                    ..PersonRow::default()
+                })
+                .collect();
+            if !people.is_empty() {
+                let _ = ctx.people(&people);
+            }
             seat.names = members
                 .iter()
                 .take(NAMES)
@@ -3751,9 +3779,11 @@ fn durable(ctx: &Context, saved: &super::Saved, seat: &mut Seat, kind: &str, fra
                     super::messages::member_renamed(ctx, saved, user, name);
                 }
                 if !name.is_empty() {
+                    let avatar = ctx.avatar_of(user);
                     let _ = ctx.people(&[crate::store::PersonRow {
                         id: user.to_owned(),
                         name: name.to_owned(),
+                        avatar,
                         ..crate::store::PersonRow::default()
                     }]);
                 }

@@ -55,9 +55,9 @@ const WEATHER: usize = 6;
 const SCAM: usize = 7;
 
 /// Puts reactions on a message already recorded.
-fn reacted(s: &mut Seeder, conversation: &Key, id: &str, list: &[(&str, u32, bool)]) -> Fallible<()> {
+fn reacted(s: &mut Seeder, conversation: &Key, id: &str, list: &[(&str, u32, bool, Vec<String>)]) -> Fallible<()> {
     if let Some(mut message) = s.store.message(conversation, id)? {
-        message.reactions = list.iter().map(|(emoji, count, mine)| Reaction { emoji: (*emoji).to_owned(), file: None, count: *count, mine: *mine, who: Vec::new(), ..Reaction::default() }).collect();
+        message.reactions = list.iter().map(|(emoji, count, mine, who)| Reaction { emoji: (*emoji).to_owned(), file: None, count: *count, mine: *mine, who: who.clone(), ..Reaction::default() }).collect();
         s.post(conversation, &message)?;
     }
     Ok(())
@@ -100,7 +100,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         peer: Some(who.id.clone()),
         filing: Some(filing),
         call: if who.bot || who.id == SERVICE { protocol::CallSupport::None } else { protocol::CallSupport::Handoff },
-        ..ConversationRow::new(who.id.clone(), Direct, who.name.clone())
+        ..super::demo_row(who.id.clone(), Direct, who.name.clone())
     };
     let talk = |s: &mut Seeder, row: ConversationRow, lines: &[(usize, i64, &str)]| -> Fallible<(Key, Vec<String>)> {
         let key = s.conversation(&account, row)?;
@@ -112,7 +112,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     talk(s, ConversationRow {
         special: Special::Saved,
         filing: Some(Filing { pin: Some(0), ..Filing::default() }),
-        ..ConversationRow::new(ME, Direct, "Saved Messages")
+        ..super::demo_row(ME, Direct, "Saved Messages")
     }, &[(usize::MAX, 4000, "Locker code 4417"), (usize::MAX, 30, "Buy: film, batteries, chalk")])?;
 
     // Pinned, unread.
@@ -181,7 +181,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         listed: true,
         avatar,
         filing: Some(Filing { folders: folders(&["work"]), ..Filing::default() }),
-        ..ConversationRow::new("g8001", Group, "Foraging Lisbon")
+        ..super::demo_row("g8001", Group, "Foraging Lisbon")
     }, &[
         (INES, 500, "Chanterelles at Sintra, north side of the ridge."),
         (LENA, 120, "Going Saturday. Room for two in the car."),
@@ -190,7 +190,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     s.counts(&foraging, 2, 0, Some(&said[0]))?;
     // Its admins allow five reactions (`adapter.rs`); ours is one of them, and a second would
     // replace it, as Telegram has it without Premium.
-    reacted(s, &foraging, &said[0], &[("🔥", 3, false), ("❤", 2, true)])?;
+    reacted(s, &foraging, &said[0], &[("🔥", 3, false, vec![cast[INES].id.clone(), cast[MARA].id.clone(), cast[HARUTO].id.clone()]), ("❤", 2, true, vec![ME.to_owned(), cast[LENA].id.clone()])])?;
     let mut mention = s.message(&account, &cast[INES], 10, "@Robin Vale are you bringing the basket?");
     mention.mentions_me = true;
     s.post(&foraging, &mention)?;
@@ -199,7 +199,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     talk(s, ConversationRow {
         avatar,
         filing: Some(Filing { folders: folders(&["family"]), ..Filing::default() }),
-        ..ConversationRow::new("g8002", Group, "Family")
+        ..super::demo_row("g8002", Group, "Family")
     }, &[(ROSA, 200, "Photos from the weekend 💛"), (usize::MAX, 190, "Lovely!")])?;
 
     // A channel: no sender in its preview, read-only, a sponsored message at its foot that is
@@ -211,7 +211,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         read_only: true,
         avatar,
         filing: Some(Filing { folders: folders(&["channels"]), ..Filing::default() }),
-        ..ConversationRow::new(CHANNEL, Announcement, "Lichen Daily")
+        ..super::demo_row(CHANNEL, Announcement, "Lichen Daily")
     }, &[])?;
     let said = [
         s.say(&channel, &poster("Lichen Daily"), 2000, "Xanthoria parietina: the orange one on every wall by the sea.")?,
@@ -227,20 +227,20 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         s.store.set_preview(&channel, &line)?;
     }
     s.counts(&channel, 4, 0, Some(&said[0]))?;
-    reacted(s, &channel, &said[1], &[("👍", 14, false), ("🔥", 6, false)])?;
+    reacted(s, &channel, &said[1], &[("👍", 14, false, Vec::new()), ("🔥", 6, false, Vec::new())])?;
 
     // A forum: topics under it, pinned first, one unread.
     let avatar = s.cover(&account, FORUM, "group-mycology.webp")?;
     s.conversation(&account, ConversationRow {
         avatar,
         filing: Some(Filing { folders: folders(&["work"]), ..Filing::default() }),
-        ..ConversationRow::new(FORUM, Forum, "Mycology Forum")
+        ..super::demo_row(FORUM, Forum, "Mycology Forum")
     })?;
     for (id, title, pin, minutes, unread) in [("c9100-1", "General", Some(0), 400, 0), ("c9100-2", "ID requests", None, 5, 3), ("c9100-3", "Events", None, 900, 0)] {
         let topic = s.conversation(&account, ConversationRow {
             parent: Some(FORUM.to_owned()),
             filing: Some(Filing { pin, ..Filing::default() }),
-            ..ConversationRow::new(id, Thread, title)
+            ..super::demo_row(id, Thread, title)
         })?;
         s.say(&topic, &cast[(minutes as usize) % 4], minutes, "Photos of the gills, please, and a spore print if you have one.")?;
         s.counts(&topic, unread, 0, None)?;
@@ -254,7 +254,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         avatar,
         filing: Some(Filing { archived: true, folders: folders(&["channels"]), ..Filing::default() }),
         read_only: true,
-        ..ConversationRow::new("c9002", Announcement, "Trail Conditions")
+        ..super::demo_row("c9002", Announcement, "Trail Conditions")
     }, &[])?;
     s.say(&trail, &poster("Trail Conditions"), 1500, "Ridge loop closed until April.")?;
     s.store.set_muted(&trail, true)?;
@@ -262,7 +262,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     let (flat, said) = talk(s, ConversationRow {
         avatar,
         filing: Some(Filing { archived: true, ..Filing::default() }),
-        ..ConversationRow::new("g8003", Group, "Old Flatshare")
+        ..super::demo_row("g8003", Group, "Old Flatshare")
     }, &[(PAVEL, 20_000, "Who took the good pan?"), (HARUTO, 19_000, "Not me.")])?;
     s.counts(&flat, 1, 0, Some(&said[0]))?;
 

@@ -1,0 +1,12 @@
+{
+  "id": "signal-sticker-packs-from-storage",
+  "title": "A sticker pack the phone keeps in the storage service is in the picker on a freshly linked device, and a removal takes it out",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run desktop chatd. The sticker pack list is read and kept by the desktop's chatd.",
+    "ios": "The phone proof build does not run desktop chatd. The sticker pack list is read and kept by the desktop's chatd."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

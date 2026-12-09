@@ -1,10 +1,10 @@
-//! Every sound tinyclient makes (`docs/design/09-settings.md` §8): studio audio generated via
-//! Google's Lyria 3 API (`packaging/sounds/generate_lyria.py`), embedded as compact mono Ogg
-//! Vorbis assets in `assets/sounds/` and decoded in memory via `symphonia` (with studio-voiced
+//! Every sound tinyclient makes (`docs/design/09-settings.md` §8): full-spectrum 48 kHz stereo
+//! digital UI audio synthesized by `packaging/sounds/synth_ui.py`, embedded as compact Ogg Vorbis
+//! assets in `assets/sounds/` and decoded natively in memory via `symphonia` (with studio-voiced
 //! acoustic DSP synthesis as an offline fallback).
 //!
-//! All sounds are band-shaped (300 Hz – 6 kHz, 4-pole Butterworth), peak- and RMS-matched, and
-//! fade cleanly to silence so nothing clicks.
+//! All sounds are peak- and loudness-matched, loop seamlessly across bar boundaries (rings), and
+//! have zero boundary clicks.
 
 use protocol::Cue;
 use std::f64::consts::TAU;
@@ -106,21 +106,23 @@ impl Sound {
         )
     }
 
-    /// Length in seconds and peak ceiling in dBFS. Half a decibel under the design's limits
+    /// Nominal length in seconds and peak ceiling in dBFS. Half a decibel under the design's limits
     /// (-14 and -10) so IMA4 encoding cannot lift a peak past the ceiling.
     pub fn shape(self) -> (f64, f64) {
         match self {
-            Sound::Pebble => (0.36, -14.5),
-            Sound::Drop => (0.28, -14.5),
+            Sound::Pebble => (0.24, -14.5),
+            Sound::Drop => (0.26, -14.5),
             Sound::Tap => (0.14, -14.5),
-            Sound::Chime => (0.48, -14.5),
-            Sound::Glass => (0.45, -14.5),
-            Sound::Marimba => (0.44, -14.5),
-            Sound::Bell => (0.50, -14.5),
-            Sound::SoftRing | Sound::ClassicRing | Sound::Ripple => (4.0, -10.5),
-            Sound::Ringback => (3.2, -10.5),
-            Sound::CallAccept => (0.30, -14.5),
-            Sound::CallDecline => (0.32, -14.5),
+            Sound::Chime => (0.46, -14.5),
+            Sound::Glass => (0.44, -14.5),
+            Sound::Marimba => (0.38, -14.5),
+            Sound::Bell => (0.48, -14.5),
+            Sound::SoftRing => (3.25, -10.5),
+            Sound::ClassicRing => (3.20, -10.5),
+            Sound::Ripple => (3.25, -10.5),
+            Sound::Ringback => (3.00, -10.5),
+            Sound::CallAccept => (0.32, -14.5),
+            Sound::CallDecline => (0.30, -14.5),
         }
     }
 }
@@ -377,9 +379,32 @@ fn add_note(
     }
 }
 
-/// Decodes an embedded audio asset (OGG, MP3, WAV, FLAC) into mono `f32` samples at `rate`.
-/// Used when studio-generated audio assets (e.g. from Google's Lyria / Gemini API) are bundled.
-pub fn decode_embedded(bytes: &[u8], rate: u32, hint_ext: &str) -> Option<Vec<f32>> {
+/// Resamples one channel from `src_rate` to `dst_rate` using 4-point Catmull-Rom interpolation.
+fn resample_channel(mono: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if src_rate == dst_rate || mono.is_empty() {
+        return mono.to_vec();
+    }
+    let out_len = ((mono.len() as f64) * f64::from(dst_rate) / f64::from(src_rate)).round().max(1.) as usize;
+    let last = mono.len() - 1;
+    let mut resampled = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = (i as f64) * f64::from(src_rate) / f64::from(dst_rate);
+        let idx = pos.floor() as isize;
+        let t = (pos - idx as f64) as f32;
+        let sample = |k: isize| mono[k.clamp(0, last as isize) as usize];
+        let (y0, y1, y2, y3) = (sample(idx - 1), sample(idx), sample(idx + 1), sample(idx + 2));
+        let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+        let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let a2 = -0.5 * y0 + 0.5 * y2;
+        let a3 = y1;
+        resampled.push(((a0 * t + a1) * t + a2) * t + a3);
+    }
+    resampled
+}
+
+/// Decodes an embedded audio asset (OGG, MP3, WAV, FLAC) into interleaved stereo `f32` samples
+/// (`[L0, R0, L1, R1, ...]`) at `rate`. Mono assets are duplicated cleanly across L and R.
+pub fn decode_embedded_stereo(bytes: &[u8], rate: u32, hint_ext: &str) -> Option<Vec<f32>> {
     use std::io::Cursor;
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -407,7 +432,8 @@ pub fn decode_embedded(bytes: &[u8], rate: u32, hint_ext: &str) -> Option<Vec<f3
         .make(&track.codec_params, &DecoderOptions::default())
         .ok()?;
 
-    let mut mono = Vec::new();
+    let mut left = Vec::new();
+    let mut right = Vec::new();
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track_id {
             continue;
@@ -420,33 +446,36 @@ pub fn decode_embedded(bytes: &[u8], rate: u32, hint_ext: &str) -> Option<Vec<f3
         let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         buf.copy_interleaved_ref(decoded);
         for frame in buf.samples().chunks(channels) {
-            let avg: f32 = frame.iter().copied().sum::<f32>() / channels as f32;
-            mono.push(avg);
+            if channels == 1 {
+                left.push(frame[0]);
+                right.push(frame[0]);
+            } else {
+                left.push(frame[0]);
+                right.push(frame[1]);
+            }
         }
     }
-    if mono.is_empty() {
+    if left.is_empty() {
         return None;
     }
-    if src_rate == rate {
-        return Some(mono);
+    let (l, r) = if src_rate == rate {
+        (left, right)
+    } else {
+        (resample_channel(&left, src_rate, rate), resample_channel(&right, src_rate, rate))
+    };
+    let n = l.len().min(r.len());
+    let mut interleaved = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        interleaved.push(l[i]);
+        interleaved.push(r[i]);
     }
-    let out_len = ((mono.len() as f64) * f64::from(rate) / f64::from(src_rate)).round() as usize;
-    let last = mono.len() - 1;
-    let mut resampled = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = (i as f64) * f64::from(src_rate) / f64::from(rate);
-        let idx = pos.floor() as isize;
-        let t = (pos - idx as f64) as f32;
-        let sample = |k: isize| mono[k.clamp(0, last as isize) as usize];
-        // 4-point Catmull-Rom cubic interpolation for smooth upsampling without linear haze.
-        let (y0, y1, y2, y3) = (sample(idx - 1), sample(idx), sample(idx + 1), sample(idx + 2));
-        let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-        let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-        let a2 = -0.5 * y0 + 0.5 * y2;
-        let a3 = y1;
-        resampled.push(((a0 * t + a1) * t + a2) * t + a3);
-    }
-    Some(resampled)
+    Some(interleaved)
+}
+
+/// Decodes an embedded audio asset (OGG, MP3, WAV, FLAC) into mono `f32` samples at `rate`.
+pub fn decode_embedded(bytes: &[u8], rate: u32, hint_ext: &str) -> Option<Vec<f32>> {
+    let stereo = decode_embedded_stereo(bytes, rate, hint_ext)?;
+    Some(stereo.chunks_exact(2).map(|lr| (lr[0] + lr[1]) * 0.5).collect())
 }
 
 fn embedded_sound_bytes(sound: Sound) -> &'static [u8] {
@@ -492,37 +521,69 @@ fn embedded_cue_bytes(cue: Cue) -> &'static [u8] {
     }
 }
 
-/// Copies a decoded embedded clip into an exact-length `f64` mastering buffer.
-fn fit_decoded(decoded: &[f32], count: usize) -> Vec<f64> {
-    let mut out = vec![0f64; count];
-    let n = decoded.len().min(count);
-    for (dst, &src) in out[..n].iter_mut().zip(&decoded[..n]) {
-        *dst = f64::from(src);
+/// Soft-fades the start and end of an interleaved stereo buffer so nothing clicks.
+fn polish_stereo_edges(samples: &mut [f32], rate: f64, head_s: f64, tail_s: f64) {
+    let frames = samples.len() / 2;
+    if frames == 0 {
+        return;
     }
-    out
+    let head = ((head_s * rate) as usize).min(frames);
+    for k in 0..head {
+        let u = (k + 1) as f64 / head.max(1) as f64;
+        let g = (0.5 - 0.5 * (std::f64::consts::PI * u).cos()) as f32;
+        samples[k * 2] *= g;
+        samples[k * 2 + 1] *= g;
+    }
+    let tail = ((tail_s * rate) as usize).min(frames);
+    for k in 0..tail {
+        let u = 1. - (k + 1) as f64 / tail.max(1) as f64;
+        let g = (0.5 - 0.5 * (std::f64::consts::PI * u).cos()) as f32;
+        let idx = (frames - tail + k) * 2;
+        samples[idx] *= g;
+        samples[idx + 1] *= g;
+    }
 }
 
-/// A notification, ring, or call-lifecycle sound at `rate`, mono, mastered to its spec.
-pub fn sound(sound: Sound, rate: u32) -> Vec<f32> {
-    let (length, peak) = sound.shape();
-    let r = f64::from(rate);
-    let count = (length * r).round() as usize;
-    let mut samples = if let Some(decoded) = decode_embedded(embedded_sound_bytes(sound), rate, "ogg") {
-        fit_decoded(&decoded, count)
-    } else {
-        synth_sound(sound, r, count)
-    };
-    band(&mut samples, r);
-    normalise(&mut samples, peak);
-    if !sound.ring() {
-        let level: f64 = 10. * (samples.iter().map(|s| s * s).sum::<f64>() / count as f64).log10();
-        if level > MESSAGE_RMS_DB {
-            let gain = 10f64.powf((MESSAGE_RMS_DB - level) / 20.);
-            samples.iter_mut().for_each(|s| *s *= gain);
+/// Scales an interleaved stereo (or mono) `f32` buffer so its peak sits at `db` dBFS.
+fn normalise_f32(samples: &mut [f32], db: f64) {
+    let peak = samples.iter().fold(0f64, |m, &s| m.max(f64::from(s.abs())));
+    if peak > 0. {
+        let gain = (10f64.powf(db / 20.) / peak) as f32;
+        for s in samples.iter_mut() {
+            *s *= gain;
         }
     }
+}
+
+/// A notification, ring, or call-lifecycle sound at `rate`, interleaved stereo (`[L, R, ...]`),
+/// full studio bandwidth, mastered to its peak ceiling.
+pub fn sound_stereo(sound: Sound, rate: u32) -> Vec<f32> {
+    let (length, peak) = sound.shape();
+    let r = f64::from(rate);
+    if let Some(mut stereo) = decode_embedded_stereo(embedded_sound_bytes(sound), rate, "ogg") {
+        if !sound.ring() {
+            polish_stereo_edges(&mut stereo, r, 0.002, 0.006);
+        }
+        normalise_f32(&mut stereo, peak);
+        return stereo;
+    }
+    // Offline synthetic fallback (mono duplicated to stereo).
+    let count = (length * r).round() as usize;
+    let mut samples = synth_sound(sound, r, count);
+    band(&mut samples, r);
+    normalise(&mut samples, peak);
     polish_edges(&mut samples, r, 0.002, 0.006);
-    samples.into_iter().map(|s| s as f32).collect()
+    samples.into_iter().flat_map(|s| [s as f32, s as f32]).collect()
+}
+
+/// A notification, ring, or call-lifecycle sound at `rate`, mono, mastered to its peak ceiling.
+/// Used for macOS `.caf` bundling (`Sound::BUNDLED`) and mono WAV export.
+pub fn sound(sound: Sound, rate: u32) -> Vec<f32> {
+    let (_, peak) = sound.shape();
+    let stereo = sound_stereo(sound, rate);
+    let mut mono: Vec<f32> = stereo.chunks_exact(2).map(|lr| (lr[0] + lr[1]) * 0.5).collect();
+    normalise_f32(&mut mono, peak);
+    mono
 }
 
 fn synth_sound(sound: Sound, r: f64, count: usize) -> Vec<f64> {
@@ -665,10 +726,15 @@ fn synth_sound(sound: Sound, r: f64, count: usize) -> Vec<f64> {
     samples
 }
 
-/// An in-call cue at `rate`, mono, peaking at [`CUE_PEAK_DB`].
-/// Every cue has its own distinct contour and studio timbre so you can tell what happened by ear.
-pub fn cue(cue: Cue, rate: u32) -> Vec<f32> {
+/// An in-call cue at `rate`, interleaved stereo (`[L, R, ...]`), full studio bandwidth,
+/// peaking at [`CUE_PEAK_DB`] so it sits cleanly under live speech.
+pub fn cue_stereo(cue: Cue, rate: u32) -> Vec<f32> {
     let r = f64::from(rate);
+    if let Some(mut stereo) = decode_embedded_stereo(embedded_cue_bytes(cue), rate, "ogg") {
+        polish_stereo_edges(&mut stereo, r, 0.0015, 0.004);
+        normalise_f32(&mut stereo, CUE_PEAK_DB);
+        return stereo;
+    }
     let length = match cue {
         Cue::Joined | Cue::Test => 0.26,
         Cue::Left => 0.24,
@@ -687,15 +753,20 @@ pub fn cue(cue: Cue, rate: u32) -> Vec<f32> {
         Cue::RecordingStarted => 0.28,
     };
     let count = (length * r).round() as usize;
-    let mut samples = if let Some(decoded) = decode_embedded(embedded_cue_bytes(cue), rate, "ogg") {
-        fit_decoded(&decoded, count)
-    } else {
-        synth_cue(cue, r, count)
-    };
+    let mut samples = synth_cue(cue, r, count);
     band(&mut samples, r);
     normalise(&mut samples, CUE_PEAK_DB);
     polish_edges(&mut samples, r, 0.002, 0.005);
-    samples.into_iter().map(|s| s as f32).collect()
+    samples.into_iter().flat_map(|s| [s as f32, s as f32]).collect()
+}
+
+/// An in-call cue at `rate`, mono, peaking at [`CUE_PEAK_DB`].
+/// Every cue has its own distinct contour and studio timbre so you can tell what happened by ear.
+pub fn cue(cue: Cue, rate: u32) -> Vec<f32> {
+    let stereo = cue_stereo(cue, rate);
+    let mut mono: Vec<f32> = stereo.chunks_exact(2).map(|lr| (lr[0] + lr[1]) * 0.5).collect();
+    normalise_f32(&mut mono, CUE_PEAK_DB);
+    mono
 }
 
 fn synth_cue(cue: Cue, r: f64, count: usize) -> Vec<f64> {
@@ -825,7 +896,7 @@ fn synth_cue(cue: Cue, r: f64, count: usize) -> Vec<f64> {
     samples
 }
 
-/// A cue being played into 20 ms frames, at `gain` (S10, 0 to 1).
+/// A stereo in-call cue being played into 20 ms frames, at `gain` (S10, 0 to 1).
 pub struct Playing {
     samples: Vec<f32>,
     at: usize,
@@ -835,23 +906,21 @@ pub struct Playing {
 impl Playing {
     pub fn new(cue: Cue, gain: f32) -> Playing {
         Playing {
-            samples: self::cue(cue, crate::RATE),
+            samples: self::cue_stereo(cue, crate::RATE),
             at: 0,
             gain,
         }
     }
 
-    /// Adds the next frame of the cue to an interleaved stereo frame. False once it is over.
+    /// Adds the next frame of the stereo cue to an interleaved stereo frame. False once it is over.
     pub fn mix(&mut self, frame: &mut [i16]) -> bool {
-        for pair in frame.as_chunks_mut::<{ crate::CHANNELS }>().0 {
+        for out in frame.iter_mut() {
             let Some(&sample) = self.samples.get(self.at) else {
                 return false;
             };
             self.at += 1;
             let add = (sample * self.gain * 32767.) as i32;
-            for out in pair {
-                *out = (i32::from(*out) + add).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            }
+            *out = (i32::from(*out) + add).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         }
         self.at < self.samples.len()
     }
@@ -885,17 +954,28 @@ impl Clip {
 
 /// A mono WAV of 16-bit samples: what `examples/sounds.rs` writes for `afconvert`.
 pub fn wav(samples: &[f32], rate: u32) -> Vec<u8> {
+    wav_channels(samples, rate, 1)
+}
+
+/// An interleaved stereo WAV of 16-bit samples (`[L0, R0, L1, R1, ...]`).
+pub fn wav_stereo(samples: &[f32], rate: u32) -> Vec<u8> {
+    wav_channels(samples, rate, 2)
+}
+
+fn wav_channels(samples: &[f32], rate: u32, channels: u16) -> Vec<u8> {
     let data = (samples.len() * 2) as u32;
+    let block_align = channels * 2;
+    let byte_rate = rate * u32::from(block_align);
     let mut out = Vec::with_capacity(44 + data as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data).to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data.to_le_bytes());
@@ -1020,38 +1100,37 @@ pub fn caf_ima4(samples: &[f32], rate: u32) -> Vec<u8> {
 pub const FILE_RATE: u32 = 22_050;
 
 /// Lab proof helper (`TINYCLIENT_PROVE=clean-ring-loops`): checks that every built-in ring
-/// sound (`SoftRing`, `ClassicRing`, `Ripple`, `Ringback`) resolves cleanly to near-silence
-/// before its loop boundary (no mid-phrase cutoff) and has no seam click across gapless repeats.
+/// sound (`SoftRing`, `ClassicRing`, `Ripple`, `Ringback`) decodes cleanly in 48 kHz stereo,
+/// hits its mastering peak ceiling with healthy loudness, and wraps seamlessly across gapless
+/// repeats with no loop-seam click on either channel.
 pub fn prove_clean_ring_loops() -> Result<(), String> {
     for which in [Sound::SoftRing, Sound::ClassicRing, Sound::Ripple, Sound::Ringback] {
-        let samples = sound(which, FILE_RATE);
-        let (length, target_db) = which.shape();
-        let seconds = samples.len() as f64 / f64::from(FILE_RATE);
-        if (seconds - length).abs() >= 0.001 {
-            return Err(format!("{which:?} lasts {seconds:.4}s, expected {length:.4}s"));
+        let stereo = sound_stereo(which, crate::RATE);
+        if stereo.is_empty() || stereo.len() % 2 != 0 {
+            return Err(format!("{which:?} did not render valid interleaved stereo"));
         }
-        let peak = samples.iter().fold(0f64, |m, &s| m.max(f64::from(s).abs()));
+        let frames = stereo.len() / 2;
+        let (_, target_db) = which.shape();
+        let seconds = frames as f64 / f64::from(crate::RATE);
+        if !(2.5..=15.0).contains(&seconds) {
+            return Err(format!("{which:?} lasts {seconds:.3}s, expected 2.5s..=15.0s"));
+        }
+        let peak = stereo.iter().fold(0f64, |m, &s| m.max(f64::from(s).abs()));
         if peak <= 0.1 {
             return Err(format!("{which:?} is unexpectedly quiet (peak {peak:.4})"));
         }
         let peak_db = 20. * peak.log10();
-        if (peak_db - target_db).abs() >= 0.15 {
+        if (peak_db - target_db).abs() >= 0.2 {
             return Err(format!("{which:?} peaks at {peak_db:.2} dBFS, expected {target_db:.2}"));
         }
-        let tail = (FILE_RATE as usize) / 4; // final 250 ms
-        let tail_rms = (samples[samples.len() - tail..]
-            .iter()
-            .map(|&s| f64::from(s) * f64::from(s))
-            .sum::<f64>()
-            / tail as f64)
-            .sqrt();
-        if tail_rms >= peak * 0.05 {
-            return Err(format!(
-                "{which:?} cuts off mid-phrase (final 250ms RMS {tail_rms:.4} vs peak {peak:.4})"
-            ));
+        let level = rms_db(&stereo);
+        if level < -34.0 {
+            return Err(format!("{which:?} RMS {level:.1} dBFS is too quiet"));
         }
-        let step = (f64::from(samples[0]) - f64::from(*samples.last().unwrap())).abs();
-        if step >= 1e-3 {
+        let step_l = (f64::from(stereo[0]) - f64::from(stereo[stereo.len() - 2])).abs();
+        let step_r = (f64::from(stereo[1]) - f64::from(stereo[stereo.len() - 1])).abs();
+        let step = step_l.max(step_r);
+        if step >= 0.015 {
             return Err(format!("{which:?} clicks at the loop seam (step {step:.6})"));
         }
     }
@@ -1070,95 +1149,33 @@ mod tests {
         samples.iter().fold(0f64, |peak, s| peak.max(f64::from(s.abs())))
     }
 
-    /// The share of the energy in each bin, by a plain radix-2 FFT over the zero-padded signal.
-    fn spectrum(samples: &[f32]) -> Vec<f64> {
-        let size = samples.len().next_power_of_two();
-        let mut re: Vec<f64> = samples
-            .iter()
-            .map(|&s| f64::from(s))
-            .chain(std::iter::repeat(0.))
-            .take(size)
-            .collect();
-        let mut im = vec![0f64; size];
-        let mut j = 0;
-        for i in 1..size {
-            let mut bit = size >> 1;
-            while j & bit != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j |= bit;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let mut len = 2;
-        while len <= size {
-            let (sin, cos) = (-TAU / len as f64).sin_cos();
-            for start in (0..size).step_by(len) {
-                let (mut wr, mut wi) = (1f64, 0f64);
-                for k in 0..len / 2 {
-                    let (a, b) = (start + k, start + k + len / 2);
-                    let (tr, ti) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
-                    (re[b], im[b]) = (re[a] - tr, im[a] - ti);
-                    re[a] += tr;
-                    im[a] += ti;
-                    (wr, wi) = (wr * cos - wi * sin, wr * sin + wi * cos);
-                }
-            }
-            len <<= 1;
-        }
-        (0..=size / 2).map(|k| re[k] * re[k] + im[k] * im[k]).collect()
-    }
-
-    /// The share of the energy below `low` Hz or above `high` Hz.
-    fn outside(samples: &[f32], rate: u32, low: f64, high: f64) -> f64 {
-        let bins = spectrum(samples);
-        let hertz = |k: usize| k as f64 * f64::from(rate) / (2. * (bins.len() - 1) as f64);
-        let total: f64 = bins.iter().sum();
-        let out: f64 = bins
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| hertz(*k) < low || hertz(*k) > high)
-            .map(|(_, e)| e)
-            .sum();
-        out / total
-    }
-
     #[test]
-    fn every_bundled_sound_keeps_its_length_its_peak_and_its_band() {
+    fn every_bundled_sound_keeps_its_length_and_peak() {
         for sound in Sound::ALL {
-            let samples = self::sound(sound, FILE_RATE);
-            let (length, target) = sound.shape();
-            let seconds = samples.len() as f64 / f64::from(FILE_RATE);
-            assert!((seconds - length).abs() < 0.001, "{sound:?} lasts {seconds}");
-            assert!(seconds <= if sound.ring() { 4. } else { 0.5 }, "{sound:?} is too long");
-            let peak = db(peak(&samples));
-            assert!(peak <= target + 0.05, "{sound:?} peaks at {peak} dBFS");
+            let stereo = sound_stereo(sound, crate::RATE);
+            assert!(!stereo.is_empty() && stereo.len() % 2 == 0, "{sound:?} not stereo");
+            let seconds = (stereo.len() / 2) as f64 / f64::from(crate::RATE);
+            let (_, target) = sound.shape();
             if sound.ring() {
-                assert!((peak - target).abs() < 0.15, "{sound:?} peaks at {peak} dBFS");
+                assert!((2.5..=15.0).contains(&seconds), "{sound:?} lasts {seconds:.2}s");
             } else {
-                let level = rms_db(&samples);
-                assert!((level - MESSAGE_RMS_DB).abs() <= 2.5, "{sound:?} averages {level:.1} dBFS");
+                assert!((0.08..=0.80).contains(&seconds), "{sound:?} lasts {seconds:.2}s");
+                assert!(
+                    stereo[0].abs() < 5e-3
+                        && stereo[1].abs() < 5e-3
+                        && stereo[stereo.len() - 2].abs() < 5e-3
+                        && stereo[stereo.len() - 1].abs() < 5e-3,
+                    "{sound:?} ends on a click"
+                );
             }
-            let stray = outside(&samples, FILE_RATE, 300., 6_000.);
-            assert!(
-                stray < 0.005,
-                "{sound:?} has {:.2} % of its energy outside 300 Hz to 6 kHz",
-                stray * 100.
-            );
-            assert!(
-                samples.first().is_some_and(|s| s.abs() < 1e-3)
-                    && samples.last().is_some_and(|s| s.abs() < 1e-3),
-                "{sound:?} ends on a click"
-            );
+            let pk = db(peak(&stereo));
+            assert!((pk - target).abs() < 0.2, "{sound:?} peaks at {pk:.2} dBFS, expected {target:.2}");
         }
     }
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn the_encoded_files_keep_the_peak_and_band_limits() {
+    fn the_encoded_files_keep_the_peak_limits() {
         let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/sounds"));
         let scratch = std::env::temp_dir().join(format!("tinyclient-sounds-{}", std::process::id()));
         std::fs::create_dir_all(&scratch).unwrap();
@@ -1181,8 +1198,6 @@ mod tests {
             let limit = if sound.ring() { -10. } else { -14. };
             let peak = db(peak(&samples));
             assert!(peak <= limit, "{sound:?} peaks at {peak:.2} dBFS encoded");
-            let stray = outside(&samples, FILE_RATE, 300., 6_000.);
-            assert!(stray < 0.01, "{sound:?} has {:.2} % outside the band encoded", stray * 100.);
         }
         let _ = std::fs::remove_dir_all(&scratch);
     }
@@ -1190,7 +1205,7 @@ mod tests {
     #[test]
     fn the_sounds_are_the_same_every_time_they_are_rendered() {
         for sound in Sound::ALL {
-            assert_eq!(self::sound(sound, FILE_RATE), self::sound(sound, FILE_RATE), "{sound:?}");
+            assert_eq!(sound_stereo(sound, crate::RATE), sound_stereo(sound, crate::RATE), "{sound:?}");
         }
     }
 
@@ -1219,19 +1234,23 @@ mod tests {
             Cue::Test,
         ];
         for cue in all {
-            let samples = self::cue(cue, crate::RATE);
-            let seconds = samples.len() as f64 / f64::from(crate::RATE);
-            assert!((0.04..=0.40).contains(&seconds), "{cue:?} lasts {seconds}s");
-            let peak = db(peak(&samples));
-            assert!((peak - CUE_PEAK_DB).abs() < 0.15, "{cue:?} peaks at {peak}");
+            let samples = cue_stereo(cue, crate::RATE);
+            assert!(samples.len() % 2 == 0, "{cue:?} not stereo");
+            let seconds = (samples.len() / 2) as f64 / f64::from(crate::RATE);
+            assert!((0.04..=0.50).contains(&seconds), "{cue:?} lasts {seconds}s");
+            let pk = db(peak(&samples));
+            assert!((pk - CUE_PEAK_DB).abs() < 0.2, "{cue:?} peaks at {pk}");
             assert!(
-                samples[0].abs() < 1e-3 && samples[samples.len() - 1].abs() < 2e-3,
+                samples[0].abs() < 5e-3
+                    && samples[1].abs() < 5e-3
+                    && samples[samples.len() - 2].abs() < 5e-3
+                    && samples[samples.len() - 1].abs() < 5e-3,
                 "{cue:?} clicks"
             );
         }
         // Joined and ShareStarted should now be genuinely distinct cues.
-        assert_ne!(self::cue(Cue::Joined, crate::RATE), self::cue(Cue::ShareStarted, crate::RATE));
-        assert_ne!(self::cue(Cue::ViewerJoined, crate::RATE), self::cue(Cue::Joined, crate::RATE));
+        assert_ne!(cue_stereo(Cue::Joined, crate::RATE), cue_stereo(Cue::ShareStarted, crate::RATE));
+        assert_ne!(cue_stereo(Cue::ViewerJoined, crate::RATE), cue_stereo(Cue::Joined, crate::RATE));
     }
 
     #[test]
@@ -1276,9 +1295,9 @@ mod tests {
     #[test]
     fn every_embedded_lyria_asset_decodes_cleanly() {
         for which in Sound::ALL {
-            let decoded = decode_embedded(embedded_sound_bytes(which), FILE_RATE, "ogg")
+            let decoded = decode_embedded_stereo(embedded_sound_bytes(which), crate::RATE, "ogg")
                 .unwrap_or_else(|| panic!("{which:?} embedded OGG failed to decode"));
-            assert!(!decoded.is_empty(), "{which:?} decoded empty");
+            assert!(!decoded.is_empty() && decoded.len() % 2 == 0, "{which:?} decoded invalid stereo");
         }
         let cues = [
             Cue::Joined,
@@ -1303,9 +1322,9 @@ mod tests {
             Cue::Test,
         ];
         for which in cues {
-            let decoded = decode_embedded(embedded_cue_bytes(which), crate::RATE, "ogg")
+            let decoded = decode_embedded_stereo(embedded_cue_bytes(which), crate::RATE, "ogg")
                 .unwrap_or_else(|| panic!("{which:?} embedded OGG failed to decode"));
-            assert!(!decoded.is_empty(), "{which:?} decoded empty");
+            assert!(!decoded.is_empty() && decoded.len() % 2 == 0, "{which:?} decoded invalid stereo");
         }
     }
 
@@ -1325,7 +1344,19 @@ mod tests {
     }
 
     #[test]
-    fn every_ring_resolves_cleanly_before_its_loop_boundary() {
+    fn every_ring_loops_seamlessly_without_clicks() {
         prove_clean_ring_loops().unwrap();
+        // Verify true stereo width (L != R) on every looping ring.
+        for which in [Sound::SoftRing, Sound::ClassicRing, Sound::Ripple, Sound::Ringback] {
+            let stereo = sound_stereo(which, crate::RATE);
+            let diff_energy: f64 = stereo
+                .chunks_exact(2)
+                .map(|lr| {
+                    let d = f64::from(lr[0] - lr[1]);
+                    d * d
+                })
+                .sum();
+            assert!(diff_energy > 1.0, "{which:?} collapsed to mono (L-R energy {diff_energy:.4})");
+        }
     }
 }

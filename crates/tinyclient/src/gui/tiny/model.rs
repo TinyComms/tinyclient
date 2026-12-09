@@ -66,6 +66,61 @@ pub fn may(community: &TinyCommunity) -> May {
     }
 }
 
+/// How much of the server this account runs, worked out from what it may do and never from a role's
+/// name: a custom "Wardens" role with kick and ban rights is a Moderator here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoleTier {
+    Member,
+    Moderator,
+    Admin,
+    Owner,
+}
+
+impl RoleTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            RoleTier::Member => "Member",
+            RoleTier::Moderator => "Moderator",
+            RoleTier::Admin => "Admin",
+            RoleTier::Owner => "Owner",
+        }
+    }
+}
+
+/// Owner; else Admin with any of the server, role, channel or bot powers; else Moderator with any
+/// of kick, ban, timeout, voice moderation, reports or the audit log; else Member. A server from
+/// before roles has only the saved role.
+pub fn role_tier(community: &TinyCommunity) -> RoleTier {
+    let Some(access) = community.access.as_ref() else {
+        return match community.role.to_ascii_lowercase().as_str() {
+            "owner" => RoleTier::Owner,
+            "admin" => RoleTier::Admin,
+            _ => RoleTier::Member,
+        };
+    };
+    if access.owner {
+        return RoleTier::Owner;
+    }
+    let any = |mask: u64| access.bits() & mask != 0;
+    // Bots are managed with the server's own settings, so they ride on the server bit.
+    if any(protocol::TINY_MANAGE_SERVER | protocol::TINY_MANAGE_ROLES | protocol::TINY_MANAGE_CHANNELS) {
+        return RoleTier::Admin;
+    }
+    let moderation = protocol::TINY_KICK_MEMBERS
+        | protocol::TINY_BAN_MEMBERS
+        | protocol::TINY_TIMEOUT_MEMBERS
+        | TINY_MUTE_MEMBERS
+        | TINY_DEAFEN_MEMBERS
+        | TINY_MOVE_MEMBERS
+        | TINY_DISCONNECT_MEMBERS
+        | protocol::TINY_MANAGE_REPORTS
+        | protocol::TINY_VIEW_AUDIT_LOG;
+    if any(moderation) {
+        return RoleTier::Moderator;
+    }
+    RoleTier::Member
+}
+
 /// A name to show for someone, and their email when that is all there is to go by.
 pub fn name_of(member: &TinyMember) -> String {
     if !member.display_name.trim().is_empty() {
@@ -789,6 +844,31 @@ pub fn relative(now: i64, then: i64) -> String {
     if ahead { format!("in {words}") } else { format!("{words} ago") }
 }
 
+/// A community with nothing in it, for the tests of the panes that read one.
+#[cfg(test)]
+pub(super) fn blank_community() -> TinyCommunity {
+    TinyCommunity {
+        role: "member".into(),
+        members: vec![],
+        invites: vec![],
+        audit: vec![],
+        origin: "https://tiny.example".into(),
+        rooms: vec![],
+        channels: vec![],
+        online: vec![],
+        media: "up".into(),
+        capabilities: protocol::TinyCapabilities::default(),
+        access: None,
+        me: "me".into(),
+        server: None,
+        roles: vec![],
+        categories: vec![],
+        bans: vec![],
+        provider: String::new(),
+        new_devices: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1200,5 +1280,32 @@ mod tests {
             hidden: 40 - SIDEBAR_SEAT_CAP,
             expanded: true,
         }));
+    }
+
+    #[test]
+    fn role_tier_comes_from_what_is_allowed() {
+        let mut community = modern();
+        assert_eq!(role_tier(&community), RoleTier::Admin);
+        community.access = Some(TinyAccess { owner: true, roles: vec![], permissions: 0, rank: 9 });
+        assert_eq!(role_tier(&community), RoleTier::Owner);
+        // A custom role named anything, holding only kick and timeout, is a moderator.
+        community.access = Some(TinyAccess { owner: false, roles: vec!["wardens".into()], permissions: TINY_EVERYONE_DEFAULT | protocol::TINY_KICK_MEMBERS | protocol::TINY_TIMEOUT_MEMBERS, rank: 1 });
+        assert_eq!(role_tier(&community), RoleTier::Moderator);
+        community.access = Some(TinyAccess { owner: false, roles: vec!["admin".into()], permissions: TINY_EVERYONE_DEFAULT | protocol::TINY_VIEW_AUDIT_LOG, rank: 1 });
+        assert_eq!(role_tier(&community), RoleTier::Moderator);
+        community.access = Some(TinyAccess { owner: false, roles: vec!["crew".into()], permissions: TINY_EVERYONE_DEFAULT, rank: 0 });
+        assert_eq!(role_tier(&community), RoleTier::Member);
+        // The role called "Admin" does not make an admin; its permissions do.
+        community.access = Some(TinyAccess { owner: false, roles: vec!["admin".into()], permissions: TINY_EVERYONE_DEFAULT | protocol::TINY_MANAGE_ROLES, rank: 3 });
+        assert_eq!(role_tier(&community), RoleTier::Admin);
+        assert!(RoleTier::Owner > RoleTier::Admin && RoleTier::Admin > RoleTier::Moderator && RoleTier::Moderator > RoleTier::Member);
+        assert_eq!(RoleTier::Moderator.label(), "Moderator");
+    }
+
+    #[test]
+    fn role_tier_on_a_legacy_server_is_the_saved_role() {
+        assert_eq!(role_tier(&legacy("owner")), RoleTier::Owner);
+        assert_eq!(role_tier(&legacy("admin")), RoleTier::Admin);
+        assert_eq!(role_tier(&legacy("member")), RoleTier::Member);
     }
 }

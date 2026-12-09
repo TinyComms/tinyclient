@@ -265,11 +265,14 @@ impl Shell {
         let right = self.layout_state.right.is_some() && !self.pane_tucked();
         // Server Settings, when a page of it is open (Encryption, from a conversation's strip).
         let tiny_settings = self.tiny_settings_phone_page(window, cx);
-        let is_home = self.keychain_state(window, cx).is_none() && tiny_settings.is_none() && !right && snapshot.open.is_none();
+        // A Tiny server's People, asked for by hand, is a page of its own on a phone.
+        let tiny_drawer = !right && tiny_settings.is_none() && self.tiny_state.drawer_asked && self.tiny_drawer_context(snapshot);
+        let is_home = self.keychain_state(window, cx).is_none() && tiny_settings.is_none() && !right && !tiny_drawer && snapshot.open.is_none();
         let screen: AnyElement = match self.keychain_state(window, cx) {
             Some(waiting) if snapshot.open.is_none() => self.phone_page(waiting).into_any_element(),
             _ if tiny_settings.is_some() => tiny_settings.unwrap_or_else(|| div().into_any_element()),
             _ if right => self.phone_right_page(window, cx).into_any_element(),
+            _ if tiny_drawer => self.phone_tiny_drawer_page(width, window, cx).into_any_element(),
             _ if snapshot.open.is_some() => self.phone_page(self.conversation(snapshot, window, cx)).into_any_element(),
             _ => self.phone_home(snapshot, width, window, cx).into_any_element(),
         };
@@ -342,6 +345,12 @@ impl Shell {
             .bg(theme::canvas())
             .child(div().flex_none().w_full().h(px(tokens::safe_top())).bg(theme::canvas()))
             .child(div().flex_1().min_h_0().child(page))
+    }
+
+    /// A Tiny server's People as a page of its own: the drawer at the full width, with its way back.
+    fn phone_tiny_drawer_page(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let drawer = self.tiny_members_drawer(width, true, window, cx).unwrap_or_else(|| div().into_any_element());
+        self.phone_page(drawer)
     }
 
     /// The right pane as a page of its own: back, its title and count, then the desktop pane's
@@ -442,6 +451,12 @@ impl Shell {
         if self.tiny_back(cx) {
             return true;
         }
+        // Tiny's People page goes back to the page it was asked from.
+        if self.tiny_state.drawer_asked && matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) {
+            self.tiny_state.drawer_asked = false;
+            cx.notify();
+            return true;
+        }
         if self.layout_state.right.is_some() && !self.pane_tucked() {
             // A page pushed over another (a Profile from Members) goes back to that one.
             if !self.pane_pop(cx) {
@@ -451,6 +466,7 @@ impl Shell {
         }
         if self.open.is_some() || self.snapshot.as_ref().is_some_and(|snapshot| snapshot.open.is_some()) {
             self.sidebar_state.navigation_changed();
+            self.tiny_state.drawer_asked = false;
             self.open = None;
             if let Some(snapshot) = &mut self.snapshot {
                 snapshot.open = None;

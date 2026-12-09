@@ -1465,6 +1465,39 @@ fn a_text_deleted_on_the_phone_leaves_and_delete_reaches_the_phone() {
 }
 
 #[test]
+fn a_messages_account_deletes_for_me_alone() {
+    let world = World::linked();
+    world.connected();
+    let (accounts, _) = world.status();
+    let mine = accounts.iter().find(|status| status.key == account()).expect("Messages account");
+    // An SMS cannot be unsent. With `delete` set as well, the window offered "Delete for
+    // everyone" on our own texts and said they leave for both sides.
+    assert!(!mine.can.delete && mine.can.delete_for_me, "{:?}", mine.can);
+
+    // The phone is asked for that scope only. For everyone the delete is refused in words,
+    // the text stays and the phone hears nothing of it.
+    world.steer("incoming grace hi");
+    let text = world.arrived(GRACE, "hi");
+    match world.ask(Request::Delete {
+        conversation: key(GRACE),
+        message_id: text.id.clone(),
+        scope: protocol::DeleteScope::Everyone,
+    }) {
+        Response::Error { detail, .. } => assert!(detail.contains("only delete messages for you"), "{detail}"),
+        other => panic!("a text was unsent: {other:?}"),
+    }
+    assert!(
+        world.messages(GRACE).iter().any(|item| item.id == text.id),
+        "a refused delete removed the text"
+    );
+    assert!(
+        world.calls().iter().all(|call| !call.starts_with("delete ")),
+        "the phone was asked to unsend a text: {:?}",
+        world.calls()
+    );
+}
+
+#[test]
 fn three_texts_count_as_three_and_a_chat_read_on_the_phone_clears() {
     let world = World::linked();
     world.connected();
@@ -1678,7 +1711,8 @@ fn typing_resolves_a_raw_number_to_the_contact_name() {
         _ => None,
     });
     assert_eq!(direct_typists.len(), 1);
-    assert_eq!(direct_typists[0].id, GRACE);
+    // Under Grace's participant id, as her messages are, so one arriving clears the line.
+    assert_eq!(direct_typists[0].id, "participant-grace");
     assert_eq!(direct_typists[0].name, "Grace Ombra");
 
     let (_, since) = world.status();
@@ -1706,6 +1740,21 @@ fn typing_resolves_a_raw_number_to_the_contact_name() {
         !unknown_typists.iter().any(|t| t.name.contains("99999")),
         "raw phone number leaked into typist name: {unknown_typists:?}"
     );
+
+    // Our own number typing is us, not Grace: no line is drawn for it. Alan's line after it
+    // marks where the phone's events end.
+    let (_, since) = world.status();
+    world.steer(&format!("typing-raw {GRACE} +15550100001"));
+    world.steer(&format!("typing-raw {CLUB} +15550100001"));
+    world.steer(&format!("typing-raw {ALAN} +15550199999"));
+    let ours = world.changed(since, "Alan's line after ours", |change| match change {
+        Change::Typing { conversation, typists } if conversation.id == GRACE || conversation.id == CLUB => {
+            typists.iter().any(|t| t.name != "Grace Ombra" || conversation.id == GRACE).then_some(true)
+        }
+        Change::Typing { conversation, .. } if conversation.id == ALAN => Some(false),
+        _ => None,
+    });
+    assert!(!ours, "our own typing was drawn as someone else's");
 }
 
 #[test]

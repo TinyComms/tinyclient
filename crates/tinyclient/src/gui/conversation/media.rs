@@ -91,15 +91,18 @@ pub fn grid(count: usize, max: f32) -> (Vec<Tile>, f32) {
 /// How many pixels along its longer side a picture needs to fill a box of `width` x `height`
 /// points at `scale` device pixels a point. Never more than the picture has.
 pub fn decode_edge(natural: (u32, u32), width: f32, height: f32, fit: Fit, scale: f32) -> u32 {
-    let (w, h) = (natural.0.max(1) as f32, natural.1.max(1) as f32);
+    if natural.0 == 0 || natural.1 == 0 {
+        // Unknown until the file is read. A cover tile crops a picture wider or taller than its
+        // box, so it is decoded as for 16:9 rather than for a picture that fits it exactly.
+        let long = width.max(height) * if fit == Fit::Contain { 1. } else { 16. / 9. };
+        return (long * scale).ceil() as u32;
+    }
+    let (w, h) = (natural.0 as f32, natural.1 as f32);
     let ratio = match fit {
         Fit::Cover | Fit::CoverTop => (width / w).max(height / h),
         Fit::Contain => (width / w).min(height / h),
     };
     let edge = (w.max(h) * ratio * scale).round();
-    if natural.0 == 0 || natural.1 == 0 {
-        return (width.max(height) * scale).ceil() as u32;
-    }
     (edge as u32).clamp(1, natural.0.max(natural.1))
 }
 
@@ -143,6 +146,34 @@ pub fn is_video(attachment: &Attachment) -> bool {
 /// Covered until the user asks to see it.
 pub fn is_spoiler(attachment: &Attachment) -> bool {
     attachment.spoiler
+}
+
+/// The most a GIF that is a video is fetched whole for, to play in its tile.
+pub const GIF_VIDEO_MOST: u64 = 10 << 20;
+/// The most a still is fetched whole for, to sharpen over its thumbnail.
+pub const STILL_MOST: u64 = 8 << 20;
+
+/// A GIF that is really an MP4 (Telegram animations, Discord's `gifv`): its file is fetched and
+/// played in the tile like a GIF, under a size no one minds downloading unasked. A spoiler waits
+/// to be revealed, which the caller checks.
+pub fn plays_in_tile(attachment: &Attachment) -> bool {
+    shape(attachment) == Shape::Gif && is_video(attachment) && attachment.file.bytes <= GIF_VIDEO_MOST
+}
+
+/// A WebM sticker: it animates in place from its file, its thumbnail standing in meanwhile.
+pub fn is_webm_sticker(attachment: &Attachment) -> bool {
+    attachment.sticker && (attachment.mime == "video/webm" || attachment.name.to_ascii_lowercase().ends_with(".webm"))
+}
+
+/// Whether a still's own file is drawn over its thumbnail: at once when it is on disk, and
+/// otherwise once it lands, when it is a size worth fetching unasked. Without a thumbnail the file
+/// is all there is.
+pub fn prefers_file(attachment: &Attachment, on_disk: bool) -> bool {
+    attachment.thumb.is_some()
+        && attachment.file.kind == MediaKind::Image
+        && !attachment.sticker
+        && !is_video(attachment)
+        && (on_disk || attachment.file.bytes <= STILL_MOST)
 }
 
 impl Shape {
@@ -367,6 +398,56 @@ mod tests {
         assert_eq!(boxed(100, 280), (100., 280., Fit::Contain));
     }
 
+    fn still(thumb: bool, bytes: u64) -> Attachment {
+        let mut file = MediaFile::new("f", MediaKind::Image);
+        file.bytes = bytes;
+        let mut attachment = Attachment::new("photo.jpg", file);
+        attachment.thumb = thumb.then(|| MediaFile::new("t", MediaKind::Image));
+        attachment
+    }
+
+    #[test]
+    fn a_still_is_drawn_from_its_file_over_its_thumbnail_when_the_file_is_here_or_small() {
+        // On disk: always, whatever its size.
+        assert!(prefers_file(&still(true, 40 << 20), true));
+        // Not yet: only when it is a size worth fetching unasked (or unknown).
+        assert!(prefers_file(&still(true, 0), false));
+        assert!(prefers_file(&still(true, STILL_MOST), false));
+        assert!(!prefers_file(&still(true, STILL_MOST + 1), false));
+        // No thumbnail: the file is already what is drawn.
+        assert!(!prefers_file(&still(false, 100), true));
+        let mut video = still(true, 100);
+        video.mime = "video/mp4".into();
+        assert!(!prefers_file(&video, true));
+    }
+
+    #[test]
+    fn a_gif_that_is_a_video_plays_in_its_tile_when_it_is_small() {
+        let gif = |bytes| {
+            let mut file = MediaFile::new("g", MediaKind::Gif);
+            file.bytes = bytes;
+            let mut attachment = Attachment::new("a.mp4", file);
+            attachment.mime = "video/mp4".into();
+            attachment
+        };
+        assert!(plays_in_tile(&gif(0)));
+        assert!(plays_in_tile(&gif(GIF_VIDEO_MOST)));
+        assert!(!plays_in_tile(&gif(GIF_VIDEO_MOST + 1)));
+        // A real GIF plays by itself; a video is not a GIF.
+        let mut real = gif(100);
+        real.mime = "image/gif".into();
+        assert!(!plays_in_tile(&real));
+        let mut video = gif(100);
+        video.file.kind = MediaKind::Video;
+        assert!(!plays_in_tile(&video));
+        let mut sticker = still(true, 10);
+        sticker.sticker = true;
+        sticker.mime = "video/webm".into();
+        assert!(is_webm_sticker(&sticker));
+        sticker.mime = "image/webp".into();
+        assert!(!is_webm_sticker(&sticker));
+    }
+
     #[test]
     fn grids_are_the_sizes_in_the_spec_at_400() {
         let sizes = |count| {
@@ -400,6 +481,9 @@ mod tests {
         assert_eq!(decode_edge((2400, 1600), 400., 267., Fit::Contain, 2.), 800);
         assert_eq!(decode_edge((320, 200), 320., 200., Fit::Contain, 2.), 320);
         assert_eq!(decode_edge((0, 0), 240., 180., Fit::Contain, 2.), 480);
+        // Unknown size in a cover tile: allow for a wider picture than the box, never under-decode.
+        assert!((704..=705).contains(&decode_edge((0, 0), 198., 148., Fit::Cover, 2.)));
+        assert!(decode_edge((0, 0), 198., 148., Fit::Cover, 2.) >= decode_edge((1600, 900), 198., 148., Fit::Cover, 2.));
     }
 
     #[test]

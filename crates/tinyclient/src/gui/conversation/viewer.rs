@@ -1001,7 +1001,11 @@ impl Pane {
         let phone = crate::gui::phone::active();
 
         // A video or MP4 GIF fetches the full file into the media cache and plays through
-        // `chatd` / `mediad --play`, rendering live decoded frames over the poster.
+        // `chatd` / `mediad --play`, rendering live decoded frames over the poster. The whole
+        // file, not a `span`: `Reel` reads a finished container (it seeks to `moov`, `Cues` and
+        // keyframes), and a half-written `.stream` would make it hang on a short read. A fetch
+        // that fails says so (`failed`), with a Retry, rather than waiting on bytes that will
+        // not come.
         let moving = media::is_video(&attachment);
         let active_video = moving.then(|| self.active_viewed_file(&attachment));
         let mut live_video_frame = None;
@@ -1199,6 +1203,46 @@ impl Pane {
                 })
                 .into_any_element(),
         };
+        // The phone's bar has no status row: a download that failed says so on the picture, with the
+        // same Retry as the desktop's, instead of leaving the poster as if it were loading.
+        let failed_note = active_video
+            .as_ref()
+            .filter(|file| phone && file.failed.is_some() && self.viewed_file_path(file).is_none())
+            .map(|file| {
+                let retry_id = file.id.clone();
+                div()
+                    .absolute()
+                    .bottom(px(12.))
+                    .left(px(16.))
+                    .right(px(16.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().type_ui().text_color(theme::danger()).child(file.failed.clone().unwrap_or_default()))
+                    .child(
+                        div()
+                            .id("viewer-retry-download-stage")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(theme::R_CONTROL))
+                            .bg(theme::overlay())
+                            .type_ui()
+                            .text_color(theme::on_media())
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(viewer) = this.viewer.as_mut() {
+                                    viewer.fetched_video = Some(retry_id.clone());
+                                    viewer.started_video = None;
+                                }
+                                this.fetch(vec![retry_id.clone()], None, true, cx);
+                                cx.notify();
+                            }))
+                            .child("Retry"),
+                    )
+            });
         let stage = div()
             .flex_1()
             .min_h_0()
@@ -1210,6 +1254,7 @@ impl Pane {
             // The original is on its way: the bar moves only when a file lands, never on a timer.
             .children(loading.then(|| div().absolute().top_0().left_0().w(px(wide * 0.3)).h(px(2.)).bg(theme::accent())))
             .child(picture)
+            .children(failed_note)
             .children(moving.then(|| self.player(cx)))
             .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(20.));

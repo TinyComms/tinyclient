@@ -370,6 +370,8 @@ mod tests {
         "UserGroupUpdate", "UserGroupMembers", "SectionCreate", "SectionRename", "SectionDelete", "SectionReorder",
         // chatd sends this one to itself when a voice message starts playing.
         "MarkPlayed",
+        // The window's own way to stop a download is not built yet; the request is.
+        "CancelDownload",
     ];
 
     fn sources(dir: &std::path::Path, into: &mut String) {
