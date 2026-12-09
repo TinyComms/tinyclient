@@ -5006,6 +5006,59 @@ fn a_team_channel_is_renamed_where_the_person_may_and_general_keeps_its_name() {
 }
 
 #[test]
+fn a_channel_of_an_archived_team_keeps_its_name_and_its_description() {
+    let world = World::start();
+    world.ready();
+
+    // A team that is archived, with a channel of its own. A lost push message makes chatd read the teams again.
+    const RETIRED: &str = "19:retired0general@thread.tacv2";
+    const NOTES: &str = "19:retired0notes@thread.tacv2";
+    let mut listing = world.fake.fixture("teams.users.me").unwrap();
+    listing["teams"].as_array_mut().unwrap().push(json!({
+        "id": RETIRED,
+        "displayName": "Retired",
+        "isFavorite": true,
+        "isDeleted": false,
+        "isArchived": true,
+        "tenantId": HOME,
+        "channels": [{
+            "id": NOTES,
+            "displayName": "Notes",
+            "parentTeamId": RETIRED,
+            "isGeneral": false,
+            "isFavorite": true,
+            "isMember": true,
+            "isDeleted": false,
+            "isArchived": false,
+            "channelType": 0
+        }]
+    }));
+    *world.fake.teams_override.lock().unwrap() = Some(listing);
+    world.fake.socket.lock().unwrap().as_ref().unwrap().send("5:99+::{\"name\":\"trouter.message_loss\"}".to_owned()).unwrap();
+    let notes = world.until("the archived team's channel is listed", || world.conversation(&key(NOTES)));
+
+    // 1. It is read-only, and carries no right to be renamed.
+    assert!(notes.read_only && !notes.rights.rename, "an archived team's channel is read-only and keeps its name");
+
+    // 2. Its name and its description are refused in words, as its delete is, and Teams is not asked.
+    let puts = || world.fake.calls("PUT", &format!("/{NOTES}/properties")).len();
+    let update = |title: Option<&str>, topic: Option<&str>| Request::ConversationUpdate {
+        conversation: key(NOTES),
+        title: title.map(str::to_owned),
+        topic: topic.map(str::to_owned),
+        description: None,
+    };
+    for refused in [update(Some("Old notes"), None), update(None, Some("What was left"))] {
+        match world.ask(refused) {
+            Response::Error { detail, .. } => assert!(detail.contains("This channel is archived"), "detail: {detail}"),
+            other => panic!("expected the archived channel to keep its name, got {other:?}"),
+        }
+    }
+    assert_eq!(puts(), 0, "Teams was not asked");
+    assert_eq!(world.conversation(&key(NOTES)).unwrap().title, "Notes");
+}
+
+#[test]
 fn a_team_channel_is_deleted_where_the_person_may_and_kept_where_not() {
     let world = World::start();
     world.ready();
