@@ -16,6 +16,7 @@
 //                                       Frame time is seconds since R was written (R holds the epoch).
 //   key   --pid P --combo alt-down      post a key press (modifiers: cmd alt ctrl shift) to P only
 //   click --pid P --x X --y Y           post a click at X,Y points inside P's first window
+//   drag  --pid P --sx X --sy Y --dx X --dy Y [--steps N]  press at S, drag to D, release
 //   text  --pid P --out F              read visible text from P's first window into F
 import AppKit
 import AVFoundation
@@ -127,6 +128,26 @@ func post(clickAt point: CGPoint, to pid: pid_t) {
         event.postToPid(pid)
         usleep(useconds_t(hold + 30_000))
     }
+}
+
+/// A press at `from`, a short move, and a release at `to`, all posted to one process: what a
+/// section or a rail icon is dragged by. Held a moment at each end so the app sees a gesture
+/// rather than a teleport.
+func post(dragFrom from: CGPoint, to: CGPoint, steps: Int, to pid: pid_t) {
+    let source = CGEventSource(stateID: .privateState)
+    CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: from, mouseButton: .left)?.postToPid(pid)
+    usleep(120_000)
+    CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: from, mouseButton: .left)?.postToPid(pid)
+    usleep(120_000)
+    let count = max(1, steps)
+    for step in 1...count {
+        let t = CGFloat(step) / CGFloat(count)
+        let at = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+        CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: at, mouseButton: .left)?.postToPid(pid)
+        usleep(25_000)
+    }
+    CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: to, mouseButton: .left)?.postToPid(pid)
+    usleep(120_000)
 }
 
 // MARK: recorder
@@ -318,6 +339,17 @@ case "click":
     guard let w = windows(of: p).first else { die("the app has no window") }
     post(clickAt: CGPoint(x: w.bounds.origin.x + x, y: w.bounds.origin.y + y), to: p)
     say("ok click")
+case "drag":
+    guard let p = option("pid").flatMap({ Int32($0) }),
+          let sx = option("sx").flatMap({ Double($0) }), let sy = option("sy").flatMap({ Double($0) }),
+          let dx = option("dx").flatMap({ Double($0) }), let dy = option("dy").flatMap({ Double($0) }) else { die("--pid --sx --sy --dx --dy", 64) }
+    guard AXIsProcessTrusted() else { die("Accessibility is not granted to TinyLabHelper", 77) }
+    guard let w = windows(of: p).first else { die("the app has no window") }
+    // Points inside the window, as `click` takes them; the window's own origin is added here.
+    let from = CGPoint(x: w.bounds.origin.x + sx, y: w.bounds.origin.y + sy)
+    let to = CGPoint(x: w.bounds.origin.x + dx, y: w.bounds.origin.y + dy)
+    post(dragFrom: from, to: to, steps: option("steps").flatMap { Int($0) } ?? 12, to: p)
+    say("ok drag")
 case "record":
     guard let pidFile = option("pid-file"), let out = option("out"), let ready = option("ready"), let done = option("done") else { die("--pid-file --out --ready --done", 64) }
     let recorder = Recorder(pidFile: pidFile, out: out, ready: ready, done: done, fps: option("fps").flatMap { Int($0) } ?? 10, wait: option("wait").flatMap { Double($0) } ?? 120)
