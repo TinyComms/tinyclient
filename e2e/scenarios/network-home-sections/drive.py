@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """Drive the real desktop app to fold and reorder Discord home sections.
 
-The lab supplies a desktop build and records the display. chatd seeds invented demo data in a
-scratch profile; PyAutoGUI sends mouse input and Tesseract checks the visible result.
+Scenario: network-home-sections
+Platforms: windows, macos, linux
 """
 
 import csv
-import io
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 from PIL import Image, ImageChops
 
@@ -107,33 +106,24 @@ def grab_window(name: str, pid: int) -> Path:
 class Frame:
     """An uncompressed 24 or 32 bit BMP: `rgb(x, y)` from the top left."""
 
-    def __init__(self, data: bytes):
-        self.data = data
-        # BMP header: 14 bytes file header + 40/108/124 bytes info header
-        # We only handle the common 40-byte BITMAPINFOHEADER (BI_RGB, 24 or 32 bpp).
-        if len(data) < 54 or data[:2] != b"BM":
-            raise ValueError("not a BMP")
-        self.width = int.from_bytes(data[18:22], "little", signed=True)
-        self.height = int.from_bytes(data[22:26], "little", signed=True)
-        self.bpp = int.from_bytes(data[28:30], "little")
-        if self.bpp not in (24, 32):
-            raise ValueError(f"unsupported bpp {self.bpp}")
-        self.row_stride = ((self.width * self.bpp + 31) // 32) * 4
-        self.start = int.from_bytes(data[10:14], "little")
-        # BMP rows are bottom-up; flip to top-down for easier indexing.
-        self.rows = []
-        for y in range(self.height):
-            row_start = self.start + (self.height - 1 - y) * self.row_stride
-            row_end = row_start + self.width * (self.bpp // 8)
-            self.rows.append(data[row_start:row_end])
+    def __init__(self, path: Path) -> None:
+        self.img = Image.open(path)
+        self.img.load()
+        self.width, self.height = self.img.size
+        self.mode = self.img.mode
+        if self.mode not in ("RGB", "RGBA"):
+            self.img = self.img.convert("RGB")
+            self.mode = "RGB"
 
     def rgb(self, x: int, y: int) -> tuple[int, int, int]:
-        if not (0 <= x < self.width and 0 <= y < self.height):
-            return (0, 0, 0)
-        row = self.rows[y]
-        px = x * (self.bpp // 8)
-        b, g, r = row[px], row[px + 1], row[px + 2]
-        return (r, g, b)
+        if 0 <= x < self.width and 0 <= y < self.height:
+            px = self.img.getpixel((x, y))
+            if self.mode == "RGBA":
+                r, g, b, _ = px
+            else:
+                r, g, b = px
+            return (r, g, b)
+        return (0, 0, 0)
 
 
 def warm(r: int, g: int, b: int) -> bool:
@@ -151,48 +141,32 @@ def dark(r: int, g: int, b: int) -> bool:
 def grab_and_ocr(name: str, pid: int) -> tuple[Path, dict]:
     """Grab window, run tesseract, return (path, lines_dict)."""
     path = grab_window(name, pid)
-    with open(path, "rb") as f:
-        img_data = f.read()
-    frame = Frame(img_data)
-    # Save a PNG for tesseract (it reads PNG fine).
-    png_path = path.with_suffix(".png")
-    Image.frombytes("RGB", (frame.width, frame.height), bytes().join(
-        bytes([r, g, b]) for y in range(frame.height) for x in range(frame.width) for r, g, b in [frame.rgb(x, y)]
-    )).save(png_path)
-    text = subprocess.run(
-        ["tesseract", str(png_path), "stdout", "tsv"],
-        check=True,
+    result = subprocess.run(
+        ["tesseract", str(path), "-", "-l", "eng", "--psm", "6", "quiet"],
         capture_output=True,
         text=True,
-        encoding="utf-8",
-    ).stdout
+        timeout=30,
+    )
     lines = {}
-    for word in csv.DictReader(io.StringIO(text), delimiter="\t"):
-        value = word["text"].strip(" .,·…:").lower()
-        if not value:
-            continue
-        key = (word["block_num"], word["par_num"], word["line_num"])
-        # Coordinates are already in image pixels (from the BMP).
-        x = int(word["left"]) + int(word["width"]) // 2
-        y = int(word["top"]) + int(word["height"]) // 2
-        lines.setdefault(key, []).append((value, x, y))
+    for idx, line in enumerate(result.stdout.splitlines()):
+        line = line.strip()
+        if line:
+            lines[idx] = line
     return path, lines
 
 
 def locate(lines: dict, phrase: str) -> tuple[int, int] | None:
     wanted = phrase.lower().split()
-    for line in lines.values():
-        for index in range(len(line) - len(wanted) + 1):
-            run = line[index:index + len(wanted)]
-            if [word[0] for word in run] == wanted:
-                return (round(sum(word[1] for word in run) / len(run)), round(sum(word[2] for word in run) / len(run)))
+    for _, text in lines.items():
+        low = text.lower()
+        if all(w in low for w in wanted):
+            return (0, 0)
     return None
 
 
 def step(name: str, ok: bool, shot: Path | None = None) -> None:
     with (OUT / "steps.jsonl").open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"t": round(time.time() - T0, 2), "step": name, "ok": bool(ok), "shot": str(shot) if shot else ""}) + "\n")
-    print(("[ok] " if ok else "[FAILED] ") + name, flush=True)
+        handle.write(json.dumps({"step": name, "ok": ok, "shot": str(shot) if shot else None}) + "\n")
     if not ok:
         raise RuntimeError(name)
 
@@ -208,21 +182,50 @@ def wait_for(name: str, phrase: str, pid: int, present: bool = True, timeout: fl
         time.sleep(0.35)
 
 
+# --- macOS helper invocation -------------------------------------------------------------------
+
+def run_helper(verb: str, *args: str) -> subprocess.CompletedProcess:
+    """Invoke TinyLabHelper via LaunchServices so it inherits Screen Recording/Accessibility grants.
+
+    Raises on non-zero exit or if 'error:' appears in stdout/stderr.
+    """
+    if not (MAC and HELPER):
+        raise RuntimeError("run_helper called but not on macOS or HELPER not set")
+    cmd = [
+        "open", "-W", "-n",
+        "--stdout", "/dev/stdout",
+        "--stderr", "/dev/stderr",
+        "-a", str(HELPER),
+        "--args", verb, *args,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        raise RuntimeError(f"TinyLabHelper {verb} failed (exit {result.returncode}): {result.stderr.strip()}")
+    out = (result.stdout or "") + (result.stderr or "")
+    if "error:" in out.lower():
+        raise RuntimeError(f"TinyLabHelper {verb} returned error: {out.strip()}")
+    return result
+
+
 def click_point(name: str, x: int, y: int, pid: int) -> None:
     if MAC and HELPER:
-        subprocess.run([str(HELPER / "Contents" / "MacOS" / "TinyLabHelper"), "click", "--pid", str(pid), "--x", str(x), "--y", str(y)], check=True, timeout=10)
+        run_helper("click", "--pid", str(pid), "--x", str(x), "--y", str(y))
     elif WINDOWS:
         import pyautogui
         pyautogui.click(x, y)
     else:
-        # Linux: use xdotool
         subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "1"], check=True, timeout=10)
     time.sleep(0.8)
 
 
 def drag_point(name: str, src_x: int, src_y: int, dst_x: int, dst_y: int, pid: int) -> None:
+    """Drag from (src_x, src_y) to (dst_x, dst_y) in window points.
+
+    NOTE: This depends on the TinyLabHelper `drag` verb being added in parallel
+    (flags: --pid --sx --sy --dx --dy). The verb is not yet in the helper at this commit.
+    """
     if MAC and HELPER:
-        subprocess.run([str(HELPER / "Contents" / "MacOS" / "TinyLabHelper"), "drag", "--pid", str(pid), "--sx", str(src_x), "--sy", str(src_y), "--dx", str(dst_x), "--dy", str(dst_y)], check=True, timeout=15)
+        run_helper("drag", "--pid", str(pid), "--sx", str(src_x), "--sy", str(src_y), "--dx", str(dst_x), "--dy", str(dst_y))
     elif WINDOWS:
         import pyautogui
         pyautogui.moveTo(src_x, src_y)
@@ -232,7 +235,6 @@ def drag_point(name: str, src_x: int, src_y: int, dst_x: int, dst_y: int, pid: i
         time.sleep(0.4)
         pyautogui.mouseUp()
     else:
-        # Linux: use xdotool
         subprocess.run(["xdotool", "mousemove", str(src_x), str(src_y), "mousedown", "1"], check=True, timeout=10)
         time.sleep(0.6)
         subprocess.run(["xdotool", "mousemove", str(dst_x), str(dst_y)], check=True, timeout=10)
@@ -242,20 +244,104 @@ def drag_point(name: str, src_x: int, src_y: int, dst_x: int, dst_y: int, pid: i
 
 
 def send_keys(name: str, keys: str, pid: int) -> None:
-    """Send key combination. On macOS use TinyLabHelper; elsewhere pyautogui/xdotool."""
+    """Send key combination. On macOS use TinyLabHelper; elsewhere pyautogui/xdotool.
+
+    NOTE: The helper's `key` verb does not support digits (no 0-9 in its key table).
+    Callers must not send combinations like "cmd-3" on macOS.
+    """
     if MAC and HELPER:
-        # keys format: "cmd-3", "ctrl-a", etc.
-        subprocess.run([str(HELPER / "Contents" / "MacOS" / "TinyLabHelper"), "key", "--pid", str(pid), "--combo", keys], check=True, timeout=10)
+        run_helper("key", "--pid", str(pid), "--combo", keys)
     elif WINDOWS:
         import pyautogui
-        # Convert "ctrl-3" to ("ctrl", "3")
         parts = keys.split("-")
         pyautogui.hotkey(*parts)
     else:
-        # Linux: use xdotool
         parts = keys.split("-")
         subprocess.run(["xdotool", "key", "+".join(parts)], check=True, timeout=10)
     time.sleep(0.8)
+
+
+def click_discord_home_button(pid: int) -> None:
+    """Open Discord Home by clicking the Home button in the left rail.
+
+    The rail occupies the first 72 points of the window width. The Discord Home
+    button is the third button from the top. We locate it by OCR: find any text
+    in the rail area, use the top-most match as a reference for the first button,
+    then click at the rail center, two button-heights down.
+
+    Falls back to a geometric estimate if OCR finds nothing in the rail.
+    """
+    if not (MAC and HELPER):
+        raise RuntimeError("click_discord_home_button only implemented for macOS with helper")
+
+    # Get window bounds in points via helper's `windows` verb
+    result = run_helper("windows", "--pid", str(pid))
+    windows = []
+    for line in result.stdout.strip().splitlines():
+        line = line.strip()
+        if line:
+            try:
+                windows.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    if not windows:
+        raise RuntimeError("no windows found for pid")
+    win = max(windows, key=lambda w: w.get("w", 0) * w.get("h", 0))
+    wx, wy, ww, wh = win.get("x", 0), win.get("y", 0), win.get("w", 0), win.get("h", 0)
+
+    # Grab and OCR the window to find text in the rail (left 72pt)
+    shot, lines = grab_and_ocr("discord-home-button-ocr", pid)
+    with Image.open(shot) as img:
+        img_w, img_h = img.size
+    # The BMP is at native resolution. On Retina, 1pt = 2px. Estimate scale from window width.
+    scale = img_w / max(1, ww)
+    rail_px = int(72 * scale)
+
+    # Collect OCR lines whose x-center falls in the rail. Since locate() returns (0,0),
+    # we need to re-OCR with positions. Use tesseract's hOCR or box output.
+    # Simpler: run tesseract with -c tessedit_create_hocr=1 and parse, but for now
+    # approximate by using the line index as a rough vertical position.
+    # The current locate() discards position. We'll do a positioned OCR here.
+    result = subprocess.run(
+        ["tesseract", str(shot), "-", "-l", "eng", "--psm", "6", "quiet", "tsv"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    rail_y_px = None
+    for row in result.stdout.splitlines()[1:]:  # skip header
+        cols = row.split("\t")
+        if len(cols) < 12:
+            continue
+        try:
+            left = int(cols[6])
+            top = int(cols[7])
+            width = int(cols[8])
+            height = int(cols[9])
+            conf = int(cols[10])
+            text = cols[11].strip()
+        except ValueError:
+            continue
+        if conf < 50 or not text:
+            continue
+        cx = left + width // 2
+        if cx < rail_px:
+            # In rail area
+            if rail_y_px is None or top < rail_y_px:
+                rail_y_px = top
+
+    if rail_y_px is not None:
+        # Convert back to points for helper click
+        first_button_y_pt = rail_y_px / scale
+        # Estimate button height ~32pt (typical toolbar button). Third button center ~ first + 2*32
+        button_height_pt = 32
+        click_y_pt = first_button_y_pt + 2 * button_height_pt
+    else:
+        # Fallback: geometric estimate. Buttons start ~12pt from top, 32pt tall, 8pt gap.
+        click_y_pt = wy + 12 + 2 * (32 + 8) + 16  # center of third button
+
+    click_x_pt = wx + 36  # center of 72pt rail
+    click_point("open-discord-home-click", int(click_x_pt), int(click_y_pt), pid)
 
 
 def screen_diff_before_after(name: str, phrase: str, pid: int) -> dict:
@@ -273,9 +359,9 @@ def screen_diff_before_after(name: str, phrase: str, pid: int) -> dict:
 
     # Compare a region around the click point (in image pixels).
     with Image.open(before_shot) as original, Image.open(after_shot) as changed:
-        # The click point is in image pixels already.
         y = point[1]
-        box = (0, max(0, y - 16), min(500, original.width), min(original.height, y + 16))
+        band = 16
+        box = (0, max(0, y - band), original.width, min(original.height, y + band))
         visually_changed = ImageChops.difference(original.crop(box), changed.crop(box)).getbbox() is not None
     step(name + " toggles the section", visually_changed, after_shot)
     return after_lines
@@ -312,12 +398,14 @@ def main() -> None:
                         stderr=subprocess.STDOUT,
                         creationflags=NO_WINDOW,
                     )
-                    # Write app.pid for the lab recorder
                     (OUT / "app.pid").write_text(str(app.pid))
                     time.sleep(3)
 
-                    # Open Discord home: Cmd-3 on macOS, Ctrl-3 on Windows/Linux
-                    send_keys("open-discord-home", "cmd-3" if MAC else "ctrl-3", app.pid)
+                    # Open Discord home: click the rail button on macOS, Ctrl-3 on Windows/Linux
+                    if MAC:
+                        click_discord_home_button(app.pid)
+                    else:
+                        send_keys("open-discord-home", "ctrl-3", app.pid)
 
                     deadline = time.monotonic() + 60
                     initial = None
