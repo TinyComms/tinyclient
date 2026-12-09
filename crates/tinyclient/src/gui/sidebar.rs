@@ -175,12 +175,12 @@ pub struct State {
     navigation: u64,
     /// The Slack workspace on show, and whether its menu is open.
     pub slack: Option<Key>,
-    slack_menu: bool,
+    pub(crate) slack_menu: bool,
     /// Captured window bounds of the Slack workspace header trigger for `placed(...)`.
-    slack_header: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    pub slack_header: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// The Mattermost server on show, and whether its switcher menu is open.
     pub mattermost: Option<Key>,
-    mattermost_menu: bool,
+    pub(crate) mattermost_menu: bool,
     /// Captured window bounds of the Mattermost server header trigger for `placed(...)`.
     mattermost_header: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub spaces_loaded: bool,
