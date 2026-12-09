@@ -5978,6 +5978,15 @@ impl Chat {
                     Err(err) => internal(err),
                 }
             }
+            Request::GroupTransport { account, members } => {
+                if let Err(refused) = self.online(&account) {
+                    return *refused;
+                }
+                match self.ask(&account, |reply| Command::GroupTransport { members, reply }) {
+                    Ok(transport) => Response::GroupTransport { transport },
+                    Err(refused) => *refused,
+                }
+            }
             Request::StartThread {
                 conversation,
                 message,

@@ -1144,6 +1144,7 @@ impl Demo {
             Command::Source { reply, .. } | Command::CreateGroup { reply, .. } => {
                 let _ = reply.send(Err(Refusal::Unsupported));
             }
+            Command::GroupTransport { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::OpenLink { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::TranslateMessages { conversation_id, message_ids, to, reply } => {
                 let target_lang = protocol::normalize_language_tag(&to);

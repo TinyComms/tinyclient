@@ -16,7 +16,10 @@ use gpui::{
     div, prelude::*, px, Context, Div, Entity, Focusable, FontWeight, HighlightStyle, MouseButton, ScrollHandle, SharedString, Stateful,
     StyledText, Subscription, Window,
 };
-use protocol::{AccountKey, AccountStatus, Badge, Conversation, ConversationKind, Key, Link, Network, Person, Relation, Request, Response, Space, SEARCH_MIN_CHARS};
+use protocol::{
+    AccountKey, AccountStatus, Badge, Conversation, ConversationKind, GroupTransport, Key, Link, Network, Person, Relation, Request, Response,
+    Space, SEARCH_MIN_CHARS,
+};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -144,6 +147,10 @@ pub struct Switcher {
     group_people: Vec<Person>,
     /// Optional title for the staged group conversation.
     group_title: Entity<TextInput>,
+    /// What chatd says a staged Messages group will be sent over (`Request::GroupTransport`).
+    group_transport: GroupTransport,
+    /// Which ask of that answer is the current one: one that comes back for older picks is dropped.
+    transport_asked: u64,
     /// Recent places, newest first, as rows.
     recent: Vec<Rc<Conversation>>,
     pub hits: Vec<Hit>,
@@ -502,6 +509,61 @@ pub fn create_group_hit(query: &str, accounts: &[AccountStatus], people: &[Perso
     })
 }
 
+/// Fewest people to pick before a group can be started. A Messages group is one text to several
+/// people at once: the phone makes a chat with one of them a plain conversation.
+pub fn group_minimum(network: Network) -> usize {
+    match network {
+        Network::Messages => 2,
+        _ => 1,
+    }
+}
+
+/// The line under the chips of a Messages group, said before anything is made.
+pub fn messages_group_line(picked: usize, transport: GroupTransport) -> &'static str {
+    if picked < group_minimum(Network::Messages) {
+        "A Messages group needs two people. Pick one more."
+    } else {
+        match transport {
+            GroupTransport::Rcs => "Your chats with everyone here are RCS, so this group will be an RCS chat.",
+            GroupTransport::Mms => "Someone here gets texts, not RCS, so this group will be sent as MMS.",
+            GroupTransport::Unknown => "Google Messages picks RCS or MMS for this group when it is made.",
+        }
+    }
+}
+
+/// What the sheet asks chatd about the picked people: how a Messages group will be sent over.
+/// Only a Messages group has that line, and only once enough people are picked for a group.
+pub fn group_transport_ask(picked: &[Person]) -> Option<Request> {
+    let first = picked.first()?;
+    (first.key.network == Network::Messages && picked.len() >= group_minimum(Network::Messages)).then(|| Request::GroupTransport {
+        account: first.key.account(),
+        members: picked.iter().map(|person| person.key.id.clone()).collect(),
+    })
+}
+
+/// Who a row offers to pick for a new group: a person on their own row and, on Messages, a
+/// contact you already text with, who is listed as that chat. A chat that cannot be replied to,
+/// and a group, offer no one.
+pub fn group_candidate(target: &Target) -> Option<Person> {
+    match target {
+        Target::Person(person) => Some((**person).clone()),
+        Target::Conversation(c) if c.key.network == Network::Messages && c.kind == ConversationKind::Direct && !c.read_only => {
+            c.peer.as_deref().filter(|peer| !peer.is_empty()).map(|peer| Person::new(Key::new(&c.key.account(), peer), c.title.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// What chatd's answer to a group being started means: the row to open, or the words to show.
+fn group_started(answer: std::io::Result<Response>) -> Result<(Key, String), String> {
+    match answer {
+        Ok(Response::Conversation { conversation }) => Ok((conversation.key, conversation.title)),
+        Ok(Response::Error { detail, .. }) => Err(detail),
+        Ok(_) => Err(crate::client::OTHER_ANSWER.to_owned()),
+        Err(err) => Err(crate::client::trouble_words("start a group", &err)),
+    }
+}
+
 /// New rows from a later answer, with the ones down to the selected row kept where they were:
 /// what arrives goes in below what the user is aiming at.
 pub fn settle(old: &[Hit], selected: usize, new: Vec<Hit>) -> Vec<Hit> {
@@ -689,6 +751,8 @@ impl Shell {
             people: Vec::new(),
             group_people: Vec::new(),
             group_title,
+            group_transport: GroupTransport::default(),
+            transport_asked: 0,
             recent,
             hits: Vec::new(),
             selected: 0,
@@ -944,10 +1008,9 @@ impl Shell {
             Target::Person(person) => self.open_person(&person, cx),
             Target::CreateGroup { account, members, name } => {
                 let request = Request::CreateGroup { account, members, name };
-                self.off_thread(cx, move || ask(&request), move |this, answer, cx| {
-                    if let Ok(Response::Conversation { conversation }) = answer {
-                        this.select(conversation.key, &conversation.title, cx);
-                    }
+                self.off_thread(cx, move || ask(&request), move |this, answer, cx| match group_started(answer) {
+                    Ok((key, title)) => this.select(key, &title, cx),
+                    Err(words) => this.toast(None, words, cx),
                 });
             }
             Target::Search(words) => {
@@ -1104,35 +1167,40 @@ impl Shell {
                         .child(words),
                 )
             }
-            (Target::Person(person), None) => {
-                let account = person.key.account();
-                let cap = self.snapshot.as_ref().and_then(|s| s.account(&account)).map(|a| a.can.groups).unwrap_or(0);
-                let switcher = self.sidebar_state.switcher.as_ref();
-                let same_account = switcher
-                    .and_then(|sw| sw.group_people.first())
-                    .is_none_or(|first| first.key.account() == account);
-                let picked = switcher.is_some_and(|sw| sw.group_people.iter().any(|p| p.key == person.key));
-                let discord_non_friend = person.key.network == Network::Discord && person.relation != protocol::Relation::Friend;
-                (cap > 0 && same_account && !discord_non_friend).then(|| {
-                    let who = (**person).clone();
-                    div()
-                        .id(("add-grp", ix))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(theme::R_CONTROL))
-                        .bg(if picked { theme::accent() } else { theme::raised() })
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .type_small()
-                        .text_color(if picked { theme::on_accent() } else { theme::text_soft() })
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_group_person(who.clone(), cx)))
-                        .when(picked, |el| el.child(glyph("icons/check.svg", 12., theme::on_accent())))
-                        .child(if picked { "Group" } else { "+ Group" })
-                })
-            }
+            // A person on their own row, or on Messages a contact you already text with, who is
+            // listed as that chat.
+            (_, None) => match group_candidate(&hit.target) {
+                Some(person) => {
+                    let account = person.key.account();
+                    let cap = self.snapshot.as_ref().and_then(|s| s.account(&account)).map(|a| a.can.groups).unwrap_or(0);
+                    let switcher = self.sidebar_state.switcher.as_ref();
+                    let same_account = switcher
+                        .and_then(|sw| sw.group_people.first())
+                        .is_none_or(|first| first.key.account() == account);
+                    let picked = switcher.is_some_and(|sw| sw.group_people.iter().any(|p| p.key == person.key));
+                    let discord_non_friend = person.key.network == Network::Discord && person.relation != protocol::Relation::Friend;
+                    (cap > 0 && same_account && !discord_non_friend).then(|| {
+                        let who = person.clone();
+                        div()
+                            .id(("add-grp", ix))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(theme::R_CONTROL))
+                            .bg(if picked { theme::accent() } else { theme::raised() })
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .type_small()
+                            .text_color(if picked { theme::on_accent() } else { theme::text_soft() })
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group_person(who.clone(), cx)))
+                            .when(picked, |el| el.child(glyph("icons/check.svg", 12., theme::on_accent())))
+                            .child(if picked { "Group" } else { "+ Group" })
+                    })
+                }
+                None => None,
+            },
             _ => None,
         };
         let already_in = adding.is_some_and(|(adding, _)| matches!(&hit.target, Target::Person(person) if adding.fixed.iter().any(|fixed| fixed.key == person.key)));
@@ -1206,14 +1274,34 @@ impl Shell {
             }
         }
         cx.notify();
+        self.ask_group_transport(cx);
+    }
+
+    /// Asks chatd what a Messages group of the picked people will be sent over, so the sheet can
+    /// say it before anything is made. Only the newest answer is kept.
+    fn ask_group_transport(&mut self, cx: &mut Context<Self>) {
+        let (asked, request) = {
+            let Some(switcher) = self.sidebar_state.switcher.as_mut() else { return };
+            switcher.transport_asked += 1;
+            switcher.group_transport = GroupTransport::default();
+            let Some(request) = group_transport_ask(&switcher.group_people) else { return };
+            (switcher.transport_asked, request)
+        };
+        self.off_thread(cx, move || ask(&request), move |this, answer, cx| {
+            let Ok(Response::GroupTransport { transport }) = answer else { return };
+            let Some(switcher) = this.sidebar_state.switcher.as_mut().filter(|switcher| switcher.transport_asked == asked) else { return };
+            switcher.group_transport = transport;
+            cx.notify();
+        });
     }
 
     fn start_group_from_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(switcher) = self.sidebar_state.switcher.as_ref() else { return };
-        if switcher.group_people.is_empty() {
+        let Some(first) = switcher.group_people.first() else { return };
+        if switcher.group_people.len() < group_minimum(first.key.network) {
             return;
         }
-        let account = switcher.group_people[0].key.account();
+        let account = first.key.account();
         let people: Vec<Key> = switcher.group_people.iter().map(|p| p.key.clone()).collect();
         let title = {
             let t = switcher.group_title.read(cx).text().trim().to_owned();
@@ -1223,10 +1311,10 @@ impl Shell {
         let req = Request::StartGroup { account, people, title };
         cx.spawn(async move |shell, cx| {
             let answer = cx.background_executor().spawn(async move { ask(&req) }).await;
-            let _ = shell.update(cx, |this, cx| match answer {
-                Ok(Response::Conversation { conversation }) => this.open_now(conversation.key, &conversation.title, cx),
-                Ok(Response::Error { detail, .. }) => this.toast(None, detail, cx),
-                _ => {}
+            // The new row is opened as it is; the refusal is said where the sheet was.
+            let _ = shell.update(cx, |this, cx| match group_started(answer) {
+                Ok((key, title)) => this.open_now(key, &title, cx),
+                Err(words) => this.toast(None, words, cx),
             });
         })
         .detach();
@@ -1384,7 +1472,11 @@ impl Shell {
                             .child(glyph("icons/x.svg", 11., theme::text_faint())),
                     );
                 }
-                let discord_group = switcher.group_people.first().is_some_and(|p| p.key.network == Network::Discord);
+                let network = switcher.group_people.first().map(|p| p.key.network);
+                let discord_group = network == Some(Network::Discord);
+                // A Messages group is said to be RCS or MMS before it is made, and needs two people.
+                let messages_group = network == Some(Network::Messages);
+                let few = switcher.group_people.len() < network.map_or(1, group_minimum);
                 sheet.child(
                     div()
                         .px(px(12.))
@@ -1401,6 +1493,14 @@ impl Shell {
                                     .type_micro()
                                     .text_color(theme::text_faint())
                                     .child("Only Discord friends can join a group DM (up to 10 people including you)."),
+                            )
+                        })
+                        .when(messages_group, |box_| {
+                            box_.child(
+                                div()
+                                    .type_small()
+                                    .text_color(theme::text_soft())
+                                    .child(messages_group_line(switcher.group_people.len(), switcher.group_transport)),
                             )
                         })
                         .child(
@@ -1423,6 +1523,7 @@ impl Shell {
                                         crate::gui::components::ButtonKind::Primary,
                                         format!("Start group ({})", switcher.group_people.len()),
                                     )
+                                    .when(few, |button| button.opacity(0.45).cursor_default())
                                     .on_click(cx.listener(|this, _, window, cx| this.start_group_from_switcher(window, cx))),
                                 ),
                         ),
@@ -1873,5 +1974,69 @@ mod tests {
             }
             _ => panic!("expected Target::CreateGroup"),
         }
+    }
+
+    #[test]
+    fn a_messages_group_needs_two_people_and_says_beforehand_how_it_will_be_sent() {
+        assert_eq!(
+            (group_minimum(Network::Messages), group_minimum(Network::Telegram), group_minimum(Network::Discord)),
+            (2, 1, 1)
+        );
+        for transport in [GroupTransport::Rcs, GroupTransport::Mms, GroupTransport::Unknown] {
+            let line = messages_group_line(1, transport);
+            assert!(line.contains("two") && !line.contains("RCS"), "{line}: one person is not a group yet");
+        }
+        let rcs = messages_group_line(2, GroupTransport::Rcs);
+        let mms = messages_group_line(2, GroupTransport::Mms);
+        let unsaid = messages_group_line(3, GroupTransport::Unknown);
+        assert!(rcs.contains("RCS") && !rcs.contains("MMS"), "{rcs}");
+        assert!(mms.contains("MMS") && !mms.contains("RCS chat"), "{mms}");
+        assert!(unsaid.contains("RCS") && unsaid.contains("MMS") && unsaid.contains("picks"), "{unsaid}");
+
+        // The words come from one ask, for a Messages group of enough people only.
+        let account = AccountKey { network: Network::Messages, account: "phone-ada".into() };
+        let on = |network: Network, id: &str| Person::new(Key { network, account: account.account.clone(), id: id.into() }, id);
+        assert!(group_transport_ask(&[]).is_none());
+        assert!(group_transport_ask(&[on(Network::Messages, "participant-grace")]).is_none(), "one person is not a group yet");
+        let asked = group_transport_ask(&[on(Network::Messages, "participant-grace"), on(Network::Messages, "participant-linnea")]).expect("the ask");
+        assert_eq!(asked, Request::GroupTransport { account: account.clone(), members: vec!["participant-grace".into(), "participant-linnea".into()] });
+        assert!(group_transport_ask(&[on(Network::Telegram, "u1"), on(Network::Telegram, "u2")]).is_none(), "other networks have no such line");
+    }
+
+    #[test]
+    fn a_contact_you_text_is_picked_for_a_new_group_from_the_row_of_that_chat() {
+        let account = AccountKey { network: Network::Messages, account: "phone-ada".into() };
+        let mut chat = Conversation::new(Key::new(&account, "phone-grace"), ConversationKind::Direct, "Grace Ombra");
+        assert!(group_candidate(&Target::Conversation(Rc::new(chat.clone()))).is_none(), "a chat with no peer names nobody");
+        chat.peer = Some("participant-grace".into());
+        let who = group_candidate(&Target::Conversation(Rc::new(chat.clone()))).expect("Grace is picked from her chat");
+        assert_eq!(who.key, Key::new(&account, "participant-grace"));
+        assert_eq!(who.name, "Grace Ombra");
+        // Not from a chat that cannot be replied to, a group, or another network's chat.
+        let mut quiet = chat.clone();
+        quiet.read_only = true;
+        assert!(group_candidate(&Target::Conversation(Rc::new(quiet))).is_none());
+        let mut club = chat.clone();
+        club.kind = ConversationKind::Group;
+        assert!(group_candidate(&Target::Conversation(Rc::new(club))).is_none(), "a group is nobody to text");
+        let other = Conversation::new(Key { network: Network::Telegram, account: "7001".into(), id: "u2".into() }, ConversationKind::Direct, "Mara");
+        assert!(group_candidate(&Target::Conversation(Rc::new(other))).is_none(), "other networks pick a person, not a chat");
+        // A person's own row still offers that person.
+        let linnea = Person::new(Key::new(&account, "participant-linnea"), "Linnea Sol");
+        assert_eq!(group_candidate(&Target::Person(Box::new(linnea.clone()))), Some(linnea));
+        assert!(group_candidate(&Target::Search("abc".into())).is_none());
+    }
+
+    #[test]
+    fn chatds_answer_to_a_started_group_opens_its_row_or_says_why_not() {
+        let group = Conversation::new(key("phone-group-2"), ConversationKind::Group, "Weekend trip");
+        let made = Ok(Response::Conversation { conversation: group.clone() });
+        assert_eq!(group_started(made), Ok((group.key.clone(), "Weekend trip".to_owned())));
+        let words = "A group conversation needs at least two people.";
+        let refused = Ok(Response::Error { code: protocol::ErrorCode::Refused, detail: words.to_owned() });
+        assert_eq!(group_started(refused).unwrap_err(), words);
+        assert_eq!(group_started(Ok(Response::Ok)).unwrap_err(), crate::client::OTHER_ANSWER);
+        let down = group_started(Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))).unwrap_err();
+        assert!(down.contains("background service") && !down.contains("os error"), "{down}");
     }
 }

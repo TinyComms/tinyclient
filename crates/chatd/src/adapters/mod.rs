@@ -697,6 +697,12 @@ pub enum Command {
         title: Option<String>,
         reply: Reply<String>,
     },
+    /// What a new group of these members (person ids or phone numbers) will be sent over, from
+    /// the chats the adapter has read with each of them. Nothing is created.
+    GroupTransport {
+        members: Vec<String>,
+        reply: Reply<protocol::GroupTransport>,
+    },
     /// Create a channel in a Space; record it and answer with its id.
     CreateChannel {
         space_id: String,
@@ -2259,6 +2265,7 @@ impl Command {
     pub fn unsupported(self, ctx: &Context) {
         match self {
             Command::Members { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
+            Command::GroupTransport { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::ResolveUsername { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::MembersAdd { reply, .. }
             | Command::MembersRemove { reply, .. }
