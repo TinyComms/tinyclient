@@ -40,8 +40,10 @@ pub fn mark() -> Stateful<Div> {
 pub struct Busy {
     /// When the wait now going on began.
     since: Option<Instant>,
-    /// When the mark appeared for it.
-    shown: Option<Instant>,
+    /// The wait the mark was shown for, and when it appeared: (the wait's start, the mark's).
+    /// A wait that starts after this mark's hold has run out gets a mark of its own; one that
+    /// starts inside the hold keeps this one up, so the mark never blinks.
+    shown: Option<(Instant, Instant)>,
 }
 
 /// What to draw now, and when to look again.
@@ -60,7 +62,7 @@ impl Busy {
         if !waiting {
             self.since = None;
             return match self.shown {
-                Some(shown) if now.saturating_duration_since(shown) < HOLD => {
+                Some((_, shown)) if now.saturating_duration_since(shown) < HOLD => {
                     Verdict { visible: true, wake: Some(HOLD - now.saturating_duration_since(shown)) }
                 }
                 _ => {
@@ -75,8 +77,17 @@ impl Busy {
             self.shown = None;
             return Verdict { visible: false, wake: None };
         }
+        // The mark belongs to the wait it appeared for. Drop a mark whose wait is over and
+        // whose hold has run out: a wait that starts then is a new one, with its own delay and
+        // its own hold, instead of hiding on the old stamp (a stutter) and then coming back
+        // to vanish the moment that old hold ends.
+        if let Some((for_wait, shown)) = self.shown {
+            if for_wait != since && now.saturating_duration_since(shown) >= HOLD {
+                self.shown = None;
+            }
+        }
         if waited < DELAY {
-            if let Some(shown) = self.shown {
+            if let Some((_, shown)) = self.shown {
                 let held = now.saturating_duration_since(shown);
                 if held < HOLD {
                     return Verdict { visible: true, wake: Some(HOLD - held) };
@@ -84,7 +95,7 @@ impl Busy {
             }
             return Verdict { visible: false, wake: Some(DELAY - waited) };
         }
-        self.shown.get_or_insert(now);
+        self.shown = Some(self.shown.map_or((since, now), |(_, shown)| (since, shown)));
         Verdict { visible: true, wake: Some(GIVE_UP - waited) }
     }
 }
@@ -153,6 +164,44 @@ mod tests {
         let again = busy.observe(true, at(start, 520));
         assert!(again.visible);
         assert_eq!(again.wake, Some(Duration::from_millis(480)));
+    }
+
+    #[test]
+    fn a_wait_that_starts_after_the_hold_hides_the_mark_and_then_shows_it_again_for_its_own_delay() {
+        // The reviewer's sequence: a wait, a gap, and a second wait that begins after the first
+        // mark's hold has run out. The mark is up at 800 (the new wait begins inside the hold),
+        // hidden at 1000 by the old stamp, back at 1200, and — the second fault — hidden at 1210
+        // because the "hold" was still counted from 400.
+        let start = Instant::now();
+        let mut busy = Busy::default();
+        busy.observe(true, start);
+        assert!(busy.observe(true, at(start, 400)).visible);
+        assert!(busy.observe(false, at(start, 500)).visible, "kept for the first mark's hold");
+        assert!(busy.observe(true, at(start, 800)).visible, "the second wait begins inside the hold");
+        assert!(!busy.observe(true, at(start, 1_000)).visible  || busy.shown.is_none(),
+                "a hidden mark is not left holding a stale stamp");
+        let back = busy.observe(true, at(start, 1_200));
+        assert!(back.visible, "the second wait shows the mark after its own delay");
+        assert!(busy.observe(false, at(start, 1_210)).visible, "and keeps it for its own hold");
+        assert!(busy.observe(false, at(start, 1_250)).visible, "still inside the second mark's hold");
+        assert!(!busy.observe(false, at(start, 1_800)).visible, "gone once that hold is over");
+    }
+
+    #[test]
+    fn a_mark_whose_hold_is_over_is_retired_and_the_next_wait_starts_fresh() {
+        // Waiting, shown at 400, idle long past the hold, then waiting again: the mark must not
+        // be up on the first frame of the new wait, and must come up after its own delay.
+        let start = Instant::now();
+        let mut busy = Busy::default();
+        busy.observe(true, start);
+        assert!(busy.observe(true, at(start, 400)).visible);
+        busy.observe(false, at(start, 500));
+        busy.observe(false, at(start, 2_000));
+        let first = busy.observe(true, at(start, 3_000));
+        assert!(!first.visible, "the old mark is not carried into a new wait");
+        assert_eq!(first.wake, Some(DELAY));
+        assert!(!busy.observe(true, at(start, 3_300)).visible);
+        assert!(busy.observe(true, at(start, 3_400)).visible);
     }
 
     #[test]
