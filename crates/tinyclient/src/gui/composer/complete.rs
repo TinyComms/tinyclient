@@ -135,14 +135,14 @@ pub fn draw(list: &List, hub: &Hub, pick: impl Fn(usize, &mut Window, &mut App) 
     menu().w_full().max_w(px(WIDTH)).children(list.rows.iter().enumerate().map(|(ix, row)| {
         let face = match &row.person {
             Some(person) => {
-                let picture = hub.avatar(&person.key.account(), person.avatar.as_ref(), cx);
+                let picture = hub.person_picture(person, cx);
                 let shown = match hub.presence_of(&person.key) {
                     Presence::Unknown => person.presence,
                     known => known,
                 };
                 let shape = Shape::of(shown).filter(|_| !person.bot);
                 Avatar::new(&person.key, &person.name, FACE)
-                    .image(picture.as_ref())
+                    .image_at(picture)
                     .build()
                     .children(shape.and_then(|shape| presence::dot(shape, FACE, &ring)))
             }

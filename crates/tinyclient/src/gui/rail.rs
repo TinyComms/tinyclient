@@ -108,7 +108,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn rail(&self, snapshot: &Snapshot, _window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn rail(&self, snapshot: &Snapshot, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let mode = &self.sidebar_state.mode;
         let tint = |lit: bool| if lit { theme::text() } else { theme::text_soft() };
         let rule = || div().w(px(28.)).flex_none().child(divider());
@@ -234,10 +234,14 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, _, cx| this.open_menu(menu.clone(), cx)))
         };
 
+        // The macOS traffic lights overlap the top strip in a window. Begin the rail edge below
+        // them; full screen and the other platforms keep the edge along the full height.
+        let lights = cfg!(target_os = "macos") && !phone && !window.is_fullscreen();
         div()
             .id("places")
             .role(gpui::Role::Navigation)
             .aria_label("Places")
+            .relative()
             .w(px(rail_width()))
             .h_full()
             .flex_none()
@@ -245,8 +249,8 @@ impl Shell {
             .flex_col()
             .items_center()
             .bg(theme::rail())
-            .border_r_1()
-            .border_color(theme::hairline())
+            .pr(px(1.))
+            .child(div().absolute().right_0().bottom_0().top(px(if lights { TOP_BAR } else { 0. })).w(px(1.)).bg(theme::hairline()))
             // On a phone the status bar takes the strip's place, and the Inbox button sits level with
             // the sidebar's title: 4 above a 44 button in a 52 strip.
             .child(drags_window(div().h(px(if phone { tokens::safe_top() + 4. } else { TOP_BAR })).w_full().flex_none()))

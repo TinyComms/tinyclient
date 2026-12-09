@@ -8,6 +8,7 @@
 //! TINYCLIENT_DIR=/tmp/tinyclient-demo chatd --seed-demo=many         # 50 Discord servers
 //! TINYCLIENT_DIR=/tmp/tinyclient-demo chatd --seed-demo=attention    # Discord wants a verification
 //! TINYCLIENT_DIR=/tmp/tinyclient-demo chatd --seed-demo=reconnecting # one Slack workspace is retrying
+//! TINYCLIENT_DIR=/tmp/tinyclient-demo chatd --seed-demo=role=mod      # our role on the Tiny server
 //! ```
 //!
 //! Refused without `TINYCLIENT_DIR`, so it can never write to the real store. Each run replaces
@@ -70,6 +71,7 @@ mod polish;
 mod serve;
 mod showcase;
 mod signal;
+pub(crate) mod sim_call;
 mod slack;
 mod teams;
 mod telegram;
@@ -117,6 +119,24 @@ pub struct Mode {
     pub attention: bool,
     /// One Slack workspace has dropped and is trying again.
     pub reconnecting: bool,
+    /// Simulated in-process call engine (calls connect with fake speakers, video, screen share, and stats).
+    pub calls: bool,
+    /// Our role on the Tiny server (`role=member|mod|admin|owner`), so each level of the server's
+    /// moderation shows. `None` is the demo's own: an admin.
+    pub role: Option<&'static str>,
+}
+
+/// A conversation as the demo seeds it, which the seeders start from instead of
+/// `ConversationRow::new`: we may pin in all of them, and in channels, forums and threads, where
+/// we moderate, delete what others wrote.
+pub(crate) fn demo_row(id: impl Into<String>, kind: protocol::ConversationKind, title: impl Into<String>) -> ConversationRow {
+    let moderates = !matches!(kind, protocol::ConversationKind::Direct | protocol::ConversationKind::Group);
+    ConversationRow {
+        rights: protocol::ConversationRights { pin: true, delete_others: moderates, ..protocol::ConversationRights::default() },
+        can_pin: true,
+        moderate: moderates,
+        ..ConversationRow::new(id, kind, title)
+    }
 }
 
 /// The demo the command line asks for, if it asks for one.
@@ -135,7 +155,12 @@ pub fn requested(args: impl Iterator<Item = String>) -> Option<Mode> {
                 "many" => asked.many = true,
                 "attention" => asked.attention = true,
                 "reconnecting" => asked.reconnecting = true,
-                other => tracing::warn!("chatd: --seed-demo: no such variant {other:?} (expired, live, many, attention, reconnecting)"),
+                "calls" => asked.calls = true,
+                other if other.starts_with("role=") => match tiny::parse_role(&other["role=".len()..]) {
+                    Some(role) => asked.role = Some(role),
+                    None => tracing::warn!("chatd: --seed-demo: no such role {other:?} (member, mod, admin, owner)"),
+                },
+                other => tracing::warn!("chatd: --seed-demo: no such variant {other:?} (expired, live, many, attention, reconnecting, calls, role=<member|mod|admin|owner>)"),
             }
         }
     }
@@ -527,6 +552,9 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
     // Last, so every id the others drew is what it was before Signal was in the demo.
     me.push((signal::account(), signal::seed(&mut seeder)?));
     me.push((tiny::account(), tiny::seed(&mut seeder)?));
+    if mode.calls {
+        sim_call::enable(dir);
+    }
 
     let fernhill = match (mode.expired, mode.reconnecting) {
         (true, _) => (Link::Expired, "Slack ended this session. Sign in again to send and receive."),
@@ -558,6 +586,20 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
 /// The demo's answer to a Tiny request for its own server, which has no HTTP behind it.
 pub fn tiny_answer(hub: &Hub, request: &protocol::Request) -> Option<protocol::Response> {
     tiny::answer(hub, request)
+}
+
+/// The simulated demo call status when `--seed-demo=...,calls` is active.
+pub fn sim_call_status() -> Option<(Option<protocol::Call>, bool, Option<protocol::Call>)> {
+    sim_call::status()
+}
+
+/// The simulated demo call answer when `--seed-demo=...,calls` is active.
+pub fn sim_call_answer(
+    hub: &Arc<Hub>,
+    request: &protocol::Request,
+    status_fn: impl FnOnce() -> protocol::Response,
+) -> Option<protocol::Response> {
+    sim_call::answer(hub, request, status_fn)
 }
 
 /// True when a demo was seeded in this process and has not been attached yet, which is when

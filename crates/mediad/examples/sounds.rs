@@ -12,7 +12,7 @@
 //! `sounds strip <file.caf>...` then drops what afconvert adds that nothing plays: the 'free'
 //! padding (3.9 KB a file) and the 'info' strings.
 
-use mediad::cue::{caf_ima4, cue, sound, wav, Sound, FILE_RATE};
+use mediad::cue::{caf_ima4, cue_stereo, sound, sound_stereo, wav, wav_stereo, Sound, FILE_RATE};
 use protocol::Cue;
 use sha2::{Digest, Sha256};
 
@@ -77,13 +77,25 @@ fn main() {
                 ("call_accept", Sound::CallAccept),
                 ("call_decline", Sound::CallDecline),
                 ("pebble", Sound::Pebble),
+                ("drop", Sound::Drop),
+                ("tap", Sound::Tap),
                 ("chime", Sound::Chime),
+                ("glass", Sound::Glass),
                 ("marimba", Sound::Marimba),
                 ("bell", Sound::Bell),
             ] {
+                let pcm = sound_stereo(which, rate);
                 let path = std::path::Path::new(&dir).join(format!("{name}.wav"));
-                std::fs::write(&path, wav(&sound(which, rate), rate)).expect("wav written");
+                std::fs::write(&path, wav_stereo(&pcm, rate)).expect("wav written");
                 println!("{}", path.display());
+                if which.ring() {
+                    let mut looped = Vec::with_capacity(pcm.len() * 2);
+                    looped.extend_from_slice(&pcm);
+                    looped.extend_from_slice(&pcm);
+                    let loop_path = std::path::Path::new(&dir).join(format!("{name}_2x.wav"));
+                    std::fs::write(&loop_path, wav_stereo(&looped, rate)).expect("loop wav written");
+                    println!("{}", loop_path.display());
+                }
             }
             for (name, which) in [
                 ("cue_joined", Cue::Joined),
@@ -92,6 +104,7 @@ fn main() {
                 ("cue_unmuted", Cue::Unmuted),
                 ("cue_deafened", Cue::Deafened),
                 ("cue_undeafened", Cue::Undeafened),
+                ("cue_disconnected", Cue::Disconnected),
                 ("cue_share_started", Cue::ShareStarted),
                 ("cue_share_stopped", Cue::ShareStopped),
                 ("cue_video_started", Cue::VideoStarted),
@@ -102,7 +115,7 @@ fn main() {
                 ("cue_ptt_off", Cue::PttOff),
             ] {
                 let path = std::path::Path::new(&dir).join(format!("{name}.wav"));
-                std::fs::write(&path, wav(&cue(which, rate), rate)).expect("wav written");
+                std::fs::write(&path, wav_stereo(&cue_stereo(which, rate), rate)).expect("wav written");
                 println!("{}", path.display());
             }
             return;

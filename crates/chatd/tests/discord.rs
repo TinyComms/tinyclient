@@ -4042,7 +4042,7 @@ fn pictures_come_at_the_size_drawn_from_renewed_addresses_as_the_same_browser() 
     let thumb = message.attachments[0].thumb.clone().unwrap();
     assert_eq!((thumb.id.as_str(), thumb.width, thumb.height), ("att:9001:thumb", 400, 225));
     let small = world.fetched("att:9001:thumb", None, false);
-    assert_eq!(got("9001"), ["/media/attachments/1/9001/a.png?ex=7fffffff&is=1&hm=abc&format=webp&width=400&height=225"]);
+    assert_eq!(got("9001"), ["/media/attachments/1/9001/a.png?ex=7fffffff&is=1&hm=abc&width=400&height=225"]);
     let fetch = world.discord.requests_to("GET", "/media/attachments/1/9001/").remove(0);
     let identify = world.discord.frames_of(2).remove(0);
     assert_eq!(fetch.headers["user-agent"], identify["d"]["properties"]["browser_user_agent"].as_str().unwrap());
@@ -4054,7 +4054,7 @@ fn pictures_come_at_the_size_drawn_from_renewed_addresses_as_the_same_browser() 
     assert_eq!(world.fetch(&["att:9001:thumb"], Some(800), false)[0].path, None, "not fetched at that size yet");
     let large = wait("the larger size", || world.fetch(&["att:9001:thumb"], Some(800), false).pop().and_then(|file| file.path));
     assert_ne!(large, small_path);
-    assert!(got("9001")[1].ends_with("&format=webp&width=800&height=450"), "{:?}", got("9001"));
+    assert!(got("9001")[1].ends_with("&width=800&height=450"), "{:?}", got("9001"));
     wait("the smaller file to go", || (!std::path::Path::new(&small_path).exists()).then_some(()));
     // Asked for small again, it stays large: no third fetch.
     assert_eq!(world.fetch(&["att:9001:thumb"], Some(400), false)[0].path.as_deref(), Some(large.as_str()));
@@ -4077,13 +4077,13 @@ fn pictures_come_at_the_size_drawn_from_renewed_addresses_as_the_same_browser() 
         .flat_map(|seen| seen.body["attachment_urls"].as_array().unwrap().iter().map(|url| url.as_str().unwrap().to_owned()))
         .collect();
     assert!(renewals.len() <= 2, "{} requests to renew six addresses", renewals.len());
-    assert!(renewed.iter().all(|url| !url.contains("format=webp")), "the attachment's own address is what is renewed");
+    assert!(renewed.iter().all(|url| !url.contains("format=webp") && !url.contains("width=")), "the attachment's own address is what is renewed");
     renewed.sort();
     let mut distinct = renewed.clone();
     distinct.dedup();
     assert_eq!((renewed.len(), distinct.len()), (6, 6), "{renewed:?}");
     for id in &expired {
-        assert_eq!(got(id), [format!("/media/attachments/1/{id}/a.png?ex=7fffffff&is=1&hm=abc&format=webp&width=400&height=225")]);
+        assert_eq!(got(id), [format!("/media/attachments/1/{id}/a.png?ex=7fffffff&is=1&hm=abc&width=400&height=225")]);
     }
 
     // The renewed address was kept: the file gone from disk is fetched again without asking.
@@ -13588,7 +13588,9 @@ fn an_activity_a_stage_and_a_soundboard_are_part_of_a_discord_voice_channel() {
     };
     assert!(sounds.iter().any(|sound| sound.name == "Boom" && sound.default), "{sounds:?}");
     assert!(sounds.iter().any(|sound| sound.name == "Quack" && sound.guild_id.as_deref() == Some("4000")), "{sounds:?}");
-    assert!(!world.discord.frames_of(31).is_empty(), "the guild soundboard was asked for");
+    // The guild's sounds were pushed before chatd asked for them, so chatd answered at once. The
+    // fake's reader thread records the frame it wrote a moment later.
+    wait("the guild soundboard request", || (world.discord.frames_of(31).iter().any(|frame| frame["d"]["guild_ids"] == json!(["4000"]))).then_some(()));
     assert!(matches!(
         world.ask(Request::PlaySoundboard { conversation: world.key("4202"), sound_id: "b".into(), guild_id: None }),
         Response::Ok

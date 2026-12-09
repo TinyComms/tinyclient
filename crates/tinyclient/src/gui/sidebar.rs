@@ -729,19 +729,55 @@ impl Shell {
 
     // Where the sidebar is.
 
-    /// Goes to a mode, remembering where the user was.
-    pub(super) fn go(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        // Text channels and direct messages open in the conversation pane. A chat left open
-        // from another network would hide the server page, so it is closed on the way in.
-        if matches!(mode, Mode::Network(Network::Tiny)) {
-            self.open = None;
-            if let Some(snapshot) = &mut self.snapshot {
-                snapshot.open = None;
-            }
-            // The open conversation may already be a window with no composer.
+    /// Closes the currently open conversation (and any active call stage / non-Search right pane)
+    /// so the center pane returns to its network or server Home view.
+    pub(super) fn clear_open(&mut self, cx: &mut Context<Self>) {
+        let had_open = self.open.take().is_some();
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.open = None;
+        }
+        self.call_state.view = None;
+        if self.right_kind().is_some_and(|kind| kind != super::layout::RightKind::Search) {
+            self.close_right(None, cx);
+        }
+        if had_open {
             self.sync_popout_composers(cx);
         }
-        if self.sidebar_state.mode == mode {
+    }
+
+    fn open_matches_space(&self, space: &Key) -> bool {
+        let Some(open) = self.snapshot.as_ref().and_then(|s| s.open.as_ref()) else {
+            return false;
+        };
+        open.key.network == space.network
+            && open.key.account == space.account
+            && open.space.as_deref() == Some(space.id.as_str())
+    }
+
+    /// Goes to a mode, remembering where the user was.
+    pub(super) fn go(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        // Opening a Tiny server always opens its right drawer by default.
+        if matches!(mode, Mode::Network(Network::Tiny)) {
+            self.tiny_state.set_members_open(true);
+            self.tiny_state.drawer_asked = false;
+        }
+        let same_mode = self.sidebar_state.mode == mode;
+        let should_clear = match &mode {
+            Mode::Network(net) => {
+                self.open.is_some()
+                    && (same_mode
+                        || *net == Network::Tiny
+                        || self.open.as_ref().is_some_and(|key| key.network != *net)
+                        || matches!(&self.sidebar_state.mode, Mode::Space(space) if space.network == *net))
+            }
+            Mode::Space(space) => self.open.is_some() && !self.open_matches_space(space),
+            Mode::Inbox | Mode::People => false,
+        };
+        if same_mode {
+            if should_clear || self.call_state.view.is_some() {
+                self.remember();
+                self.clear_open(cx);
+            }
             let state = &mut self.sidebar_state;
             // Clicking the lit place leaves a drill and scrolls its list to the top.
             if state.leave_drill() {
@@ -757,6 +793,9 @@ impl Shell {
             return;
         }
         self.remember();
+        if should_clear || (self.call_state.view.is_some() && !matches!(mode, Mode::Inbox | Mode::People)) {
+            self.clear_open(cx);
+        }
         self.set_mode(mode, cx);
     }
 
@@ -866,17 +905,13 @@ impl Shell {
         if self.sidebar_state.mode != there.mode {
             self.set_mode(there.mode, cx);
         }
-        if returning_to_tiny {
-            if there.open.is_none() {
-                self.open = None;
-                if let Some(snapshot) = &mut self.snapshot {
-                    snapshot.open = None;
-                }
-                self.sync_popout_composers(cx);
+        if there.open.is_none() {
+            self.clear_open(cx);
+            if returning_to_tiny {
                 self.tiny_pick_channel(there.tiny_channel, cx);
-            } else {
-                self.tiny_state.channel = there.tiny_channel;
             }
+        } else if returning_to_tiny {
+            self.tiny_state.channel = there.tiny_channel;
         }
         match there.open {
             Some((key, title)) if self.open.as_ref() != Some(&key) => self.open_now(key, &title, cx),
@@ -1815,10 +1850,12 @@ impl Shell {
         )
     }
 
-    fn pick_row(&mut self, row: &Conversation, cx: &mut Context<Self>) {
+    pub(in crate::gui) fn pick_row(&mut self, row: &Conversation, cx: &mut Context<Self>) {
         self.sidebar_state.walked.clear();
         if row.key.network == Network::Discord && row.kind.is_direct() && matches!(&self.sidebar_state.mode, Mode::Space(space) if space.network == Network::Discord) {
-            self.go(Mode::Network(Network::Discord), cx);
+            // `go` would close what is open; remembering keeps Back to the server.
+            self.remember();
+            self.set_mode(Mode::Network(Network::Discord), cx);
         }
         if row.kind == ConversationKind::Forum && row.key.network == Network::Discord {
             // The main pane is the post list. The sidebar still drills into the posts.
@@ -2291,7 +2328,7 @@ impl Shell {
             let row_bg = theme::over(if selected { theme::selected() } else { theme::hover() }, theme::sidebar());
             div()
                 .absolute()
-                .right(px(6.))
+                .right_0()
                 .top_0()
                 .bottom_0()
                 .pl(px(8.))
@@ -2361,9 +2398,23 @@ impl Shell {
         let voice_status = discord_voice_status(c);
         let activity = c.occupants.as_ref().and_then(|row| row.activity.as_ref()).map(|activity| super::call::discord_ux::activity_line(&activity.name));
         let stage_topic = c.occupants.as_ref().and_then(|row| (!row.stage_topic.is_empty()).then(|| row.stage_topic.clone()));
+        let badge = row_badge(c);
+        let phone = super::phone::active();
+        let trailing = (huddle || draft.is_some() || count.is_some() || live.is_some() || badge.is_some()).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .when(show_join && !phone, |el| el.group_hover("list-row", |style| style.invisible()))
+                .children(huddle.then(|| glyph("icons/headphones.svg", 14., theme::text_soft())))
+                .children(draft)
+                .children(count.map(|(count, soft)| div().flex_none().flex().items_center().gap(px(2.)).child(glyph(count_icon, 12., faint)).child(div().type_micro().text_color(if soft { theme::text_soft() } else { faint }).child(count))))
+                .children(live.map(|line| div().flex_none().type_micro().text_color(faint).child(line)))
+                .children(badge)
+        });
         let content = div()
             .relative()
-            // 16 a level less the gap after it (none at the top), as the tree's other rows.
             .children((depth > 0).then(|| div().flex_none().w(px(16. * f32::from(depth) - 8.))))
             .gap(px(8.))
             .child(leading)
@@ -2376,11 +2427,7 @@ impl Shell {
             )
             .children(status.map(|emoji| div().flex_none().type_small().child(emoji)))
             .children(chat::name_mark(c).filter(|_| c.kind.is_direct()))
-            .children(huddle.then(|| glyph("icons/headphones.svg", 14., theme::text_soft())))
-            .children(draft)
-            .children(count.map(|(count, soft)| div().flex_none().flex().items_center().gap(px(2.)).child(glyph(count_icon, 12., faint)).child(div().type_micro().text_color(if soft { theme::text_soft() } else { faint }).child(count))))
-            .children(live.map(|line| div().flex_none().type_micro().text_color(faint).child(line)))
-            .children(row_badge(c))
+            .children(trailing)
             .children(show_join.then(|| self.join_pill(c, selected, cx)));
         let lines = u8::from(voice_status.is_some()) + u8::from(stage_topic.is_some()) + u8::from(activity.is_some());
         let height = match lines {
@@ -2901,6 +2948,11 @@ impl Shell {
                     .when(current.as_ref() == Some(&space.key), |row| row.bg(theme::selected()))
                     .when(!phone, |row| row.hover(|style| style.bg(theme::hover())))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let changed = this.sidebar_state.slack.as_ref() != Some(&key);
+                        if changed && this.open.is_some() && !this.open_matches_space(&key) {
+                            this.remember();
+                            this.clear_open(cx);
+                        }
                         this.sidebar_state.slack = Some(key.clone());
                         this.sidebar_state.slack_menu = false;
                         this.show_mode(cx);
@@ -3121,6 +3173,11 @@ impl Shell {
                     .when(current.as_ref() == Some(&space.key), |row| row.bg(theme::selected()))
                     .when(!phone, |row| row.hover(|style| style.bg(theme::hover())))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let changed = this.sidebar_state.mattermost.as_ref() != Some(&key);
+                        if changed && this.open.is_some() && !this.open_matches_space(&key) {
+                            this.remember();
+                            this.clear_open(cx);
+                        }
                         this.sidebar_state.mattermost = Some(key.clone());
                         this.sidebar_state.mattermost_menu = false;
                         this.show_mode(cx);

@@ -836,7 +836,12 @@ impl Chat {
     }
 
     fn status(&self) -> Response {
-        let (call, running) = self.hub.calls.describe();
+        let (call, running, ring) = if let Some(sim) = crate::demo::sim_call_status() {
+            sim
+        } else {
+            let (call, running) = self.hub.calls.describe();
+            (call, running, self.hub.calls.aside())
+        };
         let links = self.hub.links();
         let keychain = self.hub.keychain();
         let pending = self.hub.sessions_pending();
@@ -902,7 +907,7 @@ impl Chat {
             accounts,
             media: if running { Media::Running } else { Media::Stopped },
             call,
-            ring: self.hub.calls.aside(),
+            ring,
             seq: self.hub.seq(),
             keychain,
             started: self.hub.started,
@@ -4478,6 +4483,10 @@ impl Chat {
     }
 
     pub fn handle(&self, request: Request) -> Response {
+        // `--seed-demo=...,calls`: simulated in-process call engine answers call/media requests.
+        if let Some(answer) = crate::demo::sim_call_answer(&self.hub, &request, || self.status()) {
+            return answer;
+        }
         // A seeded demo's Tiny server has no HTTP behind it: the demo answers for it.
         if let Some(answer) = crate::demo::tiny_answer(&self.hub, &request) {
             return answer;
@@ -6673,6 +6682,15 @@ impl Chat {
                     }
                     Err(err) => internal(err),
                 }
+            }
+            Request::CancelDownload { account, id } => {
+                // Only an adapter that fetches files over its own session (Telegram) has a
+                // download of its own to stop; the others let the command pass.
+                let adapter = lock(&self.adapters).get(&account).map(Adapter::sender);
+                if let Some(adapter) = adapter {
+                    let _ = adapter.send(Command::CancelDownload { id });
+                }
+                Response::Ok
             }
             Request::FetchPreview { account, ids, max_bytes } => {
                 let adapter = lock(&self.adapters).get(&account).map(Adapter::sender);

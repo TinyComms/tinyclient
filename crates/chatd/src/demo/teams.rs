@@ -86,13 +86,13 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     s.activities.push((Key::new(&account, cast[FARAH].id.clone()), String::new(), doing(ActivityKind::Presenting)));
     s.activities.push((Key::new(&account, cast[CHLOE].id.clone()), "🌴".to_owned(), None));
 
-    let chat = |id: &str, kind, title: &str| ConversationRow { call: CallSupport::Handoff, ..ConversationRow::new(id, kind, title) };
+    let chat = |id: &str, kind, title: &str| ConversationRow { call: CallSupport::Handoff, ..super::demo_row(id, kind, title) };
     let direct = |at: usize| ConversationRow {
         peer: Some(cast[at].id.clone()),
         avatar: cast[at].avatar.as_ref().map(|file| file.id.clone()),
         bot: cast[at].bot,
         call: if cast[at].bot { CallSupport::None } else { CallSupport::Handoff },
-        ..ConversationRow::new(format!("19:{}_robin@unq.gbl.spaces", at + 1), Direct, cast[at].name.clone())
+        ..super::demo_row(format!("19:{}_robin@unq.gbl.spaces", at + 1), Direct, cast[at].name.clone())
     };
     let talk = |s: &mut Seeder, row: ConversationRow, lines: &[(usize, i64, &str)]| -> Fallible<(Key, Vec<String>)> {
         let key = s.conversation(&account, row)?;
@@ -173,7 +173,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 position: position as i32,
                 opted_out: *hidden,
                 call: CallSupport::Handoff,
-                ..ConversationRow::new(format!("{team}-{position}"), Channel, *name)
+                ..super::demo_row(format!("{team}-{position}"), Channel, *name)
             })
             .collect()
     };
@@ -189,7 +189,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         space: Some(ENGINEERING.to_owned()),
         parent: Some(general.id.clone()),
         root: Some(post.id.clone()),
-        ..ConversationRow::new(format!("{}-replies", general.id), Thread, "Release 4.2 is cut")
+        ..super::demo_row(format!("{}-replies", general.id), Thread, "Release 4.2 is cut")
     })?;
     s.say(&replies, &cast[BEN], 280, "Payments look fine.")?;
     s.say(&replies, &cast[DMITRI], 250, "Alerting dashboards updated.")?;
@@ -200,6 +200,10 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         participants: vec![Key::new(&account, cast[DMITRI].id.clone()), Key::new(&account, cast[BEN].id.clone())],
         unread: 1,
     });
+    post.reactions = vec![
+        protocol::Reaction { emoji: "👍".to_owned(), count: 2, mine: false, who: vec![cast[BEN].id.clone(), cast[DMITRI].id.clone()], ..protocol::Reaction::default() },
+        protocol::Reaction { emoji: "🎉".to_owned(), count: 1, mine: false, who: vec![cast[ESI].id.clone()], ..protocol::Reaction::default() },
+    ];
     s.post(&general, &post)?;
     s.say(&general, &cast[ESI], 60, "Data export job moved to 02:00 UTC.")?;
     s.counts(&general, 1, 0, None)?;

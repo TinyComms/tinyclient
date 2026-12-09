@@ -1914,6 +1914,11 @@ pub enum Command {
         ids: Vec<String>,
         span: (u64, u64),
     },
+    /// The user stopped the download of this file (`Request::CancelDownload`). An adapter that
+    /// fetches files over its own session stops at the piece on its way and keeps nothing of
+    /// the file on disk; a file already on disk stays, and nothing is announced. The player's
+    /// byte windows are not downloads. Others ignore it.
+    CancelDownload { id: String },
     /// The link that opens this conversation's call in the official app.
     Handoff { conversation_id: String, reply: Reply<String> },
     /// A stage hand, an accepted invite, or a moderator moving someone.

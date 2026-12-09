@@ -1,7 +1,6 @@
-//! The pane on a Tiny server: one top bar across it, then the home or the channel on show, and
-//! the member list at the right while it is open and the window has room for it.
+//! The pane on a Tiny server: one top bar across it, then the home or the channel on show. The People
+//! drawer at its right is mounted by the window's layout, not here (`tiny_members_drawer`).
 
-use super::members::MEMBERS_WIDTH;
 use super::Modal;
 use crate::gui::chrome::{self, End};
 use crate::gui::components::{glyph, icon_button, pane_title, tip};
@@ -9,9 +8,6 @@ use crate::gui::layout::{drags_window, RAIL_WIDTH, TOP_BAR};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, Context, Div, MouseButton, Window};
-
-/// The narrowest the home or channel may get before the member list gives way.
-const MAIN_MIN: f32 = 440.;
 
 /// Whether the inline 260 px directory column should be drawn inside `tiny_page`.
 /// Never forced when the user explicitly hid the sidebar or when the pane is narrower than 580 px.
@@ -58,7 +54,6 @@ impl Shell {
         let room = self.tiny_state.channel.as_ref().and_then(|id| page.community.rooms.iter().find(|room| room.id == *id));
         let width = f32::from(window.viewport_size().width) - RAIL_WIDTH - if beside { self.layout_state.sidebar_width } else { 0. };
         let inline_directory = inline_directory_shown(beside, phone, self.layout_state.sidebar_hidden, width);
-        let members = self.tiny_state.members_open && width - MEMBERS_WIDTH - if inline_directory { 260. } else { 0. } >= MAIN_MIN;
         let end_pad = chrome::end_pad(End::Conversation, 12.);
         let header_usable = (width - end_pad).max(0.);
 
@@ -117,11 +112,13 @@ impl Shell {
                 .child(div().min_w_0().truncate().type_title().text_color(theme::text()).child(page.name.clone()))
                 .child(div().flex_none().type_ui().text_color(theme::text_faint()).child("Home")),
         };
-        let toggle = icon_button("tiny-members-toggle", "icons/users.svg", members)
-            .tooltip(tip(if members { "Hide members" } else { "Show members" }, None))
+        let people = self.tiny_drawer_visible(window);
+        let toggle = icon_button("tiny-members-toggle", "icons/users.svg", people)
+            .tooltip(tip(if people { "Hide people" } else { "Show people" }, None))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| this.tiny_toggle_members(cx)));
-        let invite = page.may.invite.then(|| {
+            .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx)));
+        // The home has its own Invite button.
+        let invite = (page.may.invite && room.is_some()).then(|| {
             icon_button("tiny-invite", "icons/user-plus.svg", false)
                 .tooltip(tip("Invite people", None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -159,7 +156,7 @@ impl Shell {
         });
         let main = match room {
             Some(room) => self.tiny_channel(&page, room, cx),
-            None => self.tiny_home(&page, cx),
+            None => self.tiny_home(&page, window, cx),
         };
         let passkey_banner = super::settings::passkeys::migration_banner(self, &page, cx);
         div()
@@ -174,8 +171,7 @@ impl Shell {
                     .min_h_0()
                     .flex()
                     .when(inline_directory, |row| row.child(div().w(px(260.)).h_full().flex_none().flex().flex_col().bg(theme::sidebar()).border_r_1().border_color(theme::hairline()).child(self.tiny_directory(cx))))
-                    .child(div().flex_1().min_w_0().h_full().child(main))
-                    .when(members, |row| row.child(self.tiny_members(&page, window, cx))),
+                    .child(div().flex_1().min_w_0().h_full().child(main)),
             )
             .children(room_popover)
     }

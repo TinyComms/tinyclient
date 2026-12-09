@@ -99,6 +99,7 @@ impl PendingMod {
 pub struct InfoPane {
     shell: WeakEntity<Shell>,
     hub: Hub,
+    media_seen: u64,
     scene: Scene,
     subject: Option<Subject>,
     profile: Answer<Profile>,
@@ -150,6 +151,8 @@ pub struct InfoPane {
     note_error: Option<String>,
     /// True when the current conversation's age gate was already passed this session.
     age_gate_passed: bool,
+    /// Details' Sound row is unfolded for this conversation, its choices showing.
+    sound_open: Option<Key>,
 }
 
 /// The Space a person is seen from, when the open conversation is in one: what the network
@@ -181,6 +184,7 @@ impl InfoPane {
     pub fn new(shell: WeakEntity<Shell>, hub: Hub) -> InfoPane {
         InfoPane {
             shell,
+            media_seen: hub.media_rev(),
             hub,
             scene: Scene::default(),
             subject: None,
@@ -215,6 +219,7 @@ impl InfoPane {
             note_saved: false,
             note_error: None,
             age_gate_passed: false,
+            sound_open: None,
         }
     }
 
@@ -231,7 +236,12 @@ impl InfoPane {
     }
 
     pub fn see(&mut self, scene: Scene, cx: &mut Context<Self>) {
-        if scene != self.scene {
+        let media_rev = self.hub.media_rev();
+        let media_changed = media_rev != self.media_seen;
+        if media_changed {
+            self.media_seen = media_rev;
+        }
+        if scene != self.scene || media_changed {
             self.scene = scene;
             cx.notify();
         }
@@ -527,6 +537,10 @@ impl InfoPane {
                             this.ask_members(key.clone(), asked, cx);
                         }
                         this.load_boosts(key.clone(), cx);
+                        // Names stay out of the log: the kind of conversation is enough to see Details answered.
+                        if let Some(noun) = facts::tiny_channel_noun(&info.conversation) {
+                            tracing::info!("tinyclient: details: {noun} on a Tiny server");
+                        }
                         Answer::Got(*info)
                     }
                     _ => Answer::Failed,
@@ -2122,6 +2136,15 @@ impl InfoPane {
 
     pub(in crate::gui) fn admin_log_loading(&self) -> bool {
         self.admin_log_loading
+    }
+
+    pub(in crate::gui) fn sound_open(&self, conversation: &Key) -> bool {
+        self.sound_open.as_ref() == Some(conversation)
+    }
+
+    pub(in crate::gui) fn toggle_sound(&mut self, conversation: &Key, cx: &mut Context<Self>) {
+        self.sound_open = if self.sound_open(conversation) { None } else { Some(conversation.clone()) };
+        cx.notify();
     }
 
     pub(in crate::gui) fn ask_ban_member(&mut self, conversation: Key, person_id: String, person_name: String, cx: &mut Context<Self>) {

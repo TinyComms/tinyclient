@@ -1186,6 +1186,7 @@ pub(super) fn avatar(account: &Account, who: Who) -> Option<Want> {
         row: Some(who.text()),
         watched: false,
         original: false,
+        auto_fetch: false,
         supports_streaming: false,
         source: None,
     })
@@ -1556,6 +1557,7 @@ fn emoji_want(document: &tl::types::Document, row: Option<String>) -> Want {
         row,
         watched: false,
         original: false,
+        auto_fetch: false,
         supports_streaming: false,
         source: None,
     }
@@ -1984,9 +1986,42 @@ fn fetch(account: &Account, who: Who, topic: Option<i32>, around: &Around, limit
     Ok(messages)
 }
 
+/// Runs `work` on a thread of its own, behind whatever the user is waiting on: a page's
+/// messages and pictures never wait for its view counts, its emoji files or its sponsored post.
+/// With no `away` connection to hand to that thread, `work` is done here, in order.
+fn later(account: &Account, away: Option<&Arc<Account>>, name: &str, work: impl FnOnce(&Account) + Send + 'static) {
+    let Some(away) = away else {
+        work(account);
+        return;
+    };
+    let away = away.clone();
+    let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+        if !away.ctx.stopped() {
+            work(&away);
+        }
+    });
+    if let Err(err) = spawned {
+        tracing::warn!("chatd: Telegram: {name}: {err}");
+    }
+}
+
 /// Reads one page and records it, and answers its newest message. What a row of it shows is
-/// queued to be fetched: the user is looking at this conversation.
+/// queued to be fetched: the user is looking at this conversation. The page is recorded and its
+/// pictures queued before anything else is asked of Telegram: what came inside the messages (a
+/// stripped preview) is on disk in one write before the page is, so the first read of it
+/// already names a path for each, and the rest (a broadcast's view counts, the emoji files, the
+/// comments' time) follows on its own thread.
 pub(super) fn history(account: &Account, conversation: &str, around: Around) -> Option<Message> {
+    read_page(account, None, conversation, around)
+}
+
+/// [`history`] for the conversation the user is waiting on: what is asked of Telegram besides
+/// the page and its pictures is asked on a thread of its own.
+pub(super) fn history_off(account: &Arc<Account>, conversation: &str, around: Around) -> Option<Message> {
+    read_page(account, Some(account), conversation, around)
+}
+
+fn read_page(account: &Account, away: Option<&Arc<Account>>, conversation: &str, around: Around) -> Option<Message> {
     let (who, topic) = Who::parse(conversation)?;
     if topic.is_none() {
         filing::refresh_timed_mute(account, who);
@@ -2058,12 +2093,10 @@ pub(super) fn history(account: &Account, conversation: &str, around: Around) -> 
             authors.insert(author);
         }
     }
-    let mut messages: Vec<Message> = grouped.iter().map(|one| one.message.clone()).collect();
-    // A broadcast channel's posts show how many saw them. One ask covers the page, and the
-    // count is written with the posts below rather than fetched again for each.
-    if topic.is_none() && account.dir().get(who).is_some_and(|known| known.broadcast) {
-        views(account, who, &mut messages);
-    }
+    let messages: Vec<Message> = grouped.iter().map(|one| one.message.clone()).collect();
+    // A broadcast channel's posts show how many saw them: one ask covers the page, made after
+    // the page is shown, and the counts are written to the posts when they arrive.
+    let broadcast = topic.is_none() && account.dir().get(who).is_some_and(|known| known.broadcast);
     // The newest page is whole: a stored message inside its range that Telegram no longer
     // lists was deleted while we were away. An album keeps one id, so a photo that used to
     // be its own row and now belongs to that grid is deleted too.
@@ -2078,42 +2111,41 @@ pub(super) fn history(account: &Account, conversation: &str, around: Around) -> 
             }
         }
     }
-    let _ = account.ctx.history(conversation, &messages);
-    // A thread of comments read: its newest time is the post's footer's "last reply", and the
-    // post carries the count but not the time. A forum's topics are asked the same way, but
-    // they carry no comment section and stand as rows of their own.
-    if let Some((parent, Some(root))) = Who::parse(conversation) {
-        if account.dir().get(parent).is_some_and(|known| known.broadcast) {
-            if let Some(newest) = messages.first().map(|message| message.sent) {
-                comment_time(account, parent, root, newest);
-            }
-        }
-    }
     wants.extend(avatar(account, who));
     wants.extend(authors.into_iter().take(20).filter_map(|author| avatar(account, author)));
-    // The reactions' custom emoji on this page: their files land for the chips while the
-    // user is looking at the conversation.
-    reaction_emoji(account, conversation, &messages);
-    // The premium emoji in the page's own text: their files land for the rows the same way,
-    // and the alt glyph stands only until they do.
-    text_emoji(account, conversation, &messages);
+    // What came inside the messages is on disk, in one write, before the page is told to the
+    // shell: its first read of the page already has a path for every stripped preview.
+    account.files.keep_inline(&mut wants);
+    let _ = account.ctx.history(conversation, &messages);
+    // The pictures go in line at once: nothing asked of Telegram below waits for them.
     account.files.want(wants);
-    messages.into_iter().next()
-}
-
-/// The views and shares of a channel's posts, in one ask for the page. Telegram counts a view
-/// when the app tells it to (`increment`), and reading a page is not the same as each post
-/// having been on screen, so nothing is added to the count here: what Telegram says stands.
-/// `viewed` adds the views, for the posts that were read on screen.
-fn views(account: &Account, channel: Who, messages: &mut [Message]) {
-    let ids: Vec<i32> = messages.iter().filter_map(|message| message.id.parse().ok()).collect();
-    let counts = post_counts(account, channel, ids, false);
-    for message in messages {
-        if let Some((views, shares)) = message.id.parse().ok().and_then(|id| counts.get(&id)) {
-            message.views = views.or(message.views);
-            message.shares = shares.or(message.shares);
+    let newest = messages.first().map(|message| message.sent);
+    let (place, page) = (conversation.to_owned(), messages.clone());
+    later(account, away, "telegram-page", move |account| {
+        if broadcast {
+            let ids: Vec<i32> = page.iter().filter_map(|message| message.id.parse().ok()).collect();
+            for (id, (views, shares)) in post_counts(account, who, ids, false) {
+                let _ = account.ctx.post_counts(&place, &id.to_string(), views, shares);
+            }
         }
-    }
+        // A thread of comments read: its newest time is the post's footer's "last reply", and the
+        // post carries the count but not the time. A forum's topics are asked the same way, but
+        // they carry no comment section and stand as rows of their own.
+        if let Some((parent, Some(root))) = Who::parse(&place) {
+            if account.dir().get(parent).is_some_and(|known| known.broadcast) {
+                if let Some(newest) = newest {
+                    comment_time(account, parent, root, newest);
+                }
+            }
+        }
+        // The reactions' custom emoji on this page: their files land for the chips while the
+        // user is looking at the conversation.
+        reaction_emoji(account, &place, &page);
+        // The premium emoji in the page's own text: their files land for the rows the same way,
+        // and the alt glyph stands only until they do.
+        text_emoji(account, &place, &page);
+    });
+    messages.into_iter().next()
 }
 
 /// `messages.getMessagesViews` for these posts: each one's views and shares, where Telegram
@@ -2177,7 +2209,7 @@ pub(super) fn viewed(account: &Account, conversation: &str, channel: Who, max_id
 }
 
 /// The user opened a conversation.
-pub(super) fn backfill(account: &Account, conversation: &str) {
+pub(super) fn backfill(account: &Arc<Account>, conversation: &str) {
     let Some((who, topic)) = Who::parse(conversation) else {
         return;
     };
@@ -2205,14 +2237,23 @@ pub(super) fn backfill(account: &Account, conversation: &str) {
             }
         }
     }
-    let newest = history(account, conversation, Around::Newest);
-    if topic.is_none() && matches!(who, Who::Group(_) | Who::Channel(_)) {
-        super::group_call::open_chat(account, who);
-    }
+    let newest = history_off(account, conversation, Around::Newest);
+    let calls = topic.is_none() && matches!(who, Who::Group(_) | Who::Channel(_));
     // The sponsored post belongs at the foot of the channel's own page; a comments thread
     // under one of its posts is read the same way but is not that page.
-    if broadcast && topic.is_none() {
-        sponsored(account, who, conversation, newest);
+    let ads = broadcast && topic.is_none();
+    // Neither is asked before the page's messages and pictures are on their way to the shell:
+    // each is a round trip of its own, and the user is waiting on the page.
+    if calls || ads {
+        let place = conversation.to_owned();
+        later(account, Some(account), "telegram-open", move |account| {
+            if calls {
+                super::group_call::open_chat(account, who);
+            }
+            if ads {
+                sponsored(account, who, &place, newest);
+            }
+        });
     }
 }
 

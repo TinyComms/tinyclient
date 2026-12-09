@@ -1053,6 +1053,8 @@ impl Discord {
                     // Discord's own account: no replies, no call.
                     row.special = Special::Service;
                     row.read_only = true;
+                    // Nothing can be said there, so nothing is pinned there.
+                    row.rights.pin = false;
                     row.call = super::private_call(true);
                 }
                 state.directs.insert(peer.id.clone(), channel.id.clone());

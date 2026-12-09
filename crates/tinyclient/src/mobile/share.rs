@@ -85,7 +85,7 @@ mod native {
 
     pub(crate) fn receive(kind: i32, data: &str) {
         if kind == 2 {
-            if protocol::parse_invite_link(data).is_some() || protocol::parse_room_link(data).is_some() || protocol::parse_message_link(data).is_some() {
+            if protocol::parse_invite_link(data).is_some() || protocol::parse_room_link(data).is_some() || protocol::parse_message_link(data).is_some() || protocol::parse_signin_link(data).is_some() {
                 let mut links = LINKS.lock().unwrap_or_else(|err| err.into_inner());
                 if links.len() < 8 && !links.iter().any(|link| link == data) {
                     links.push_back(data.to_owned());

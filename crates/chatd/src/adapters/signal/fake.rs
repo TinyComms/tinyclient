@@ -43,6 +43,11 @@
 //! WHO is `grace` or `alan`. Every request it is sent is appended to `signal.calls`, one line
 //! each, so a test can see what the network would have heard.
 //!
+//! The phone answers a device that connects with its contacts, its groups and its settings. A
+//! test keeps it from answering the settings with an empty `signal.phone-away` in the scratch
+//! directory, as a phone that is off: they then come only from the lines above, and chatd has to
+//! go by what it kept of the phone's last word (`adapters/signal.rs`).
+//!
 //! The account: Ada Quill (us); Grace Ombra and Alan Ferro, both contacts; the group "Bridge
 //! club" with all three of us in it.
 
@@ -92,6 +97,13 @@ fn record(line: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{line}");
     }
+}
+
+/// True when a test keeps the phone from answering at this connect (`signal.phone-away` in the
+/// scratch directory). Only the settings wait for it: the contacts and the groups are read from
+/// the device's own memory and from the storage service.
+fn phone_away() -> bool {
+    protocol::support_dir().join("signal.phone-away").exists()
 }
 
 #[derive(Clone)]
@@ -230,13 +242,16 @@ pub struct Fake {
 impl Fake {
     pub fn open(_saved: &Saved) -> Fake {
         let (events, heard) = channel();
-        // What the phone says once a device connects: its contacts, its groups, its settings.
+        // What the phone says once a device connects: its contacts, its groups, its settings,
+        // unless the test has the phone away.
         let grace = Contact { id: GRACE.into(), name: "Grace Ombra".into(), phone: "+15550100002".into() };
         let alan = Contact { id: ALAN.into(), name: "Alan Ferro".into(), phone: String::new() };
         let _ = events.send(Event::Contacts(vec![grace, alan]));
         let club_state = FakeGroup::initial();
         let _ = events.send(Event::Groups(vec![club_state.info.clone()]));
-        let _ = events.send(Event::Settings { read_receipts: true, typing: true, link_previews: Some(true) });
+        if !phone_away() {
+            let _ = events.send(Event::Settings { read_receipts: true, typing: true, link_previews: Some(true) });
+        }
         let manifest_path = protocol::support_dir().join("signal.storage.json");
         if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
             if let Ok(snapshot) = serde_json::from_str::<StorageSnapshot>(&raw) {

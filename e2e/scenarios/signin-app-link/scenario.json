@@ -1,0 +1,12 @@
+{
+  "id": "signin-app-link",
+  "title": "A tinyclient://signin link from a server's passkey page opens the app on that server's sign-in, for the user to confirm",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build bypasses chatd. Android hands the link to the same queue as join links (mobile/share.rs).",
+    "ios": "The lab's phone demo build bypasses chatd. iOS hands the link to the same queue as join links (mobile/share.rs)."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

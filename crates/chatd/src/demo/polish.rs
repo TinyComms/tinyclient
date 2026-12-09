@@ -173,6 +173,9 @@ pub fn seed(s: &mut Seeder, discord: &Discord) -> Fallible<()> {
         polls: demo_polls.clone(),
         groups: 10,
         burst_reactions: true,
+        reactors: true,
+        announcement_follow: true,
+        abuse_reports: true,
         ..Capabilities::default()
     }));
     for account in [slack::harbor(), slack::fernhill()] {
@@ -194,6 +197,7 @@ pub fn seed(s: &mut Seeder, discord: &Discord) -> Fallible<()> {
             search_global: true,
             groups: 8,
             thread_broadcast: true,
+            save_messages: true,
             ..Capabilities::default()
         }));
     }
@@ -230,6 +234,12 @@ pub fn seed(s: &mut Seeder, discord: &Discord) -> Fallible<()> {
         effects: true,
         view_once: true,
         translate: true,
+        read_by: true,
+        delete_for_me: true,
+        reactors: true,
+        save_gif: true,
+        abuse_reports: true,
+        burst_reactions: true,
         ..Capabilities::default()
     }));
     s.capabilities.push((teams::account(), Capabilities {
@@ -246,6 +256,9 @@ pub fn seed(s: &mut Seeder, discord: &Discord) -> Fallible<()> {
         mention_spans: true,
         groups: 20,
         importance: true,
+        read_by: true,
+        save_messages: true,
+        translate: true,
         ..Capabilities::default()
     }));
     s.capabilities.push((super::signal::account(), Capabilities {
@@ -262,6 +275,7 @@ pub fn seed(s: &mut Seeder, discord: &Discord) -> Fallible<()> {
         mention_spans: true,
         groups: 100,
         view_once: true,
+        delete_for_me: true,
         ..Capabilities::default()
     }));
     s.capabilities.push((super::tiny::account(), Capabilities {
@@ -273,6 +287,8 @@ pub fn seed(s: &mut Seeder, discord: &Discord) -> Fallible<()> {
         pins: true,
         reactions: true,
         gif_file: true,
+        threads: true,
+        abuse_reports: true,
         ..Capabilities::default()
     }));
     let _ = s.store.set_space_can_create_channels(&Key::new(&discord::account(), discord::MOSS), true);
@@ -316,7 +332,7 @@ fn discord_extras(s: &mut Seeder, discord: &Discord) -> Fallible<()> {
         peer: Some(stranger.id.clone()),
         avatar: stranger.avatar.as_ref().map(|file| file.id.clone()),
         special: Special::Request,
-        ..ConversationRow::new("520000000000000001", ConversationKind::Direct, stranger.name.clone())
+        ..super::demo_row("520000000000000001", ConversationKind::Direct, stranger.name.clone())
     })?;
     s.say(&request, &stranger, 50, "Hi! Saw your post about the herbarium scans, could I ask about the scanner?")?;
     s.counts(&request, 1, 0, None)?;
@@ -326,7 +342,7 @@ fn discord_extras(s: &mut Seeder, discord: &Discord) -> Fallible<()> {
     let app = s.conversation(account, ConversationRow {
         peer: Some(bot.id.clone()),
         bot: true,
-        ..ConversationRow::new("520000000000000002", ConversationKind::Direct, bot.name.clone())
+        ..super::demo_row("520000000000000002", ConversationKind::Direct, bot.name.clone())
     })?;
     s.say(&app, &bot, 25, "Daily digest: 12 new specimen posts, 3 need an ID.")?;
     s.counts(&app, 2, 0, None)
@@ -353,7 +369,7 @@ fn slack_extras(s: &mut Seeder) -> Fallible<()> {
             peer: Some(who.id.clone()),
             bot: true,
             call: CallSupport::None,
-            ..ConversationRow::new(format!("D04APP{at:04}"), ConversationKind::Direct, who.name.clone())
+            ..super::demo_row(format!("D04APP{at:04}"), ConversationKind::Direct, who.name.clone())
         })?;
         let text = ["api 4f2c1a9 deployed to production", "Review requested on harbor/api#412", "Reminder: fill in your timesheet"][at];
         s.say(&key, who, 30 + at as i64 * 200, text)?;

@@ -1,0 +1,12 @@
+{
+  "id": "stereo-digital-sounds",
+  "title": "Messenger call rings, ringback, and notifications play in true 48 kHz stereo and stream seamless repeats without truncation",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone build embeds the same mediad 48 kHz stereo assets and alert streaming code proved by this desktop run.",
+    "ios": "The phone build embeds the same mediad 48 kHz stereo assets and alert streaming code proved by this desktop run."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

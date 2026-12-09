@@ -141,7 +141,7 @@ const CATALOG: &[Spec] = &[
     spec(
         "back",
         "Back",
-        &["secondary-["],
+        &["secondary-[", "alt-left"],
         "⌘[",
         None,
         None,
@@ -151,7 +151,7 @@ const CATALOG: &[Spec] = &[
     spec(
         "forward",
         "Forward",
-        &["secondary-]"],
+        &["secondary-]", "alt-right"],
         "⌘]",
         None,
         None,

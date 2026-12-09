@@ -133,7 +133,7 @@ impl Plan {
                     file: None,
                     count: 1,
                     mine: false,
-                    who: Vec::new(),
+                    who: vec![self.yusuf.id.clone()],
                     ..Reaction::default()
                 };
                 let reacted = hub.store().react(&self.conversation, &message.id, &reaction, true);

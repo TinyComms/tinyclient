@@ -173,6 +173,6 @@ The Inbox is directs and group directs, starred channels, and channels that ment
 
 Discord subscribes to a large server when one of its channels is open, and drops that subscription on leaving.
 
-Search retention is 2,000 messages and 90 days (`KEEP_MESSAGES`, `KEEP_DAYS`). Settings › Privacy can shorten the age. The cache is unencrypted. See `07-budgets-and-risk.md`. There is no FTS index.
+Search retention is 2,000 messages and 90 days (`KEEP_MESSAGES`, `KEEP_DAYS`), except for Signal, which keeps everything. Settings › Privacy can shorten the age. The cache is unencrypted. See `07-budgets-and-risk.md`. There is no FTS index.
 
 N17 (preview and join an unjoined Slack channel) and N23 (join a public Telegram channel) were not confirmed. Keyboard shortcuts were not diffed one by one against `shortcuts.rs`.
