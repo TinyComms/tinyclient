@@ -114,14 +114,8 @@ impl World {
         read_frame(&mut stream).unwrap()
     }
 
-    fn until<T>(&self, what: &str, look: impl FnMut() -> Option<T>) -> T {
-        self.within(Duration::from_secs(20), what, look)
-    }
-
-    /// Waits as `until` does, for as long as `time`: for a wait over many steps that come one
-    /// after the other, where how long it takes lies in how many they are.
-    fn within<T>(&self, time: Duration, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + time;
+    fn until<T>(&self, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(found) = look() {
                 return found;
@@ -165,6 +159,12 @@ impl World {
 
     fn steer(&self, line: &str) {
         self.write_to("messages.ctl", line);
+    }
+
+    /// Several lines in one write. The fake takes them in this order, so what each one starts
+    /// happens in this order too.
+    fn steer_all(&self, lines: &[String]) {
+        self.write_to("messages.ctl", &lines.join("\n"));
     }
 
     fn steer_link(&self, line: &str) {
@@ -2397,11 +2397,6 @@ fn a_preview_is_not_put_on_a_message_edited_to_a_text_without_its_link() {
 /// The most links that wait for their preview (crates/chatd/src/unfurl.rs, `QUEUE_CAP`).
 const WAITING: usize = 64;
 
-/// How long one of the [`WAITING`] pages may take in the test below. They are looked up one
-/// after the other, and on a busy machine each takes a moment: a page a second is slow, a page
-/// that never comes is a fault.
-const A_PAGE: Duration = Duration::from_secs(1);
-
 #[test]
 fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_left_out() {
     let (server, answer) = gated();
@@ -2427,21 +2422,24 @@ fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_
     // The first link's page is held, so the one thread is busy and every other link waits.
     world.steer(&format!("incoming grace {held}"));
     world.until("the held page is asked for", || (hits.load(Ordering::SeqCst) == 1).then_some(()));
-    for link in &waiting {
-        world.steer(&format!("incoming grace {link}"));
-    }
-    world.steer(&format!("incoming grace {again}"));
-    // One link more than the queue holds.
-    world.steer(&format!("incoming grace {newest}"));
-    // Wait for a plain message after `newest` to be stored: the adapter handles incoming messages
-    // in order, so once this line arrives, `newest` has already been enqueued before `answer()`.
-    world.steer("incoming grace queue-ready");
+    // The rest comes in one write. Taken one by one, 66 lines take longer than a page is waited
+    // for (five seconds, `FETCH_TIMEOUT` in crates/chatd/src/unfurl.rs) on a slow machine, and a
+    // held page that timed out frees the thread before the newest link is there: the queue is
+    // not full then, and nothing is dropped.
+    let mut lines: Vec<String> = waiting
+        .iter()
+        .map(|link| format!("incoming grace {link}"))
+        .chain([format!("incoming grace {again}"), format!("incoming grace {newest}")])
+        .collect();
+    // A plain message after `newest`, in the same write: the adapter handles incoming messages in
+    // order, so once this line is stored, `newest` has already been enqueued before `answer()`.
+    lines.push("incoming grace queue-ready".to_owned());
+    world.steer_all(&lines);
     world.arrived(GRACE, "queue-ready");
 
-    // Every page but the oldest waiting one is asked for, the newest first. They come one after
-    // the other, so the wait grows with their number.
+    // Every page but the oldest waiting one is asked for, the newest first.
     answer();
-    world.within(A_PAGE * WAITING as u32, "every page that is kept is asked for", || {
+    world.until("every page that is kept is asked for", || {
         (server.asked().len() >= WAITING + 1).then_some(())
     });
     let asked = server.asked();
