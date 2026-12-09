@@ -81,6 +81,7 @@ fn reacted(emoji: &str, count: u32, mine: bool, who: &[&Who]) -> Reaction {
 
 pub fn seed(s: &mut Seeder) -> Fallible<Who> {
     let account = account();
+    s.capabilities.push((account.clone(), crate::adapters::mattermost::capability_ceiling()));
     s.store.set_account(&account, "Mattermost Emoji Lab", ME)?;
     let me = Who {
         id: ME.to_owned(),
