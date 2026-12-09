@@ -191,19 +191,31 @@ def run_helper(verb: str, *args: str) -> subprocess.CompletedProcess:
     """
     if not (MAC and HELPER):
         raise RuntimeError("run_helper called but not on macOS or HELPER not set")
-    cmd = [
-        "open", "-W", "-n",
-        "--stdout", "/dev/stdout",
-        "--stderr", "/dev/stderr",
-        "-a", str(HELPER),
-        "--args", verb, *args,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    # open --stdout/--stderr require a real file path; /dev/stdout is not a file.
+    # Use a temp file, read it back, and check its contents for errors.
+    with tempfile.NamedTemporaryFile(mode="w+", delete=False) as tf:
+        tmp_path = tf.name
+    try:
+        cmd = [
+            "open", "-W", "-n",
+            "--stdout", tmp_path,
+            "--stderr", tmp_path,
+            "-a", str(HELPER),
+            "--args", verb, *args,
+        ]
+        result = subprocess.run(cmd, capture_output=True, timeout=30)
+        # Read the combined output from the helper's stdout/stderr file
+        with open(tmp_path, "r") as f:
+            helper_out = f.read()
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
     if result.returncode != 0:
-        raise RuntimeError(f"TinyLabHelper {verb} failed (exit {result.returncode}): {result.stderr.strip()}")
-    out = (result.stdout or "") + (result.stderr or "")
-    if "error:" in out.lower():
-        raise RuntimeError(f"TinyLabHelper {verb} returned error: {out.strip()}")
+        raise RuntimeError(f"TinyLabHelper {verb} failed (exit {result.returncode}): {helper_out.strip()}")
+    if "error:" in helper_out.lower():
+        raise RuntimeError(f"TinyLabHelper {verb} returned error: {helper_out.strip()}")
     return result
 
 
