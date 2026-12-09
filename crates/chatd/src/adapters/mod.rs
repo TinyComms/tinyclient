@@ -2908,6 +2908,17 @@ impl Context {
         self.hub.set_slowmode_until(self.key(conversation_id), until);
     }
 
+    /// How many join requests wait for this account in a conversation, as the network last said
+    /// (`updatePendingJoinRequests`). Never stored: it rides on the row when the shell reads it.
+    pub fn set_pending_requests(&self, conversation_id: &str, count: u32) {
+        self.hub.set_pending_requests(self.key(conversation_id), count);
+    }
+
+    /// The last count [`Context::set_pending_requests`] was told, or 0 when it was told none.
+    pub fn pending_requests(&self, conversation_id: &str) -> u32 {
+        self.hub.pending_requests(&self.key(conversation_id))
+    }
+
     /// One conversation: a direct message, or a channel created, renamed or moved.
     pub fn conversation(&self, row: &ConversationRow) -> Stores {
         if !self.write_while_running(|store| store.upsert_conversation(&self.account, row))? {

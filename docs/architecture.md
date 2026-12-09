@@ -119,8 +119,11 @@ for the network, one account per server, and `TinyLocalServers` reads those orig
   sizes the network serves (`Context::media_variants`, at most six, the longest side each). chatd
   points the file at the smallest registered size that is large enough, never at a smaller one
   than it holds, and a file pointed at a larger size reads as not fetched until it lands.
-- **Unread** is three fields: `unread`, `mentions`, `muted`. `Conversation::badge()` is the one
-  rule for number, dot or nothing; `AccountStatus.attention` and `Space.attention` are its sums.
+- **Unread** is three fields: `unread`, `mentions`, `muted`, and one chatd keeps live for a Telegram
+  group or channel: `pending_requests`, the join requests waiting for this account, which the rule
+  counts like a mention. `Conversation::badge()` is the one rule for number, dot or nothing;
+  `AccountStatus.attention` and `Space.attention` are its sums over what is stored, so the waiting
+  requests are not in them.
   The Inbox filters ask different questions: `Unread` is anything unread or mentioning me that is
   not muted, `Mentions` is anything mentioning me, muted or not, `Directs` is direct and group
   conversations. Every `Inbox` answer carries the counts of all three tabs.

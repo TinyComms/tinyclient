@@ -165,6 +165,8 @@ struct Live {
     previews: HashSet<Key>,
     /// Per-conversation slowmode cooldown end time (Unix seconds).
     slowmode: HashMap<Key, i64>,
+    /// Join requests waiting in a conversation, as its network last said (`updatePendingJoinRequests`).
+    pending_requests: HashMap<Key, u32>,
 }
 
 /// What the socket server and the adapters share: the store, each account's link, what changed,
@@ -248,6 +250,7 @@ impl Hub {
                 uploads: HashMap::new(),
                 previews: HashSet::new(),
                 slowmode: HashMap::new(),
+                pending_requests: HashMap::new(),
             }),
             reading: Mutex::default(),
             started: start / 1_000,
@@ -890,6 +893,31 @@ impl Hub {
         lock(&self.live).slowmode.get(conversation).copied().filter(|until| *until > clock)
     }
 
+    /// How many join requests wait in a conversation, as its network last said
+    /// (`updatePendingJoinRequests`). Never stored; announced via `Change::Conversation`.
+    /// At most [`OCCUPIED`] conversations are held, as the occupied voice channels are.
+    pub fn set_pending_requests(&self, conversation: Key, count: u32) {
+        {
+            let mut live = lock(&self.live);
+            if count == 0 {
+                if live.pending_requests.remove(&conversation).is_none() {
+                    return;
+                }
+            } else {
+                let known = live.pending_requests.get(&conversation).copied();
+                if known == Some(count) || (known.is_none() && live.pending_requests.len() >= OCCUPIED) {
+                    return;
+                }
+                live.pending_requests.insert(conversation.clone(), count);
+            }
+        }
+        self.changed(Change::Conversation { conversation });
+    }
+
+    pub fn pending_requests(&self, conversation: &Key) -> u32 {
+        lock(&self.live).pending_requests.get(conversation).copied().unwrap_or(0)
+    }
+
     /// Someone is typing until `typist.until`, or stopped when `typing` is false. Lines past their
     /// time are dropped here whenever the conversation is touched; the shell times them out on
     /// screen itself.
@@ -942,6 +970,7 @@ impl Hub {
             live.presence.retain(|person, _| person.account() != *account || Some(person) == keep);
             live.typing.retain(|conversation, _| conversation.account() != *account);
             live.slowmode.retain(|conversation, _| conversation.account() != *account);
+            live.pending_requests.retain(|conversation, _| conversation.account() != *account);
             let emptied = live.occupants.keys().filter(|conversation| conversation.account() == *account).cloned().collect();
             live.occupants.retain(|conversation, _| conversation.account() != *account);
             let statuses = live.voice_status.keys().filter(|key| key.account() == *account).cloned().collect();

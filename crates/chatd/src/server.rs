@@ -976,6 +976,7 @@ impl Chat {
         } else {
             self.hub.slowmode_until(&conversation.key)
         };
+        conversation.pending_requests = self.hub.pending_requests(&conversation.key);
         conversation
     }
 
@@ -2742,7 +2743,10 @@ impl Chat {
         }
         let conversation_id = conversation.id.clone();
         match self.ask(&account, |reply| Command::ChatInvites { conversation_id, revoked, reply }) {
-            Ok(invites) => Response::ChatInvites { conversation, invites },
+            Ok(mut invites) => {
+                invites.iter_mut().for_each(clip_invite);
+                Response::ChatInvites { conversation, invites }
+            }
             Err(refused) => *refused,
         }
     }
@@ -2768,7 +2772,8 @@ impl Chat {
             request_needed,
             reply,
         }) {
-            Ok(invite) => {
+            Ok(mut invite) => {
+                clip_invite(&mut invite);
                 self.hub.infos.forget(&conversation);
                 Response::ChatInvite { invite }
             }
@@ -2787,7 +2792,8 @@ impl Chat {
         }
         let conversation_id = conversation.id.clone();
         match self.ask(&account, |reply| Command::RevokeInvite { conversation_id, link, reply }) {
-            Ok(invite) => {
+            Ok(mut invite) => {
+                clip_invite(&mut invite);
                 self.hub.infos.forget(&conversation);
                 Response::ChatInvite { invite }
             }
@@ -2803,7 +2809,10 @@ impl Chat {
         let conversation_id = conversation.id.clone();
         let limit = if limit == 0 { 50 } else { limit.min(100) };
         match self.ask(&account, |reply| Command::JoinRequests { conversation_id, link, limit, reply }) {
-            Ok(requests) => Response::JoinRequests { conversation, requests },
+            Ok(mut requests) => {
+                requests.iter_mut().for_each(clip_join_request);
+                Response::JoinRequests { conversation, requests }
+            }
             Err(refused) => *refused,
         }
     }
@@ -3241,6 +3250,9 @@ impl Chat {
             tabs: about.tabs,
             meeting: about.meeting,
         };
+        // The row was read before the network answered, and the answer may have said how many
+        // requests wait: the row in it carries what chatd knows now.
+        info.conversation.pending_requests = self.hub.pending_requests(&conversation);
         clip(&mut info.description, 4_000);
         clip(&mut info.creator, 100);
         clip(&mut info.external, 100);
@@ -8317,6 +8329,21 @@ fn clip_meeting(event: &mut protocol::MeetingEvent) {
     }
 }
 
+/// An invite link as the window may hold it: Telegram's link at the length a link is clipped to
+/// elsewhere, a short title, and nothing huge from the network.
+fn clip_invite(invite: &mut protocol::ChatInviteLink) {
+    clip(&mut invite.link, 300);
+    clip(&mut invite.title, 100);
+}
+
+/// One who asked to join, as the window may hold them.
+fn clip_join_request(request: &mut protocol::JoinRequest) {
+    clip(&mut request.user_id, 128);
+    clip(&mut request.name, 100);
+    clip(&mut request.handle, 64);
+    clip(&mut request.about, 200);
+}
+
 /// Tiny, Discord, and Teams keep every account in the one item. A second sign-in is folded in
 /// before anything is saved, so it does not replace an account already there. Other networks
 /// still replace.
@@ -9536,6 +9563,43 @@ mod tests {
         let words = super::response_detail(&protocol::Response::Ok);
         assert!(words.starts_with("Couldn't place that call"), "{words}");
         assert!(!words.contains("That didn't work"), "{words}");
+    }
+
+    #[test]
+    fn a_row_carries_the_join_requests_chatd_keeps_live() {
+        let chat = super::Chat::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let account = AccountKey { network: Network::Telegram, account: "7001".into() };
+        let crew = Key::new(&account, "g8001");
+        let row = || chat.row(protocol::Conversation::new(crew.clone(), ConversationKind::Group, "Trail crew"));
+        assert_eq!(row().pending_requests, 0);
+        chat.hub.set_pending_requests(crew.clone(), 2);
+        let waiting = row();
+        assert_eq!((waiting.pending_requests, waiting.badge()), (2, protocol::Badge::Count(2)));
+        // The same count again is no change, and none left takes the number off.
+        chat.hub.set_pending_requests(crew.clone(), 2);
+        chat.hub.set_pending_requests(crew.clone(), 0);
+        assert_eq!((row().pending_requests, row().badge()), (0, protocol::Badge::None));
+        // What an account's link drops is forgotten with it.
+        chat.hub.set_pending_requests(crew.clone(), 1);
+        chat.hub.forget_live(&account);
+        assert_eq!(row().pending_requests, 0);
+    }
+
+    #[test]
+    fn an_invite_link_and_a_join_request_are_cut_to_what_the_window_may_hold() {
+        let mut invite = protocol::ChatInviteLink { link: "l".repeat(400), title: "t".repeat(150), ..Default::default() };
+        super::clip_invite(&mut invite);
+        assert_eq!((invite.link.chars().count(), invite.title.chars().count()), (300, 100));
+        let mut request = protocol::JoinRequest {
+            user_id: "u".repeat(200),
+            name: "n".repeat(150),
+            handle: "h".repeat(80),
+            about: "a".repeat(300),
+            date: 0,
+        };
+        super::clip_join_request(&mut request);
+        let lengths = (request.user_id.chars().count(), request.name.chars().count(), request.handle.chars().count(), request.about.chars().count());
+        assert_eq!(lengths, (128, 100, 64, 200));
     }
 
     #[test]
