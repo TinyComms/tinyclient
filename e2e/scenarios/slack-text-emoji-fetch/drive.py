@@ -83,10 +83,10 @@ def helper(*args):
     return output
 
 
-def start(path, env, log, hidden=False):
+def start(path, env, log, hidden=False, cwd=None):
     flags = subprocess.CREATE_NO_WINDOW if hidden and PLATFORM == "windows" else 0
     stream = (OUT / log).open("w", encoding="utf-8")
-    process = subprocess.Popen([str(path)], env=env, stdout=stream, stderr=subprocess.STDOUT, creationflags=flags)
+    process = subprocess.Popen([str(path)], env=env, stdout=stream, stderr=subprocess.STDOUT, creationflags=flags, cwd=cwd)
     return process, stream
 
 
@@ -153,9 +153,9 @@ def main():
     scratch = "/tmp" if PLATFORM == "macos" else None
     with slack_fixture() as (port, emoji_requested), tempfile.TemporaryDirectory(prefix="slack-emoji-", dir=scratch) as data:
         env = dict(os.environ, TINYCLIENT_DIR=data, **environment(port))
-        chatd, chatd_log = start(app_dir / ("chatd" + suffix), env, "chatd.log", hidden=True)
+        chatd, chatd_log = start(app_dir / ("chatd" + suffix), env, "chatd.log", hidden=True, cwd=data)
         try:
-            app, app_log = start(app_dir / ("tinyclient" + suffix), env, "app.log")
+            app, app_log = start(app_dir / ("tinyclient" + suffix), env, "app.log", cwd=data)
             try:
                 (OUT / "app.pid").write_text(str(app.pid), encoding="utf-8")
                 open_message(app, "emoji-fixture")
