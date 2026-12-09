@@ -7417,7 +7417,18 @@ impl Render for Composer {
         if std::mem::take(&mut self.blur_next) {
             window.blur(cx);
         } else if std::mem::take(&mut self.focus_next) {
-            window.focus(&focus, cx);
+            // The input is in the tree only when the conversation is not
+            // locked: the locked bar replaces the card. Focusing it then
+            // leaves the window's focus on an element that is not drawn, and
+            // every key goes to it and vanishes — the window looks normal and
+            // no shortcut works. Blur a focus sitting on the input; a focus
+            // anywhere else is valid and stays.
+            let drawn = self.target.as_ref().is_some_and(|target| self.locked_for(target).is_none());
+            if drawn {
+                window.focus(&focus, cx);
+            } else if focus.is_focused(window) {
+                window.blur(cx);
+            }
         }
         let conversation = self.target.as_ref().filter(|target| self.locked_for(target).is_none()).map(|target| target.key.clone());
         let active = window.is_window_active();
