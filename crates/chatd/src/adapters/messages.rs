@@ -691,6 +691,16 @@ struct Account {
     send_tx: std::sync::mpsc::Sender<SendWork>,
     /// Dedicated low-priority background crawl / media fetch worker channel.
     bg_tx: std::sync::mpsc::Sender<BgWork>,
+    /// The links looked up for this account, each with its preview or with none. A page that
+    /// said it has no preview is kept in the store, so a restart does not ask for it again; a
+    /// lookup that failed is not, so a restart asks again.
+    /// One cache and one queue for every connection of the account, made where the adapter
+    /// starts: a reconnect makes a new `Account`, and a link that still waited is then looked up
+    /// by the same thread, and its note is the one cache's. A cache for each connection would
+    /// let the old one's thread write its note over the new one's.
+    unfurls: Arc<Mutex<crate::unfurl::Cache>>,
+    /// Where links wait for the one thread that looks them up.
+    unfurl_queue: Arc<crate::unfurl::Queue>,
 }
 
 impl Account {
@@ -722,6 +732,8 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         send_tx.clone(),
         bg_tx.clone(),
     );
+    // Read once, and one thread, for every connection this adapter makes.
+    let (unfurls, unfurl_queue) = (Arc::new(Mutex::new(load_unfurls(&ctx))), Arc::new(crate::unfurl::Queue::start()));
     std::thread::Builder::new()
         .name("messages-link".into())
         .spawn(move || {
@@ -734,6 +746,8 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                     &socket_scheduled,
                     &link_send_tx,
                     &link_bg_tx,
+                    &unfurls,
+                    &unfurl_queue,
                     &mut gate,
                 )
             });
@@ -964,6 +978,8 @@ fn connect(
     scheduled: &Arc<Mutex<Vec<ScheduledSend>>>,
     send_tx: &std::sync::mpsc::Sender<SendWork>,
     bg_tx: &std::sync::mpsc::Sender<BgWork>,
+    unfurls: &Arc<Mutex<crate::unfurl::Cache>>,
+    unfurl_queue: &Arc<crate::unfurl::Queue>,
     gate: &mut bugle::Gate,
 ) -> Failure {
     let drive = match open(saved) {
@@ -994,6 +1010,8 @@ fn connect(
         sims: Mutex::default(),
         send_tx: send_tx.clone(),
         bg_tx: bg_tx.clone(),
+        unfurls: unfurls.clone(),
+        unfurl_queue: unfurl_queue.clone(),
     });
     ctx.capabilities(capability_ceiling());
     let _ = ctx.describe(
@@ -1693,6 +1711,18 @@ fn is_known_contact(account: &Account, chat: Option<&Chat>, outgoing: bool) -> b
     true
 }
 
+/// Where the links are kept that an earlier run looked up and whose page said it has no preview.
+const UNFURL_NOTE: &str = "messages-unfurls";
+
+/// The cache as an earlier run left it. Only pages without a preview are in it: one with a
+/// preview keeps that on its message, and a lookup that failed is not kept, so the next run
+/// asks for that page again.
+fn load_unfurls(ctx: &Context) -> crate::unfurl::Cache {
+    ctx.note(UNFURL_NOTE)
+        .map(|kept| crate::unfurl::Cache::read(&kept))
+        .unwrap_or_default()
+}
+
 fn maybe_unfurl(account: &Account, conversation: &str, message_id: &str, text: &str, outgoing: bool) {
     let Some(url) = crate::unfurl::extract_url(text) else {
         return;
@@ -1710,22 +1740,50 @@ fn maybe_unfurl(account: &Account, conversation: &str, message_id: &str, text: &
     if !should_unfurl(chat.as_ref(), known, link_previews, allow_unknown) {
         return;
     }
+    // Looked up before, on this or an earlier run, and there is no preview to show.
+    if account
+        .unfurls
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&url)
+        .is_some_and(|found| found.has_no_preview())
+    {
+        return;
+    }
     let ctx = account.ctx.clone();
+    let unfurls = account.unfurls.clone();
     let conversation = conversation.to_owned();
     let message_id = message_id.to_owned();
-    let _ = std::thread::Builder::new()
-        .name("messages-unfurl".into())
-        .spawn(move || {
-            let Some(preview) = crate::unfurl::fetch(&url) else {
-                return;
-            };
-            if let Ok(Some(mut stored)) = ctx.stored_message(&conversation, &message_id) {
-                if stored.previews.is_empty() {
-                    stored.previews.push(preview);
-                    let _ = ctx.message(&conversation, &stored);
-                }
+    // The link is the job's place in the queue, and the job holds it too.
+    let link = url.clone();
+    account.unfurl_queue.add(&url, Box::new(move || {
+        // A signed-out account has no message left to show a preview on, so its page is not asked for.
+        if ctx.stopped() {
+            return;
+        }
+        let (found, changed) = crate::unfurl::fetch_with_cache(&link, &unfurls);
+        if changed {
+            let kept = unfurls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .kept();
+            // A page takes its time, and the user may sign out meanwhile. The note goes in
+            // through the write that looks at the stop flag with the store held, so a thread
+            // that wakes after sign-out does not put the account's data back.
+            let _ = ctx.write_while_running(|store| store.set_name(&ctx.account, UNFURL_NOTE, &kept));
+        }
+        let preview = match found {
+            crate::unfurl::Looked::Preview(preview) => preview,
+            _ => return,
+        };
+        if let Ok(Some(mut stored)) = ctx.stored_message(&conversation, &message_id) {
+            // The message may have been edited while the link waited, to a text without it.
+            if stored.previews.is_empty() && stored.text.contains(&link) {
+                stored.previews.push(preview);
+                let _ = ctx.message(&conversation, &stored);
             }
-        });
+        }
+    }));
 }
 
 fn message(account: &Account, note: &bugle::Note, page: &[bugle::Note]) -> Message {
@@ -4607,6 +4665,31 @@ mod tests {
     }
 
     #[test]
+    fn the_links_without_a_preview_from_an_earlier_run_are_found_again() {
+        let hub = Arc::new(crate::hub::Hub::new(
+            crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store"),
+        ));
+        let key = protocol::AccountKey { network: protocol::Network::Messages, account: "phone-unfurls".into() };
+        let (_adapter, ctx, _inbox) = crate::adapters::local(key, hub);
+        assert_eq!(load_unfurls(&ctx).get("https://example.com/gone"), None, "nothing was kept yet");
+
+        let mut lookups = crate::unfurl::Cache::default();
+        lookups.insert("https://example.com/gone", crate::unfurl::Looked::NoPreview);
+        lookups.insert(
+            "https://example.com/page",
+            crate::unfurl::Looked::Preview(crate::unfurl::parse_html("https://example.com/page", "<title>Page</title>").expect("a preview")),
+        );
+        // A page that could not be got is not kept for a later run.
+        lookups.insert("https://example.com/down", crate::unfurl::Looked::Failed);
+        ctx.set_note(UNFURL_NOTE, &lookups.kept());
+
+        let again = load_unfurls(&ctx);
+        assert_eq!(again.get("https://example.com/gone"), Some(crate::unfurl::Looked::NoPreview), "a page that said it has no preview is not asked for again");
+        assert_eq!(again.get("https://example.com/page"), None, "a link with a preview keeps it on its message");
+        assert_eq!(again.get("https://example.com/down"), None, "a page that could not be got is asked for again on the next run");
+    }
+
+    #[test]
     fn a_scheduled_text_survives_a_restart_and_one_missed_while_off_fails() {
         let hub = Arc::new(crate::hub::Hub::new(
             crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store"),
@@ -4760,6 +4843,8 @@ mod tests {
             sims: Mutex::default(),
             send_tx: std::sync::mpsc::channel().0,
             bg_tx: std::sync::mpsc::channel().0,
+            unfurls: Arc::default(),
+            unfurl_queue: Arc::new(crate::unfurl::Queue::start()),
         }
     }
 
