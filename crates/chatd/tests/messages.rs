@@ -2433,6 +2433,10 @@ fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_
     world.steer(&format!("incoming grace {again}"));
     // One link more than the queue holds.
     world.steer(&format!("incoming grace {newest}"));
+    // Wait for a plain message after `newest` to be stored: the adapter handles incoming messages
+    // in order, so once this line arrives, `newest` has already been enqueued before `answer()`.
+    world.steer("incoming grace queue-ready");
+    world.arrived(GRACE, "queue-ready");
 
     // Every page but the oldest waiting one is asked for, the newest first. They come one after
     // the other, so the wait grows with their number.
