@@ -225,6 +225,15 @@ fn channel_flags_with(channel: &Value, team_tenant: &str, own_tenant: &str, forc
     (private, shared, mark)
 }
 
+/// Whether a team lets its members do something, as the listing says it (`memberSettings`, with
+/// the names Microsoft Graph's team resource documents: `allowCreateUpdateChannels`,
+/// `allowDeleteChannels`). Owners may whatever it says, and the listing does not say who is an
+/// owner: the team thread's own member list does, one request a team. So a setting the listing
+/// leaves out reads as allowed, and Teams has the last word on the request.
+fn members_may(team: &Value, setting: &str) -> bool {
+    team["memberSettings"][setting] != false
+}
+
 impl Teams {
     /// The shell opened a Space, or push has just connected.
     pub(super) fn open_space(&self) -> Result<(), Fault> {
@@ -326,8 +335,7 @@ impl Teams {
 
         for team in teams {
             let id = text(team, "id");
-            let can_create_channels = team["isArchived"] != true
-                && team["memberSettings"]["allowCreateUpdateChannels"] != false;
+            let can_create_channels = team["isArchived"] != true && members_may(team, "allowCreateUpdateChannels");
             self.ctx.set_space_can_create_channels(id, can_create_channels)?;
             let team_tenant = text(team, "tenantId");
             // General first, then the order Teams lists them in. A channel the user hid is kept
@@ -366,6 +374,7 @@ impl Teams {
                         if !is_general {
                             row.rights.rename = true;
                             row.rights.edit_topic = true;
+                            row.rights.delete_channel = members_may(team, "allowDeleteChannels");
                         }
                         if private || is_general {
                             row.rights.add_members = true;
@@ -1451,6 +1460,10 @@ impl Teams {
         row.rights.pin = true;
         row.rights.rename = true;
         row.rights.edit_topic = true;
+        // Whoever made the channel is offered its deletion, as its renaming. The listing that
+        // says whether the team's members may comes with the next read of the teams, and until
+        // then Teams has the last word: it answers a delete it does not allow with a refusal.
+        row.rights.delete_channel = true;
         if private {
             row.rights.add_members = true;
             row.rights.remove_members = true;
@@ -1746,6 +1759,17 @@ mod tests {
     fn channels_are_told_from_chats_by_their_ids() {
         assert!(is_channel("19:abc@thread.tacv2") && is_channel("19:abc@thread.skype"));
         assert!(!is_channel("19:a_b@unq.gbl.spaces") && !is_channel("19:meeting_x@thread.v2"));
+    }
+
+    #[test]
+    fn a_member_setting_the_listing_leaves_out_is_no_refusal() {
+        let team = json!({"memberSettings": {"allowCreateUpdateChannels": true, "allowDeleteChannels": false}});
+        assert!(members_may(&team, "allowCreateUpdateChannels"));
+        assert!(!members_may(&team, "allowDeleteChannels"));
+        // The listing does not say who is an owner, so only a plain `false` holds a member back.
+        assert!(members_may(&json!({}), "allowDeleteChannels"));
+        assert!(members_may(&json!({"memberSettings": null}), "allowDeleteChannels"));
+        assert!(members_may(&json!({"memberSettings": {"allowDeleteChannels": true}}), "allowDeleteChannels"));
     }
 
     #[test]

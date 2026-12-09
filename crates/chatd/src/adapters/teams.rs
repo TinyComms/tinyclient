@@ -1653,6 +1653,9 @@ impl Teams {
             Command::CreateChannel { space_id, name, kind: _, private, group: _, reply, .. } => {
                 let _ = reply.send(self.create_channel(&space_id, &name, private).map_err(refuse));
             }
+            Command::DeleteChannel { conversation_id, reply } => {
+                let _ = reply.send(self.delete_channel(&conversation_id).map_err(refuse));
+            }
             Command::InvitePreview { code, reply, .. } => {
                 let _ = reply.send(self.invite_preview(&code).map_err(refuse));
             }
