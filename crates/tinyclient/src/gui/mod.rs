@@ -1365,6 +1365,7 @@ mod shot {
                 match flag("--menu").as_deref() {
                     Some("add") => shell.open_menu(Menu::Add, cx),
                     Some("own" | "account") => shell.open_menu(Menu::Own, cx),
+                    Some("more") => shell.set_header_more(true, cx),
                     Some("network") => shell.open_menu(Menu::Network(shell.sidebar_state.mode.network().unwrap_or(Network::Discord)), cx),
                     Some("space") => {
                         if let Mode::Space(space) = shell.sidebar_state.mode.clone() {

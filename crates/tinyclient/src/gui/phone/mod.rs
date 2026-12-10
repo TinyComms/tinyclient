@@ -321,6 +321,7 @@ impl Shell {
             .children(self.folder_edit_modal(window, cx))
             .children(self.forum_post_modal(window, cx))
             .children(self.phone_slack_sheet(window, cx))
+            .children(self.phone_more_sheet(window, cx))
             .children(self.phone_menu(snapshot, window, cx))
     }
 
@@ -441,6 +442,10 @@ impl Shell {
             return true;
         }
         if self.close_slack_menu(cx) {
+            return true;
+        }
+        if self.header_more_open() {
+            self.set_header_more(false, cx);
             return true;
         }
         // A picture, a message's sheet or the reaction picker over the messages.
