@@ -253,6 +253,8 @@ pub struct State {
     pub(in crate::gui) directs_expanded: bool,
     /// The drawer was asked for by hand where it does not fit beside the pane: it replaces the pane.
     pub(in crate::gui) drawer_asked: bool,
+    /// A phone pushed the server's Home over its channel list.
+    pub(in crate::gui) home_asked: bool,
     /// The Home timeline's filter chip.
     pub(super) home_filter: home::Filter,
 
@@ -370,6 +372,7 @@ impl State {
             members_open: true,
             directs_expanded: false,
             drawer_asked: false,
+            home_asked: false,
             home_filter: home::Filter::default(),
             float: None,
             sub: None,
@@ -410,6 +413,7 @@ impl State {
         self.channel = None;
         self.directs_expanded = false;
         self.drawer_asked = false;
+        self.home_asked = false;
         self.home_filter = home::Filter::default();
         self.call_error = None;
         self.drawn_ahead = false;
@@ -1146,6 +1150,7 @@ impl Shell {
             self.call_state.view = None;
         }
         self.tiny_state.channel = room_id;
+        self.tiny_state.home_asked = false;
         cx.notify();
     }
 

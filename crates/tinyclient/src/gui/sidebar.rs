@@ -2749,7 +2749,16 @@ impl Shell {
             Mode::Network(Network::Mattermost) => self.mattermost_title(strip, effective_width, cx),
             // A Tiny server's strip is its header: its icon and name, which open its menu.
             Mode::Network(Network::Tiny) if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.link(Network::Tiny) == Link::Connected) => {
-                strip.child(self.tiny_header(cx))
+                let strip = strip.child(self.tiny_header(cx));
+                // A phone's server page is its channel list: People opens from here.
+                strip.when(crate::gui::phone::active(), |strip| {
+                    strip.child(
+                        icon_button("tiny-strip-people", "icons/users.svg", false)
+                            .size(px(crate::gui::phone::tokens::TOUCH))
+                            .tooltip(tip("People", None))
+                            .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx))),
+                    )
+                })
             }
             Mode::Network(network) => {
                 let network = *network;

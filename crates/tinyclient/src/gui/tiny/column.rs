@@ -215,6 +215,21 @@ impl Shell {
             &unread_ids,
         );
         let mut list = div().id("tiny-channels").size_full().overflow_y_scroll().pt(px(4.)).pb(px(12.)).flex().flex_col();
+        // A phone shows the list instead of the Home beside it: Home is a row of its own.
+        if crate::gui::phone::active() {
+            let content = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(glyph("icons/server.svg", 16., theme::text_soft()))
+                .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text_soft()).child("Server home"));
+            list = list.child(list_row("tiny-home-row", theme::row_height(theme::ROW_ONE), false, false, content).on_click(cx.listener(|this, _, _, cx| {
+                this.tiny_state.channel = None;
+                this.tiny_state.home_asked = true;
+                cx.notify();
+            })));
+        }
         let channel_drag = page.may.layout && page.community.has(TINY_FEATURE_CHANNEL_LAYOUT);
         // Fallback for servers whose `TinyCommunity.channels` is empty while the store still has
         // text channels.

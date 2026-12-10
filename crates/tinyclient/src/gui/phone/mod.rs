@@ -267,13 +267,16 @@ impl Shell {
         let tiny_settings = self.tiny_settings_phone_page(window, cx);
         // A Tiny server's People, asked for by hand, is a page of its own on a phone.
         let tiny_drawer = !right && tiny_settings.is_none() && self.tiny_state.drawer_asked && self.tiny_drawer_context(snapshot);
-        let is_home = self.keychain_state(window, cx).is_none() && tiny_settings.is_none() && !right && !tiny_drawer && snapshot.open.is_none();
+        // A Tiny server's channel, or its Home, pushed over the channel list.
+        let tiny_pushed = !right && tiny_settings.is_none() && !tiny_drawer && snapshot.open.is_none() && self.tiny_pushed();
+        let is_home = self.keychain_state(window, cx).is_none() && tiny_settings.is_none() && !right && !tiny_drawer && !tiny_pushed && snapshot.open.is_none();
         let screen: AnyElement = match self.keychain_state(window, cx) {
             Some(waiting) if snapshot.open.is_none() => self.phone_page(waiting).into_any_element(),
             _ if tiny_settings.is_some() => tiny_settings.unwrap_or_else(|| div().into_any_element()),
             _ if right => self.phone_right_page(window, cx).into_any_element(),
             _ if tiny_drawer => self.phone_tiny_drawer_page(width, window, cx).into_any_element(),
             _ if snapshot.open.is_some() => self.phone_page(self.conversation(snapshot, window, cx)).into_any_element(),
+            _ if tiny_pushed => self.phone_page(self.tiny_page(false, window, cx)).into_any_element(),
             _ => self.phone_home(snapshot, width, window, cx).into_any_element(),
         };
         // What covers the whole window measures from the real status bar again.
@@ -315,25 +318,18 @@ impl Shell {
             .children(self.phone_menu(snapshot, window, cx))
     }
 
-    /// The home: the desktop's rail and its sidebar beside it, filling the screen. Tiny's page
-    /// takes the sidebar's place, as it does in a narrow desktop window.
+    /// The home: the desktop's rail and its sidebar beside it, filling the screen. On a Tiny
+    /// server the sidebar is its channel list; a channel or the server's Home pushes over it.
     fn phone_home(&self, snapshot: &Snapshot, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let rest = width - crate::gui::layout::rail_width();
-        let tiny = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) && self.tiny_open();
-        let list: AnyElement = if tiny {
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .pt(px(tokens::safe_top()))
-                .pb(px(tokens::safe_bottom()))
-                .bg(theme::sidebar())
-                .child(self.tiny_page(false, window, cx))
-                .into_any_element()
-        } else {
-            self.sidebar(snapshot, rest, window, cx).into_any_element()
-        };
-        div().size_full().flex().bg(theme::sidebar()).child(self.rail(snapshot, window, cx)).child(list)
+        div().size_full().flex().bg(theme::sidebar()).child(self.rail(snapshot, window, cx)).child(self.sidebar(snapshot, rest, window, cx))
+    }
+
+    /// A Tiny server's channel or Home is pushed over its channel list.
+    fn tiny_pushed(&self) -> bool {
+        matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny))
+            && self.tiny_open()
+            && (self.tiny_state.channel.is_some() || self.tiny_state.home_asked)
     }
 
     /// A pushed page: the status bar's band in the strip's color, then the page.
@@ -454,6 +450,13 @@ impl Shell {
         // Tiny's People page goes back to the page it was asked from.
         if self.tiny_state.drawer_asked && matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) {
             self.tiny_state.drawer_asked = false;
+            cx.notify();
+            return true;
+        }
+        // A Tiny channel or Home goes back to the channel list; a call in it carries on.
+        if self.tiny_pushed() && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.open.is_none()) && !(self.layout_state.right.is_some() && !self.pane_tucked()) {
+            self.tiny_state.channel = None;
+            self.tiny_state.home_asked = false;
             cx.notify();
             return true;
         }
