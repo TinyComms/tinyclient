@@ -91,7 +91,8 @@ fn matches(filter: TimelineFilter, c: &Conversation) -> bool {
     match filter {
         TimelineFilter::All => true,
         TimelineFilter::Mentions => c.mentions > 0,
-        TimelineFilter::Unread => c.unread > 0 || c.mentions > 0,
+        // A muted channel is quiet here; a mention still shows, because someone waits on me.
+        TimelineFilter::Unread => (!c.muted && c.unread > 0) || c.mentions > 0,
         TimelineFilter::Channels => !c.kind.is_direct(),
         TimelineFilter::Directs => c.kind.is_direct(),
     }
@@ -654,12 +655,15 @@ mod tests {
         let direct = with(&row("d", ConversationKind::Direct, 1), |c| c.unread = 2);
         let channel = with(&row("c", ConversationKind::Channel, 1), |c| c.mentions = 1);
         let quiet = row("q", ConversationKind::Channel, 1);
-        let all = [direct.clone(), channel.clone(), quiet.clone()];
+        // A muted channel is quiet on the Unread filter; a mention still waits on me there.
+        let muted = with(&row("m", ConversationKind::Channel, 1), |c| (c.unread, c.muted) = (3, true));
+        let muted_ping = with(&row("n", ConversationKind::Channel, 1), |c| (c.unread, c.mentions, c.muted) = (3, 1, true));
+        let all = [direct.clone(), channel.clone(), quiet.clone(), muted.clone(), muted_ping.clone()];
         let pick = |f| all.iter().filter(|c| matches(f, c)).map(|c| c.key.id.as_str()).collect::<Vec<_>>();
-        assert_eq!(pick(TimelineFilter::All), ["d", "c", "q"]);
-        assert_eq!(pick(TimelineFilter::Mentions), ["c"]);
-        assert_eq!(pick(TimelineFilter::Unread), ["d", "c"]);
-        assert_eq!(pick(TimelineFilter::Channels), ["c", "q"]);
+        assert_eq!(pick(TimelineFilter::All), ["d", "c", "q", "m", "n"]);
+        assert_eq!(pick(TimelineFilter::Mentions), ["c", "n"]);
+        assert_eq!(pick(TimelineFilter::Unread), ["d", "c", "n"]);
+        assert_eq!(pick(TimelineFilter::Channels), ["c", "q", "m", "n"]);
         assert_eq!(pick(TimelineFilter::Directs), ["d"]);
     }
 
