@@ -235,6 +235,12 @@ pub fn sheet_title(words: impl Into<gpui::SharedString>) -> Div {
     div().flex_none().h(px(44.)).px(px(8.)).flex().items_center().child(div().min_w_0().truncate().phone_title().child(words.into()))
 }
 
+/// A Tiny server on a phone opens on its channel list; only a picked channel or an asked-for
+/// Home is pushed over it.
+pub(in crate::gui) fn tiny_pushed(on_tiny: bool, channel: bool, home_asked: bool) -> bool {
+    on_tiny && (channel || home_asked)
+}
+
 impl Shell {
     /// The phone, whole: what is pushed on top (the right pane's page, else the conversation),
     /// or the home of rail and sidebar; then the switcher and the open menu over it.
@@ -327,9 +333,8 @@ impl Shell {
 
     /// A Tiny server's channel or Home is pushed over its channel list.
     fn tiny_pushed(&self) -> bool {
-        matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny))
-            && self.tiny_open()
-            && (self.tiny_state.channel.is_some() || self.tiny_state.home_asked)
+        let on_tiny = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) && self.tiny_open();
+        tiny_pushed(on_tiny, self.tiny_state.channel.is_some(), self.tiny_state.home_asked)
     }
 
     /// A pushed page: the status bar's band in the strip's color, then the page.

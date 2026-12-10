@@ -1,0 +1,16 @@
+{
+  "id": "tiny-phone-channels",
+  "title": "A Tiny server on a phone opens on its channel list, and touch reaches what right-click did",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window; the phone's Tiny screen choice is verified in-binary.",
+    "ios": "The phone proof build does not run the desktop window; the phone's Tiny screen choice is verified in-binary."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}
