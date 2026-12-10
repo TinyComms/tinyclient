@@ -1,14 +1,14 @@
 {
   "id": "tiny-phone-channels",
-  "title": "A Tiny server on a phone opens on its channel list, and touch reaches what right-click did",
+  "title": "A Tiny server in a phone-sized window opens on its channel list, and its rows push Home or a voice channel over it",
   "platforms": [
     "windows",
     "linux",
     "macos"
   ],
   "not_applicable": {
-    "android": "The phone proof build does not run the desktop window; the phone's Tiny screen choice is verified in-binary.",
-    "ios": "The phone proof build does not run the desktop window; the phone's Tiny screen choice is verified in-binary."
+    "android": "The driver reads and clicks a desktop window narrower than layout::PHONE, which takes the same phone layout (gui/phone) the Android app draws; no Android driver here opens a Tiny server yet.",
+    "ios": "The driver reads and clicks a desktop window narrower than layout::PHONE, which takes the same phone layout (gui/phone) the iOS app draws; no iOS driver here opens a Tiny server yet."
   },
   "needs": [],
   "release": false,
