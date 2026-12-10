@@ -428,6 +428,7 @@ impl Shell {
         let seen = Some((network, !timeline.is_empty()));
         if self.network_home_state.logged.replace(seen) != seen {
             tracing::info!("tinyclient: network home: {} with {} in its timeline", network.word(), timeline.len());
+            tracing::info!("tinyclient: network home: {} under {} shows {} of {} in its timeline", network.word(), filter.label().to_lowercase(), shown.len(), timeline.len());
         }
         let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Activity", Some(shown.len()))).child(chips);
         if shown.is_empty() {
