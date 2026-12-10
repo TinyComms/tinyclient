@@ -352,7 +352,17 @@ impl Shell {
     /// A Tiny server's People as a page of its own: the drawer at the full width, with its way back.
     fn phone_tiny_drawer_page(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let drawer = self.tiny_members_drawer(width, true, window, cx).unwrap_or_else(|| div().into_any_element());
+        // As the right pane's page: the edge swipes back, and the home indicator keeps its room.
         self.phone_page(drawer)
+            .relative()
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.phone_drag_back(f32::from(event.position.x), true, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.phone_release_edge()))
+            .child(div().flex_none().h(px(tokens::safe_bottom())))
+            .child(self.phone_edge(cx))
     }
 
     /// The right pane as a page of its own: back, its title and count, then the desktop pane's
