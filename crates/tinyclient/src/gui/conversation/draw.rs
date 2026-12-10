@@ -5677,6 +5677,13 @@ impl Pane {
                     this.open_reactors(open, ix, is_burst, at, window, cx);
                 })
             });
+            // A finger's right click is its long press.
+            let held = (phone && (named || can_reactors)).then(|| {
+                let open = message.clone();
+                cx.listener(move |this: &mut Pane, event: &gpui::LongPressEvent, window, cx| {
+                    this.open_reactors(open.clone(), ix, is_burst, event.start_position, window, cx);
+                })
+            });
             let built = if is_burst {
                 let (base_chip, accent) = burst_chip(("chip", chip_ix).into(), mine, &reaction.burst_colors);
                 let count = div()
@@ -5727,6 +5734,7 @@ impl Pane {
                         }))
                     })
                     .when_some(list, |chip, list| chip.on_mouse_down(MouseButton::Right, list))
+                    .when_some(held, |chip, held| chip.relative().child(crate::gui::phone::long_press(held)))
                     .when(!clickable, |chip| chip.cursor_default()),
             );
         }

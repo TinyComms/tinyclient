@@ -932,10 +932,13 @@ impl PeopleList {
         let overlay_trailing = match person.relation {
             Relation::Incoming | Relation::Outgoing => Some(self.request_actions(ix, person, cx)),
             Relation::Blocked => None,
+            // A finger has no hover: a phone's Call is always there.
+            _ if crate::gui::phone::active() => Some(self.hover_actions(ix, person, cx)),
             _ => Some(self.hover_actions(ix, person, cx).invisible().group_hover("person", |style| style.visible())),
         };
         let target = person.clone();
         let (menu_of, menu_shell) = (person.key.clone(), self.shell.clone());
+        let (held_of, held_shell) = (menu_of.clone(), menu_shell.clone());
         div().id(("person", ix)).w_full().h(px(theme::row_height(theme::ROW_TWO))).px(px(theme::INSET)).py(px(1.)).child(
             div()
                 .id(("person-row", ix))
@@ -956,6 +959,11 @@ impl PeopleList {
                 .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                     cx.stop_propagation();
                     let _ = menu_shell.update(cx, |shell, cx| shell.open_row_menu(menu_of.clone(), event.position, cx));
+                })
+                .when(crate::gui::phone::active(), |row| {
+                    row.child(crate::gui::phone::long_press(move |event, _, cx| {
+                        let _ = held_shell.update(cx, |shell, cx| shell.open_row_menu(held_of.clone(), event.start_position, cx));
+                    }))
                 })
                 .child(avatar)
                 .child(
@@ -996,11 +1004,14 @@ impl PeopleList {
         let stop = |button: Stateful<Div>| button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let (message, call) = (person.clone(), person.clone());
         div()
-            .child(
-                stop(icon_button(("message", ix), "icons/message-circle.svg", false))
-                    .tooltip(tip("Message", None))
-                    .on_click(cx.listener(move |this, _, _, cx| this.start(message.clone(), false, cx))),
-            )
+            // A phone's row tap is already Message: only Call shows there.
+            .when(!crate::gui::phone::active(), |actions| {
+                actions.child(
+                    stop(icon_button(("message", ix), "icons/message-circle.svg", false))
+                        .tooltip(tip("Message", None))
+                        .on_click(cx.listener(move |this, _, _, cx| this.start(message.clone(), false, cx))),
+                )
+            })
             .when(
                 can_call(&self.scene, &person.key) && !person.bot,
                 |actions| {

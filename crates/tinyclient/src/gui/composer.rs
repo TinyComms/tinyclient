@@ -5656,16 +5656,11 @@ impl Composer {
                 false => button,
             })
             .when(can_video && !hot, |button| {
-                button.on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.mic_menu = !this.mic_menu;
-                        this.actions_menu = false;
-                        this.send_menu = false;
-                        this.close_picker(cx);
-                        cx.notify();
-                    }),
-                )
+                button
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| this.toggle_mic_menu(cx)))
+                    .when(crate::gui::phone::active(), |button| {
+                        button.child(crate::gui::phone::long_press(cx.listener(|this, _: &gpui::LongPressEvent, _, cx| this.toggle_mic_menu(cx))))
+                    })
             });
         // Push-to-talk listens on the press and on the release, in or out of the button: a hold
         // ends wherever the finger lets go. A release with no hold behind it does nothing. A
@@ -5812,6 +5807,27 @@ impl Composer {
             }
             self.stage_files_for(target, vec![PathBuf::from(path)], false, cx);
         }
+    }
+
+    /// The mic's voice/video switch: a right click, or a long press on a phone.
+    fn toggle_mic_menu(&mut self, cx: &mut Context<Self>) {
+        self.mic_menu = !self.mic_menu;
+        self.actions_menu = false;
+        self.send_menu = false;
+        self.close_picker(cx);
+        cx.notify();
+    }
+
+    /// Send's menu (silent, scheduled, importance, effects): a right click, or a long press on a phone.
+    fn open_send_menu(&mut self, cx: &mut Context<Self>) {
+        let controls = self.controls();
+        self.schedule_day = None;
+        self.scheduled = None;
+        self.actions_menu = false;
+        self.mic_menu = false;
+        self.close_picker(cx);
+        self.send_menu = self.has_send_menu(&controls);
+        cx.notify();
     }
 
     fn card_button(&self, id: &'static str, icon: &'static str, toggled: bool, slot: Option<Trigger>) -> gpui::Stateful<Div> {
@@ -6066,21 +6082,10 @@ impl Composer {
             })
             .tooltip(tip(send_tip, None))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    let controls = this.controls();
-                    this.schedule_day = None;
-                    this.scheduled = None;
-                    this.actions_menu = false;
-                    this.mic_menu = false;
-                    this.close_picker(cx);
-                    this.send_menu = this.has_send_menu(&controls);
-                    cx.notify();
-                }),
-            )
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| this.open_send_menu(cx)))
             .on_click(cx.listener(|this, _, _, cx| this.send(false, cx)))
             .child(send_body)
+            .when(phone, |send| send.child(crate::gui::phone::long_press(cx.listener(|this, _: &gpui::LongPressEvent, _, cx| this.open_send_menu(cx)))))
             .child(canvas(move |bounds, _, _| anchors.send.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
         let fmt_network = self
             .target

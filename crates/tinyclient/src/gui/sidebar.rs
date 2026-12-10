@@ -2251,21 +2251,19 @@ impl Shell {
                 list_row((gpui::ElementId::from("group"), id.clone()), height, false, focused, content)
                     .map(|row| self.tap(row, super::phone::token(&["tree", &ix.to_string()]), None, move |this, _, cx| this.activate(ix, cx), cx))
                     .when(discord, |row| {
+                        let menu = Rc::new(move |at| Menu::Group { space: menu_space.clone(), id: menu_id.clone(), name: menu_name.clone(), muted: menu_muted, at });
+                        let held = menu.clone();
                         row.on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                                this.open_menu(
-                                    Menu::Group {
-                                        space: menu_space.clone(),
-                                        id: menu_id.clone(),
-                                        name: menu_name.clone(),
-                                        muted: menu_muted,
-                                        at: event.position,
-                                    },
-                                    cx,
-                                );
-                            }),
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_menu(menu(event.position), cx)),
                         )
+                        // `tap` made a phone's row relative; a finger's long press is its right click.
+                        .when(super::phone::active(), |row| {
+                            row.child(super::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                                this.phone_state.press_cancel();
+                                this.open_menu(held(event.start_position), cx);
+                            })))
+                        })
                     })
                     .when(slack, |row| row
                         .on_drag(moved_section, |dragged, _, _, cx| cx.new(|_| home_view::MoveGhost(SharedString::from(dragged.name.clone()))))
