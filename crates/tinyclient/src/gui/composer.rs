@@ -5316,7 +5316,7 @@ impl Composer {
             format::active(input.text(), input.selection())
         };
         let groups = format::toolbar_groups(network);
-        let btn_size = if phone { 32. } else { theme::CONTROL };
+        let btn_size = if phone { crate::gui::phone::tokens::TOUCH } else { theme::CONTROL };
         let icon_size = if phone { 16. } else { 15. };
         let mut bar = div()
             .flex()
@@ -5488,7 +5488,7 @@ impl Composer {
         let faint = |words: String| div().flex_1().min_w_0().truncate().text_color(theme::text_faint()).child(words);
         let close = div()
             .id("mode-close")
-            .size(px(if phone { 36. } else { 24. }))
+            .size(px(if phone { crate::gui::phone::tokens::TOUCH } else { 24. }))
             .flex_none()
             .rounded(px(theme::R_CONTROL))
             .flex()

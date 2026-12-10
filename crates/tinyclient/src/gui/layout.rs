@@ -2438,6 +2438,8 @@ impl Render for Shell {
                 .children(self.story_viewer_layer(window, cx))
                 .children(self.toast_layer(width, cx))
                 .children(super::settings::phone_page(window, cx))
+                // Settings is a pushed page too: the edge swipe over it goes back as its back button does.
+                .children(super::settings::phone_shown(cx).then(|| self.phone_edge(cx)))
                 .when(!super::phone::HANDHELD, |root| root.children(window_chrome(window)))
                 .children(self.floating(cx))
                 .children(self.streamer_mark(window, cx));
