@@ -1858,8 +1858,15 @@ fn serve(account: &Arc<Account>, command: Command) {
         Command::TelegramAcceptLoginToken { token, reply } => {
             // The other device's sign-in finishes on its own once this is accepted. The token
             // is used once and never logged.
-            let accepted = account.ask(&tl::functions::auth::AcceptLoginToken { token });
-            let _ = reply.send(accepted.map(drop).map_err(refused));
+            let accepted = account.ask(&tl::functions::auth::AcceptLoginToken { token }).map_err(refused);
+            // With a two-step password the other device stops at it: say so, or it waits unseen.
+            let password = accepted.map(|_| {
+                matches!(
+                    account.ask(&tl::functions::account::GetPassword {}),
+                    Ok(tl::enums::account::Password::Password(password)) if password.has_password
+                )
+            });
+            let _ = reply.send(password);
         }
         Command::TelegramCallSpeaking { speaking, .. } => {
             group_call::on_local_speaking(account, speaking);

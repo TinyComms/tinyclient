@@ -1,0 +1,16 @@
+{
+  "id": "device-transfer-accounts",
+  "title": "Device transfer with several accounts of one network: two Slack workspaces and two Teams tenants all arrive by name, a different Slack sign-in on the new device is kept, Move keeps what did not arrive, a Telegram two-step password is asked for, and unticked or never-copied accounts (Telegram, Signal) are on the checklist",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window or a separate chatd; the Camera2 scanner's decoder (gui::signin::qr::read) is the same Rust code the desktop proof reads a QR picture with.",
+    "ios": "The phone proof build does not run the desktop window or a separate chatd; the AVCaptureMetadataOutput scanner needs a camera and a person to point it."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

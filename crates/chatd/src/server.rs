@@ -8374,13 +8374,15 @@ fn merged(network: Network, session: &str) -> Result<String, String> {
 fn adopt(hub: &Arc<Hub>, adapters: &Adapters, network: Network, session: &str) -> Result<Vec<AccountKey>, String> {
     // Read and fold before stopping the adapters. A failed read leaves the signed-in server up.
     let session = merged(network, session)?;
+    // Read before anything is saved or stopped: a session that names no account changes nothing.
+    let signed_all = adapters::accounts(network, &session)?;
     // A scratch directory keeps no session. The account still starts there, for a test.
     if session::enabled() {
         session::save(network, &session)?;
     }
     lock(adapters).retain(|account, _| account.network != network);
     let mut started = Vec::new();
-    for signed in adapters::accounts(network, &session)? {
+    for signed in signed_all {
         let account = AccountKey {
             network,
             account: signed.account,
@@ -9424,13 +9426,7 @@ impl crate::transfer::Host for TransferHost {
             let session::Stored::Found(session) = session::read(network) else {
                 continue;
             };
-            for signed in adapters::accounts(network, &session).unwrap_or_default() {
-                found.push(crate::transfer::NetworkAccount {
-                    account: AccountKey { network, account: signed.account },
-                    label: signed.name,
-                    session: e2ee::transfer::SecretString::new(signed.session),
-                });
-            }
+            found.extend(crate::transfer::own_sessions(network, &session));
         }
         found
     }
@@ -9541,11 +9537,21 @@ impl crate::transfer::Host for TransferHost {
             .get(account)
             .map(|adapter| adapter.command(Command::TelegramAcceptLoginToken { token: token.to_vec(), reply }));
         if sent.is_none() {
+            tracing::warn!("chatd: transfer: Telegram is not running here, so the new device signs in on its own");
             return Ok(e2ee::transfer::TelegramHandoffOutcome::Fallback);
         }
         Ok(match answer.recv_timeout(Duration::from_secs(30)) {
-            Ok(Ok(())) => e2ee::transfer::TelegramHandoffOutcome::Accepted,
-            _ => e2ee::transfer::TelegramHandoffOutcome::Fallback,
+            Ok(Ok(false)) => e2ee::transfer::TelegramHandoffOutcome::Accepted,
+            // Accepted, but the new device's sign-in stops at the two-step password.
+            Ok(Ok(true)) => e2ee::transfer::TelegramHandoffOutcome::Needs2fa,
+            Ok(Err(why)) => {
+                tracing::warn!("chatd: transfer: Telegram refused the new device's login token: {why:?}");
+                e2ee::transfer::TelegramHandoffOutcome::Fallback
+            }
+            Err(_) => {
+                tracing::warn!("chatd: transfer: Telegram did not answer about the new device's login token in 30s");
+                e2ee::transfer::TelegramHandoffOutcome::Fallback
+            }
         })
     }
 }

@@ -20,6 +20,15 @@ fn main() -> io::Result<()> {
         eprintln!("prove-device-transfer:0");
         return Ok(());
     }
+    // Several accounts of one network: both Slack workspaces and both Teams tenants arrive.
+    if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("device-transfer-accounts") {
+        if let Err(err) = chatd::transfer::prove_device_transfer_accounts() {
+            eprintln!("device-transfer-accounts: {err}");
+            std::process::exit(1);
+        }
+        eprintln!("prove-device-transfer-accounts:0");
+        return Ok(());
+    }
     if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("tiny-reauth-history") {
         if let Err(err) = chatd::adapters::tiny::prove_reauthenticated_history() {
             eprintln!("tiny-reauth-history: {err}");

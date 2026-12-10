@@ -25,7 +25,7 @@ pub mod lan;
 pub mod prove;
 pub mod relay;
 
-pub use prove::prove_device_transfer;
+pub use prove::{prove_device_transfer, prove_device_transfer_accounts};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -97,6 +97,24 @@ pub struct NetworkAccount {
     pub account: AccountKey,
     pub label: String,
     pub session: SecretString,
+}
+
+/// Each account of one network's stored session, with the session it travels as: the stored
+/// shape with every other account taken out. That is what `adopt` and each network's `combine`
+/// read on the new device; the per-account split of `adapters::accounts` is the adapter's own
+/// (a Teams tenant in it is not a `tenants` list, and two Slack splits do not fold).
+pub(crate) fn own_sessions(network: Network, session: &str) -> Vec<NetworkAccount> {
+    let signed = crate::adapters::accounts(network, session).unwrap_or_default();
+    signed
+        .iter()
+        .filter_map(|one| {
+            let own = signed
+                .iter()
+                .filter(|other| other.account != one.account)
+                .try_fold(session.to_owned(), |left, other| crate::adapters::without(network, &left, &other.account))?;
+            Some(NetworkAccount { account: AccountKey { network, account: one.account.clone() }, label: one.name.clone(), session: SecretString::new(own) })
+        })
+        .collect()
 }
 
 /// A fresh end-to-end encryption device the new device made for one Tiny server, before it has
