@@ -5316,7 +5316,7 @@ impl Composer {
             format::active(input.text(), input.selection())
         };
         let groups = format::toolbar_groups(network);
-        let btn_size = if phone { crate::gui::phone::tokens::TOUCH } else { theme::CONTROL };
+        let btn_size = if phone { 32. } else { theme::CONTROL };
         let icon_size = if phone { 16. } else { 15. };
         let mut bar = div()
             .flex()
