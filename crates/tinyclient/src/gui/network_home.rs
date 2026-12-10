@@ -28,6 +28,7 @@ const ATTENTION_SHOWN: usize = 6;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimelineFilter {
     #[default]
+    Personalized,
     All,
     Mentions,
     Unread,
@@ -38,6 +39,7 @@ pub enum TimelineFilter {
 impl TimelineFilter {
     fn label(self) -> &'static str {
         match self {
+            TimelineFilter::Personalized => "Personalized",
             TimelineFilter::All => "All",
             TimelineFilter::Mentions => "Mentions",
             TimelineFilter::Unread => "Unread",
@@ -90,6 +92,8 @@ fn in_timeline(c: &Conversation) -> bool {
 fn matches(filter: TimelineFilter, c: &Conversation) -> bool {
     match filter {
         TimelineFilter::All => true,
+        // All without the muted; a mention still shows, as on Unread.
+        TimelineFilter::Personalized => !c.muted || c.mentions > 0,
         TimelineFilter::Mentions => c.mentions > 0,
         // A muted channel is quiet here; a mention still shows, because someone waits on me.
         TimelineFilter::Unread => (!c.muted && c.unread > 0) || c.mentions > 0,
@@ -389,7 +393,7 @@ impl Shell {
             other => other,
         };
         let mut chips = div().flex().flex_wrap().gap(px(6.));
-        for candidate in [TimelineFilter::All, TimelineFilter::Mentions, TimelineFilter::Unread, TimelineFilter::Channels, TimelineFilter::Directs] {
+        for candidate in [TimelineFilter::Personalized, TimelineFilter::All, TimelineFilter::Mentions, TimelineFilter::Unread, TimelineFilter::Channels, TimelineFilter::Directs] {
             if candidate == TimelineFilter::Channels && !has_channels {
                 continue;
             }
@@ -665,6 +669,9 @@ mod tests {
         assert_eq!(pick(TimelineFilter::Unread), ["d", "c", "n"]);
         assert_eq!(pick(TimelineFilter::Channels), ["c", "q", "m", "n"]);
         assert_eq!(pick(TimelineFilter::Directs), ["d"]);
+        assert_eq!(pick(TimelineFilter::Personalized), ["d", "c", "q", "n"]);
+        // The home opens on it: everything that is not muted, plus mentions anywhere.
+        assert_eq!(TimelineFilter::default(), TimelineFilter::Personalized);
     }
 
     #[test]
