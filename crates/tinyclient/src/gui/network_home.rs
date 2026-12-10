@@ -83,10 +83,15 @@ fn scoped(sources: &[&[Rc<Conversation>]], network: Network, space: Option<&Key>
     rows
 }
 
-/// What belongs in the timeline: a place that has had a message. Voice rooms and threads are
-/// not conversations in time; they are in "Happening now" and under their channel.
-fn in_timeline(c: &Conversation) -> bool {
-    c.updated > 0 && !matches!(c.kind, ConversationKind::Voice | ConversationKind::Thread)
+/// What belongs in the timeline: a place that has had a message within the window. Voice rooms
+/// and threads are not conversations in time; they are in "Happening now" and under their channel.
+/// Older is history: search and the sidebar still hold it.
+const WINDOW: i64 = 14 * 86_400;
+
+fn in_timeline(c: &Conversation, now: i64) -> bool {
+    c.updated > 0
+        && c.updated >= now - WINDOW
+        && !matches!(c.kind, ConversationKind::Voice | ConversationKind::Thread)
 }
 
 fn matches(filter: TimelineFilter, c: &Conversation) -> bool {
@@ -205,7 +210,7 @@ impl Shell {
             .flat_map(|tree| tree.conversations.iter().cloned())
             .collect();
         let rows = scoped(&[home.chats.as_slice(), home.in_voice.as_slice(), tree_rows.as_slice(), self.sidebar_state.inbox.all()], network, space.as_ref());
-        let timeline: Vec<Rc<Conversation>> = rows.iter().filter(|c| in_timeline(c)).cloned().collect();
+        let timeline: Vec<Rc<Conversation>> = rows.iter().filter(|c| in_timeline(c, now)).cloned().collect();
 
         let title: String = space
             .as_ref()
@@ -683,10 +688,14 @@ mod tests {
 
     #[test]
     fn voice_rooms_and_threads_are_not_in_the_timeline() {
-        assert!(in_timeline(&row("c", ConversationKind::Channel, 1)));
-        assert!(!in_timeline(&row("v", ConversationKind::Voice, 1)));
-        assert!(!in_timeline(&row("t", ConversationKind::Thread, 1)));
-        assert!(!in_timeline(&row("never", ConversationKind::Channel, 0)));
+        let now = 2_000_000;
+        assert!(in_timeline(&row("c", ConversationKind::Channel, now - 10), now));
+        assert!(!in_timeline(&row("v", ConversationKind::Voice, now - 10), now));
+        assert!(!in_timeline(&row("t", ConversationKind::Thread, now - 10), now));
+        assert!(!in_timeline(&row("never", ConversationKind::Channel, 0), now));
+        // The window keeps two weeks: the boundary day is kept, the day before it is history.
+        assert!(in_timeline(&row("edge", ConversationKind::Channel, now - WINDOW), now));
+        assert!(!in_timeline(&row("old", ConversationKind::Channel, now - WINDOW - 1), now));
     }
 
     #[test]
