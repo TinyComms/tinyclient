@@ -63,12 +63,20 @@ fn text_row(chat: &Conversation, open: Option<&Key>, draggable: bool, cx: &mut C
     let key = chat.key.clone();
     let title = chat.title.clone();
     let menu_id = key.id.clone();
+    let held_id = key.id.clone();
+    let phone = crate::gui::phone::active();
     let mut row = list_row(SharedString::from(format!("tiny-chat-{}", key.id)), theme::row_height(theme::ROW_ONE), selected, false, content)
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select(key.clone(), &title, cx)))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
             this.tiny_open_float(Float::TextChannel { id: menu_id.clone(), at: event.position }, cx);
         }));
-    if draggable {
+    if phone {
+        row = row.relative().child(crate::gui::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+            this.tiny_open_float(Float::TextChannel { id: held_id.clone(), at: event.start_position }, cx);
+        })));
+    }
+    // A finger's drag is a scroll, so a phone does not reorder.
+    if draggable && !phone {
         let drag_id = chat.key.id.clone();
         let drag_name = chat.title.clone();
         let drop_id = chat.key.id.clone();
@@ -78,6 +86,18 @@ fn text_row(chat: &Conversation, open: Option<&Key>, draggable: bool, cx: &mut C
             .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| this.tiny_dropped_on_channel(drop_id.clone(), dragged, cx)));
     }
     row
+}
+
+/// The Join pill's look, on a room row.
+fn join_face<E: Styled>(el: E) -> E {
+    el.rounded(px(theme::R_CONTROL))
+        .bg(theme::accent_soft())
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .type_micro()
+        .font_weight(theme::SEMIBOLD)
+        .text_color(theme::accent_text())
 }
 
 /// What is drawn under the pointer while something is dragged.
@@ -160,7 +180,7 @@ impl Shell {
             .relative()
             .flex_1()
             .min_w_0()
-            .h(px(36.))
+            .h(px(if crate::gui::phone::active() { crate::gui::phone::tokens::TOUCH } else { 36. }))
             .ml(px(-8.))
             .px(px(8.))
             .rounded(px(theme::R_CONTROL))
@@ -342,6 +362,12 @@ impl Shell {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Category { key: menu_key.clone(), at: event.position }, cx)),
             )
+            .when(crate::gui::phone::active(), |row| {
+                let held = key.to_owned();
+                row.relative().child(crate::gui::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                    this.tiny_open_float(Float::Category { key: held.clone(), at: event.start_position }, cx);
+                })))
+            })
             .child(div().pb(px(1.)).child(glyph(if folded { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" }, 12., theme::text_faint())))
             .child(label)
             .when(folded && rooms > 0, |row| row.child(div().type_micro().text_color(theme::text_faint()).child(rooms.to_string())));
@@ -369,7 +395,7 @@ impl Shell {
                     .child(glyph("icons/plus.svg", 14., theme::text_soft())),
             );
         }
-        if let (Some(category_id), true) = (id, page.may.layout) {
+        if let (Some(category_id), true) = (id, page.may.layout && !crate::gui::phone::active()) {
             let dragged = Dragged::Category { category_id: category_id.to_owned(), name: name.to_owned() };
             let target = category_id.to_owned();
             row = row
@@ -408,32 +434,24 @@ impl Shell {
         let phone = crate::gui::phone::active();
         let join_btn = joinable.then(|| {
             let join_id = room.id.clone();
-            let pill = div()
+            let hit = div()
                 .id(SharedString::from(format!("tiny-room-join-{}", room.id)))
                 .role(gpui::Role::Button)
                 .aria_label(format!("Join {}", room.name))
-                .h(px(if phone { 28. } else { 22. }))
-                .px(px(if phone { 10. } else { 8. }))
-                .rounded(px(theme::R_CONTROL))
-                .bg(theme::accent_soft())
-                .hover(|style| style.bg(theme::accent()).text_color(theme::on_accent()))
-                .flex()
-                .items_center()
-                .gap(px(4.))
                 .cursor_pointer()
-                .type_micro()
-                .font_weight(theme::SEMIBOLD)
-                .text_color(theme::accent_text())
                 .tooltip(tip(format!("Join {}", room.name), None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.tiny_join(join_id.clone(), cx);
-                }))
-                .child("Join");
+                }));
             if phone {
-                div().flex_none().child(pill)
+                // A finger's target is 44 square around the 28 tall pill.
+                let touch = px(crate::gui::phone::tokens::TOUCH);
+                let pill = join_face(div().h(px(28.)).px(px(10.))).child("Join");
+                div().flex_none().child(hit.h(touch).min_w(touch).flex().items_center().justify_center().child(pill))
             } else {
+                let pill = join_face(hit.h(px(22.)).px(px(8.))).hover(|style| style.bg(theme::accent()).text_color(theme::on_accent())).child("Join");
                 let row_bg = theme::over(if selected { theme::selected() } else { theme::hover() }, theme::sidebar());
                 div()
                     .absolute()
@@ -471,7 +489,8 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    if event.click_count >= 2 && joinable {
+                    // A phone joins from the Join pill; a double tap is two taps.
+                    if event.click_count >= 2 && joinable && !phone {
                         this.tiny_join(join.clone(), cx);
                     } else {
                         this.tiny_pick_channel(Some(pick.clone()), cx);
@@ -482,7 +501,12 @@ impl Shell {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Channel { room_id: menu.clone(), at: event.position }, cx)),
             );
-        if page.may.layout {
+        if phone {
+            let held = room.id.clone();
+            row = row.relative().child(crate::gui::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                this.tiny_open_float(Float::Channel { room_id: held.clone(), at: event.start_position }, cx);
+            })));
+        } else if page.may.layout {
             row = row.on_drag(Dragged::Room { room_id: room.id.clone(), name: room.name.clone() }, |dragged, _, _, cx| cx.new(|_| Ghost(dragged.label())));
         }
         let target = room.id.clone();
@@ -499,6 +523,7 @@ impl Shell {
         let seat = &super::channel::as_heard(seat, me, call.as_ref());
         let avatar = super::super::call::ringed(Avatar::new(&page.key(&seat.user_id), &name, 20.).image_at(page.picture(&seat.user_id)).build(), 20., seat.speaking && !seat.server_muted);
         let glyphs = seat_glyphs(seat);
+        let phone = crate::gui::phone::active();
         let content = div()
             .pl(px(24.))
             .gap(px(8.))
@@ -530,6 +555,7 @@ impl Shell {
                         .id(id)
                         .px(px(2.))
                         .py(px(1.))
+                        .when(phone, |el| el.size(px(crate::gui::phone::tokens::TOUCH)).flex().items_center().justify_center())
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::accent_soft()))
@@ -558,7 +584,12 @@ impl Shell {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Person { user_id: menu_id.clone(), at: event.position }, cx)),
             );
-        if !model::person_menu(page.community, &seat.user_id).move_to.is_empty() {
+        if phone {
+            let held = seat.user_id.clone();
+            row = row.relative().child(crate::gui::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                this.tiny_open_float(Float::Person { user_id: held.clone(), at: event.start_position }, cx);
+            })));
+        } else if !model::person_menu(page.community, &seat.user_id).move_to.is_empty() {
             row = row.cursor_grab().on_drag(Dragged::Person { user_id: seat.user_id.clone(), name }, |dragged, _, _, cx| cx.new(|_| Ghost(dragged.label())));
         }
         row.into_any_element()

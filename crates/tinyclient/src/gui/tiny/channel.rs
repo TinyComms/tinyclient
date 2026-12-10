@@ -28,6 +28,15 @@ pub(in crate::gui) fn occupancy_tip(room: &TinyRoom) -> String {
     parts.join(" · ")
 }
 
+/// On a phone, Join is the page's one full-width, thumb-tall action.
+fn phone_join<E: Styled>(el: E) -> E {
+    if crate::gui::phone::active() {
+        el.w_full().h(px(crate::gui::phone::tokens::TOUCH))
+    } else {
+        el
+    }
+}
+
 impl Shell {
     /// What the top bar says of a channel after its name: the topic, one occupancy pill (green
     /// with the call's clock beside it while I am in the room; bitrate and encryption are its
@@ -112,6 +121,7 @@ impl Shell {
                 let room_id = room.id.clone();
                 button_with_icon("tiny-join-empty", ButtonKind::Primary, "icons/volume-2.svg", "Join channel")
                     .h(px(32.))
+                    .map(phone_join)
                     .on_click(cx.listener(move |this, _, _, cx| this.tiny_join(room_id.clone(), cx)))
                     .into_any_element()
             }
@@ -175,6 +185,7 @@ impl Shell {
     fn tiny_call_bar(&self, page: &Page, room: &TinyRoom, mine: bool, call: Option<&Call>, cx: &mut Context<Self>) -> Div {
         if !mine {
             let bar = div().w_full().flex_none().pb(px(20.)).pt(px(8.)).flex().flex_col().items_center().gap(px(8.));
+            let bar = bar.when(crate::gui::phone::active(), |bar| bar.px(px(crate::gui::phone::tokens::GUTTER)));
             let blocked = join_blocked(page.live, &page.community.media);
             let join: AnyElement = if !page.community.allowed("community.calls.join") {
                 div().type_ui().text_color(theme::text_soft()).child("You can't join calls on this server.").into_any_element()
@@ -195,6 +206,7 @@ impl Shell {
                 button_with_icon("tiny-join", ButtonKind::Primary, "icons/volume-2.svg", "Join channel")
                     .h(px(36.))
                     .px(px(18.))
+                    .map(phone_join)
                     .on_click(cx.listener(move |this, _, _, cx| this.tiny_join(room_id.clone(), cx)))
                     .into_any_element()
             };
