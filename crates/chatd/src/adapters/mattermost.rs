@@ -28,7 +28,7 @@ pub mod signin;
 use super::{keep_connected, serve_commands, CatalogPage, Command, Context, Download, Failure, Refusal, Signed};
 use api::{Api, Fault};
 use model::{Cast, Chan, Member, Page, Post, Team, User};
-use protocol::{Capabilities, CatalogItem, CatalogKind, EmojiScope, Group, GroupKind, Link, MediaFile, MediaKind, Message};
+use protocol::{AccountKey, Capabilities, CatalogItem, CatalogKind, EmojiScope, Group, GroupKind, Key, Link, MediaFile, MediaKind, Message, Network, ThreadSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -611,9 +611,35 @@ impl Mattermost {
         let page: Page = self.get(&format!("/channels/{conversation}/posts"), &asked)?;
         // Replies are in their threads, not in the channel's list.
         let posts: Vec<&Post> = page.oldest_first().into_iter().filter(|post| !post.is_reply()).collect();
-        let messages = self.messages(conversation, &posts);
+        let mut messages = self.messages(conversation, &posts);
+        // A server that does not count replies on its page keeps what the store knows and
+        // learns the rest from the threads themselves, once.
+        self.keep_threads(conversation, &mut messages, posts.iter().all(|post| post.reply_count == 0));
         self.ctx.history(conversation, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
         Ok(messages.len())
+    }
+
+    /// A server that does not count replies on its page keeps what the store already knows,
+    /// and learns the rest from the threads themselves: the thread answers on any server.
+    fn keep_threads(&self, conversation: &str, messages: &mut [Message], silent: bool) {
+        if !silent {
+            return;
+        }
+        for message in messages.iter_mut() {
+            if message.thread.is_some() {
+                continue;
+            }
+            if let Ok(Some(stored)) = self.ctx.stored_message(conversation, &message.id) {
+                message.thread = stored.thread;
+            }
+            if message.thread.is_some() {
+                continue;
+            }
+            if let Ok(page) = self.get::<Page>(&format!("/posts/{}/thread", message.id), &[]) {
+                let replies: Vec<&Post> = page.posts.values().filter(|post| post.delete_at == 0 && post.is_reply()).collect();
+                message.thread = replies_thread(&self.ctx.account, conversation, &message.id, &replies);
+            }
+        }
     }
 
     /// A thread, whole: its root and every reply, stored as the conversation `{channel}:{root}`.
@@ -628,7 +654,7 @@ impl Mattermost {
         posts.truncate(KEEP);
         let id = thread_id(channel, root);
         self.thread_known(channel, root).map_err(|err| Fault::Failed(err.to_string()))?;
-        let messages = self.messages(&id, &posts);
+        let mut messages = self.messages(&id, &posts);
         self.ctx.history(&id, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
         // The root's own count is the server's, and includes these.
         {
@@ -639,8 +665,11 @@ impl Mattermost {
             }
             state.counted.extend(replies.into_iter().take(KEEP));
         }
-        if let Some(root) = messages.iter().find(|message| message.id == root) {
-            self.ctx.history(channel, std::slice::from_ref(root)).map_err(|err| Fault::Failed(err.to_string()))?;
+        if let Some(copy) = messages.iter_mut().find(|message| message.id == root) {
+            let replies: Vec<&Post> = posts.iter().copied().filter(|post| post.is_reply()).collect();
+            copy.thread = replies_thread(&self.ctx.account, channel, root, &replies)
+                .or_else(|| self.ctx.stored_message(channel, root).ok().flatten().and_then(|stored| stored.thread));
+            self.ctx.history(channel, std::slice::from_ref(copy)).map_err(|err| Fault::Failed(err.to_string()))?;
         }
         Ok(messages.len())
     }
@@ -969,9 +998,55 @@ pub fn prove_network() -> Result<(), String> {
     Ok(())
 }
 
+/// The thread a page of replies says: how many there are, when the newest came, and who
+/// spoke last, newest first. A server that counts on its page and one that does not both
+/// answer this from the thread itself.
+fn replies_thread(account: &AccountKey, conversation: &str, root: &str, replies: &[&Post]) -> Option<ThreadSummary> {
+    if replies.is_empty() {
+        return None;
+    }
+    let mut newest: Vec<&Post> = replies.to_vec();
+    newest.sort_by(|a, b| b.create_at.cmp(&a.create_at).then_with(|| b.id.cmp(&a.id)));
+    let mut people: Vec<Key> = Vec::new();
+    for post in &newest {
+        if !people.iter().any(|person| person.id == post.user_id) {
+            people.push(Key { network: Network::Mattermost, account: account.account.clone(), id: post.user_id.clone() });
+        }
+    }
+    people.truncate(protocol::THREAD_FACES);
+    Some(ThreadSummary {
+        id: thread_id(conversation, root),
+        replies: newest.len() as u32,
+        last: newest[0].create_at.div_euclid(1000),
+        participants: people,
+        unread: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_says_its_own_count_when_the_page_does_not() {
+        let account = AccountKey { network: Network::Mattermost, account: "a".into() };
+        let post = |id: &str, user: &str, at: i64| Post {
+            id: id.into(),
+            user_id: user.into(),
+            root_id: "r".into(),
+            create_at: at,
+            ..Post::default()
+        };
+        let p2 = post("p2", "u2", 3_000);
+        let p1 = post("p1", "u1", 1_000);
+        let p3 = post("p3", "u2", 2_000);
+        let replies: Vec<&Post> = vec![&p2, &p1, &p3];
+        let thread = replies_thread(&account, "c", "r", &replies).expect("a thread with replies");
+        assert_eq!(thread.replies, 3);
+        assert_eq!(thread.last, 3);
+        assert_eq!(thread.participants.iter().map(|person| person.id.as_str()).collect::<Vec<_>>(), ["u2", "u1"]);
+        assert!(replies_thread(&account, "c", "r", &[]).is_none());
+    }
 
     #[test]
     fn the_account_says_what_the_adapter_does_and_nothing_it_does_not() {
