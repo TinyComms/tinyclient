@@ -1,0 +1,16 @@
+{
+  "id": "mattermost-thread-chips",
+  "title": "A Mattermost server whose channel page does not count replies still shows the thread chips",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The driver starts desktop chatd against a local fixture; a phone driver is a later pass.",
+    "ios": "The driver starts desktop chatd against a local fixture; a phone driver is a later pass."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

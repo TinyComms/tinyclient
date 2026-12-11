@@ -626,7 +626,8 @@ impl Mattermost {
             return;
         }
         for message in messages.iter_mut() {
-            if message.thread.is_some() {
+            let had = message.thread.is_some();
+            if had {
                 continue;
             }
             if let Ok(Some(stored)) = self.ctx.stored_message(conversation, &message.id) {
@@ -638,6 +639,9 @@ impl Mattermost {
             if let Ok(page) = self.get::<Page>(&format!("/posts/{}/thread", message.id), &[]) {
                 let replies: Vec<&Post> = page.posts.values().filter(|post| post.delete_at == 0 && post.is_reply()).collect();
                 message.thread = replies_thread(&self.ctx.account, conversation, &message.id, &replies);
+            }
+            if let Some(thread) = message.thread.as_ref() {
+                tracing::info!("chatd: Mattermost: a thread the page did not count: {} holds {} replies", thread.id, thread.replies);
             }
         }
     }
