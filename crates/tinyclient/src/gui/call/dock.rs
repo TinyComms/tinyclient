@@ -556,7 +556,7 @@ impl Shell {
             &self.sidebar_state.mode,
             crate::gui::sidebar::Mode::Space(space) if space.network == Network::Discord
         );
-        let overview = crate::gui::layout::discord_overview_width(width, state.sidebar_width, state.sidebar_hidden, right, discord);
+        let overview = crate::gui::layout::discord_overview_width(width, state.sidebar_width, state.sidebar_hidden || state.overview_hidden, right, discord);
         let planned = crate::gui::layout::plan(width - overview, state.sidebar_width, state.sidebar_hidden, right);
         if planned.sidebar.is_some() {
             return true;

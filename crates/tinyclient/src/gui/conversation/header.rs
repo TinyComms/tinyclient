@@ -12,8 +12,8 @@ use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, MouseButton, W
 use protocol::{Conversation, ConversationKind, Key, Link, Mark, MediaFile, Network};
 
 // Space between the avatar and the window controls. No history buttons live here.
-fn header_room(width: f32, end_pad: f32, sidebar_shown: bool) -> f32 {
-    let panel = if sidebar_shown { 0. } else { theme::CONTROL + 8. };
+fn header_room(width: f32, end_pad: f32, has_toggle: bool) -> f32 {
+    let panel = if has_toggle { theme::CONTROL + 8. } else { 0. };
     let divider = if end_pad > 12. { 9. } else { 0. };
     (width - theme::PANE_PAD - panel - 24. - 8. - end_pad - divider).max(0.)
 }
@@ -126,11 +126,12 @@ impl Shell {
         // Space says where it is in words.
         let mixed = open.space.is_none() && self.snapshot.as_ref().is_some_and(|s| s.signed_in().len() >= 2);
         let panel = self.panel_button(window, cx);
-        let sidebar_shown = panel.is_none();
+        let sidebar_shown = self.sidebar_docked(window);
+        let has_toggle = panel.is_some();
         let raw_room = self.conversation_room();
         let room = if raw_room > 0. { raw_room } else { f32::from(window.viewport_size().width) };
         let end_pad = chrome::end_pad(End::Conversation, 12.);
-        let usable = header_room(room, end_pad, sidebar_shown);
+        let usable = header_room(room, end_pad, has_toggle);
         // Two breakpoints. Below `compact` the call pill is an icon and the line after the title
         // goes; below `tiny` the passive lock and clock glyphs go too.
         let compact = usable < 480.;
@@ -353,7 +354,7 @@ impl Shell {
                 div()
                     .id("conversation-face")
                     .flex_none()
-                    .when(!sidebar_shown, |face| face.ml(px(8.)))
+                    .when(has_toggle, |face| face.ml(px(8.)))
                     .mr(px(8.))
                     .when_some(self.presence_words(open), |face, words| face.tooltip(tip(words, None)))
                     .child(face),
@@ -773,7 +774,7 @@ mod tests {
     fn the_narrow_windows_header_keeps_the_chat_name_and_warning_clear_of_the_caption() {
         // Three 46 pt caption buttons and their 8 pt clearance. A 392 pt
         // conversation occurs both beside the sidebar and in Discord's split view.
-        let room = header_room(392., 146., true);
+        let room = header_room(392., 146., false);
         assert_eq!(room, 189.);
         let (search, members) = inline_actions(room, 0.);
         assert!(search && !members);
@@ -785,10 +786,10 @@ mod tests {
     #[test]
     fn the_header_spends_only_the_space_taken_by_visible_controls() {
         // No caption buttons when the right pane is beside the conversation.
-        let room = header_room(392., 12., true);
+        let room = header_room(392., 12., false);
         assert_eq!(room, 332.);
         assert_eq!(inline_actions(room, 36. + 28.), (true, true));
-        assert_eq!(header_room(392., 12., false), room - 36.); // Show sidebar and gap.
+        assert_eq!(header_room(392., 12., true), room - 36.); // Sidebar button and gap.
         assert_eq!(inline_actions(196., 0.), (true, true));
         assert_eq!(inline_actions(195., 0.), (true, false));
         assert_eq!(inline_actions(163., 0.), (false, false));

@@ -3471,18 +3471,20 @@ impl Pane {
         let picking = self.picker.as_ref()?;
         let place = Place::Pointer(picking.at);
         let viewport = window.viewport_size();
+        let width = emoji::WIDTH.min((f32::from(viewport.width) - 16.).max(200.));
         let room = max_height(
             place,
             (f32::from(viewport.width), f32::from(viewport.height)),
         );
         picking.picker.update(cx, |picker, cx| {
+            picker.set_width(width, cx);
             picker.set_height(room.min(emoji::HEIGHT), cx)
         });
         let toggle = self.super_react_toggle(picking.burst, cx);
         let panel = popover()
             .p(px(0.))
-            .w(px(emoji::WIDTH))
-            .max_w(px(emoji::WIDTH))
+            .w(px(width))
+            .max_w(px(width))
             .flex()
             .flex_col()
             .children(toggle)

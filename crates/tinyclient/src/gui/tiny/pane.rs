@@ -64,6 +64,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(4.))
+            .when(self.phone_state.rail_hidden, |bar| bar.child(self.phone_rail_button(cx)))
             .child(self.tiny_header(cx))
             .child(
                 icon_button("tiny-members-toggle", "icons/users.svg", false)

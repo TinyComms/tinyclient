@@ -9,7 +9,7 @@ use super::tokens;
 use super::Pane;
 use crate::gui::anim::{self, Play};
 use crate::gui::components::place::{placed, Layer, Place};
-use crate::gui::components::{menu, menu_item, menu_separator, tip, Avatar, NO_GLYPH};
+use crate::gui::components::{glyph, menu, menu_item, menu_separator, tip, Avatar, NO_GLYPH};
 use crate::gui::chrome;
 use crate::gui::layout::{drags_window, TOP_BAR};
 use crate::gui::playing;
@@ -163,6 +163,10 @@ fn room_in(wide: f32, tall: f32) -> (f32, f32) {
 }
 
 fn bar_button(id: impl Into<ElementId>, which: Icon) -> Stateful<Div> {
+    bar_control(id).child(icon(which, 16., theme::on_media()))
+}
+
+fn bar_control(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
         .size(px(32.))
@@ -175,7 +179,6 @@ fn bar_button(id: impl Into<ElementId>, which: Icon) -> Stateful<Div> {
         .hover(|style| style.bg(theme::media_hover()))
         .active(|style| style.bg(theme::media_pressed()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(icon(which, 16., theme::on_media()))
 }
 
 fn side_button(id: impl Into<ElementId>, which: Icon) -> Stateful<Div> {
@@ -270,10 +273,16 @@ impl Pane {
         let Some(account) = self.key().map(protocol::Key::account) else {
             return;
         };
-        let _ = self.shell.update(cx, |shell, cx| {
-            if shell.playing_state.of(&account, &file_id).is_some() {
-                shell.play_stop(cx);
-            }
+        // Android Back enters through Shell -> panes_back -> close_viewer.
+        // Finish that update before touching Shell again. Check ownership at
+        // execution time so switching files can't stop unrelated playback.
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.playing_state.of(&account, &file_id).is_some() {
+                    shell.play_stop(cx);
+                }
+            });
         });
     }
 
@@ -682,7 +691,10 @@ impl Pane {
 
     /// Play/pause, scrub, volume, playback speed, and quality selector for a video or MP4 GIF.
     /// Driven by real `chatd` / `mediad --play` playback state.
-    fn player(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn player(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let phone = crate::gui::phone::active();
+        let compact = phone || width < 540.;
+        let hit = if phone { crate::gui::phone::tokens::TOUCH } else { 32. };
         let Some((_, attachment)) = self.viewed() else {
             return div().into_any_element();
         };
@@ -726,14 +738,29 @@ impl Pane {
         };
         let track = Rc::new(Cell::new((0f32, 1f32)));
         let remembered = Rc::clone(&track);
-        let play = bar_button("viewer-play", if is_playing { Icon::Pause } else { Icon::Play })
-            .tooltip(tip(if is_playing { "Pause" } else { "Play" }, Some("Space")))
+        // This control sits on the themed player surface, unlike the white
+        // icons in the dark title bar.
+        let play = bar_control("viewer-play")
+            .child(icon(if is_playing { Icon::Pause } else { Icon::Play }, 17., theme::text()))
+            .size(px(hit))
+            .role(gpui::Role::Button)
+            .aria_label(if is_playing { "Pause" } else { "Play" })
+            .tab_index(0)
+            .when(!phone, |b| b.tooltip(tip("Play or pause", Some("Space"))))
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.toggle_viewed_video(cx);
             }));
-        let sound = bar_button("viewer-volume", Icon::Music)
-            .tooltip(tip(if vol == 0 { "Unmute" } else { "Volume" }, None))
+        let sound = div().id("viewer-volume")
+            .role(gpui::Role::Button).tab_index(0)
+            .aria_label(format!("Volume {volume_label}. Change volume"))
+            .h(px(hit)).min_w(px(hit)).px(px(6.)).flex_none()
+            .rounded(px(theme::R_CONTROL)).flex().items_center().justify_center().gap(px(5.))
+            .cursor_pointer().hover(|s| s.bg(theme::hover())).active(|s| s.bg(theme::pressed()))
+            .child(glyph(if vol == 0 { "icons/volume-x.svg" } else { "icons/volume-2.svg" }, 17., theme::text()))
+            .when(width >= 360., |b| b.child(div().whitespace_nowrap().type_micro().text_color(theme::text_soft()).child(volume_label)))
+            .when(!phone, |b| b.tooltip(tip("Cycle full, half and muted volume", None)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.cycle_viewed_volume(cx);
@@ -741,7 +768,9 @@ impl Pane {
         let speed_file = active.id.clone();
         let speed = div()
             .id("viewer-speed")
-            .h(px(22.))
+            .role(gpui::Role::Button).tab_index(0)
+            .aria_label(format!("Playback speed {}", playing::rate_label(rate)))
+            .h(px(hit)).min_w(px(hit)).flex_none()
             .px(px(6.))
             .rounded(px(4.))
             .bg(theme::hover())
@@ -752,7 +781,7 @@ impl Pane {
             .type_micro()
             .font_weight(theme::SEMIBOLD)
             .text_color(if rate == 100 { theme::text_soft() } else { theme::accent_text() })
-            .tooltip(tip("Playback speed", None))
+            .when(!phone, |b| b.tooltip(tip("Playback speed", None)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -783,6 +812,7 @@ impl Pane {
             row = row.child(
                 div()
                     .id("viewer-quality-orig")
+                    .min_h(px(hit)).min_w(px(hit)).flex().items_center().justify_center()
                     .px(px(6.))
                     .py(px(1.))
                     .rounded(px(4.))
@@ -814,6 +844,7 @@ impl Pane {
                 row = row.child(
                     div()
                         .id(gpui::SharedString::from(format!("viewer-quality-{vid}")))
+                        .min_h(px(hit)).min_w(px(hit)).flex().items_center().justify_center()
                         .px(px(6.))
                         .py(px(1.))
                         .rounded(px(4.))
@@ -841,13 +872,15 @@ impl Pane {
             Some(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(div().type_micro().text_color(theme::danger()).child(detail))
+                    .w_full()
+                    .when(compact, |row| row.flex_col().items_start())
+                    .when(!compact, |row| row.items_center().justify_between())
+                    .gap(px(6.))
+                    .child(div().min_w_0().max_w_full().line_clamp(3).type_micro().text_color(theme::danger()).child(detail))
                     .child(
                         div()
                             .id("viewer-open-system")
+                            .min_h(px(hit)).flex().items_center().flex_none()
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(px(4.))
@@ -861,7 +894,7 @@ impl Pane {
                                 cx.stop_propagation();
                                 this.open_viewed(true, cx);
                             }))
-                            .child("Open in system player"),
+                            .child(if compact { "Open externally" } else { "Open in system player" }),
                     )
                     .into_any_element(),
             )
@@ -873,10 +906,11 @@ impl Pane {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(div().type_micro().text_color(theme::danger()).child(reason))
+                    .child(div().flex_1().min_w_0().line_clamp(3).type_micro().text_color(theme::danger()).child(reason))
                     .child(
                         div()
                             .id("viewer-retry-download")
+                            .min_h(px(hit)).min_w(px(hit)).flex().items_center().justify_center().flex_none()
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(px(4.))
@@ -915,9 +949,10 @@ impl Pane {
         };
         let scrub = div()
             .id("viewer-scrub")
-            .flex_1()
+            .when(compact, |b| b.w_full().flex_none())
+            .when(!compact, |b| b.flex_1())
             .min_w(px(60.))
-            .h(px(28.))
+            .h(px(if phone { 38. } else { 28. }))
             .flex()
             .items_center()
             .cursor_pointer()
@@ -950,11 +985,21 @@ impl Pane {
                         )
                     })
                     .child(div().absolute().left_0().top_0().h(px(4.)).w(relative(fraction)).rounded_full().bg(theme::accent()))
+                    .child(div().absolute().left(relative(fraction)).ml(px(-5.)).top(px(-3.)).size(px(10.)).rounded_full().bg(theme::accent()))
                     .child(canvas(
                         move |bounds, _, _| remembered.set((f32::from(bounds.origin.x), f32::from(bounds.size.width).max(1.))),
                         |_, _, _, _| {},
                     ).absolute().inset_0()),
             );
+        let elapsed = div().flex_none().whitespace_nowrap().type_micro().text_color(theme::text())
+            .child(format!("{at_label} / {length_label}"));
+        let row = div().flex().items_center().gap(px(if compact { 4. } else { 8. })).child(play).child(elapsed);
+        // Put seeking in its own row before it would compete with the call to play.
+        let (track, row) = if compact {
+            (Some(scrub), row.child(div().flex_1()))
+        } else {
+            (None, row.child(scrub))
+        };
         div()
             .id("viewer-video-bar")
             .absolute()
@@ -970,21 +1015,9 @@ impl Pane {
             .gap(px(4.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x(px(8.))
-                    .gap_y(px(4.))
-                    .child(play)
-                    .child(div().flex_none().whitespace_nowrap().type_micro().text_color(theme::text()).child(format!("{at_label} / {length_label}")))
-                    .child(scrub)
-                    .child(sound)
-                    .child(div().flex_none().whitespace_nowrap().type_micro().text_color(theme::text_soft()).child(volume_label))
-                    .child(speed)
-                    .children(quality_row),
-            )
+            .children(track)
+            .child(row.child(sound).child(speed))
+            .children(quality_row)
             .children(status_row)
             .into_any_element()
     }
@@ -1203,46 +1236,6 @@ impl Pane {
                 })
                 .into_any_element(),
         };
-        // The phone's bar has no status row: a download that failed says so on the picture, with the
-        // same Retry as the desktop's, instead of leaving the poster as if it were loading.
-        let failed_note = active_video
-            .as_ref()
-            .filter(|file| phone && file.failed.is_some() && self.viewed_file_path(file).is_none())
-            .map(|file| {
-                let retry_id = file.id.clone();
-                div()
-                    .absolute()
-                    .bottom(px(12.))
-                    .left(px(16.))
-                    .right(px(16.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().type_ui().text_color(theme::danger()).child(file.failed.clone().unwrap_or_default()))
-                    .child(
-                        div()
-                            .id("viewer-retry-download-stage")
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(theme::R_CONTROL))
-                            .bg(theme::overlay())
-                            .type_ui()
-                            .text_color(theme::on_media())
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(viewer) = this.viewer.as_mut() {
-                                    viewer.fetched_video = Some(retry_id.clone());
-                                    viewer.started_video = None;
-                                }
-                                this.fetch(vec![retry_id.clone()], None, true, cx);
-                                cx.notify();
-                            }))
-                            .child("Retry"),
-                    )
-            });
         let stage = div()
             .flex_1()
             .min_h_0()
@@ -1254,8 +1247,7 @@ impl Pane {
             // The original is on its way: the bar moves only when a file lands, never on a timer.
             .children(loading.then(|| div().absolute().top_0().left_0().w(px(wide * 0.3)).h(px(2.)).bg(theme::accent())))
             .child(picture)
-            .children(failed_note)
-            .children(moving.then(|| self.player(cx)))
+            .children(moving.then(|| self.player(wide, cx)))
             .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(20.));
                 if crate::gui::shortcuts::primary(event.modifiers) {

@@ -1511,8 +1511,7 @@ impl Shell {
         if crate::gui::phone::active() {
             return false;
         }
-        let sidebar = if self.layout_state.sidebar_hidden { 0. } else { self.layout_state.sidebar_width };
-        drawer_fits(f32::from(window.viewport_size().width) - crate::gui::layout::RAIL_WIDTH - sidebar)
+        drawer_fits(self.tiny_drawer_room(window))
     }
 
     /// The header's People button. Where Details holds the right slot, it gives way; beside the

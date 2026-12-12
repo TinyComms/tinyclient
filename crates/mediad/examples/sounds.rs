@@ -83,6 +83,9 @@ fn main() {
                 ("glass", Sound::Glass),
                 ("marimba", Sound::Marimba),
                 ("bell", Sound::Bell),
+                ("felt", Sound::Felt),
+                ("grove", Sound::Grove),
+                ("mist", Sound::Mist),
             ] {
                 let pcm = sound_stereo(which, rate);
                 let path = std::path::Path::new(&dir).join(format!("{name}.wav"));

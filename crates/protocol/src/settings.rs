@@ -266,8 +266,8 @@ pub const CUSTOM_SOUND: &str = "custom_sound";
 pub const SOUND_SCOPE_PREFIX: &str = "sound:";
 
 /// The message sounds, by the word stored, then `none`. A custom sound is `custom:<id>`.
-pub const SOUND_CHOICES: [&str; 8] = ["pebble", "drop", "tap", "chime", "glass", "marimba", "bell", "none"];
-pub const MENTION_SOUND_CHOICES: [&str; 9] = ["same", "pebble", "drop", "tap", "chime", "glass", "marimba", "bell", "none"];
+pub const SOUND_CHOICES: [&str; 11] = ["pebble", "drop", "tap", "chime", "glass", "marimba", "bell", "felt", "grove", "mist", "none"];
+pub const MENTION_SOUND_CHOICES: [&str; 12] = ["same", "pebble", "drop", "tap", "chime", "glass", "marimba", "bell", "felt", "grove", "mist", "none"];
 pub const RING_CHOICES: [&str; 4] = ["soft_ring", "classic_ring", "ripple", "none"];
 /// The most custom sounds a picker holds, so the menu stays one screen.
 pub const CUSTOM_SOUND_LIMIT: usize = 12;
@@ -1019,6 +1019,9 @@ impl Values {
             "glass" => "Glass",
             "marimba" => "Marimba",
             "bell" => "Bell",
+            "felt" => "Felt",
+            "grove" => "Grove",
+            "mist" => "Mist",
             "soft_ring" => "Soft ring",
             "classic_ring" => "Classic ring",
             "ripple" => "Ripple",
@@ -1363,6 +1366,20 @@ mod tests {
         values.set(GLOBAL, PTT_KEY, Some("f13".into()));
         assert_eq!(values.hotkey(PTT_KEY).map(|b| b.to_string()), Some("f13".into()));
         assert_eq!(values.hotkey(DEAFEN_KEY), None);
+    }
+
+    #[test]
+    fn new_alert_tones_work_for_messages_mentions_and_chat_overrides_only() {
+        let chat = conversation_scope(&Key { network: Network::Discord, account: "a".into(), id: "general".into() });
+        let mut values = Values::default();
+        for (word, name) in [("felt", "Felt"), ("grove", "Grove"), ("mist", "Mist")] {
+            assert!(valid(GLOBAL, MESSAGE_SOUND, word) && valid(GLOBAL, MENTION_SOUND, word));
+            assert!(valid(&chat, SOUND, word) && !valid(GLOBAL, RING_SOUND, word));
+            values.set(&chat, SOUND, Some(word.into()));
+            assert_eq!(values.sound_name(values.word(&chat, SOUND)).as_deref(), Some(name));
+        }
+        assert_eq!(values.word(GLOBAL, MESSAGE_SOUND), "pebble");
+        assert_eq!(values.word(GLOBAL, MENTION_SOUND), "same");
     }
 
     #[test]

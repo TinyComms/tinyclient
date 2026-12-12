@@ -172,6 +172,8 @@ pub struct State {
     pub right_width: f32,
     /// `cmd-\`.
     pub sidebar_hidden: bool,
+    /// Independent of the channel list. Keep this choice across resizes and server switches.
+    pub overview_hidden: bool,
     /// The sidebar is drawn over the conversation, in a window too narrow to hold both.
     pub floating: bool,
     pub resizing: Option<Edge>,
@@ -206,6 +208,7 @@ impl State {
             sidebar_width: SIDEBAR_WIDTH,
             right_width: RIGHT_WIDTH,
             sidebar_hidden: false,
+            overview_hidden: false,
             floating: false,
             resizing: None,
             menu: None,
@@ -237,15 +240,26 @@ pub struct Plan {
 }
 
 pub fn plan(window: f32, sidebar: f32, hidden: bool, right: Option<f32>) -> Plan {
+    plan_with_rail(window, sidebar, hidden, right, if phone(window) { 0. } else { RAIL_WIDTH })
+}
+
+/// In a compact desktop chat the network rail travels with the drawer. The
+/// account list is still full height when browsing, even at the same width.
+fn docked_rail(window: f32, chat: bool, hidden: bool, traffic_lights: bool) -> f32 {
+    let compact = window < RAIL_WIDTH + SIDEBAR_RANGE.0 + CONVERSATION_MIN;
+    if chat && !traffic_lights && (hidden || compact) { 0. } else { RAIL_WIDTH }
+}
+
+fn plan_with_rail(window: f32, sidebar: f32, hidden: bool, right: Option<f32>, rail: f32) -> Plan {
     // A phone has no room for two columns: the sidebar never sits in the row, and the right
     // pane always replaces the conversation it was opened from.
     if phone(window) {
-        return Plan { sidebar: None, right: right.map(|_right| (window, true)) };
+        return Plan { sidebar: None, right: right.map(|_| ((window - rail).max(0.), true)) };
     }
     // When the user asks for a second pane, keep the conversation in view. Let the
     // list float on demand if the panes fit without it. Never rewrite saved widths.
-    let room = window - RAIL_WIDTH - CONVERSATION_MIN;
-    let sidebar = if hidden {
+    let room = window - rail - CONVERSATION_MIN;
+    let sidebar = if hidden || rail == 0. {
         None
     } else if let Some(panel) = right {
         // The list also stays in the drawer when a pane has to take over.
@@ -255,7 +269,7 @@ pub fn plan(window: f32, sidebar: f32, hidden: bool, right: Option<f32>) -> Plan
     } else {
         (room >= sidebar).then_some(sidebar)
     };
-    let left = RAIL_WIDTH + sidebar.unwrap_or(0.);
+    let left = rail + sidebar.unwrap_or(0.);
     let right = right.map(|right| {
         let beside = window - left - right >= CONVERSATION_MIN;
         (if beside { right } else { window - left }, !beside)
@@ -279,23 +293,21 @@ const OVERVIEW_CHAT: f32 = 560.;
 
 /// A remembered panel must never hide the sidebar. An explicitly opened panel
 /// can borrow the list's space until the user dismisses it.
-pub fn narrow(window: f32, sidebar: f32, hidden: bool, right: f32) -> bool {
-    window < RAIL_WIDTH + if hidden { 0. } else { sidebar } + CONVERSATION_MIN + right
+fn narrow(window: f32, rail: f32, sidebar: f32, hidden: bool, right: f32) -> bool {
+    window < rail + if hidden { 0. } else { sidebar } + CONVERSATION_MIN + right
 }
 
 /// The conversation region's width as drawn, for what its strip can hold.
-pub fn conversation_width(window: f32, plan: &Plan) -> f32 {
-    if phone(window) {
-        return window;
-    }
+fn center_width(window: f32, plan: &Plan, rail: f32) -> f32 {
     let beside = plan.right.filter(|(_, replaces)| !replaces).map_or(0., |(width, _)| width);
-    window - RAIL_WIDTH - plan.sidebar.unwrap_or(0.) - beside
+    (window - rail - plan.sidebar.unwrap_or(0.) - beside).max(0.)
 }
 
 /// Decides whether the Tiny right drawer (`People`: DMs + Members) sits beside the center pane,
 /// replaces it when explicitly asked on a narrow desktop, or auto-tucks.
 pub fn tiny_drawer_plan(
     window: f32,
+    rail: f32,
     sidebar: Option<f32>,
     inline_directory: bool,
     conv_right: Option<(f32, bool)>,
@@ -307,11 +319,11 @@ pub fn tiny_drawer_plan(
         return None;
     }
     let drawer = super::tiny::members::MEMBERS_WIDTH;
-    let left = RAIL_WIDTH + sidebar.unwrap_or(0.) + if inline_directory { 260. } else { 0. };
+    let left = rail + sidebar.unwrap_or(0.) + if inline_directory { 260. } else { 0. };
     if open && window - left - drawer >= CONVERSATION_MIN {
         Some((drawer, false))
     } else if asked {
-        let slot = (window - RAIL_WIDTH - sidebar.unwrap_or(0.)).max(0.);
+        let slot = (window - rail - sidebar.unwrap_or(0.)).max(0.);
         Some((slot, true))
     } else {
         None
@@ -320,6 +332,20 @@ pub fn tiny_drawer_plan(
 
 impl Shell {
     // The right pane.
+
+    /// Measure People with the same rail and list as the main row after Details closes.
+    pub(super) fn tiny_drawer_room(&self, window: &Window) -> f32 {
+        let width = f32::from(window.viewport_size().width);
+        let state = &self.layout_state;
+        let chat = self.snapshot.as_ref().is_some_and(|s| s.open.is_some() && !self.call_view_active(s));
+        let rail = docked_rail(width, chat, state.sidebar_hidden, cfg!(target_os = "macos") && !window.is_fullscreen());
+        let plan = plan_with_rail(width, state.sidebar_width, state.sidebar_hidden, None, rail);
+        let room = center_width(width, &plan, rail);
+        let inline = self.tiny_open() && super::tiny::pane::inline_directory_shown(
+            plan.sidebar.is_some() || state.floating, phone(width), state.sidebar_hidden, room,
+        );
+        room - if inline { 260. } else { 0. }
+    }
 
     /// Opens the right pane with this view, replacing what was there.
     pub(super) fn open_right(&mut self, pane: RightPane, cx: &mut Context<Self>) {
@@ -344,27 +370,31 @@ impl Shell {
         self.layout_state.right.as_ref().map(|pane| pane.kind)
     }
 
-    /// For the conversation strip, first in it: the button that brings the sidebar back when
-    /// it is not in the row, because the window is too narrow or it was hidden. `None` while
-    /// the sidebar is in the row.
-    pub(super) fn panel_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn sidebar_docked(&self, window: &Window) -> bool {
         let state = &self.layout_state;
-        let width = f32::from(window.viewport_size().width);
         let right = state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| state.right_width);
-        plan(width, state.sidebar_width, state.sidebar_hidden, right).sidebar.is_none().then(|| {
-            icon_button("panel", "icons/panel-left.svg", state.floating)
-                .aria_label("Show sidebar")
-                .aria_expanded(state.floating)
+        plan(f32::from(window.viewport_size().width), state.sidebar_width, state.sidebar_hidden, right).sidebar.is_some()
+    }
+
+    /// Keep the toggle in the same spot while the rest of the navigation folds away.
+    pub(super) fn panel_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let docked = self.sidebar_docked(window);
+        let open = docked || self.layout_state.floating;
+        let label = if open { "Hide sidebar" } else { "Show sidebar" };
+        (!super::phone::active() && (!docked || self.snapshot.as_ref().is_some_and(|s| s.open.is_some()))).then(|| {
+            icon_button("panel", "icons/panel-left.svg", !docked && open)
+                .aria_label(label)
+                .aria_expanded(open)
                 .size(px(28.))
-                .tooltip(tip("Show sidebar", Some("⌘\\")))
+                .tooltip(tip("Toggle sidebar", Some("⌘\\")))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
                 .into_any_element()
         })
     }
 
-    /// The controls that start the conversation strip: only the sidebar button when the
-    /// sidebar is hidden or collapsed. Back/forward uses `Alt+Left`/`Alt+Right`, `⌘[`/`⌘]`,
+    /// The sidebar button starts the conversation strip. Back/forward uses
+    /// `Alt+Left`/`Alt+Right`, `⌘[`/`⌘]`,
     /// and mouse navigation buttons rather than occupying header chrome.
     pub(super) fn strip_controls(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         div()
@@ -378,12 +408,16 @@ impl Shell {
     /// `cmd-\`: in a window wide enough to hold the sidebar it hides or shows it; in a narrower
     /// one it floats it over the conversation or puts it away.
     pub(super) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if super::phone::active() {
+            return;
+        }
         let right = self.layout_state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| self.layout_state.right_width);
         let state = &mut self.layout_state;
         let width = f32::from(window.viewport_size().width);
         if plan(width, state.sidebar_width, false, right).sidebar.is_some() {
             state.sidebar_hidden = !state.sidebar_hidden;
             state.floating = false;
+            self.save_prefs(cx);
         } else {
             state.floating = !state.floating;
         }
@@ -569,8 +603,10 @@ impl Shell {
         let x = f32::from(event.position.x);
         let viewport = f32::from(window.viewport_size().width);
         let right_open = self.layout_state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| self.layout_state.right_width);
-        let overview = discord_overview_width(viewport, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden, right_open, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
-        let current_plan = plan(viewport - overview, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden, right_open);
+        let rail = docked_rail(viewport, self.snapshot.as_ref().is_some_and(|s| s.open.is_some() && !self.call_view_active(s)),
+            self.layout_state.sidebar_hidden, cfg!(target_os = "macos") && !window.is_fullscreen());
+        let overview = discord_overview_width(viewport, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden || self.layout_state.overview_hidden, right_open, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
+        let current_plan = plan_with_rail(viewport - overview, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden, right_open, rail);
         let tiny_drawer_w = self
             .snapshot
             .as_ref()
@@ -578,6 +614,7 @@ impl Shell {
                 let eligible = self.tiny_drawer_context(snapshot);
                 tiny_drawer_plan(
                     viewport - overview,
+                    rail,
                     current_plan.sidebar,
                     false,
                     current_plan.right,
@@ -597,7 +634,7 @@ impl Shell {
                 state.sidebar_width = (x - RAIL_WIDTH - overview).round().clamp(SIDEBAR_RANGE.0, max_w);
             }
             Edge::Right => {
-                let max_w = (viewport - RAIL_WIDTH - overview - sidebar_in_row - CONVERSATION_MIN).clamp(RIGHT_RANGE.0, RIGHT_RANGE.1);
+                let max_w = (viewport - rail - overview - sidebar_in_row - CONVERSATION_MIN).clamp(RIGHT_RANGE.0, RIGHT_RANGE.1);
                 state.right_width = (viewport - x).round().clamp(RIGHT_RANGE.0, max_w);
             }
             Edge::CallPicture => unreachable!(),
@@ -2314,6 +2351,9 @@ impl Render for Shell {
             tracing::warn!("tinyclient: frame {frame} at {} ms", super::LAUNCHED.get().map_or(0, |at| at.elapsed().as_millis()));
         }
         super::feed_platform_insets(window);
+        // Full-screen media uses a dark stage in both appearances.
+        #[cfg(all(target_os = "android", feature = "mobile"))]
+        crate::mobile::android::system_bars(theme::is_light() && !self.phone_viewer_open(cx));
         // The form is decided once per frame, with hysteresis (`phone::form`), and the phone's
         // own entities exist before any of its screens is drawn.
         let viewport = window.viewport_size();
@@ -2474,11 +2514,13 @@ impl Render for Shell {
         let origin = window.bounds().origin;
         self.window_at.set(Some((f32::from(origin.x) as i32, f32::from(origin.y) as i32)));
         let right_width = state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| state.right_width);
-        let overview = discord_overview_width(width, state.sidebar_width, state.sidebar_hidden, right_width, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
-        // Too narrow for the pane beside the conversation: sticky Details hides (07 §4).
-        self.note_room(narrow(width - overview, state.sidebar_width, state.sidebar_hidden, state.right_width), None);
-        let mut plan = plan(width - overview, state.sidebar_width, state.sidebar_hidden, right_width);
         let call_view = self.call_view_active(snapshot);
+        let rail = docked_rail(width, snapshot.open.is_some() && !call_view, state.sidebar_hidden,
+            cfg!(target_os = "macos") && !window.is_fullscreen());
+        let overview = discord_overview_width(width, state.sidebar_width, state.sidebar_hidden || state.overview_hidden, right_width, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
+        // Too narrow for the pane beside the conversation: sticky Details hides (07 §4).
+        self.note_room(narrow(width - overview, rail, state.sidebar_width, state.sidebar_hidden, state.right_width), None);
+        let mut plan = plan_with_rail(width - overview, state.sidebar_width, state.sidebar_hidden, right_width, rail);
         if call_view && plan.right.is_some_and(|(_, replaces)| replaces) {
             plan.right = None;
         }
@@ -2488,10 +2530,11 @@ impl Render for Shell {
                 plan.sidebar.is_some() || floating,
                 phone(width),
                 state.sidebar_hidden,
-                (width - overview - RAIL_WIDTH - plan.sidebar.unwrap_or(0.)).max(0.),
+                (width - overview - rail - plan.sidebar.unwrap_or(0.)).max(0.),
             );
         let tiny_drawer = tiny_drawer_plan(
             width - overview,
+            rail,
             plan.sidebar,
             inline_dir,
             plan.right,
@@ -2499,7 +2542,7 @@ impl Render for Shell {
             self.tiny_state.members_open(),
             self.tiny_state.drawer_asked,
         );
-        let center_w = conversation_width(width - overview, &plan) - tiny_drawer.filter(|&(_, replaces)| !replaces).map_or(0., |(w, _)| w);
+        let center_w = center_width(width - overview, &plan, rail) - tiny_drawer.filter(|&(_, replaces)| !replaces).map_or(0., |(w, _)| w);
         self.note_room(self.pane_narrow(), Some(center_w));
         let replaced = plan.right.is_some_and(|(_, replaces)| replaces) || tiny_drawer.is_some_and(|(_, replaces)| replaces);
         // With nothing open on a phone, the list is the whole screen: there is no sidebar
@@ -2549,7 +2592,7 @@ impl Render for Shell {
                 .absolute()
                 .inset_0(),
             )
-            .child(self.rail(snapshot, window, cx))
+            .when(rail > 0., |row| row.child(self.rail(snapshot, window, cx)))
             .when(overview > 0., |row| row.child(self.discord_overview(snapshot, overview, window, cx)))
             .children(plan.sidebar.map(|width| {
                 self.sidebar(snapshot, width, window, cx).child(self.resize_handle(Edge::Sidebar, cx))
@@ -2583,7 +2626,7 @@ impl Render for Shell {
                             .absolute()
                             .inset_0()
                             .child(
-                                scrim().left(px(RAIL_WIDTH)).on_mouse_down(
+                                scrim().left(px(rail)).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         this.layout_state.floating = false;
@@ -2591,6 +2634,9 @@ impl Render for Shell {
                                     }),
                                 ),
                             )
+                            .when(rail == 0., |drawer| {
+                                drawer.child(div().absolute().left_0().top_0().h_full().occlude().child(self.rail(snapshot, window, cx)))
+                            })
                             .child(
                                 div()
                                     .absolute()
@@ -3128,6 +3174,27 @@ pub(crate) fn another_account(network: Network) -> Option<(&'static str, &'stati
 mod tests {
     use super::*;
 
+    fn conversation_width(window: f32, plan: &Plan) -> f32 {
+        center_width(window, plan, if phone(window) { 0. } else { RAIL_WIDTH })
+    }
+
+    #[test]
+    fn a_compact_chat_folds_both_lists_and_keeps_room_for_the_window_controls() {
+        for width in [600., 640., 700., 723.] {
+            let rail = docked_rail(width, true, false, false);
+            let layout = plan_with_rail(width, SIDEBAR_RANGE.0, false, None, rail);
+            assert_eq!(layout.sidebar, None);
+            assert_eq!(center_width(width, &layout, rail), width);
+            assert_eq!(docked_rail(width, false, false, false), RAIL_WIDTH);
+            assert_eq!(docked_rail(width, true, false, true), RAIL_WIDTH);
+        }
+        assert_eq!(docked_rail(724., true, false, false), RAIL_WIDTH);
+        assert_eq!(docked_rail(1440., true, true, false), 0.);
+        let layout = plan_with_rail(700., SIDEBAR_WIDTH, true, Some(300.), 0.);
+        assert_eq!(layout.right, Some((300., false)));
+        assert_eq!(center_width(700., &layout, 0.), 400.);
+    }
+
     #[test]
     fn another_account_names_discord_and_personal_teams() {
         assert_eq!(another_account(Network::Discord), Some(("Add another Discord account", "Sign in to another account")));
@@ -3188,7 +3255,7 @@ mod tests {
         use protocol::{AccountKey, Network};
         let key = Key::new(&AccountKey { network: Network::Discord, account: "1".into() }, "c");
         let stack = Stack { base: Some(Layer::Members(key)), push: None };
-        let tight = narrow(window, SIDEBAR_WIDTH, false, RIGHT_WIDTH);
+        let tight = narrow(window, RAIL_WIDTH, SIDEBAR_WIDTH, false, RIGHT_WIDTH);
         let hidden = sticky && tucked(&stack, tight, false);
         let plan = plan(window, SIDEBAR_WIDTH, false, (!hidden).then_some(RIGHT_WIDTH));
         let pane = match plan.right {
@@ -3235,6 +3302,6 @@ mod tests {
         assert_eq!(drawn(640., false), (None, "pane replaces"));
         assert_eq!(conversation_width(640., &plan(640., 316., false, None)), 568.);
         // 1080 is the narrowest window that holds it beside.
-        assert!(narrow(1079., 316., false, 300.) && !narrow(1080., 316., false, 300.));
+        assert!(narrow(1079., RAIL_WIDTH, 316., false, 300.) && !narrow(1080., RAIL_WIDTH, 316., false, 300.));
     }
 }

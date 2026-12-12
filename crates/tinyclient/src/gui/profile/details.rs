@@ -102,7 +102,13 @@ fn sound_row(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>) ->
     let choice = |ix: usize, words: String, word: Option<String>, cx: &mut Context<InfoPane>| {
         let scope = scope.clone();
         let heard = word.as_deref().unwrap_or(inherited).to_owned();
-        segment(("details-sound", ix), words, own == word.as_deref())
+        let selected = own == word.as_deref();
+        segment(("details-sound", ix), words.clone(), selected)
+            .role(gpui::Role::RadioButton)
+            .aria_label(words)
+            .aria_toggled(if selected { gpui::Toggled::True } else { gpui::Toggled::False })
+            .tab_index(0)
+            .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
             .when(crate::gui::phone::active(), |button| button.min_h(px(44.)))
             .max_w_full()
             .truncate()
@@ -1979,6 +1985,9 @@ mod tests {
         let mut values = Values::default();
         assert_eq!(sound_words(&values, None, "pebble"), "Default (Pebble)");
         assert_eq!(sound_words(&values, Some("bell"), "drop"), "Bell");
+        assert_eq!(sound_words(&values, None, "felt"), "Default (Felt)");
+        assert_eq!(sound_words(&values, Some("grove"), "mist"), "Grove");
+        assert_eq!(sound_words(&values, Some("mist"), "pebble"), "Mist");
         assert_eq!(sound_words(&values, Some("none"), "drop"), "None");
         assert_eq!(sound_words(&values, Some("custom:0123456789abcdef"), "drop"), "Missing sound");
         values.set(&settings::sound_of("0123456789abcdef"), settings::CUSTOM_SOUND, Some("Rain".into()));

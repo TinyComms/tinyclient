@@ -618,17 +618,10 @@ pub struct Pane {
     transcribing: HashSet<(String, usize)>,
     /// That press was a round video message, so it plays in the circle when the file lands.
     round_after: bool,
-    /// The round note muted autoplay started, stopped once it leaves the screen.
-    round_auto: Option<String>,
-    /// The round tile under the pointer, for hover autoplay.
-    round_hover: Option<String>,
+    /// Per-message playback controls and the bounds actually painted in the list.
+    inline: video::Inline,
     /// The JPEG currently drawn in a round note, so the one before it can be dropped.
     round_frame: Option<(String, String)>,
-    /// Bumped at each draw. A round tile sets [`Self::round_mark`] to it while it is laid out.
-    round_stamp: u64,
-    round_mark: u64,
-    /// Draws in a row that did not lay the round tile out. A few of them and muted autoplay stops.
-    round_miss: u8,
     /// Clip attachment file ids whose full transcript panel is expanded.
     transcript_open: HashSet<String>,
     /// Lazily parsed WebVTT lines keyed by VTT `MediaFile::id`.
@@ -794,12 +787,8 @@ impl Pane {
             transcript_collapsed: HashSet::new(),
             transcribing: HashSet::new(),
             round_after: false,
-            round_auto: None,
-            round_hover: None,
+            inline: video::Inline::default(),
             round_frame: None,
-            round_stamp: 0,
-            round_mark: 0,
-            round_miss: 0,
             transcript_open: HashSet::new(),
             transcripts: HashMap::new(),
             captions_on: HashSet::new(),
@@ -1164,6 +1153,7 @@ impl Pane {
         unread: u32,
         cx: &mut Context<Self>,
     ) {
+        self.reset_inline(cx);
         let landing = self.landing.take();
         let around = self.around.take();
         self.revisions = None;
@@ -2036,7 +2026,11 @@ impl Pane {
                     self.known.insert(file.id.clone(), path.clone());
                 }
             }
-            self.want.push((file.id.clone(), size));
+            // When image loading is disabled, a cached path can be displayed without
+            // requesting a larger CDN variant behind the user's back.
+            if !file.id.is_empty() && (crate::gui::app::prefs::choices().images || !self.known.contains_key(&file.id) || self.shown.contains(&file.id)) {
+                self.want.push((file.id.clone(), size));
+            }
         }
     }
 
@@ -2088,12 +2082,7 @@ impl Pane {
                 if (!shape.is_visual() && shape != media::Shape::Sticker) || attachment.spoiler {
                     continue;
                 }
-                let still = if media::is_video(attachment) {
-                    attachment.thumb.as_ref()
-                } else {
-                    Some(attachment.thumb.as_ref().unwrap_or(&attachment.file))
-                };
-                let Some(still) = still else { continue };
+                let Some(still) = media::poster(attachment) else { continue };
                 if still.path.is_some() || still.failed.is_some() || self.known.contains_key(&still.id) || self.held_back(still) {
                     continue;
                 }
@@ -2101,7 +2090,7 @@ impl Pane {
                     media::square_size(128., scale)
                 } else {
                     let natural = draw::natural(attachment);
-                    let alone = media::single(natural.0, natural.1, 400.);
+                    let alone = media::attachment_box(attachment, natural, 400.);
                     media::fetch_size(natural, alone.width, alone.height, alone.fit, scale)
                 };
                 self.want(still, size);
@@ -2165,6 +2154,9 @@ impl Pane {
             let answer = ask_async(request).await;
             let Ok(Response::Media { files }) = answer else {
                 let _ = this.update(cx, |this, cx| {
+                    if this.key().map(Key::account) != Some(account) {
+                        return;
+                    }
                     for id in &asked {
                         this.fetching.remove(id);
                     }
@@ -2308,37 +2300,8 @@ impl Pane {
         }
     }
 
-    /// Muted autoplay stops once the round note has not been laid out for a few draws.
-    /// Sound keeps going: the now-playing bar is the circle that stays.
-    fn settle_round(&mut self, cx: &mut Context<Self>) {
-        let Some(file) = self.round_auto.clone() else {
-            return;
-        };
-        if self.round_mark == self.round_stamp {
-            self.round_miss = 0;
-            return;
-        }
-        self.round_miss = self.round_miss.saturating_add(1);
-        if self.round_miss < 8 {
-            return;
-        }
-        let account = self.key().map(protocol::Key::account);
-        let muted = account.as_ref().is_some_and(|account| {
-            self.shell.upgrade().is_some_and(|shell| {
-                shell.read(cx).playing_state.of(account, &file).is_some_and(|playback| {
-                    playback.muted && matches!(playback.state, protocol::PlayState::Playing | protocol::PlayState::Loading)
-                })
-            })
-        });
-        if muted {
-            let _ = self.shell.update(cx, |shell, cx| shell.play_stop(cx));
-        }
-        self.round_auto = None;
-        self.round_miss = 0;
-    }
-
     fn after_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settle_round(cx);
+        self.settle_inline(window, cx);
         self.images.sweep(window, cx);
         let scale = window.scale_factor();
         if scale != self.scale {
@@ -4154,7 +4117,7 @@ impl Render for Pane {
         if self.is_gated() {
             return self.age_gate_view(cx);
         }
-        self.round_stamp = self.round_stamp.wrapping_add(1);
+        self.inline.begin_frame();
         self.seen.borrow_mut().clear();
         let this = cx.entity();
         let rows = gpui::list(self.list.clone(), cx.processor(|this: &mut Pane, ix: usize, window, cx| this.row(ix, window, cx)))
@@ -4530,6 +4493,15 @@ impl Shell {
         thread.into_iter().chain(main).any(|pane| pane.update(cx, |pane, cx| pane.phone_back(cx)))
     }
 
+    #[cfg(all(target_os = "android", feature = "mobile"))]
+    pub(super) fn phone_viewer_open(&self, cx: &gpui::App) -> bool {
+        let state = &self.conversation_state;
+        if self.layout_state.right.is_some() && !self.pane_tucked() {
+            return state.thread.borrow().as_ref().is_some_and(|pane| pane.read(cx).viewer.is_some());
+        }
+        self.open.is_some() && state.pane.get().is_some_and(|pane| pane.read(cx).viewer.is_some())
+    }
+
     /// The main pane, its thread, and any conversation window. Not the phone's back stack.
     fn message_panes(&self) -> Vec<Entity<Pane>> {
         let state = &self.conversation_state;
@@ -4708,6 +4680,10 @@ impl Shell {
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.phone_release_edge()));
         }
         let body_bounds = self.conversation_state.body_bounds.clone();
+        // With navigation deliberately hidden, align reading and writing in one
+        // column. Window controls and full-screen overlays keep the full width.
+        let focused = !phone && !forum_board && self.layout_state.sidebar_hidden;
+        let reading_column = |column: Div| column.w_full().max_w(px(880.)).self_center();
         view.child(if phone {
             self.phone_strip(open, link, window, cx)
         } else {
@@ -4719,6 +4695,7 @@ impl Shell {
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .when(focused, reading_column)
                 .child(match (board, pane) {
                     (Some(board), _) => div().size_full().child(board),
                     (_, Some(pane)) => div().size_full().child(pane),
@@ -4732,9 +4709,12 @@ impl Shell {
                         .size_full(),
                 ),
         )
-        .children((!gated).then(|| match open.special {
-            Special::Service => self.no_composer(open, cx),
-            _ => self.composer(open, link, cx),
+        .children((!gated).then(|| {
+            let composer = match open.special {
+                Special::Service => self.no_composer(open, cx),
+                _ => self.composer(open, link, cx),
+            };
+            composer.when(focused, reading_column)
         }))
         .children(phone.then(|| self.phone_edge(cx)))
     }

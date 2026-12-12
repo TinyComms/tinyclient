@@ -49,17 +49,20 @@ def difference(a, b):
     return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
 
 
-def screen(name, words, matches):
+def screen(name, words, matches, moving=False):
     # Draws can trail the input event. Require consecutive matching, settled frames.
     previous = None
     matched = False
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         png, frame = capture()
-        if previous and difference(previous, frame) < 0.9 and matches(frame):
+        # The animated GIF moves even when the chat is settled. The video
+        # poster and the composer below it are still until playback starts.
+        stationary = frame[len(frame) // 2:] if moving else frame
+        if previous and difference(previous, stationary) < 0.9 and matches(frame):
             matched = True
             break
-        previous = frame
+        previous = stationary
     focused = shell("dumpsys", "window", "displays")
     ours = any("mCurrentFocus" in line and PACKAGE in line for line in focused.splitlines())
     if ours:
@@ -115,6 +118,28 @@ def main():
     screen("11-chat.png", "Back returns to the same conversation", lambda f: difference(chat, f) < 2.5)
     shell("input", "keyevent", "KEYCODE_BACK")
     screen("12-directory.png", "Back returns to the channel list", lambda f: difference(channels, f) < 2.5)
+
+    # Collapse the network rail, then ask Android to bring it back. The
+    # channel list must stay on the same server throughout.
+    tap(32 * density, height - 205 * density)
+    screen("13-full-list.png", "Expand Channels across the phone", lambda f: difference(channels, f) > 2)
+    shell("input", "keyevent", "KEYCODE_BACK")
+    screen("14-rail.png", "Back restores the network rail", lambda f: difference(channels, f) < 2.5)
+
+    # Open an actual MP4 in the demo. Closing it used to update Shell from
+    # inside Shell's Back handler, aborting the process on Android.
+    tap(32 * density, 184 * density)
+    discord = screen("15-discord.png", "Open Discord", lambda f: difference(channels, f) > 4)
+    tap(153 * density, 400 * density)
+    server = screen("16-server.png", "Open Moss & Lichen", lambda f: difference(discord, f) > 4)
+    tap(150 * density, 436 * density)
+    feed = screen("17-media.png", "Open #trail-cams", lambda f: difference(server, f) > 15, moving=True)
+    # The photo, GIF and video are bottom-aligned above the composer. Tap the
+    # video away from the separate muted preview button.
+    tap(width * 0.56, height - 350 * density)
+    screen("18-viewer.png", "Open the video viewer", lambda f: difference(feed, f) > 25)
+    shell("input", "keyevent", "KEYCODE_BACK")
+    screen("19-return.png", "System Back closes the viewer and keeps the same chat", lambda f: difference(feed, f) < 5, moving=True)
 
 
 if __name__ == "__main__":

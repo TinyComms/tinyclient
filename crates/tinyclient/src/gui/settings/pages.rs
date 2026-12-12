@@ -191,16 +191,10 @@ fn choice_list(id: &str) -> Option<(Vec<(String, String)>, usize, usize)> {
 /// that was removed stays on the list as "Missing sound" rather than the row quietly changing.
 pub(super) fn sound_choice_list(id: &str) -> Option<(Vec<(String, String)>, usize, usize)> {
     let values = prefs::values();
-    let (key, words, labels): (&str, &[&str], &[&str]) = match id {
-        "S2" => (keys::MESSAGE_SOUND, &keys::SOUND_CHOICES, &["Pebble", "Drop", "Tap", "Chime", "Glass", "Marimba", "Bell", "None"]),
-        "S3" => (
-            keys::MENTION_SOUND,
-            &keys::MENTION_SOUND_CHOICES,
-            &["Same as messages", "Pebble", "Drop", "Tap", "Chime", "Glass", "Marimba", "Bell", "None"],
-        ),
-        "S4" => (keys::RING_SOUND, &keys::RING_CHOICES, &["Soft ring", "Classic ring", "Ripple", "None"]),
-        _ => return None,
-    };
+    if !matches!(id, "S2" | "S3" | "S4") {
+        return None;
+    }
+    let (key, words, labels) = super::notify::choices(id)?;
     let mut choices: Vec<(String, String)> = words.iter().zip(labels).map(|(word, label)| ((*word).to_owned(), (*label).to_owned())).collect();
     let customs = values.custom_sounds();
     if !customs.is_empty() {
@@ -1511,7 +1505,7 @@ impl SettingsWindow {
         let (choices, current, _) = choice_list(id)?;
         let labels: Vec<String> = choices.iter().map(|(_, label)| label.clone()).collect();
         let cursor = self.menu_cursor.min(labels.len().saturating_sub(1));
-        let hinted = labels.iter().any(|label| super::notify::sound_hint(label).is_some());
+        let hinted = matches!(id, "S2" | "S3" | "S4");
         let min = f32::from(bounds.size.width).max(if hinted { 260. } else { 0. });
         let mut items = if phone::active() {
             div().flex().flex_col().child(phone::sheet_title(label_of(id)))
@@ -1519,9 +1513,12 @@ impl SettingsWindow {
             menu().min_w(px(min)).max_w(px(400.))
         };
         for (ix, label) in labels.iter().enumerate() {
-            let hint = super::notify::sound_hint(label);
+            let hint = if hinted && !choices[ix].0.starts_with("custom:") { super::notify::sound_hint(label) } else { None };
             let item = if id == "N7" {
                 menu_item((id, ix), None, label.clone(), None)
+            } else if let (true, Some(hint)) = (phone::active(), hint) {
+                // Phones hide the trailing shortcut slot where desktop shows the description.
+                menu_item_check((id, ix), ix == current, format!("{label} · {hint}"), None)
             } else {
                 menu_item_check((id, ix), ix == current, label.clone(), hint)
             };

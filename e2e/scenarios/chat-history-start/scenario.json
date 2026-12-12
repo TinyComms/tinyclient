@@ -1,6 +1,6 @@
 {
   "id": "chat-history-start",
-  "title": "A short Discord history starts at the date and an empty channel shows one centered status",
+  "title": "Discord keeps its date and messages when the sidebar hides and returns, and centers one status in an empty channel",
   "platforms": ["windows", "linux"],
   "not_applicable": {
     "macos": "The owned-window capture and OCR helpers support Windows and X11 only.",

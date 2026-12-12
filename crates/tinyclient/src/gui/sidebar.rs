@@ -791,9 +791,8 @@ impl Shell {
     /// Goes to a mode, remembering where the user was.
     pub(super) fn go(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let tiny_phone = matches!(mode, Mode::Network(Network::Tiny)) && super::phone::active();
-        // Opening a Tiny server always opens its right drawer by default.
+        // Preserve the saved People drawer preference when switching networks.
         if matches!(mode, Mode::Network(Network::Tiny)) {
-            self.tiny_state.set_members_open(true);
             self.tiny_state.drawer_asked = false;
         }
         let same_mode = self.sidebar_state.mode == mode;
@@ -2655,9 +2654,12 @@ impl Shell {
 
     fn title_strip(&self, mode: &Mode, window: &Window, cx: &mut Context<Self>) -> Div {
         let end_pad = chrome::end_pad(End::List, 12.);
-        let effective_width = (self.sidebar_state.width.get() - end_pad + 12.).max(0.);
+        let reveal = super::phone::active() && self.phone_state.rail_hidden;
+        let button_width = if reveal { super::phone::tokens::TOUCH + 8. } else { 0. };
+        let effective_width = (self.sidebar_state.width.get() - end_pad + 12. - button_width).max(0.);
         let strip = drags_window(div()).h(px(theme::STRIP).max(theme::line(22.) + px(8.))).flex_none().overflow_hidden()
-            .pl(px(theme::PANE_PAD)).pr(px(end_pad)).flex().items_center().gap(px(8.));
+            .pl(px(theme::PANE_PAD)).pr(px(end_pad)).flex().items_center().gap(px(8.))
+            .when(reveal, |bar| bar.pl(px(4.)).child(self.phone_rail_button(cx)));
         let quiet = |button: Stateful<Div>| button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let back = |id: &'static str, words: String, cx: &mut Context<Self>| {
             quiet(icon_button(id, "icons/chevron-left.svg", false))
@@ -2877,6 +2879,12 @@ impl Shell {
                 let space = self.spaces.iter().find(|space| &space.key == key);
                 let name = space.map_or_else(String::new, |space| space.name.clone());
                 let menu_key = key.clone();
+                let panels = &self.layout_state;
+                let right = panels.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| panels.right_width);
+                let can_split = !super::phone::active() && super::layout::discord_overview_width(
+                    f32::from(window.viewport_size().width), panels.sidebar_width, panels.sidebar_hidden, right,
+                    key.network == Network::Discord,
+                ) > 0.;
                 let icon = space.and_then(|space| self.media_path(&space.key, space.icon.as_ref()));
                 strip
                     .pl(px(10.))
@@ -2902,6 +2910,17 @@ impl Shell {
                             .child(div().min_w_0().truncate().type_title().text_color(theme::text()).child(name))
                             .child(glyph("icons/chevron-down.svg", 12., theme::text_faint())),
                     )
+                    .when(can_split, |strip| {
+                        let shown = !panels.overview_hidden;
+                        let label = if shown { "Hide server list" } else { "Show server list" };
+                        strip.child(quiet(icon_button("server-list-toggle", "icons/list.svg", shown))
+                            .aria_label(label).aria_expanded(shown).tooltip(tip(label, None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.layout_state.overview_hidden = !this.layout_state.overview_hidden;
+                                this.save_prefs(cx);
+                                cx.notify();
+                            })))
+                    })
             }
         }
     }

@@ -11,11 +11,13 @@
 //! chatd demo's own public-domain set (`crates/chatd/src/demo/photos`, credited there).
 //!
 //! `--demo-empty` is the same made-up chatd with nothing signed in: the first-run screen.
+//! `--composer media-chat` puts local media in Discord's #general. `picker-gifs` and
+//! `picker-stickers` open its offline catalogs. Native demo builds use #trail-cams.
 
 use super::time::until_midnight;
 use crate::view::now;
 use protocol::{
-    AccountKey, AccountStatus, Attachment, Capabilities, Conversation, ConversationInfo, ConversationKind,
+    AccountKey, AccountStatus, Attachment, Capabilities, CatalogItem, CatalogKind, Conversation, ConversationInfo, ConversationKind,
     Group, GroupKind, InboxCounts, InboxFilter, Key, Link, Media, MediaFile, MediaKind, MemberSection, Message,
     MessageHit, Network, NetworkStatus, Notify, Occupant, Occupants, Page, Person, Presence, Preview, Profile, Reaction,
     Relation, ReplyTo, Request, Response, Sender, Space, SpaceInfo, Span, Style, MentionKind,
@@ -42,6 +44,18 @@ fn empty() -> bool {
     *EMPTY.get_or_init(|| std::env::args().any(|arg| arg == "--demo-empty"))
 }
 
+fn media_scene() -> Option<&'static str> {
+    static SCENE: OnceLock<Option<String>> = OnceLock::new();
+    SCENE.get_or_init(|| {
+        std::env::args().skip_while(|arg| arg != "--composer").nth(1)
+            .filter(|scene| matches!(scene.as_str(), "media-chat" | "picker-gifs" | "picker-stickers"))
+    }).as_deref()
+}
+
+fn media_enabled(network: Network) -> bool {
+    network == Network::Discord && (on_phone() || media_scene().is_some())
+}
+
 /// Where the chatd demo keeps its pictures. Read from the source tree, as the demo itself does.
 #[cfg(not(all(feature = "demo", any(target_os = "android", target_os = "ios"))))]
 fn photo(name: &str) -> String {
@@ -63,6 +77,8 @@ fn photo(name: &str) -> String {
         "avatar-robin-vale.jpg", "avatar-tomasz-brandt.jpg", "avatar-yusuf-demirci.jpg", "group-design-crit.webp",
         "group-foray-carpool.webp", "icon-moss-lichen.webp", "icon-night-shift.webp", "logo-harbor-labs.png",
         "moss-frost.webp", "preview-creek.webp", "weir-dawn.webp",
+        "gif-horse.gif", "gif-jump.webp", "gif-greyhound.webp", "gif-lion.webp", "pigeons.webp",
+        "emoji-tailwag.gif", "sticker-heartbeat.png", "camera2-clip.mp4", "video-thumb.webp",
     );
     let dir = protocol::support_dir().join("demo-photos");
     let path = dir.join(name);
@@ -85,6 +101,63 @@ fn picture(id: &str, kind: MediaKind, name: &str, width: u32, height: u32) -> Me
 
 fn face(id: &str, name: &str) -> MediaFile {
     picture(&format!("avatar-{id}"), MediaKind::Avatar, name, 192, 192)
+}
+
+/// The viewer and inline video player use the file size to decide what can be previewed.
+fn local_media(name: &str, kind: MediaKind, width: u32, height: u32) -> MediaFile {
+    let path = photo(name);
+    let bytes = std::fs::metadata(&path).map_or(0, |file| file.len());
+    MediaFile { path: Some(path), width, height, bytes, ..MediaFile::new(format!("demo-{name}"), kind) }
+}
+
+/// Local motion studies from the demo's public-domain photo set. Discord categories lead
+/// to a search, as do the text-only suggestions at the end of a results page.
+fn media_catalog(kind: CatalogKind, query: &str) -> Vec<CatalogItem> {
+    let files: &[(&str, &str, &str, u32, u32)] = match kind {
+        CatalogKind::Gifs => &[
+            ("Horse gallop", "Favorites", "gif-horse.gif", 210, 140),
+            ("Heartbeat", "Favorites", "sticker-heartbeat.png", 200, 150),
+            ("Horse", "Categories", "gif-jump.webp", 320, 120),
+            ("Cat", "Categories", "emoji-tailwag.gif", 48, 48),
+            ("Cat tail", "Trending", "emoji-tailwag.gif", 48, 48),
+            ("Horse jump", "Trending", "gif-jump.webp", 320, 120),
+            ("Greyhound", "Trending", "gif-greyhound.webp", 480, 146),
+            ("Pigeons", "Trending", "pigeons.webp", 400, 147),
+            ("Lion walk", "Trending", "gif-lion.webp", 320, 95),
+        ],
+        CatalogKind::Stickers => &[
+            ("Heartbeat", "Favorites", "sticker-heartbeat.png", 200, 150),
+            ("Tail wag", "Favorites", "emoji-tailwag.gif", 48, 48),
+            ("Horse", "Animals in motion", "gif-horse.gif", 210, 140),
+            ("Greyhound", "Animals in motion", "gif-greyhound.webp", 480, 146),
+            ("Pigeons", "Animals in motion", "pigeons.webp", 400, 147),
+            ("Lion", "Animals in motion", "gif-lion.webp", 320, 95),
+            ("Jump", "Animals in motion", "gif-jump.webp", 320, 120),
+        ],
+        CatalogKind::Emoji => return Vec::new(),
+    };
+    let query = query.trim().to_lowercase();
+    let mut items = Vec::new();
+    for &(name, pack, file, width, height) in files {
+        let category = pack == "Categories";
+        if (category && !query.is_empty()) || !name.to_lowercase().contains(&query) {
+            continue;
+        }
+        let media = local_media(file, if kind == CatalogKind::Gifs { MediaKind::Gif } else { MediaKind::Image }, width, height);
+        items.push(CatalogItem {
+            id: if category { format!("cat:{name}") } else { media.id.clone() },
+            name: name.into(), file: Some(media), animated: true,
+            pack: if query.is_empty() { pack.into() } else { String::new() },
+            set: String::new(), locked: false,
+        });
+    }
+    if kind == CatalogKind::Gifs && query == "horse" {
+        items.push(CatalogItem {
+            id: "cat:Horse jump".into(), name: "Horse jump".into(), pack: "Suggestions".into(),
+            file: None, animated: false, set: String::new(), locked: false,
+        });
+    }
+    items
 }
 
 // Time. Today's times are minutes ago, never before this morning; older ones are a time of day.
@@ -127,6 +200,7 @@ fn telegram() -> AccountKey {
 
 fn account(key: AccountKey, name: &str, attention: u32, unread: bool, presence: Presence) -> AccountStatus {
     let translate = key.network == Network::Telegram;
+    let media = media_enabled(key.network);
     AccountStatus {
         key,
         name: name.into(),
@@ -153,6 +227,8 @@ fn account(key: AccountKey, name: &str, attention: u32, unread: bool, presence: 
             forward: true,
             polls: Some(protocol::PollCapabilities::default()),
             reactions: true,
+            gifs: media,
+            stickers: media,
             translate,
             ..Capabilities::default()
         },
@@ -387,6 +463,27 @@ fn carpool(key: &Key) -> Vec<Message> {
     all
 }
 
+fn media_messages(end: i64) -> Vec<Message> {
+    let mut creek = message("demo-creek", "ines", "The creek just after sunrise", end - 180);
+    creek.attachments.push(Attachment {
+        mime: "image/webp".into(),
+        ..Attachment::new("weir-dawn.webp", local_media("weir-dawn.webp", MediaKind::Image, 640, 480))
+    });
+    let mut horse = message("demo-gallop", "dita", "Me trying to get there before the sun came up", end - 120);
+    horse.attachments.push(Attachment {
+        mime: "image/gif".into(),
+        ..Attachment::new("horse-in-motion.gif", local_media("gif-horse.gif", MediaKind::Gif, 210, 140))
+    });
+    let mut clip = message("demo-clip", "yusuf", "Look at the light on the steps", end - 60);
+    clip.attachments.push(Attachment {
+        mime: "video/mp4".into(),
+        duration: 5,
+        thumb: Some(local_media("video-thumb.webp", MediaKind::Image, 640, 360)),
+        ..Attachment::new("forest-steps.mp4", local_media("camera2-clip.mp4", MediaKind::Video, 640, 360))
+    });
+    vec![creek, horse, clip]
+}
+
 /// A short history ending on the row's own preview, for every other conversation.
 fn history(row: &Conversation, lines: &[(&str, &str, i64)]) -> Vec<Message> {
     lines
@@ -495,6 +592,9 @@ fn build() -> Fixture {
     // Rows of the trees that the Inbox does not list.
     let mut general = in_space(row(&d, "c-general", ConversationKind::Channel, "general", on_day(1, 21, 10)), moss, "Moss & Lichen", "text", "Text channels", 0);
     said(&mut general, "dita", "Started a thread for the lichen question");
+    if media_scene() == Some("media-chat") {
+        said(&mut general, "yusuf", "Look at the light on the steps");
+    }
     let announcements = in_space(row(&d, "c-announcements", ConversationKind::Announcement, "announcements", on_day(9, 10, 0)), moss, "Moss & Lichen", "info", "Information", 0);
     let mut campfire = in_space(row(&d, "v-campfire", ConversationKind::Voice, "Campfire", on_day(2, 20, 0)), moss, "Moss & Lichen", "voice", "Voice", 0);
     campfire.call = protocol::CallSupport::Native;
@@ -581,6 +681,12 @@ fn build() -> Fixture {
             _ => Vec::new(),
         };
         let mut said = history(row, &lines);
+        if row.key.id == "c-general" && media_scene() == Some("media-chat") {
+            said = media_messages(row.updated);
+        } else if row.key.id == "c-trailcams" && on_phone() {
+            // Preserve the native demo's last message and unread preview.
+            said.splice(1..1, media_messages(row.updated));
+        }
         if row.encryption == protocol::Encryption::EndToEnd {
             // Opened on this device, but the first was sent before it joined: it says so, and never
             // what it was.
@@ -1263,6 +1369,9 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
             peers: Vec::new(),
             default: None,
         },
+        Request::Catalog { account, kind, query, .. } if media_enabled(account.network) => {
+            Response::Catalog { items: media_catalog(*kind, query), cursor: None }
+        }
         Request::Catalog { .. } => Response::Catalog { items: Vec::new(), cursor: None },
         Request::SaveGif { .. } | Request::StickerSet { .. } | Request::FaveSticker { .. } => Response::Ok,
         Request::Transcribe { .. } => Response::Transcription { transcription: protocol::Transcription::default() },
@@ -1397,6 +1506,13 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
         Request::SetNetworkPrivacy { privacy, .. } => Response::NetworkPrivacy { privacy: privacy.clone() },
         Request::SetSpacePrivacy { .. } => Response::Ok,
         Request::Fetch { .. } | Request::FetchPreview { .. } => Response::Media { files: Vec::new() },
+        // The screenshot fixture has no chatd playback service. Its local
+        // muted preview works, but accepting Start would leave the viewer
+        // waiting for a Playback event that can never arrive.
+        Request::Play(protocol::PlayRequest::Start { file, .. }) if file == "demo-camera2-clip.mp4" => Response::Error {
+            code: protocol::ErrorCode::Unsupported,
+            detail: "This offline demo supports a muted preview in the chat.".into(),
+        },
         Request::Settings => Response::Settings { values: Vec::new() },
         Request::GetDefaultDisappearing { .. } => Response::DefaultDisappearing { seconds: 0 },
         Request::SuggestedFolders { .. } => Response::SuggestedFolders { folders: Vec::new() },
@@ -1498,6 +1614,37 @@ fn default_e2ee_status() -> protocol::E2eeStatus {
 mod tests {
     use super::*;
     use protocol::Badge;
+
+    #[test]
+    fn discord_media_scene_uses_local_photo_gif_and_video_with_a_poster() {
+        let messages = media_messages(1_800_000_000);
+        let media: Vec<_> = messages.iter().flat_map(|m| m.attachments.iter()).collect();
+        assert_eq!(media.iter().map(|a| a.file.kind).collect::<Vec<_>>(), [MediaKind::Image, MediaKind::Gif, MediaKind::Video]);
+        assert_eq!(media[1].mime, "image/gif");
+        assert_eq!(media[2].duration, 5);
+        assert_eq!(media[2].mime, "video/mp4");
+        let poster = media[2].thumb.as_ref().expect("video poster");
+        assert_eq!((poster.width, poster.height), (640, 360));
+        for file in media.iter().map(|a| &a.file).chain([poster]) {
+            let path = file.path.as_deref().expect("offline file");
+            assert_eq!(std::fs::metadata(path).unwrap().len(), file.bytes);
+            assert!((1..=10 * 1024 * 1024).contains(&file.bytes));
+        }
+    }
+
+    #[test]
+    fn offline_gif_categories_search_real_clips_and_offer_text_suggestions() {
+        let browse = media_catalog(CatalogKind::Gifs, "");
+        assert!(browse.iter().any(|item| item.pack == "Favorites" && item.animated));
+        let term = browse.iter().find_map(|item| item.id.strip_prefix("cat:")).expect("a search category");
+        let search = media_catalog(CatalogKind::Gifs, &term.to_uppercase());
+        assert!(search.iter().filter(|item| item.file.is_some()).count() >= 2);
+        assert!(search.iter().any(|item| item.file.is_none() && item.id.starts_with("cat:")));
+        assert!(media_catalog(CatalogKind::Gifs, "no-such-animal").is_empty());
+        for item in browse.iter().chain(media_catalog(CatalogKind::Stickers, "").iter()) {
+            assert!(item.file.as_ref().and_then(|f| f.path.as_deref()).is_some_and(|path| std::path::Path::new(path).is_file()));
+        }
+    }
 
     #[test]
     fn the_demo_has_its_shape() {

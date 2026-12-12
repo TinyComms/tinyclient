@@ -1710,8 +1710,6 @@ pub(crate) fn links_through_gpui() -> bool {
 /// new insets, and the shell calls this on every frame, so each change reaches the next draw. All
 /// zero means the platform has not reported yet, and the tokens keep their stand-ins.
 pub(crate) fn feed_platform_insets(window: &gpui::Window) {
-    #[cfg(all(target_os = "android", feature = "mobile"))]
-    crate::mobile::android::system_bars(theme::is_light());
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let insets = window.insets();

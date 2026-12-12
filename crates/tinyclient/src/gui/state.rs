@@ -389,6 +389,8 @@ impl Shell {
             _subscriptions: subscriptions,
         };
         shell.layout_state.sidebar_width = prefs.sidebar;
+        shell.layout_state.sidebar_hidden = prefs.sidebar_hidden;
+        shell.layout_state.overview_hidden = prefs.overview_hidden;
         shell.layout_state.right_width = prefs.right;
         shell.layout_state.details_channels = prefs.details_channels;
         shell.layout_state.details_directs = prefs.details_directs;

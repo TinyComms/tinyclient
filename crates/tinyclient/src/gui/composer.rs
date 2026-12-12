@@ -852,6 +852,7 @@ pub struct Composer {
     /// The chip whose description is being typed, and the field.
     alt_for: Option<(u64, Entity<TextInput>)>,
     thumbs: Images,
+    video_posters: tray::VideoPosters,
     drag: Option<DragOver>,
     // The picker and `:`.
     picking: Option<Picking>,
@@ -1122,6 +1123,7 @@ impl Composer {
             alt_for: None,
             // Chips and the `:` list are small: each moving one holds little.
             thumbs: Images::with_limits(crate::frames::SMALL),
+            video_posters: tray::VideoPosters::default(),
             drag: None,
             picking: None,
             colon: None,
@@ -2072,6 +2074,14 @@ impl Composer {
             self.schedule_at = None;
             return;
         }
+        // An unavailable replacement must not silently become a caption-only edit.
+        // The caption below the card follows the live tray, including conversions.
+        if attach::blocking_chip(&self.tray).is_some() {
+            self.schedule_at = None;
+            self.send_menu = false;
+            cx.notify();
+            return;
+        }
         if self.editing.is_some() {
             self.schedule_at = None;
             self.save_edit(&target, cx);
@@ -2103,12 +2113,6 @@ impl Composer {
                 self.caption = Some(("Write a message to schedule.".to_owned(), Tone::Refused));
                 cx.notify();
             }
-            return;
-        }
-        if let Some(why) = attach::blocker(&self.tray) {
-            self.schedule_at = None;
-            self.caption = Some((why, Tone::Refused));
-            cx.notify();
             return;
         }
         if !live() {
@@ -5929,10 +5933,13 @@ impl Composer {
         if editing.attachments.is_empty() {
             return None;
         }
+        let phone = crate::gui::phone::active();
+        let action = if phone { crate::gui::phone::tokens::TOUCH } else { 28. };
         let chips = editing.attachments.iter().enumerate().map(|(ix, (id, name))| {
             let remove_id = id.clone();
             div()
-                .h(px(24.))
+                .flex_none()
+                .h(px(action + 2.))
                 .pl(px(8.))
                 .pr(px(4.))
                 .rounded(px(theme::R_CHIP))
@@ -5945,11 +5952,15 @@ impl Composer {
                 .type_small()
                 .text_color(theme::text())
                 .child(glyph("icons/paperclip.svg", 12., theme::text_soft()))
-                .child(div().max_w(px(180.)).truncate().child(name.clone()))
+                .child(div().max_w(px(if phone { 132. } else { 180. })).truncate().child(tray::middle(name, if phone { 15 } else { 22 })))
                 .child(
                     div()
                         .id(("edit-att-remove", ix))
-                        .size(px(18.))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("Remove {name}"))
+                        .tab_index(0)
+                        .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                        .size(px(action))
                         .rounded(px(theme::R_CONTROL))
                         .flex()
                         .items_center()
@@ -5964,28 +5975,21 @@ impl Composer {
                                 cx.notify();
                             }
                         }))
-                        .child(glyph("icons/x.svg", 12., theme::text_soft())),
+                        .child(glyph("icons/x.svg", 16., theme::text_soft())),
                 )
         });
-        Some(
-            div()
-                .px(px(12.))
-                .py(px(6.))
-                .border_b_1()
-                .border_color(theme::hairline())
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.))
-                .children(chips),
-        )
+        let row = div().id("edit-attachments").px(px(8.)).py(px(6.)).flex().gap(px(6.)).overflow_x_scroll().children(chips);
+        Some(div().flex_none().border_b_1().border_color(theme::hairline())
+            .child(crate::gui::components::scroll::scroll_content("edit-attachments-scroll", row)))
     }
 
     fn card(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let controls = self.controls();
         let editing_media = self.editing.as_ref().is_some_and(|e| e.has_media);
         let slowmode_wait = self.slowmode_wait();
+        let blocked = attach::blocker(&self.tray);
         let ready = !self.sending
+            && blocked.is_none()
             && slowmode_wait == 0
             && !self.scan_blocks_current()
             && (self.editing.is_some() || !self.slowmode_blocks())
@@ -5993,7 +5997,9 @@ impl Composer {
         let focus = self.input.focus_handle(cx);
         let open_tab = self.picking.as_ref().map(|picking| picking.picker.read(cx).tab());
         let send_icon = if self.editing.is_some() { "icons/check.svg" } else { "icons/send-horizontal.svg" };
-        let send_tip = if slowmode_wait > 0 {
+        let send_tip = if let Some(why) = blocked {
+            why
+        } else if slowmode_wait > 0 {
             format!("Slow mode: wait {}", format_countdown(slowmode_wait))
         } else {
             let mut tip_text = match (self.editing.is_some(), controls.silent) {
@@ -6122,7 +6128,14 @@ impl Composer {
         let send = div()
             .id("send")
             .role(gpui::Role::Button)
-            .aria_label(if self.editing.is_some() { "Save edited message" } else { "Send message" })
+            .aria_label(match (self.editing.is_some(), self.tray.len()) {
+                (true, _) if self.sending => "Saving changes".to_owned(),
+                (false, _) if self.sending => "Sending message".to_owned(),
+                (true, _) => "Save edited message".to_owned(),
+                (_, 0) => "Send message".to_owned(),
+                (_, 1) => format!("Send message with {}", self.tray[0].name),
+                (_, n) => format!("Send message with {n} attachments"),
+            })
             .aria_disabled(!ready)
             .when(ready, |send| send.tab_index(0))
             .focus_visible(|style| style.shadow(theme::focus_ring_gap(theme::canvas())))
@@ -6408,9 +6421,40 @@ impl Composer {
             (unlocked && target.kind == ConversationKind::Thread && target.archived)
                 .then(|| ("This thread is archived. Send a message to reopen it.".to_owned(), Tone::Note))
         };
+        let blocker = attach::blocking_chip(&self.tray);
+        let issue = blocker.map(|chip| {
+            let name = tray::middle(&chip.name, 22);
+            match chip.refused.as_deref() {
+                Some(reason) => (format!("{name} · {reason}"), Tone::Refused),
+                None => (format!("Preparing {name} as a JPEG…"), Tone::Note),
+            }
+        });
+        // A failed file can be beyond the visible end of a horizontal tray.
+        let remove = blocker.filter(|chip| chip.refused.is_some() && self.caption.is_none()).map(|chip| {
+            let id = chip.id;
+            div()
+                .id(("blocked-file-remove", id))
+                .role(gpui::Role::Button)
+                .aria_label(format!("Remove {}", chip.name))
+                .tab_index(0)
+                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                .h(px(card_control()))
+                .flex_none()
+                .px(px(6.))
+                .rounded(px(theme::R_CONTROL))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()))
+                .text_color(theme::text())
+                .font_weight(theme::MEDIUM)
+                .child("Remove")
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_chip(id, cx)))
+        });
         let said = self
             .caption
             .clone()
+            .or(issue)
             .or(recording)
             .or_else(length_note)
             .or_else(slowmode_active)
@@ -6458,6 +6502,7 @@ impl Composer {
         if said.is_none() && chip.is_none() {
             return None;
         }
+        let wrap = !self.tray.is_empty() && said.is_some();
         let said = said.map(|(words, tone)| {
             let (icon, color): (_, Rgba) = match tone {
                 Tone::Offline => ("icons/wifi-off.svg", theme::warning()),
@@ -6476,7 +6521,8 @@ impl Composer {
                 .gap(px(6.))
                 .text_color(words_color)
                 .child(glyph(icon, 12., color))
-                .child(div().min_w_0().truncate().child(words))
+                .child(div().min_w_0().map(|line| if wrap { line.line_clamp(2) } else { line.truncate() }).child(words))
+                .children(remove)
         });
         Some(
             div()
@@ -6486,6 +6532,7 @@ impl Composer {
                 .items_center()
                 .gap(px(10.))
                 .type_small()
+                .when(wrap && chip.is_some(), |row| row.flex_col().items_start().gap(px(4.)))
                 .children(chip)
                 .children(said),
         )
@@ -7265,12 +7312,20 @@ impl Composer {
             self.set_field(&field("And the thermos", Vec::new()), cx);
             self.tray = shot_chips(&target, 2);
             self.caption = Some(("Files need a connection. Your text and files are kept.".to_owned(), Tone::Offline));
+        } else if staged("video") || staged("mixed-media") {
+            self.set_field(&field("Last night on camera 2", Vec::new()), cx);
+            let clip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../chatd/src/demo/photos/camera2-clip.mp4");
+            let mut chips = vec![match clip.metadata() {
+                Ok(meta) => Staged::new(5, clip, Found::File(meta.len()), &target.can, target.key.network),
+                Err(_) => shot_chip(&target, 5, "marten-night.mp4", Found::File(4_600_000)),
+            }];
+            if staged("mixed-media") {
+                chips.extend(shot_chips(&target, 4));
+            }
+            self.tray = chips;
         } else if staged("chips") || staged("toobig") || staged("chip-menu") {
             self.set_field(&field("Last night on camera 2", Vec::new()), cx);
             self.tray = shot_chips(&target, if staged("chips") { 4 } else { 5 });
-            if staged("toobig") {
-                self.caption = attach::blocker(&self.tray).map(|why| (why, Tone::Refused));
-            }
             if staged("chip-menu") {
                 self.chip_menu = self.tray.get(1).map(|chip| chip.id);
             }
@@ -7519,6 +7574,7 @@ impl Render for Composer {
         if self.tray.is_empty() && self.colon.is_none() && self.thumbs.bytes() > 0 {
             self.thumbs.clear(window, cx);
         }
+        self.update_video_posters(window, cx);
         #[cfg(feature = "gui-shot")]
         self.stage_picker(window, cx);
         self.load_effects(cx);

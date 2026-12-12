@@ -114,9 +114,9 @@ pub fn choices(id: &str) -> Option<(&'static str, &'static [&'static str], &'sta
         "NL" => (keys::PREVIEW_LOCKED, &keys::PREVIEW_CHOICES, &["Sender and message", "Sender only", "Nothing"]),
         "N5" => (keys::CALLS, &keys::CALLS_CHOICES, &["Ring", "Silently", "Don't notify"]),
         "N6" => (keys::IN_CALL, &keys::IN_CALL_CHOICES, &["Banners only", "Banners and sounds", "Nothing"]),
-        "S2" => (keys::MESSAGE_SOUND, &keys::SOUND_CHOICES, &["Pebble", "Drop", "Tap", "Chime", "Glass", "Marimba", "Bell", "None"]),
-        "S3" => (keys::MENTION_SOUND, &keys::MENTION_SOUND_CHOICES, &["Same as messages", "Pebble", "Drop", "Tap", "Chime", "Glass", "Marimba", "Bell", "None"]),
-        "S4" => (keys::RING_SOUND, &keys::RING_CHOICES, &["Soft ring", "Classic ring", "Ripple", "None"]),
+        "S2" => (keys::MESSAGE_SOUND, &keys::SOUND_CHOICES, rows::find(id)?.values),
+        "S3" => (keys::MENTION_SOUND, &keys::MENTION_SOUND_CHOICES, rows::find(id)?.values),
+        "S4" => (keys::RING_SOUND, &keys::RING_CHOICES, rows::find(id)?.values),
         _ => return None,
     })
 }
@@ -149,6 +149,9 @@ pub fn sound_hint(label: &str) -> Option<&'static str> {
         "Glass" => "clear, high",
         "Marimba" => "warm, wooden",
         "Bell" => "deep, ringing",
+        "Felt" => "gentle felt piano",
+        "Grove" => "two bamboo notes",
+        "Mist" => "airy bell shimmer",
         "Soft ring" => "two gentle rises",
         "Classic ring" => "a phone, quieter",
         "Ripple" => "three soft drops",
@@ -755,6 +758,20 @@ mod tests {
         assert_eq!(keyword_width(428.), 152.);
         assert_eq!(keyword_width(480.), 190.);
         assert_eq!(keyword_width(680.), 260.);
+    }
+
+    #[test]
+    fn sound_labels_and_hints_follow_the_same_order_as_the_saved_words() {
+        let values = Values::default();
+        for id in ["S2", "S3", "S4"] {
+            let (_, words, labels) = choices(id).unwrap();
+            for (&word, &label) in words.iter().zip(labels) {
+                if !matches!(word, "none" | "same") {
+                    assert_eq!(values.sound_name(word).as_deref(), Some(label), "{id}: {word}");
+                    assert!(sound_hint(label).is_some(), "{id}: {label}");
+                }
+            }
+        }
     }
 
     #[test]

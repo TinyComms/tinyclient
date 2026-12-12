@@ -1,4 +1,4 @@
-"""Observe the first visible pixels in two real, short Discord demo histories.
+"""Observe two short Discord demo histories and hide and restore navigation in #general.
 
 Run on Windows or X11 with E2E_APP_DIR, E2E_OUT and the lab's ffmpeg. The lab
 copies just this scenario, so resolve its existing native capture and OCR helpers
@@ -39,7 +39,18 @@ def step(out, words, ok, shot=None):
     return ok
 
 
-def observe(shot, empty):
+def panel_button(frame, left, canvas):
+    # The sidebar icon is the first control in the conversation header. Find its
+    # visible ink relative to the measured pane edge, including window borders.
+    ink = [(x, y) for y in range(6, 50) for x in range(left + 8, left + 48)
+           if abs(frame[y * WIDTH + x] - canvas) >= 48]
+    if not ink:
+        return None
+    xs, ys = zip(*ink)
+    return (min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2
+
+
+def observe(shot, empty, hidden=False):
     # Normalize device scale, and enlarge for OCR so the small day label and
     # message copy can be distinguished from the same words in the sidebar.
     enlarged = shot.with_suffix(".ocr.png")
@@ -54,15 +65,16 @@ def observe(shot, empty):
     scan = frame[160 * WIDTH:161 * WIDTH]
     canvas = scan[840]
     left = next((x for x in range(840, 0, -1) if abs(scan[x] - canvas) > 3), 0)
-    if not 200 < left < 800:
-        return False, "Unable to locate the message pane"
+    # With both the rail and list hidden, only a window border can remain.
+    if not (left < 40 if hidden else 200 < left < 800):
+        return False, f"Unexpected message pane boundary at {left}", None
     center = (left + WIDTH) // 2
     # Ignore hairlines, the header, the scrollbar and the composer. Keep the
     # bottom-left strip where the old floating loading arc used to appear.
     ink = [(x, y) for y in range(100, 590) for x in range(left + 9, WIDTH - 22)
            if abs(frame[y * WIDTH + x] - canvas) >= 56]
     if not ink:
-        return False, "No visible history or status"
+        return False, "No visible history or status", None
     top = ink[0][1]
     first = [x for x, y in ink if y < top + 19]
     span = max(first) - min(first)
@@ -73,12 +85,58 @@ def observe(shot, empty):
     if empty:
         single = ink[-1][1] - top <= 26 and 280 <= top <= 370 and 65 <= span <= 220
         status = "nomessagestoshow" in text
-        return single and abs(offset) <= 24 and status, "One centered empty status in #welcome, " + detail
+        return single and abs(offset) <= 24 and status, "One centered empty status in #welcome, " + detail, None
     # Check the short centered date label geometrically. OCR often misses this
     # small text between two rules. Require the seed's first message below it.
     history = "quietweek" in text and "thisisthestart" not in text
     compact = 16 <= span <= 110 and abs(offset) <= 24 and ink[-1][1] - top < 225
-    return history and compact, "Date leads the short #general history, " + detail
+    return history and compact, "Date leads the short #general history, " + detail, panel_button(frame, left, canvas)
+
+
+def wait_for_history(pid, shot, empty=False, hidden=False):
+    # Wait for actual history after both startup and layout transitions.
+    deadline = time.monotonic() + 25
+    while True:
+        if WINDOWS:
+            subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", str(ROOT / "scripts/e2e/win-window.ps1"),
+                            "-ProcessId", str(pid), "-Action", "shot", "-Path", str(shot)],
+                           check=True, timeout=20, creationflags=0x08000000)
+        else:
+            native.shot(pid, str(shot))
+        ok, words, button = observe(shot, empty, hidden)
+        if ok or time.monotonic() >= deadline:
+            return ok, words, button
+
+
+def click_panel(pid, button):
+    bounds = native.rect(pid)
+    x = round(button[0] * bounds["width"] / WIDTH)
+    y = round(button[1] * bounds["height"] / HEIGHT)
+    if WINDOWS:
+        native.click(pid, x, y)
+    else:
+        window = native._front(pid)
+        native._run(["xdotool", "mousemove", "--window", str(window), str(x), str(y)])
+        native._focused(pid, window)
+        native._run(["xdotool", "click", "1"])
+
+
+def check_sidebar(pid, out, button):
+    original = button
+    for state, hidden in (("hidden", True), ("restored", False)):
+        if button is None:
+            return step(out, "Find the leading sidebar control in the conversation header", False)
+        click_panel(pid, button)
+        shot = out / f"general-sidebar-{state}.png"
+        ok, detail, button = wait_for_history(pid, shot, hidden=hidden)
+        if ok and not hidden:
+            ok = button is not None and abs(button[0] - original[0]) <= 16
+            if not ok:
+                detail = "The conversation header did not return to its original position"
+        if not step(out, f"Sidebar {state}. {detail}", ok, shot):
+            return False
+    return True
 
 
 @contextmanager
@@ -127,21 +185,10 @@ def main():
                 with running([client], cwd=profile, env=env, stdout=log, stderr=log) as window:
                     if not step(out, f"Open #{channel}", native.wait_window(window.pid)):
                         return 1
-                    # The first painted window can still be restoring its saved chat.
-                    # Observe the real history instead of assuming a fixed startup time.
-                    deadline = time.monotonic() + 25
-                    while True:
-                        if WINDOWS:
-                            subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                                            "-File", str(ROOT / "scripts/e2e/win-window.ps1"),
-                                            "-ProcessId", str(window.pid), "-Action", "shot", "-Path", str(shot)],
-                                           check=True, timeout=20, creationflags=0x08000000)
-                        else:
-                            native.shot(window.pid, str(shot))
-                        ok, words = observe(shot, channel == "welcome")
-                        if ok or time.monotonic() >= deadline:
-                            break
+                    ok, words, button = wait_for_history(window.pid, shot, empty=channel == "welcome")
                     passed &= step(out, words, ok, shot)
+                    if ok and channel == "general":
+                        passed &= check_sidebar(window.pid, out, button)
             return 0 if passed else 1
 
 

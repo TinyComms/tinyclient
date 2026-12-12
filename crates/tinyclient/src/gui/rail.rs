@@ -511,6 +511,7 @@ impl Shell {
         let mine = mine.build().children(
             presence::Shape::of(self.own_presence()).and_then(|shape| presence::dot(shape, 32., &presence::Ring::on(theme::rail()))),
         );
+        let rail_toggle = phone.then(|| self.phone_rail_button(cx));
         let chrome = |id: &'static str, menu: Menu, words: &'static str| {
             let lit = matches!((&self.layout_state.menu, &menu), (Some(Menu::Add), Menu::Add) | (Some(Menu::Own), Menu::Own));
             div()
@@ -553,7 +554,19 @@ impl Shell {
             .child(div().absolute().right_0().bottom_0().top(px(if lights { TOP_BAR } else { 0. })).w(px(1.)).bg(theme::hairline()))
             // On a phone the status bar takes the strip's place, and the Inbox button sits level with
             // the sidebar's title: 4 above a 44 button in a 52 strip.
-            .child(drags_window(div().h(px(if phone { tokens::safe_top() + 4. } else { TOP_BAR })).w_full().flex_none()))
+            .child(drags_window(div().h(px(if phone { tokens::safe_top() + 4. } else { TOP_BAR })).w_full().flex_none()
+                .flex().items_center().justify_center()
+                .when(!phone && !lights && self.layout_state.floating && !self.sidebar_docked(window), |bar| {
+                    bar.child(super::components::icon_button("close-navigation", "icons/x.svg", false)
+                        .aria_label("Close navigation")
+                        .tooltip(tip("Close navigation", Some("Esc")))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.layout_state.floating = false;
+                            this.composer_focus(window, cx);
+                            cx.notify();
+                        })))
+                })))
             .child(div().flex().flex_col().items_center().gap(px(spacing)).child(inbox).child(people))
             // The networks and pins scroll together; what is above and below never moves.
             .child(div().mt(px(spacing)).flex_1().min_h_0().w_full().child(crate::gui::components::scroll::scroll_page("rail-scroll-frame", div().id("rail-places").size_full().overflow_y_scroll().child(places)).keyboard(false)))
@@ -566,6 +579,7 @@ impl Shell {
                     .flex_col()
                     .items_center()
                     .gap(px(4.))
+                    .children(rail_toggle)
                     .child(chrome("rail-add", Menu::Add, "Add an account").size(px(if phone { 44. } else { 32. })).child(glyph("icons/plus.svg", 16., theme::text_faint())))
                     .child({
                         let (words, waiting) = match crate::update::shown() {

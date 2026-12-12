@@ -638,10 +638,26 @@ pub(super) fn badge(words: String) -> Div {
     badge_chip().child(words)
 }
 
-/// The same label with a play mark in front of it, for a GIF that is not moving: it says a click
-/// plays it without a disc over the middle of the picture.
-pub(super) fn play_badge(words: String) -> Div {
-    badge_chip().gap(px(4.)).child(icon(Icon::Play, 10., theme::on_media())).child(words)
+/// Keep a compact visual pill with a larger target on touch screens.
+fn playback_control(words: &'static str, label: &'static str, action: Icon, width: f32) -> Stateful<Div> {
+    let phone = crate::gui::phone::active();
+    let hit = if phone { tokens_phone::TOUCH } else { 34. };
+    let chip = div().h(px(if phone { 30. } else { 24. })).px(px(8.)).rounded_full()
+        .bg(tokens::badge()).flex().items_center().gap(px(5.))
+        .type_micro().font_weight(theme::SEMIBOLD).text_color(theme::on_media())
+        .child(icon(action, 12., theme::on_media()))
+        .when(width >= 144. || (words == "GIF" && width >= 100.), |chip| chip.child(words))
+        .when(words == "Preview" && width >= 220., |chip| chip.child(glyph("icons/volume-x.svg", 12., theme::on_media())));
+    div().id("inline-play").role(gpui::Role::Button).tab_index(0).aria_label(label)
+        .absolute().left(px(2.)).min_w(px(hit)).h(px(hit)).px(px(5.))
+        .flex().items_center().justify_center().cursor_pointer()
+        .when(!phone, |control| control.tooltip(tip(match words {
+            "GIF" => "Play or pause animation",
+            "Preview" => "Play or pause muted preview",
+            _ => "Stop preview",
+        }, None)))
+        .child(chip)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 fn badge_chip() -> Div {
@@ -2910,8 +2926,7 @@ impl Pane {
             [] => {}
             [only] => {
                 let attachment = &message.attachments[*only];
-                let (wide, tall) = natural(attachment);
-                let single = media::single(wide, tall, width);
+                let single = media::attachment_box(attachment, natural(attachment), width);
                 let tile = self.tile(message, *only, single.width, single.height, single.fit, None, window, cx);
                 if attachment.round {
                     let btn = self.transcribe_button(message, *only, cx);
@@ -3019,13 +3034,27 @@ impl Pane {
     /// longest side the whole picture is shown at, which is what chatd is asked for; `edge` is
     /// what it is decoded to.
     pub(super) fn still(&mut self, file: &MediaFile, size: u32, edge: u32, crop: Option<f32>, cx: &mut Context<Self>) -> Picture {
+        self.still_as(file, size, edge, crop, Play::Inline, cx)
+    }
+
+    fn still_as(&mut self, file: &MediaFile, size: u32, edge: u32, crop: Option<f32>, play: Play, cx: &mut Context<Self>) -> Picture {
+        match self.picture_path(file, size, play) {
+            Ok(path) => self.images.get_to(&path, edge, crop, play, cx, Self::decoded),
+            Err(state) => state,
+        }
+    }
+
+    fn picture_path(&mut self, file: &MediaFile, size: u32, play: Play) -> Result<String, Picture> {
         self.want(file, size);
         let path = file.path.clone().or_else(|| self.known.get(&file.id).cloned());
         match path {
             // A smaller copy on disk is drawn while a larger one is fetched, and if that fails.
-            Some(path) => self.picture(&path, edge, crop, cx),
-            None if file.failed.is_some() => Picture::Failed,
-            None => Picture::Loading,
+            Some(path) => Ok(path),
+            None if file.failed.is_some() || file.id.is_empty() => Err(Picture::Failed),
+            // A failed Fetch RPC has no file update. An explicit preview must not
+            // remain in "Loading" after the request has already ended.
+            None if play == Play::Asked && self.asked.contains_key(&file.id) && !self.fetching.contains(&file.id) => Err(Picture::Failed),
+            None => Err(Picture::Loading),
         }
     }
 
@@ -3035,8 +3064,11 @@ impl Pane {
     /// A spoiler not yet revealed and a picture Load images holds back never get this far.
     fn preview(&mut self, attachment: &Attachment, crop: Option<f32>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let preview = attachment.preview.as_ref()?;
+        if preview.id == attachment.file.id || self.held_back(preview) {
+            return None;
+        }
         let edge = preview.width.max(preview.height).max(1);
-        match self.still(preview, edge, edge, crop, cx) {
+        match self.still_as(preview, edge, edge, crop, Play::Poster, cx) {
             Picture::Ready(image) => Some(image),
             Picture::Loading | Picture::Failed => None,
         }
@@ -3072,11 +3104,7 @@ impl Pane {
         let attachment = &message.attachments[index];
         let shape = media::shape(attachment);
         let is_video = media::is_video(attachment);
-        let still = if is_video {
-            attachment.thumb.clone()
-        } else {
-            Some(attachment.thumb.as_ref().unwrap_or(&attachment.file).clone())
-        };
+        let mut still = media::poster(attachment).cloned();
         let edge_line = || div().absolute().inset_0().rounded(px(theme::R_CARD)).border_1().border_color(theme::hairline());
         let tile = div()
             .id(("tile", index))
@@ -3111,7 +3139,7 @@ impl Pane {
                 .into_any_element();
         }
 
-        if let Some(ref still) = still {
+        if let Some(still) = still.as_ref().or_else(|| (shape == MediaShape::Gif).then_some(&attachment.file)) {
             if self.held_back(still) {
                 let what = match shape {
                     MediaShape::Video => "Video",
@@ -3127,30 +3155,67 @@ impl Pane {
         let edge = media::decode_edge(natural, width, height, fit, window.scale_factor());
         let size = media::fetch_size(natural, width, height, fit, window.scale_factor());
         let crop = (fit == Fit::CoverTop).then_some(height / width);
-        // The file itself, when it is what the box should show: an MP4 GIF plays from its file
-        // (the poster stands in until it decodes), and a still sharpens from its thumbnail as
-        // soon as its file is on disk or lands. Its own size, not the thumbnail's, is what it
-        // is decoded at.
+        let key = (message.id.clone(), index, attachment.file.id.clone());
         let known = attachment.file.path.is_some() || self.known.contains_key(&attachment.file.id);
+        let tile = if more.is_none() {
+            self.track_media(tile, key.clone(), attachment.round && known && attachment.file.failed.is_none(), cx)
+        } else {
+            tile
+        };
+        let video = shape == MediaShape::Video;
+        let previewable = media::can_preview(attachment) && width >= 144. && height >= 112.;
+        let play = if more.is_none() { self.inline.mode(&key, !video) } else { Play::Poster };
+        // A cached poster isn't permission to download its original. An explicit play
+        // or a click on the load affordance grants it for this attachment only.
+        let requested = play == Play::Asked || self.shown.contains(&attachment.file.id)
+            || still.as_ref().is_some_and(|s| self.shown.contains(&s.id));
+        let allowed = !self.held_back(&attachment.file) || requested;
+        let gif_source = media::plays_in_tile(attachment) && media::animation_source_allowed(attachment, known, requested);
+        if gif_source && !is_video && still.is_none() && allowed && (known || self.inline.visible(&key)) && more.is_none() {
+            // A real GIF without a poster supplies its own first frame. Never start
+            // a transfer for an overscan row or the tile under a +N cover.
+            still = Some(attachment.file.clone());
+        }
+        let use_original = gif_source && still.as_ref().is_none_or(|poster| {
+            poster.id != attachment.file.id && (known || requested || poster.failed.is_some() ||
+                poster.path.as_ref().or_else(|| self.known.get(&poster.id)).is_some_and(|path| self.images.static_poster(path, edge, crop)))
+        });
+        let clip = previewable && matches!(play, Play::Asked | Play::Paused(_));
+        let original = clip || (use_original && play != Play::Poster);
         let own = (attachment.file.width, attachment.file.height);
-        let plays = media::plays_in_tile(attachment) && anim::wants_frames(Play::Inline);
-        let sharper = if plays || media::prefers_file(attachment, known) {
+        let mut failed = false;
+        let sharper = if allowed && (original || media::prefers_file(attachment, known)) {
             let edge = media::decode_edge(own, width, height, fit, window.scale_factor());
             let size = media::fetch_size(own, width, height, fit, window.scale_factor());
-            match self.still(&attachment.file, size, edge, crop, cx) {
-                Picture::Ready(image) => Some(image),
-                Picture::Loading | Picture::Failed => None,
+            // A paused video can return after its frame cache has been evicted.
+            let decode = if matches!(play, Play::Paused(_)) { Play::Asked } else { play };
+            let picture = if clip {
+                match self.picture_path(&attachment.file, size, Play::Asked) {
+                    Ok(path) => self.images.video_preview(&path, edge, cx, Self::decoded),
+                    Err(state) => state,
+                }
+            } else {
+                self.still_as(&attachment.file, size, edge, crop, decode, cx)
+            };
+            match picture {
+                Picture::Ready(image) => {
+                    failed = play == Play::Asked && image.frame_count() == 1 && !self.images.upgrading(&image);
+                    Some(image)
+                }
+                Picture::Failed => {
+                    failed = true;
+                    None
+                }
+                Picture::Loading => None,
             }
         } else {
             None
         };
-        let live = plays && sharper.is_some();
-        // Whether the picture moves, and whether its frames are here to move in place.
-        let (mut moves, mut frames) = (false, false);
+        let (mut moves, mut frames) = (false, None);
         // A picture smaller than its box sits in the middle at its own size. Its preview takes
         // the same place, so the sharper picture lands exactly where the soft one was.
         let (wide, tall) = match fit {
-            Fit::Contain if natural.0 > 0 && natural.1 > 0 => {
+            Fit::Contain if shape == MediaShape::Image && natural.0 > 0 && natural.1 > 0 => {
                 let scale = (width / natural.0 as f32).min(height / natural.1 as f32).min(1.);
                 ((natural.0 as f32 * scale).round(), (natural.1 as f32 * scale).round())
             }
@@ -3159,22 +3224,25 @@ impl Pane {
         let placed = |tile: Stateful<Div>, image, object_fit| {
             tile.child(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
-                    div().w(px(wide)).h(px(tall)).flex_none().child(anim::picture(image, object_fit, theme::R_CARD, Play::Inline)),
+                    div().w(px(wide)).h(px(tall)).flex_none().child(anim::picture(image, object_fit, theme::R_CARD, play)),
                 ),
             )
         };
         let tile = match (sharper, still) {
             (Some(image), _) => {
                 let object_fit = if fit == Fit::Contain { ObjectFit::Contain } else { ObjectFit::Cover };
-                frames = image.frame_count() > 1;
+                frames = (image.frame_count() > 1).then_some(image.id);
                 moves = self.images.moves(&image);
                 placed(tile, image, object_fit)
             }
-            (None, Some(still)) => match self.still(&still, size, edge, crop, cx) {
+            (None, Some(still)) => match self.still_as(&still, size, edge, crop, if video { Play::Poster } else { play }, cx) {
                 Picture::Ready(image) => {
                     let object_fit = if fit == Fit::Contain { ObjectFit::Contain } else { ObjectFit::Cover };
-                    frames = image.frame_count() > 1;
+                    frames = (!video && image.frame_count() > 1).then_some(image.id);
                     moves = self.images.moves(&image);
+                    if !original && play == Play::Asked && frames.is_none() && !self.images.upgrading(&image) {
+                        failed = true;
+                    }
                     placed(tile, image, object_fit)
                 }
                 // Until the still is decoded, the few pixels the message carried stand in for it,
@@ -3184,7 +3252,7 @@ impl Pane {
                     None => tile.child(in_box(if is_video { Icon::Video } else { Icon::Image }, None)),
                 },
                 Picture::Failed => {
-                    if is_video {
+                    if is_video || (shape == MediaShape::Gif && still.id != attachment.file.id) {
                         // A broken poster must not stop the user from clicking to play the video.
                         tile.child(in_box(Icon::Video, None))
                     } else {
@@ -3196,7 +3264,7 @@ impl Pane {
             (None, None) => match self.preview(attachment, crop, cx) {
                 Some(preview) => placed(tile, preview, ObjectFit::Cover),
                 None => {
-                    let label = (!attachment.name.is_empty() && width >= 140.).then(|| {
+                    let label = (!previewable && !attachment.name.is_empty() && width >= 140.).then(|| {
                         div()
                             .absolute()
                             .top(px(8.))
@@ -3212,9 +3280,6 @@ impl Pane {
             },
         };
 
-        // A video, or a GIF that is really an MP4: what says it moves, and what a click does,
-        // are `video`'s (`Pane::moving`, where an inline player plugs in). A GIF that is a GIF
-        // plays here in its tile, and opens in the viewer like a picture.
         let id = message.id.clone();
         let page = attachment.page.clone();
         let fav_file = attachment.file.id.clone();
@@ -3222,20 +3287,8 @@ impl Pane {
             && (page.starts_with("https://") || page.starts_with("http://"))
             && self.open.as_ref().is_some_and(|open| open.key.network == protocol::Network::Discord);
         let tile = match shape {
-            MediaShape::Video => self.moving(message, attachment, tile, false, cx),
-            // A GIF Discord also sends as video, whose poster is an animated image: it is playing
-            // already, so there is nothing for a play button to offer.
-            // One that plays in its tile (`live`) is drawn like a GIF: no player, no play badge.
-            MediaShape::Gif if media::is_video(attachment) && !live => self.moving(message, attachment, tile, frames, cx),
+            MediaShape::Video => self.moving(message, index, tile, frames.is_some(), cx),
             _ => {
-                // A GIF says so where it does not play by itself. One held still (the setting
-                // is Never, the network sent a still, or there was no room) shows that a click
-                // plays it: the viewer does.
-                let tile = match (shape == MediaShape::Gif || moves, frames) {
-                    (true, false) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
-                    (true, true) if anim::badged(Play::Inline) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
-                    _ => tile,
-                };
                 // A described picture says so, and says what on hover.
                 let tile = match attachment.alt.is_empty() {
                     true => tile,
@@ -3244,10 +3297,47 @@ impl Pane {
                 tile.on_click(cx.listener(move |this, _, window, cx| this.open_viewer(&id, index, window, cx)))
             }
         };
-        // The border covers the picture. The star is painted after it, so a click lands on the
-        // star and does not open the GIF. A "+N" cover, when there is one, stays on top.
-        let tile = tile.child(edge_line());
-        let tile = if discord_gif {
+        let mut tile = tile.child(edge_line());
+        let animated = !video && (moves || media::plays_in_tile(attachment));
+        if more.is_none() && !failed && (previewable || animated) && width >= 52. && height >= 48. {
+            let running = frames.is_some() && matches!(play, Play::Asked | Play::Inline);
+            let pending = play == Play::Asked && frames.is_none();
+            let label = match (pending, video, running) {
+                (true, _, _) => "Stop preview",
+                (_, true, true) => "Pause preview",
+                (_, true, false) => "Play muted preview",
+                (_, false, true) => "Pause animation",
+                (_, false, false) => "Play animation",
+            };
+            let words = if pending { "Loading…" } else if video { "Preview" } else { "GIF" };
+            let action = if pending { Icon::Close } else if running { Icon::Pause } else { Icon::Play };
+            let control = playback_control(words, label, action, width);
+            let control = if video { control.top_0() } else { control.bottom_0() };
+            tile = tile.child(control.on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let next = if running {
+                    Play::Paused(frames.map_or(0, anim::displayed_frame))
+                } else if pending {
+                    Play::Poster
+                } else {
+                    Play::Asked
+                };
+                this.inline.choose(key.clone(), next);
+                cx.notify();
+            })));
+        } else if clip && failed {
+            // Even without a poster, the centre play button still opens the full video.
+            tile = tile.child(
+                div().absolute().top(px(6.)).left(px(6.)).right(px(6.)).flex().child(
+                    div().px(px(7.)).py(px(4.)).rounded(px(5.)).bg(tokens::badge())
+                        .type_micro().text_color(theme::on_media()).truncate().child("Preview unavailable"),
+                ),
+            );
+        } else if shape == MediaShape::Gif && more.is_none() {
+            tile = tile.child(badge("GIF".to_owned()).left(px(6.)));
+        }
+        // A "+N" cover stays on top and never starts a preview behind it.
+        let tile = if discord_gif && more.is_none() && width >= 76. && height >= 76. {
             let star_id: SharedString = format!("gif-fav-{fav_file}").into();
             tile.child(
                 div()
@@ -3255,13 +3345,16 @@ impl Pane {
                     .absolute()
                     .top(px(4.))
                     .right(px(4.))
-                    .size(px(24.))
+                    .size(px(if crate::gui::phone::active() { tokens_phone::TOUCH } else { 28. }))
                     .rounded(px(theme::R_CONTROL))
                     .bg(theme::media_dim())
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .aria_label("Favourite GIF")
                     .tooltip(tip("Favourite GIF", None))
                     .child(glyph("icons/star.svg", 14., theme::on_media()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3292,20 +3385,47 @@ impl Pane {
     /// A sticker: its own size, no box, no border, and whatever it leaves clear shows the row.
     fn sticker(&mut self, message: &Rc<Message>, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let attachment = &message.attachments[index];
-        let still = attachment.thumb.as_ref().unwrap_or(&attachment.file).clone();
+        let poster = media::poster(attachment);
+        let still = poster.unwrap_or(&attachment.file).clone();
         let edge = media::square_size(128., window.scale_factor());
         let sticker = div().id(("sticker", index)).size(px(128.)).flex_none().relative();
-        if self.held_back(&still) {
+        if attachment.spoiler && !self.shown.contains(&attachment.file.id) {
+            return self.load_box(sticker.rounded(px(theme::R_CARD)).bg(tokens::media_fill()), &attachment.file, "Spoiler", 0, true, cx).into_any_element();
+        }
+        if self.held_back(&still) && !self.shown.contains(&attachment.file.id) {
             return self.load_box(sticker.rounded(px(theme::R_CARD)).bg(tokens::media_fill()), &still, "Sticker", 0, false, cx).into_any_element();
         }
-        // A WebM sticker animates from its file; its thumbnail stands in until that decodes.
-        if media::is_webm_sticker(attachment) && !attachment.spoiler && anim::wants_frames(Play::Inline) {
-            if let Picture::Ready(image) = self.still(&attachment.file, edge, edge, None, cx) {
-                return sticker.child(anim::picture(image, ObjectFit::Contain, 0., Play::Inline)).into_any_element();
+        let key = (message.id.clone(), index, attachment.file.id.clone());
+        let play = self.inline.mode(&key, true);
+        let visible = self.inline.visible(&key);
+        let sticker = self.track_media(sticker, key.clone(), false, cx);
+        let webm = media::is_webm_sticker(attachment);
+        let known = attachment.file.path.is_some() || self.known.contains_key(&attachment.file.id);
+        let requested = play == Play::Asked || self.shown.contains(&still.id) || self.shown.contains(&attachment.file.id);
+        let allowed = (!self.held_back(&attachment.file) || requested) && media::animation_source_allowed(attachment, known, requested);
+        let animated = webm || attachment.file.kind == protocol::MediaKind::Gif;
+        let sticker = if animated {
+            let running = matches!(play, Play::Inline | Play::Asked) && allowed;
+            let label = if running { "Pause sticker" } else { "Play sticker" };
+            sticker.cursor_pointer().role(gpui::Role::Button).tab_index(0).aria_label(label).tooltip(tip(label, None))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.inline.choose(key.clone(), if running { Play::Poster } else { Play::Asked });
+                    cx.notify();
+                }))
+        } else {
+            sticker
+        };
+        if animated && (webm || poster.is_some()) && allowed && anim::wants_frames(play) {
+            if let Picture::Ready(image) = self.still_as(&attachment.file, edge, edge, None, play, cx) {
+                return sticker.child(anim::picture(image, ObjectFit::Contain, 0., play)).into_any_element();
             }
         }
-        match self.still(&still, edge, edge, None, cx) {
-            Picture::Ready(image) => sticker.child(anim::picture(image, ObjectFit::Contain, 0., Play::Inline)),
+        if poster.is_none() && animated && (webm || !allowed || (!known && !visible)) {
+            return sticker.child(play_disc()).into_any_element();
+        }
+        match self.still_as(&still, edge, edge, None, play, cx) {
+            Picture::Ready(image) => sticker.child(anim::picture(image, ObjectFit::Contain, 0., play)),
             Picture::Loading => sticker.child(in_box(Icon::Image, None)),
             Picture::Failed => self.failed_box(sticker, &still, false, cx),
         }

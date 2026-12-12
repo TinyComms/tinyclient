@@ -11,8 +11,11 @@
 
 use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::{imageops, AnimationDecoder, RgbaImage};
+use std::borrow::Cow;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(all(feature = "mobile", any(target_os = "android", target_os = "ios"))))]
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// What one animation may cost decoded.
@@ -181,12 +184,43 @@ pub fn is_video_file(path: &Path) -> bool {
     is_video(&head[..read])
 }
 
-/// The frames `mediad --frames` is asked for at most, and the longest side it is asked to scale
-/// to: a pack of 120 frames at 400 px is 40 MB through a pipe, which is as much as is sensible.
-const VIDEO_FRAMES: usize = 120;
-const VIDEO_EDGE: u32 = 400;
+/// Limits sent to the decoder itself. Sampling a long strip after it arrived would
+/// still make a reader wait for the whole decode before seeing the first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VideoRequest {
+    edge: u32,
+    count: usize,
+    limits: Limits,
+}
+
+pub(crate) const PREVIEW_EDGE: u32 = 220;
+
+impl VideoRequest {
+    fn animation(edge: u32, limits: Limits) -> Self {
+        Self { edge: edge.clamp(1, 400), count: 120, limits }
+    }
+
+    fn preview(edge: u32, limits: Limits) -> Self {
+        // The first 36 frames are 1.2–1.5 seconds at 30–24 fps. Even a square strip
+        // at full resolution fits in 8 MiB without dropping frames or changing timing.
+        let count = 36;
+        let limits = Limits { bytes: limits.bytes.min(8 << 20), frames: limits.frames.min(count) };
+        Self { edge: edge.clamp(1, PREVIEW_EDGE), count, limits }
+    }
+}
+
+/// Video-backed GIFs and animated stickers keep their normal animation length.
+pub fn decode_video(path: &Path, edge: u32, limits: Limits) -> Option<Animation> {
+    decode_strip(path, VideoRequest::animation(edge, limits))
+}
+
+/// Only the explicit muted preview of an ordinary video uses a short initial strip.
+pub(crate) fn decode_video_preview(path: &Path, edge: u32, limits: Limits) -> Option<Animation> {
+    decode_strip(path, VideoRequest::preview(edge, limits))
+}
 
 /// `TINYCLIENT_MEDIAD`, the `mediad` beside this program, or the one on the path.
+#[cfg(not(all(feature = "mobile", any(target_os = "android", target_os = "ios"))))]
 fn mediad_path() -> PathBuf {
     if let Some(path) = std::env::var_os("TINYCLIENT_MEDIAD") {
         return path.into();
@@ -198,11 +232,27 @@ fn mediad_path() -> PathBuf {
     }
 }
 
+/// Phones link mediad directly. Its in-process command dispatcher doesn't implement
+/// `--frames`, so consume the decoded buffers on the existing decode worker. No pipe
+/// or second contiguous frame pack is needed.
+#[cfg(all(feature = "mobile", any(target_os = "android", target_os = "ios")))]
+fn decode_strip(path: &Path, request: VideoRequest) -> Option<Animation> {
+    let VideoRequest { edge, count, limits } = request;
+    let strip = mediad::reel::collect_frames(path, edge, count).ok()?;
+    let (width, height, count) = (strip.width, strip.height, strip.frames.len());
+    let mut frames = strip.frames.into_iter();
+    video_frames(width, height, count, edge, limits, |_| {
+        frames.next().map(|(delay, pixels)| (delay, Cow::Owned(pixels)))
+    })
+}
+
 /// Decodes the MP4 or WebM at `path` through mediad, within `limits`. `None` when mediad is
 /// missing, will not read the file, or it has no motion.
-pub fn decode_video(path: &Path, edge: u32, limits: Limits) -> Option<Animation> {
+#[cfg(not(all(feature = "mobile", any(target_os = "android", target_os = "ios"))))]
+fn decode_strip(path: &Path, request: VideoRequest) -> Option<Animation> {
+    let VideoRequest { edge, count, limits } = request;
     let mut command = std::process::Command::new(mediad_path());
-    command.arg("--frames").arg(path).arg(edge.clamp(1, VIDEO_EDGE).to_string()).arg(VIDEO_FRAMES.to_string());
+    command.arg("--frames").arg(path).arg(edge.to_string()).arg(count.to_string());
     command.stderr(std::process::Stdio::null());
     let pack = protocol::media_host::output(protocol::launch::no_console(&mut command)).ok()?;
     parse_pack(&pack, edge, limits)
@@ -212,12 +262,31 @@ pub fn decode_video(path: &Path, edge: u32, limits: Limits) -> Option<Animation>
 /// per frame its delay in ms (`u32`) and `width * height * 4` bytes of BGRA, the byte order the
 /// window takes. Fitted to `limits` like any animation: smaller, then fewer frames. `None` for a
 /// pack that is cut short or does not move.
+#[cfg(any(test, not(all(feature = "mobile", any(target_os = "android", target_os = "ios")))))]
 pub fn parse_pack(pack: &[u8], edge: u32, limits: Limits) -> Option<Animation> {
     let word = |at: usize| pack.get(at..at + 4).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
     if pack.get(..4)? != b"TCFR" {
         return None;
     }
     let (width, height, count) = (word(4)?, word(8)?, word(12)? as usize);
+    let mut at = 16;
+    video_frames(width, height, count, edge, limits, |size| {
+        let delay = word(at)?;
+        let pixels = pack.get(at + 4..at + 4 + size)?;
+        at += 4 + size;
+        Some((delay, Cow::Borrowed(pixels)))
+    })
+}
+
+/// Desktop's packed frames and mobile's owned buffers use the same sampling and timing.
+fn video_frames<'a>(
+    width: u32,
+    height: u32,
+    count: usize,
+    edge: u32,
+    limits: Limits,
+    mut read: impl FnMut(usize) -> Option<(u32, Cow<'a, [u8]>)>,
+) -> Option<Animation> {
     let sniff = Sniff { width, height, frames: count, plays: None };
     if width == 0 || height == 0 || count < 2 {
         return None;
@@ -225,11 +294,12 @@ pub fn parse_pack(pack: &[u8], edge: u32, limits: Limits) -> Option<Animation> {
     let plan = plan(&sniff, edge, None, limits)?;
     let size = width as usize * height as usize * 4;
     let mut kept: Vec<(Vec<u8>, Duration)> = Vec::with_capacity(count.div_ceil(plan.step));
-    let mut at = 16;
     for number in 0..count {
-        let delay = Duration::from_millis(u64::from(word(at)?.max(16)));
-        let pixels = pack.get(at + 4..at + 4 + size)?;
-        at += 4 + size;
+        let (delay, pixels) = read(size)?;
+        if pixels.len() != size {
+            return None;
+        }
+        let delay = Duration::from_millis(u64::from(delay.max(16)));
         if number % plan.step != 0 {
             if let Some((_, held)) = kept.last_mut() {
                 *held += delay;
@@ -237,10 +307,10 @@ pub fn parse_pack(pack: &[u8], edge: u32, limits: Limits) -> Option<Animation> {
             continue;
         }
         let pixels = if (plan.width, plan.height) == (width, height) {
-            pixels.to_vec()
+            pixels.into_owned()
         } else {
             // Channel order does not matter to a resize: each channel is scaled alone.
-            let frame = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, pixels.to_vec())?;
+            let frame = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, pixels.into_owned())?;
             imageops::resize(&frame, plan.width, plan.height, imageops::FilterType::Triangle).into_raw()
         };
         kept.push((pixels, delay));
@@ -477,6 +547,30 @@ mod tests {
     }
 
     #[test]
+    fn muted_video_preview_limits_the_decoder_and_preserves_source_timing() {
+        let request = VideoRequest::preview(960, MESSAGE);
+        assert_eq!((request.edge, request.count), (220, 36));
+        assert_eq!(request.limits, Limits { bytes: 8 << 20, frames: 36 });
+        let mut delays = [33, 50, 40].into_iter().cycle();
+        let preview = video_frames(220, 220, request.count, request.edge, request.limits, |size| {
+            Some((delays.next()?, Cow::Owned(vec![0; size])))
+        }).unwrap();
+        assert_eq!(preview.frames.len(), 36);
+        assert_eq!(preview.bytes(), 36 * 220 * 220 * 4);
+        assert!(preview.bytes() <= 8 << 20);
+        let duration: Duration = preview.frames.iter().map(|(_, held)| *held).sum();
+        assert_eq!(duration, Duration::from_millis(12 * (33 + 50 + 40)));
+        let smaller = VideoRequest::preview(128, SMALL);
+        assert_eq!((smaller.edge, smaller.limits.bytes), (128, SMALL.bytes));
+    }
+
+    #[test]
+    fn ordinary_animation_requests_are_not_shortened_at_the_preview_edge() {
+        assert_eq!(VideoRequest::animation(220, MESSAGE), VideoRequest { edge: 220, count: 120, limits: MESSAGE });
+        assert_eq!(VideoRequest::animation(960, MESSAGE), VideoRequest { edge: 400, count: 120, limits: MESSAGE });
+    }
+
+    #[test]
     fn a_frame_pack_becomes_an_animation_in_the_windows_byte_order() {
         let found = parse_pack(&pack(8, 4, 3), 8, MESSAGE).unwrap();
         assert_eq!((found.width, found.height, found.frames.len(), found.plays), (8, 4, 3, None));
@@ -491,6 +585,18 @@ mod tests {
         let thin = parse_pack(&pack(8, 4, 4), 8, Limits { bytes: 1 << 20, frames: 2 }).unwrap();
         assert_eq!(thin.frames.len(), 2);
         assert_eq!(thin.frames[0].1.as_millis(), 81);
+    }
+
+    #[test]
+    fn mobile_frame_buffers_have_the_same_pixels_and_timing_as_desktop_packs() {
+        for (edge, frames) in [(8, 4), (4, 4), (8, 2)] {
+            let limits = Limits { bytes: 1 << 20, frames };
+            let desktop = parse_pack(&pack(8, 4, 4), edge, limits).unwrap();
+            let mut frames = (0u32..4).map(|i| (40 + i, Cow::Owned([i as u8, 20, 30, 255].repeat(8 * 4))));
+            let mobile = video_frames(8, 4, 4, edge, limits, |_| frames.next()).unwrap();
+            assert_eq!(mobile.frames, desktop.frames);
+        }
+        assert!(video_frames(8, 4, 2, 8, MESSAGE, |_| Some((20, Cow::Owned(vec![0; 3])))).is_none());
     }
 
     #[test]
