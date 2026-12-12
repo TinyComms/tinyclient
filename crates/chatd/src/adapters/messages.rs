@@ -323,13 +323,13 @@ pub fn without(_session: &str, _account: &str) -> Option<String> {
     None
 }
 
-fn open(saved: &Saved) -> Result<Box<dyn Drive>, String> {
+fn open(saved: &Saved, unfurl_queue: &Arc<crate::unfurl::Queue>) -> Result<Box<dyn Drive>, String> {
     if scripted() {
         if std::env::var_os("TINYCLIENT_MESSAGES_OFFLINE").is_some() {
             fake::record("offline");
             return Err("Messages is offline.".into());
         }
-        return Ok(Box::new(fake::Fake::open(saved)));
+        return Ok(Box::new(fake::Fake::open(saved, unfurl_queue.clone())));
     }
     let real = bugle::Saved {
         cookies: saved.cookies.clone(),
@@ -982,7 +982,7 @@ fn connect(
     unfurl_queue: &Arc<crate::unfurl::Queue>,
     gate: &mut bugle::Gate,
 ) -> Failure {
-    let drive = match open(saved) {
+    let drive = match open(saved, unfurl_queue) {
         Ok(drive) => drive,
         Err(why) => return gate.fail(&why),
     };
