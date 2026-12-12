@@ -552,16 +552,30 @@ fn refresh_cover() {
 }
 
 fn publish(held: bool) {
-    let path = protocol::support_dir().join("shell-lock");
+    if let Some(support) = told_dir() {
+        write_lock_file(&support, held);
+    }
+}
+
+/// The directory the lock tells chatd in. A test has none: it must never write into, or remove
+/// the lock file from, a person's installed app, whose directory `support_dir` names when
+/// `TINYCLIENT_DIR` is not set.
+fn told_dir() -> Option<std::path::PathBuf> {
+    (!cfg!(test)).then(protocol::support_dir)
+}
+
+/// Tells chatd through `shell-lock` in `support` whether the window's lock is held.
+fn write_lock_file(support: &std::path::Path, held: bool) {
+    let path = support.join("shell-lock");
     if held {
-        if let Err(err) = std::fs::create_dir_all(protocol::support_dir()) {
+        if let Err(err) = std::fs::create_dir_all(support) {
             tracing::warn!("tinyclient: the lock could not create the support dir: {err}");
         }
-        if let Err(err) = std::fs::write(path, b"1\n") {
+        if let Err(err) = std::fs::write(&path, b"1\n") {
             tracing::warn!("tinyclient: the lock could not tell chatd: {err}");
         }
     } else {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -880,5 +894,25 @@ mod tests {
         assert!(!session.unlock_phrase_at("correct-horse", t0 + Duration::from_secs(2)), "blocked during cooldown");
         assert!(session.unlock_phrase_at("correct-horse", t0 + Duration::from_secs(6)), "unlocks after cooldown");
         assert!(!session.held);
+    }
+
+    #[test]
+    fn the_lock_tells_chatd_through_a_file_that_leaves_when_it_is_unlocked() {
+        let dir = std::env::temp_dir().join(format!("tinyclient-lock-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_lock_file(&dir, true);
+        assert!(dir.join("shell-lock").is_file(), "a held lock does not tell chatd");
+        write_lock_file(&dir, true);
+        assert_eq!(std::fs::read_to_string(dir.join("shell-lock")).unwrap(), "1\n", "the directory is made where it is not, and telling twice is harmless");
+        write_lock_file(&dir, false);
+        assert!(!dir.join("shell-lock").exists(), "an unlocked window leaves the lock file behind");
+        // Gone twice is not an error.
+        write_lock_file(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_test_tells_chatd_in_no_directory() {
+        assert!(told_dir().is_none(), "under test the lock writes no lock file, least of all into a person's");
     }
 }
