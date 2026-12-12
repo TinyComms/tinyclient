@@ -219,15 +219,20 @@ fn trimmed(value: f64, unit: &str) -> String {
     }
 }
 
+/// Send and Save both need the whole tray ready. A refusal is actionable even
+/// when an earlier picture is still converting in the background.
+pub fn blocking_chip(tray: &[Staged]) -> Option<&Staged> {
+    tray.iter().find(|chip| chip.refused.is_some()).or_else(|| tray.iter().find(|chip| chip.converting))
+}
+
 /// Why Return does nothing with this tray, naming the first chip in the way.
 pub fn blocker(tray: &[Staged]) -> Option<String> {
-    if let Some(refused) = tray.iter().find(|chip| chip.refused.is_some()) {
-        return Some(match refused.bytes {
-            0 => format!("Remove {} to send.", refused.name),
-            bytes => format!("Remove {} to send. It is {}.", refused.name, size(bytes)),
-        });
-    }
-    tray.iter().find(|chip| chip.converting).map(|chip| format!("{} is still being made into a JPEG.", chip.name))
+    let chip = blocking_chip(tray)?;
+    Some(match (chip.refused.is_some(), chip.bytes) {
+        (false, _) => format!("{} is still being made into a JPEG.", chip.name),
+        (true, 0) => format!("Remove {} to send.", chip.name),
+        (true, bytes) => format!("Remove {} to send. It is {}.", chip.name, size(bytes)),
+    })
 }
 
 /// What the tray's caption line adds about how the files will go, where the network splits
@@ -236,15 +241,20 @@ pub fn sending_note(network: Network, can: &Capabilities, tray: &[Staged], text:
     if tray.is_empty() {
         return None;
     }
+    let limit = can.caption_limit as usize;
+    let separate_text = limit > 0 && text.trim().chars().count() > limit;
     if network == Network::Telegram {
         let media = tray.iter().filter(|chip| matches!(chip.kind, Kind::Image | Kind::Video) && !chip.as_file).count();
         let rest = tray.len() - media;
         if media > 0 && rest > 0 {
-            return Some("Sends as 2 messages: photos, then files".to_owned());
+            return Some(if separate_text {
+                "Text goes first, then media and files separately."
+            } else {
+                "Media and files will be sent separately."
+            }.to_owned());
         }
     }
-    let limit = can.caption_limit as usize;
-    (limit > 0 && text.trim().chars().count() > limit).then(|| "The text goes as its own message first.".to_owned())
+    separate_text.then(|| "The text goes as its own message first.".to_owned())
 }
 
 /// Per-chip options this network has for this chip.
@@ -393,6 +403,23 @@ mod tests {
     }
 
     #[test]
+    fn mixed_media_blocks_sending_and_replacing_until_every_chip_is_ready() {
+        let can = discord();
+        let photo = chip(1, "picture.heic", Found::File(500), &can, Network::Discord);
+        let video = chip(2, "clip.mp4", Found::File(21_000_000), &can, Network::Discord);
+        let file = chip(3, "notes.pdf", Found::File(80), &can, Network::Discord);
+        let mut tray = vec![photo, video, file];
+        assert_eq!(blocking_chip(&tray).map(|c| c.id), Some(2), "fix the refusal before waiting for conversion");
+        tray.remove(1);
+        assert_eq!(blocking_chip(&tray).map(|c| c.id), Some(1));
+        tray[0].converting = false;
+        tray[0].converted = Some("picture.jpg".into());
+        assert!(blocking_chip(&tray).is_none());
+        let outgoing: Vec<_> = tray.iter().filter_map(Staged::outgoing).map(|f| f.name).collect();
+        assert_eq!(outgoing, ["picture.jpg", "notes.pdf"]);
+    }
+
+    #[test]
     fn a_file_over_the_limit_is_refused_on_its_chip_before_anything_is_sent() {
         let can = discord();
         let big = chip(1, "clip.mov", Found::File(84_000_000), &can, Network::Discord);
@@ -480,9 +507,13 @@ mod tests {
         let can = telegram();
         let photo = chip(1, "a.jpg", Found::File(1), &can, Network::Telegram);
         let pdf = chip(2, "b.pdf", Found::File(1), &can, Network::Telegram);
-        assert_eq!(sending_note(Network::Telegram, &can, &[photo.clone(), pdf], "hi").as_deref(), Some("Sends as 2 messages: photos, then files"));
+        assert_eq!(sending_note(Network::Telegram, &can, &[photo.clone(), pdf.clone()], "hi").as_deref(), Some("Media and files will be sent separately."));
         assert_eq!(sending_note(Network::Telegram, &can, std::slice::from_ref(&photo), "hi"), None);
         let long = "a".repeat(1_100);
+        let mut video = chip(3, "campfire.mp4", Found::File(3000), &can, Network::Telegram);
+        assert_eq!(sending_note(Network::Telegram, &can, &[video.clone(), pdf.clone()], &long).as_deref(), Some("Text goes first, then media and files separately."));
+        video.as_file = true;
+        assert_eq!(sending_note(Network::Telegram, &can, &[video, pdf], "hi"), None);
         assert_eq!(sending_note(Network::Telegram, &can, &[photo], &long).as_deref(), Some("The text goes as its own message first."));
         assert_eq!(sending_note(Network::Telegram, &can, &[], &long), None);
     }

@@ -54,6 +54,34 @@ public final class TinyPlatform {
         return activity;
     }
 
+    static native boolean nativeBack();
+
+    /** Match the selected Tiny theme, which can differ from the device theme. */
+    public static void systemBars(boolean light) {
+        ui.post(() -> {
+            TinyActivity target = activity;
+            if (target == null) return;
+            android.view.Window window = target.getWindow();
+            androidx.core.view.WindowInsetsControllerCompat bars =
+                    androidx.core.view.WindowCompat.getInsetsController(window, window.getDecorView());
+            bars.setAppearanceLightStatusBars(light);
+            bars.setAppearanceLightNavigationBars(light);
+            bars.show(androidx.core.view.WindowInsetsCompat.Type.statusBars());
+            // The initial insets can precede the first GPUI window.
+            window.getDecorView().requestApplyInsets();
+        });
+    }
+
+    /** Only an unhandled Back at the root may leave the app. */
+    public static void leaveTask() {
+        TinyActivity target = activity;
+        ui.post(() -> {
+            if (target != null && target == activity && !target.isFinishing()) {
+                target.moveTaskToBack(true);
+            }
+        });
+    }
+
     static Context context() {
         Activity a = activity;
         return a != null ? a : app;

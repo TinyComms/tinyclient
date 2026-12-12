@@ -74,14 +74,22 @@ pub enum Play {
     /// An avatar or a server's icon in a list: only under the pointer, as Discord does, so a
     /// list of them is never a wall of motion.
     Hover,
-    /// Opened on purpose (the viewer): it plays, whatever the setting.
+    /// Draw just the poster, even when another copy of the same file is playing.
+    Poster,
+    /// A tile paused by the reader. Keep its displayed frame independent of other copies.
+    Paused(usize),
+    /// Played on purpose (the viewer or an inline control), whatever the setting.
     Asked,
 }
 
 /// Whether frames are worth decoding here at all: a picture that will never play is held as
 /// its first frame alone.
 pub fn wants_frames(play: Play) -> bool {
-    play == Play::Asked || autoplay() != Autoplay::Never
+    match play {
+        Play::Poster | Play::Paused(_) => false,
+        Play::Asked => true,
+        Play::Inline | Play::Hover => autoplay() != Autoplay::Never,
+    }
 }
 
 /// Whether a moving picture here wears its GIF badge: it does not play by itself.
@@ -171,6 +179,12 @@ struct Run {
     played: Duration,
     /// When it was last drawn playing; `None` while it is paused.
     last: Option<Instant>,
+    frame: usize,
+    timeline: Timeline,
+}
+
+pub(super) fn displayed_frame(id: ImageId) -> usize {
+    RUNS.with(|runs| runs.borrow().get(&id).map_or(0, |run| run.frame))
 }
 
 thread_local! {
@@ -247,24 +261,43 @@ impl<K: Copy + Eq + Hash> Due<K> {
     }
 }
 
-/// The frame to show `played` into an animation of these delays, and how long until the next
-/// one; `None` once a file that plays a set number of times has finished on its last frame.
-fn frame_at(delays: &[Duration], plays: Option<u32>, played: Duration) -> (usize, Option<Duration>) {
-    let total: Duration = delays.iter().sum();
-    if delays.len() < 2 || total.is_zero() {
-        return (0, None);
+/// Frame boundaries are fixed for the lifetime of a decoded image. Build them once, not
+/// on every paint of every GIF in the window.
+struct Timeline {
+    ends: Vec<Duration>,
+    longest: Duration,
+    plays: Option<u32>,
+}
+
+impl Timeline {
+    fn new(delays: impl Iterator<Item = Duration>, plays: Option<u32>) -> Self {
+        let mut total = Duration::ZERO;
+        let mut longest = Duration::ZERO;
+        let ends = delays.map(|delay| {
+            total += delay;
+            longest = longest.max(delay);
+            total
+        }).collect();
+        Self { ends, longest, plays }
     }
-    if plays.is_some_and(|plays| played >= total * plays) {
-        return (delays.len() - 1, None);
-    }
-    let mut into = Duration::from_nanos((played.as_nanos() % total.as_nanos()) as u64);
-    for (frame, delay) in delays.iter().enumerate() {
-        if into < *delay {
-            return (frame, Some(*delay - into));
+
+    fn at(&self, played: Duration) -> (usize, Option<Duration>) {
+        let total = self.ends.last().copied().unwrap_or_default();
+        if self.ends.len() < 2 || total.is_zero() {
+            return (0, None);
         }
-        into -= *delay;
+        if self.plays.is_some_and(|plays| played >= total.saturating_mul(plays)) {
+            return (self.ends.len() - 1, None);
+        }
+        let into = Duration::from_nanos((played.as_nanos() % total.as_nanos()) as u64);
+        let frame = self.ends.partition_point(|&end| end <= into);
+        (frame, Some(self.ends[frame] - into))
     }
-    (0, Some(delays[0]))
+}
+
+#[cfg(test)]
+fn frame_at(delays: &[Duration], plays: Option<u32>, played: Duration) -> (usize, Option<Duration>) {
+    Timeline::new(delays.iter().copied(), plays).at(played)
 }
 
 /// Paints `image` into `bounds` at the frame due now, and, when it is playing, has the window
@@ -276,6 +309,11 @@ pub fn paint(bounds: Bounds<Pixels>, image: &Arc<RenderImage>, fit: ObjectFit, r
 }
 
 fn frame_now(bounds: Bounds<Pixels>, image: &Arc<RenderImage>, play: Play, window: &mut Window, cx: &mut App) -> usize {
+    match play {
+        Play::Paused(frame) => return frame.min(image.frame_count() - 1),
+        Play::Poster => return 0,
+        _ => {}
+    }
     let hovered = bounds.contains(&window.mouse_position());
     // Reduce Motion turns playing by itself into playing under the pointer.
     let by_hover = match (play, autoplay()) {
@@ -299,27 +337,37 @@ fn frame_now(bounds: Bounds<Pixels>, image: &Arc<RenderImage>, play: Play, windo
             }
         });
     }
-    let delays: Vec<Duration> = (0..image.frame_count()).map(|frame| image.delay(frame).into()).collect();
-    let plays = PLAYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().and_then(|plays| plays.get(&image.id).copied());
+    if !allowed {
+        RUNS.with(|runs| {
+            if let Some(run) = runs.borrow_mut().get_mut(&image.id) {
+                run.played = Duration::ZERO;
+                run.frame = 0;
+                run.last = None;
+            }
+        });
+        return 0;
+    }
     let now = Instant::now();
     let (frame, next) = RUNS.with(|runs| {
         let mut runs = runs.borrow_mut();
-        let run = runs.entry(image.id).or_insert(Run { played: Duration::ZERO, last: None });
-        if !allowed {
-            // Not to be played here: the first frame, from the start next time.
-            *run = Run { played: Duration::ZERO, last: None };
-        } else if on_screen && (window.is_window_active() || shot_frames()) {
+        let run = runs.entry(image.id).or_insert_with(|| {
+            let plays = PLAYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().and_then(|plays| plays.get(&image.id).copied());
+            let timeline = Timeline::new((0..image.frame_count()).map(|frame| image.delay(frame).into()), plays);
+            Run { played: Duration::ZERO, last: None, frame: 0, timeline }
+        });
+        if on_screen && (window.is_window_active() || shot_frames()) {
             if let Some(last) = run.last {
                 // A long gap is time it was away (scrolled off, another window); it resumes
                 // where it was rather than jumping ahead.
-                let longest = delays.iter().max().copied().unwrap_or_default() + Duration::from_millis(50);
+                let longest = run.timeline.longest + Duration::from_millis(50);
                 run.played += (now - last).min(longest);
             }
             run.last = Some(now);
         } else {
             run.last = None;
         }
-        let (frame, next) = frame_at(&delays, plays, run.played);
+        let (frame, next) = run.timeline.at(run.played);
+        run.frame = frame;
         (frame, next.filter(|_| run.last.is_some()))
     });
     if let Some(next) = next {
@@ -333,7 +381,7 @@ fn frame_now(bounds: Bounds<Pixels>, image: &Arc<RenderImage>, play: Play, windo
 #[cfg(feature = "gui-shot")]
 pub static SHOT_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn shot_frames() -> bool {
+pub(super) fn shot_frames() -> bool {
     #[cfg(feature = "gui-shot")]
     return SHOT_FRAMES.load(Ordering::Relaxed);
     #[cfg(not(feature = "gui-shot"))]
@@ -436,6 +484,18 @@ mod tests {
         assert_eq!(frame_at(&delays, None, FASTEST).0, 1);
         assert_eq!(frame_at(&delays, None, FASTEST * 2).0, 3);
         assert_eq!(frame_at(&delays, None, FASTEST * 3).0, 4);
+    }
+
+    #[test]
+    fn a_cached_timeline_skips_zero_delays_and_stops_on_the_final_frame() {
+        let timeline = Timeline::new([0, 40, 0, 80].into_iter().map(Duration::from_millis), Some(2));
+        assert_eq!(timeline.at(Duration::ZERO), (1, Some(Duration::from_millis(40))));
+        assert_eq!(timeline.at(Duration::from_millis(40)), (3, Some(Duration::from_millis(80))));
+        assert_eq!(timeline.at(Duration::from_millis(120)), (1, Some(Duration::from_millis(40))));
+        assert_eq!(timeline.at(Duration::from_millis(240)), (3, None));
+        assert!(!wants_frames(Play::Poster));
+        assert!(!wants_frames(Play::Paused(3)));
+        assert!(wants_frames(Play::Asked));
     }
 
     #[test]

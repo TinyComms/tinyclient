@@ -6,7 +6,7 @@
 use super::components::{
     brand_mark, brand_state, button, button_disabled, divider, fade_in, glyph, icon_button, menu, menu_item,
     menu_item_check, menu_item_danger, menu_label, menu_separator, network_icon, place, placed, popover, scrim, tip,
-    toast, ButtonKind, Layer, Place, NO_GLYPH,
+    toast, ButtonKind, Layer, Place,
 };
 use super::chrome::{self, End};
 use super::phone::tokens::PhoneType;
@@ -136,6 +136,24 @@ pub enum Menu {
     VoiceOccupant(Rc<Conversation>, protocol::Occupant, Point<Pixels>),
 }
 
+#[derive(Clone)]
+enum MuteTarget {
+    Chat(Key),
+    Space(Key, Option<String>),
+}
+
+// The three-hour preset belongs to conversations only.
+fn mute_durations(chat: bool) -> impl Iterator<Item = (&'static str, Option<i64>)> {
+    [
+        ("15 minutes", Some(15 * 60)),
+        ("1 hour", Some(60 * 60)),
+        ("3 hours", Some(3 * 60 * 60)),
+        ("8 hours", Some(8 * 60 * 60)),
+        ("24 hours", Some(24 * 60 * 60)),
+        ("Until I turn it back on", None),
+    ].into_iter().filter(move |(_, seconds)| chat || *seconds != Some(3 * 60 * 60))
+}
+
 /// Discord folder colours, `0xRRGGBB`.
 const FOLDER_COLOURS: [u32; 8] = [0x5865F2, 0x57F287, 0xFEE75C, 0xEB459E, 0xED4245, 0xE67E22, 0x3498DB, 0x99AAB5];
 
@@ -154,10 +172,13 @@ pub struct State {
     pub right_width: f32,
     /// `cmd-\`.
     pub sidebar_hidden: bool,
+    /// Independent of the channel list. Keep this choice across resizes and server switches.
+    pub overview_hidden: bool,
     /// The sidebar is drawn over the conversation, in a window too narrow to hold both.
     pub floating: bool,
     pub resizing: Option<Edge>,
     pub menu: Option<Menu>,
+    mute_target: Option<MuteTarget>,
     /// The list of servers or workspaces that hangs off a rail icon while the pointer rests on it.
     pub flyout: Option<super::rail::Flyout>,
     /// Keyboard focus while the rail's workspace/server menu is open.
@@ -187,9 +208,11 @@ impl State {
             sidebar_width: SIDEBAR_WIDTH,
             right_width: RIGHT_WIDTH,
             sidebar_hidden: false,
+            overview_hidden: false,
             floating: false,
             resizing: None,
             menu: None,
+            mute_target: None,
             flyout: None,
             flyout_focus,
             rail_focus,
@@ -217,14 +240,36 @@ pub struct Plan {
 }
 
 pub fn plan(window: f32, sidebar: f32, hidden: bool, right: Option<f32>) -> Plan {
+    plan_with_rail(window, sidebar, hidden, right, if phone(window) { 0. } else { RAIL_WIDTH })
+}
+
+/// In a compact desktop chat the network rail travels with the drawer. The
+/// account list is still full height when browsing, even at the same width.
+fn docked_rail(window: f32, chat: bool, hidden: bool, traffic_lights: bool) -> f32 {
+    let compact = window < RAIL_WIDTH + SIDEBAR_RANGE.0 + CONVERSATION_MIN;
+    if chat && !traffic_lights && (hidden || compact) { 0. } else { RAIL_WIDTH }
+}
+
+fn plan_with_rail(window: f32, sidebar: f32, hidden: bool, right: Option<f32>, rail: f32) -> Plan {
     // A phone has no room for two columns: the sidebar never sits in the row, and the right
     // pane always replaces the conversation it was opened from.
     if phone(window) {
-        return Plan { sidebar: None, right: right.map(|_right| (window, true)) };
+        return Plan { sidebar: None, right: right.map(|_| ((window - rail).max(0.), true)) };
     }
-    let fits = window - RAIL_WIDTH - sidebar >= CONVERSATION_MIN;
-    let sidebar = (fits && !hidden).then_some(sidebar);
-    let left = RAIL_WIDTH + sidebar.unwrap_or(0.);
+    // When the user asks for a second pane, keep the conversation in view. Let the
+    // list float on demand if the panes fit without it. Never rewrite saved widths.
+    let room = window - rail - CONVERSATION_MIN;
+    let sidebar = if hidden || rail == 0. {
+        None
+    } else if let Some(panel) = right {
+        // The list also stays in the drawer when a pane has to take over.
+        // Otherwise resizing from 804 to 803 brings the list back for just 24 px.
+        let available = room - panel;
+        (available >= SIDEBAR_RANGE.0).then_some(sidebar.min(available))
+    } else {
+        (room >= sidebar).then_some(sidebar)
+    };
+    let left = rail + sidebar.unwrap_or(0.);
     let right = right.map(|right| {
         let beside = window - left - right >= CONVERSATION_MIN;
         (if beside { right } else { window - left }, !beside)
@@ -233,34 +278,36 @@ pub fn plan(window: f32, sidebar: f32, hidden: bool, right: Option<f32>) -> Plan
 }
 
 /// Add the Discord parent column only when both lists and the conversation fit.
-fn discord_overview_width(window: f32, sidebar: f32, hidden: bool, right: Option<f32>, server: bool) -> f32 {
+pub(super) fn discord_overview_width(window: f32, sidebar: f32, hidden: bool, right: Option<f32>, server: bool) -> f32 {
     const OVERVIEW: f32 = 280.;
-    if server && !hidden && window >= RAIL_WIDTH + sidebar + OVERVIEW + CONVERSATION_MIN + right.unwrap_or(0.) {
+    // A secondary server list is optional. Keep a usable line length and toolbar
+    // in the chat before adding a third navigation column.
+    if server && !hidden && window >= RAIL_WIDTH + sidebar + OVERVIEW + OVERVIEW_CHAT + right.unwrap_or(0.) {
         OVERVIEW
     } else {
         0.
     }
 }
 
-/// The right pane would replace the conversation here rather than sit beside it: Details
-/// hides then, and a thread or search stands in for the conversation (07 §4).
-pub fn narrow(window: f32, sidebar: f32, hidden: bool, right: f32) -> bool {
-    plan(window, sidebar, hidden, Some(right)).right.is_some_and(|(_, replaces)| replaces)
+const OVERVIEW_CHAT: f32 = 560.;
+
+/// A remembered panel must never hide the sidebar. An explicitly opened panel
+/// can borrow the list's space until the user dismisses it.
+fn narrow(window: f32, rail: f32, sidebar: f32, hidden: bool, right: f32) -> bool {
+    window < rail + if hidden { 0. } else { sidebar } + CONVERSATION_MIN + right
 }
 
 /// The conversation region's width as drawn, for what its strip can hold.
-pub fn conversation_width(window: f32, plan: &Plan) -> f32 {
-    if phone(window) {
-        return window;
-    }
+fn center_width(window: f32, plan: &Plan, rail: f32) -> f32 {
     let beside = plan.right.filter(|(_, replaces)| !replaces).map_or(0., |(width, _)| width);
-    window - RAIL_WIDTH - plan.sidebar.unwrap_or(0.) - beside
+    (window - rail - plan.sidebar.unwrap_or(0.) - beside).max(0.)
 }
 
 /// Decides whether the Tiny right drawer (`People`: DMs + Members) sits beside the center pane,
 /// replaces it when explicitly asked on a narrow desktop, or auto-tucks.
 pub fn tiny_drawer_plan(
     window: f32,
+    rail: f32,
     sidebar: Option<f32>,
     inline_directory: bool,
     conv_right: Option<(f32, bool)>,
@@ -272,11 +319,11 @@ pub fn tiny_drawer_plan(
         return None;
     }
     let drawer = super::tiny::members::MEMBERS_WIDTH;
-    let left = RAIL_WIDTH + sidebar.unwrap_or(0.) + if inline_directory { 260. } else { 0. };
+    let left = rail + sidebar.unwrap_or(0.) + if inline_directory { 260. } else { 0. };
     if open && window - left - drawer >= CONVERSATION_MIN {
         Some((drawer, false))
     } else if asked {
-        let slot = (window - RAIL_WIDTH - sidebar.unwrap_or(0.)).max(0.);
+        let slot = (window - rail - sidebar.unwrap_or(0.)).max(0.);
         Some((slot, true))
     } else {
         None
@@ -285,6 +332,20 @@ pub fn tiny_drawer_plan(
 
 impl Shell {
     // The right pane.
+
+    /// Measure People with the same rail and list as the main row after Details closes.
+    pub(super) fn tiny_drawer_room(&self, window: &Window) -> f32 {
+        let width = f32::from(window.viewport_size().width);
+        let state = &self.layout_state;
+        let chat = self.snapshot.as_ref().is_some_and(|s| s.open.is_some() && !self.call_view_active(s));
+        let rail = docked_rail(width, chat, state.sidebar_hidden, cfg!(target_os = "macos") && !window.is_fullscreen());
+        let plan = plan_with_rail(width, state.sidebar_width, state.sidebar_hidden, None, rail);
+        let room = center_width(width, &plan, rail);
+        let inline = self.tiny_open() && super::tiny::pane::inline_directory_shown(
+            plan.sidebar.is_some() || state.floating, phone(width), state.sidebar_hidden, room,
+        );
+        room - if inline { 260. } else { 0. }
+    }
 
     /// Opens the right pane with this view, replacing what was there.
     pub(super) fn open_right(&mut self, pane: RightPane, cx: &mut Context<Self>) {
@@ -309,26 +370,31 @@ impl Shell {
         self.layout_state.right.as_ref().map(|pane| pane.kind)
     }
 
-    /// For the conversation strip, first in it: the button that brings the sidebar back when
-    /// it is not in the row, because the window is too narrow or it was hidden. `None` while
-    /// the sidebar is in the row.
-    pub(super) fn panel_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn sidebar_docked(&self, window: &Window) -> bool {
         let state = &self.layout_state;
-        let width = f32::from(window.viewport_size().width);
-        plan(width, state.sidebar_width, state.sidebar_hidden, None).sidebar.is_none().then(|| {
-            icon_button("panel", "icons/panel-left.svg", state.floating)
-                .aria_label("Show sidebar")
-                .aria_expanded(state.floating)
+        let right = state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| state.right_width);
+        plan(f32::from(window.viewport_size().width), state.sidebar_width, state.sidebar_hidden, right).sidebar.is_some()
+    }
+
+    /// Keep the toggle in the same spot while the rest of the navigation folds away.
+    pub(super) fn panel_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let docked = self.sidebar_docked(window);
+        let open = docked || self.layout_state.floating;
+        let label = if open { "Hide sidebar" } else { "Show sidebar" };
+        (!super::phone::active() && (!docked || self.snapshot.as_ref().is_some_and(|s| s.open.is_some()))).then(|| {
+            icon_button("panel", "icons/panel-left.svg", !docked && open)
+                .aria_label(label)
+                .aria_expanded(open)
                 .size(px(28.))
-                .tooltip(tip("Show sidebar", Some("⌘\\")))
+                .tooltip(tip("Toggle sidebar", Some("⌘\\")))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
                 .into_any_element()
         })
     }
 
-    /// The controls that start the conversation strip: only the sidebar button when the
-    /// sidebar is hidden or collapsed. Back/forward uses `Alt+Left`/`Alt+Right`, `⌘[`/`⌘]`,
+    /// The sidebar button starts the conversation strip. Back/forward uses
+    /// `Alt+Left`/`Alt+Right`, `⌘[`/`⌘]`,
     /// and mouse navigation buttons rather than occupying header chrome.
     pub(super) fn strip_controls(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         div()
@@ -342,11 +408,16 @@ impl Shell {
     /// `cmd-\`: in a window wide enough to hold the sidebar it hides or shows it; in a narrower
     /// one it floats it over the conversation or puts it away.
     pub(super) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if super::phone::active() {
+            return;
+        }
+        let right = self.layout_state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| self.layout_state.right_width);
         let state = &mut self.layout_state;
         let width = f32::from(window.viewport_size().width);
-        if plan(width, state.sidebar_width, false, None).sidebar.is_some() {
+        if plan(width, state.sidebar_width, false, right).sidebar.is_some() {
             state.sidebar_hidden = !state.sidebar_hidden;
             state.floating = false;
+            self.save_prefs(cx);
         } else {
             state.floating = !state.floating;
         }
@@ -415,13 +486,28 @@ impl Shell {
         if matches!(menu, Menu::Own) && !matches!(self.layout_state.menu, Some(Menu::Own)) {
             self.own_menu_opened(cx);
         }
+        self.layout_state.mute_target = None;
         self.layout_state.menu = Some(menu);
         cx.notify();
     }
 
     pub(super) fn close_menu(&mut self, cx: &mut Context<Self>) {
-        if self.layout_state.menu.take().is_some() {
+        self.layout_state.mute_target = None;
+        let header = self.close_header_overflow();
+        if self.layout_state.menu.take().is_some() || header {
             cx.notify();
+        }
+    }
+
+    /// A duration picker sits one level above its parent menu.
+    pub(super) fn menu_back(&mut self) -> bool {
+        if self.layout_state.menu.is_some() {
+            if self.layout_state.mute_target.take().is_none() {
+                self.layout_state.menu = None;
+            }
+            true
+        } else {
+            self.close_header_overflow()
         }
     }
 
@@ -429,6 +515,7 @@ impl Shell {
     /// size changes or a pane divider drag starts. Leaves modals open.
     pub(in crate::gui) fn dismiss_transient_overlays(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.layout_state.menu.take().is_some();
+        changed |= self.close_header_overflow();
         if self.close_slack_menu(cx) {
             changed = true;
         }
@@ -475,8 +562,9 @@ impl Shell {
             return true;
         } else if self.close_slack_menu(cx) {
             return true;
-        } else if self.layout_state.menu.is_some() {
-            self.layout_state.menu = None;
+        } else if self.menu_back() {
+            cx.notify();
+            return true;
         } else if self.call_unfull(window, cx) {
             return true;
         } else if self.tiny_escape(cx) {
@@ -515,8 +603,10 @@ impl Shell {
         let x = f32::from(event.position.x);
         let viewport = f32::from(window.viewport_size().width);
         let right_open = self.layout_state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| self.layout_state.right_width);
-        let overview = discord_overview_width(viewport, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden, right_open, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
-        let current_plan = plan(viewport - overview, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden, right_open);
+        let rail = docked_rail(viewport, self.snapshot.as_ref().is_some_and(|s| s.open.is_some() && !self.call_view_active(s)),
+            self.layout_state.sidebar_hidden, cfg!(target_os = "macos") && !window.is_fullscreen());
+        let overview = discord_overview_width(viewport, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden || self.layout_state.overview_hidden, right_open, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
+        let current_plan = plan_with_rail(viewport - overview, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden, right_open, rail);
         let tiny_drawer_w = self
             .snapshot
             .as_ref()
@@ -524,6 +614,7 @@ impl Shell {
                 let eligible = self.tiny_drawer_context(snapshot);
                 tiny_drawer_plan(
                     viewport - overview,
+                    rail,
                     current_plan.sidebar,
                     false,
                     current_plan.right,
@@ -543,7 +634,7 @@ impl Shell {
                 state.sidebar_width = (x - RAIL_WIDTH - overview).round().clamp(SIDEBAR_RANGE.0, max_w);
             }
             Edge::Right => {
-                let max_w = (viewport - RAIL_WIDTH - overview - sidebar_in_row - CONVERSATION_MIN).clamp(RIGHT_RANGE.0, RIGHT_RANGE.1);
+                let max_w = (viewport - rail - overview - sidebar_in_row - CONVERSATION_MIN).clamp(RIGHT_RANGE.0, RIGHT_RANGE.1);
                 state.right_width = (viewport - x).round().clamp(RIGHT_RANGE.0, max_w);
             }
             Edge::CallPicture => unreachable!(),
@@ -928,19 +1019,19 @@ impl Shell {
                 placed("menu-own-at", Place::Beside(rail_button(8.)), Layer::Popover, window, content)
             }
             Menu::Network(_) => {
-                let items = menu().w(px(220.)).children(self.menu_items(open, snapshot, cx));
+                let items = menu().w(px(260.)).children(self.menu_items(open, snapshot, cx));
                 placed("menu-network-at", Place::Below(menu_anchor), Layer::Menu, window, fade_in("menu-network", 120, items))
             }
             Menu::Space(_) => {
-                let items = menu().w(px(220.)).children(self.menu_items(open, snapshot, cx));
+                let items = menu().w(px(260.)).children(self.menu_items(open, snapshot, cx));
                 placed("menu-space-at", Place::Below(menu_anchor), Layer::Menu, window, fade_in("menu-space", 120, items))
             }
             Menu::Group { at, .. } => {
-                let items = menu().w(px(220.)).children(self.menu_items(open, snapshot, cx));
+                let items = menu().w(px(260.)).children(self.menu_items(open, snapshot, cx));
                 placed("menu-group-at", Place::Pointer(*at), Layer::Menu, window, fade_in("menu-group", 120, items))
             }
             Menu::Row(_, position) | Menu::VoiceOccupant(_, _, position) => {
-                let items = menu().w(px(220.)).children(self.menu_items(open, snapshot, cx));
+                let items = menu().w(px(260.)).children(self.menu_items(open, snapshot, cx));
                 placed("menu-row-at", Place::Pointer(*position), Layer::Menu, window, fade_in("menu-row", 120, items))
             }
             Menu::Folder(_, position) => {
@@ -977,8 +1068,49 @@ impl Shell {
         )
     }
 
+    fn mute_action(&self, title: &'static str, target: MuteTarget, cx: &Context<Self>) -> AnyElement {
+        super::components::menu_item_more("pick-mute-duration", Some("icons/bell-off.svg"), title, false)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                // The focused menu row disappears when its choices replace it.
+                // Keep Escape and tab navigation routed through the shell.
+                if !super::phone::active() {
+                    window.focus(&this.focus, cx);
+                }
+                this.layout_state.mute_target = Some(target.clone());
+                cx.notify();
+            })).into_any_element()
+    }
+
+    fn mute_choices(&self, target: &MuteTarget, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let back = menu_item("mute-back", Some("icons/chevron-left.svg"), "Back", None)
+            .on_click(cx.listener(|this, _, window, cx| {
+                if !super::phone::active() {
+                    window.focus(&this.focus, cx);
+                }
+                this.layout_state.mute_target = None;
+                cx.notify();
+            }));
+        let mut items = vec![back.into_any_element(), menu_separator().into_any_element(), menu_label("Mute for").into_any_element()];
+        for (index, (label, seconds)) in mute_durations(matches!(target, MuteTarget::Chat(_))).enumerate() {
+            let target = target.clone();
+            items.push(menu_item(("mute-duration", index), None, label, None)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close_menu(cx);
+                    let until = seconds.map(|s| crate::view::now() + s);
+                    match &target {
+                        MuteTarget::Chat(key) => this.set_row_mute_until(key.clone(), true, until, cx),
+                        MuteTarget::Space(space, group) => this.set_space_notify(space.clone(), Notify::Nothing, until, group.clone(), cx),
+                    }
+                })).into_any_element());
+        }
+        items
+    }
+
     /// The items of a Network, Space or Row menu, the same as a popover or as a phone's sheet.
     fn menu_items(&self, open: &Menu, snapshot: &Snapshot, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if let Some(target) = &self.layout_state.mute_target {
+            return self.mute_choices(target, cx);
+        }
         let mut items: Vec<AnyElement> = Vec::new();
         match open {
             Menu::Add | Menu::Own => {}
@@ -1301,28 +1433,7 @@ impl Shell {
                                 .into_any_element(),
                         );
                     } else {
-                        items.push(menu_label("Mute server").into_any_element());
-                        for (ix, (label, secs)) in [
-                            ("For 15 minutes", Some(15 * 60i64)),
-                            ("For 1 hour", Some(60 * 60)),
-                            ("For 8 hours", Some(8 * 60 * 60)),
-                            ("For 24 hours", Some(24 * 60 * 60)),
-                            ("Until I turn it back on", None),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let mute_space = space.clone();
-                            items.push(
-                                menu_item(SharedString::from(format!("space-mute-{ix}")), Some("icons/bell-off.svg"), label, None)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.close_menu(cx);
-                                        let until = secs.map(|s| crate::view::now() + s);
-                                        this.set_space_notify(mute_space.clone(), Notify::Nothing, until, None, cx);
-                                    }))
-                                    .into_any_element(),
-                            );
-                        }
+                        items.push(self.mute_action("Mute server", MuteTarget::Space(space.clone(), None), cx));
                     }
                 }
                 let can_leave = snapshot.accounts.iter().any(|a| {
@@ -1410,29 +1521,7 @@ impl Shell {
                                 .into_any_element(),
                         );
                     } else {
-                        items.push(menu_label("Mute category").into_any_element());
-                        for (ix, (label, secs)) in [
-                            ("For 15 minutes", Some(15 * 60i64)),
-                            ("For 1 hour", Some(60 * 60)),
-                            ("For 8 hours", Some(8 * 60 * 60)),
-                            ("For 24 hours", Some(24 * 60 * 60)),
-                            ("Until I turn it back on", None),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let space_key = space.clone();
-                            let cat_id = id.clone();
-                            items.push(
-                                menu_item(SharedString::from(format!("group-mute-{ix}")), Some("icons/bell-off.svg"), label, None)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.close_menu(cx);
-                                        let until = secs.map(|s| crate::view::now() + s);
-                                        this.set_space_notify(space_key.clone(), Notify::Nothing, until, Some(cat_id.clone()), cx);
-                                    }))
-                                    .into_any_element(),
-                            );
-                        }
+                        items.push(self.mute_action("Mute category", MuteTarget::Space(space.clone(), Some(id.clone())), cx));
                     }
                 }
             }
@@ -1553,26 +1642,7 @@ impl Shell {
                                 .into_any_element(),
                         );
                     } else {
-                        const PRESETS: &[(&str, &str, Option<i64>)] = &[
-                            ("mute-15m", "Mute for 15 minutes", Some(15 * 60)),
-                            ("mute-1h", "Mute for 1 hour", Some(60 * 60)),
-                            ("mute-3h", "Mute for 3 hours", Some(3 * 60 * 60)),
-                            ("mute-8h", "Mute for 8 hours", Some(8 * 60 * 60)),
-                            ("mute-24h", "Mute for 24 hours", Some(24 * 60 * 60)),
-                            ("mute-forever", "Mute until I turn it back on", None),
-                        ];
-                        for &(id, label, secs) in PRESETS {
-                            let target = conversation.key.clone();
-                            items.push(
-                                menu_item(id, Some("icons/bell-off.svg"), label, None)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.close_menu(cx);
-                                        let until = secs.map(|s| crate::view::now() + s);
-                                        this.set_row_mute_until(target.clone(), true, until, cx);
-                                    }))
-                                    .into_any_element(),
-                            );
-                        }
+                        items.push(self.mute_action("Mute notifications", MuteTarget::Chat(conversation.key.clone()), cx));
                     }
                 }
                 if super::people::can_pin_on_network(conversation, &can) {
@@ -1664,7 +1734,7 @@ impl Shell {
                 let keys = if super::phone::active() { None } else { Some("↵") };
                 let window_key = unpinned.key.clone();
                 items.push(
-                    menu_item("open", Some(NO_GLYPH), "Open", keys)
+                    menu_item("open", Some("icons/message-square.svg"), "Open", keys)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.close_menu(cx);
                             this.select(unpinned.key.clone(), &unpinned.title, cx);
@@ -1931,6 +2001,9 @@ impl Shell {
     /// A conversation row's sheet on a phone: the desktop's row menu, then what Details and its
     /// "…" offer for the conversation, each where its network can do it.
     fn phone_row_items(&self, conversation: &Conversation, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if let Some(target) = &self.layout_state.mute_target {
+            return self.mute_choices(target, cx);
+        }
         let mut items: Vec<AnyElement> = Vec::new();
         let row = conversation.clone();
         let key = row.key.clone();
@@ -1966,26 +2039,7 @@ impl Shell {
                 .unwrap_or(false);
             let muted = row.muted;
             if !muted && timed_mute {
-                const PRESETS: &[(&str, &str, Option<i64>)] = &[
-                    ("row-mute-15m", "Mute for 15 minutes", Some(15 * 60)),
-                    ("row-mute-1h", "Mute for 1 hour", Some(60 * 60)),
-                    ("row-mute-3h", "Mute for 3 hours", Some(3 * 60 * 60)),
-                    ("row-mute-8h", "Mute for 8 hours", Some(8 * 60 * 60)),
-                    ("row-mute-24h", "Mute for 24 hours", Some(24 * 60 * 60)),
-                    ("row-mute-forever", "Mute until I turn it back on", None),
-                ];
-                for &(id, label, secs) in PRESETS {
-                    let mute = key.clone();
-                    items.push(act(
-                        id,
-                        "icons/bell-off.svg",
-                        label.into(),
-                        Box::new(move |this, cx| {
-                            let until = secs.map(|s| crate::view::now() + s);
-                            this.set_row_mute_until(mute.clone(), true, until, cx);
-                        }),
-                    ));
-                }
+                items.push(self.mute_action("Mute notifications", MuteTarget::Chat(key.clone()), cx));
             } else {
                 let mute = key.clone();
                 let (icon, words) = if muted { ("icons/bell.svg", "Unmute notifications") } else { ("icons/bell-off.svg", "Mute notifications") };
@@ -2297,6 +2351,9 @@ impl Render for Shell {
             tracing::warn!("tinyclient: frame {frame} at {} ms", super::LAUNCHED.get().map_or(0, |at| at.elapsed().as_millis()));
         }
         super::feed_platform_insets(window);
+        // Full-screen media uses a dark stage in both appearances.
+        #[cfg(all(target_os = "android", feature = "mobile"))]
+        crate::mobile::android::system_bars(theme::is_light() && !self.phone_viewer_open(cx));
         // The form is decided once per frame, with hysteresis (`phone::form`), and the phone's
         // own entities exist before any of its screens is drawn.
         let viewport = window.viewport_size();
@@ -2423,12 +2480,18 @@ impl Render for Shell {
                     first.children(window_chrome(window))
                 };
             }
-            // A phone has no window buttons to clear, and every pane it shows is the whole
-            // screen: never beside the conversation, so sticky Details waits until asked.
+            // A narrow desktop window uses the phone pages but keeps its caption controls.
+            // Their band replaces the status bar where there is one (e.g. a phone preview).
             chrome::clear_end();
             self.note_room(true, Some(width));
             let screen = self.phone_screen(snapshot, window, cx);
-            let root = root.child(screen);
+            let root = if !super::phone::HANDHELD && chrome::width(window) > 0. {
+                let extra = (TOP_BAR - super::phone::tokens::status_bar()).max(0.);
+                root.child(div().size_full().pt(px(extra)).child(screen))
+                    .child(drags_window(div().absolute().top_0().left_0().w_full().h(px(TOP_BAR))))
+            } else {
+                root.child(screen)
+            };
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let root = root.children(self.phone_share_layer(window, cx));
             let root = self.mount_shared_modals(root, window, cx);
@@ -2451,11 +2514,13 @@ impl Render for Shell {
         let origin = window.bounds().origin;
         self.window_at.set(Some((f32::from(origin.x) as i32, f32::from(origin.y) as i32)));
         let right_width = state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| state.right_width);
-        let overview = discord_overview_width(width, state.sidebar_width, state.sidebar_hidden, right_width, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
-        // Too narrow for the pane beside the conversation: sticky Details hides (07 §4).
-        self.note_room(narrow(width - overview, state.sidebar_width, state.sidebar_hidden, state.right_width), None);
-        let mut plan = plan(width - overview, state.sidebar_width, state.sidebar_hidden, right_width);
         let call_view = self.call_view_active(snapshot);
+        let rail = docked_rail(width, snapshot.open.is_some() && !call_view, state.sidebar_hidden,
+            cfg!(target_os = "macos") && !window.is_fullscreen());
+        let overview = discord_overview_width(width, state.sidebar_width, state.sidebar_hidden || state.overview_hidden, right_width, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
+        // Too narrow for the pane beside the conversation: sticky Details hides (07 §4).
+        self.note_room(narrow(width - overview, rail, state.sidebar_width, state.sidebar_hidden, state.right_width), None);
+        let mut plan = plan_with_rail(width - overview, state.sidebar_width, state.sidebar_hidden, right_width, rail);
         if call_view && plan.right.is_some_and(|(_, replaces)| replaces) {
             plan.right = None;
         }
@@ -2465,10 +2530,11 @@ impl Render for Shell {
                 plan.sidebar.is_some() || floating,
                 phone(width),
                 state.sidebar_hidden,
-                (width - overview - RAIL_WIDTH - plan.sidebar.unwrap_or(0.)).max(0.),
+                (width - overview - rail - plan.sidebar.unwrap_or(0.)).max(0.),
             );
         let tiny_drawer = tiny_drawer_plan(
             width - overview,
+            rail,
             plan.sidebar,
             inline_dir,
             plan.right,
@@ -2476,7 +2542,7 @@ impl Render for Shell {
             self.tiny_state.members_open(),
             self.tiny_state.drawer_asked,
         );
-        let center_w = conversation_width(width - overview, &plan) - tiny_drawer.filter(|&(_, replaces)| !replaces).map_or(0., |(w, _)| w);
+        let center_w = center_width(width - overview, &plan, rail) - tiny_drawer.filter(|&(_, replaces)| !replaces).map_or(0., |(w, _)| w);
         self.note_room(self.pane_narrow(), Some(center_w));
         let replaced = plan.right.is_some_and(|(_, replaces)| replaces) || tiny_drawer.is_some_and(|(_, replaces)| replaces);
         // With nothing open on a phone, the list is the whole screen: there is no sidebar
@@ -2526,7 +2592,7 @@ impl Render for Shell {
                 .absolute()
                 .inset_0(),
             )
-            .child(self.rail(snapshot, window, cx))
+            .when(rail > 0., |row| row.child(self.rail(snapshot, window, cx)))
             .when(overview > 0., |row| row.child(self.discord_overview(snapshot, overview, window, cx)))
             .children(plan.sidebar.map(|width| {
                 self.sidebar(snapshot, width, window, cx).child(self.resize_handle(Edge::Sidebar, cx))
@@ -2560,7 +2626,7 @@ impl Render for Shell {
                             .absolute()
                             .inset_0()
                             .child(
-                                scrim().left(px(RAIL_WIDTH)).on_mouse_down(
+                                scrim().left(px(rail)).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         this.layout_state.floating = false;
@@ -2568,6 +2634,9 @@ impl Render for Shell {
                                     }),
                                 ),
                             )
+                            .when(rail == 0., |drawer| {
+                                drawer.child(div().absolute().left_0().top_0().h_full().occlude().child(self.rail(snapshot, window, cx)))
+                            })
                             .child(
                                 div()
                                     .absolute()
@@ -3105,6 +3174,27 @@ pub(crate) fn another_account(network: Network) -> Option<(&'static str, &'stati
 mod tests {
     use super::*;
 
+    fn conversation_width(window: f32, plan: &Plan) -> f32 {
+        center_width(window, plan, if phone(window) { 0. } else { RAIL_WIDTH })
+    }
+
+    #[test]
+    fn a_compact_chat_folds_both_lists_and_keeps_room_for_the_window_controls() {
+        for width in [600., 640., 700., 723.] {
+            let rail = docked_rail(width, true, false, false);
+            let layout = plan_with_rail(width, SIDEBAR_RANGE.0, false, None, rail);
+            assert_eq!(layout.sidebar, None);
+            assert_eq!(center_width(width, &layout, rail), width);
+            assert_eq!(docked_rail(width, false, false, false), RAIL_WIDTH);
+            assert_eq!(docked_rail(width, true, false, true), RAIL_WIDTH);
+        }
+        assert_eq!(docked_rail(724., true, false, false), RAIL_WIDTH);
+        assert_eq!(docked_rail(1440., true, true, false), 0.);
+        let layout = plan_with_rail(700., SIDEBAR_WIDTH, true, Some(300.), 0.);
+        assert_eq!(layout.right, Some((300., false)));
+        assert_eq!(center_width(700., &layout, 0.), 400.);
+    }
+
     #[test]
     fn another_account_names_discord_and_personal_teams() {
         assert_eq!(another_account(Network::Discord), Some(("Add another Discord account", "Sign in to another account")));
@@ -3113,8 +3203,15 @@ mod tests {
     }
 
     #[test]
+    fn mute_menu_preserves_chat_and_server_duration_choices() {
+        let choices = |chat| mute_durations(chat).map(|(_, secs)| secs).collect::<Vec<_>>();
+        assert_eq!(choices(true), [Some(900), Some(3600), Some(10800), Some(28800), Some(86400), None]);
+        assert_eq!(choices(false), [Some(900), Some(3600), Some(28800), Some(86400), None]);
+    }
+
+    #[test]
     fn discord_columns_keep_a_readable_conversation_and_yield_to_narrow_windows() {
-        let minimum = RAIL_WIDTH + SIDEBAR_WIDTH + 280. + CONVERSATION_MIN;
+        let minimum = RAIL_WIDTH + SIDEBAR_WIDTH + 280. + OVERVIEW_CHAT;
         assert_eq!(discord_overview_width(minimum, SIDEBAR_WIDTH, false, None, true), 280.);
         assert_eq!(discord_overview_width(minimum - 1., SIDEBAR_WIDTH, false, None, true), 0.);
         assert_eq!(discord_overview_width(1800., SIDEBAR_WIDTH, true, None, true), 0.);
@@ -3124,16 +3221,19 @@ mod tests {
         let overview = discord_overview_width(window, SIDEBAR_WIDTH, false, Some(RIGHT_WIDTH), true);
         let planned = plan(window - overview, SIDEBAR_WIDTH, false, Some(RIGHT_WIDTH));
         assert_eq!(planned.right, Some((RIGHT_WIDTH, false)));
-        assert_eq!(conversation_width(window - overview, &planned), CONVERSATION_MIN);
+        assert_eq!(conversation_width(window - overview, &planned), OVERVIEW_CHAT);
     }
 
     #[test]
     fn the_conversation_gives_up_width_then_the_right_pane_replaces_it_then_the_sidebar_leaves() {
         // Room for everything.
         assert_eq!(plan(1240., 316., false, Some(340.)), Plan { sidebar: Some(316.), right: Some((340., false)) });
-        // 1120 is the last width at which a thread sits beside the conversation.
+        // Give up a little sidebar space before moving the list into a drawer.
         assert_eq!(plan(1120., 316., false, Some(340.)).right, Some((340., false)));
-        assert_eq!(plan(1119., 316., false, Some(340.)).right, Some((731., true)));
+        assert_eq!(plan(1119., 316., false, Some(340.)).sidebar, Some(315.));
+        assert_eq!(plan(1000., 316., false, Some(340.)), Plan { sidebar: None, right: Some((340., false)) });
+        assert_eq!(plan(804., 316., false, Some(340.)), Plan { sidebar: None, right: Some((340., false)) });
+        assert_eq!(plan(803., 316., false, Some(340.)), Plan { sidebar: None, right: Some((731., true)) });
         // The members list is narrower, so it holds on longer.
         assert_eq!(plan(1020., 316., false, Some(240.)).right, Some((240., false)));
         // 780 keeps the sidebar; one point less and it leaves the row.
@@ -3155,7 +3255,7 @@ mod tests {
         use protocol::{AccountKey, Network};
         let key = Key::new(&AccountKey { network: Network::Discord, account: "1".into() }, "c");
         let stack = Stack { base: Some(Layer::Members(key)), push: None };
-        let tight = narrow(window, SIDEBAR_WIDTH, false, RIGHT_WIDTH);
+        let tight = narrow(window, RAIL_WIDTH, SIDEBAR_WIDTH, false, RIGHT_WIDTH);
         let hidden = sticky && tucked(&stack, tight, false);
         let plan = plan(window, SIDEBAR_WIDTH, false, (!hidden).then_some(RIGHT_WIDTH));
         let pane = match plan.right {
@@ -3193,15 +3293,15 @@ mod tests {
         assert_eq!(drawn(1440., true), (Some(316.), "pane beside"));
         assert_eq!(drawn(1120., true), (Some(316.), "pane beside"));
         assert_eq!(conversation_width(1120., &plan(1120., 316., false, Some(300.))), 432.);
-        // 860: Details hides and the conversation always shows; a thread stands in for it.
+        // 860: remembered Details tucks, but a requested thread sits beside the chat.
         assert_eq!(drawn(860., true), (Some(316.), "conversation alone"));
-        assert_eq!(drawn(860., false), (Some(316.), "pane replaces"));
+        assert_eq!(drawn(860., false), (None, "pane beside"));
         assert_eq!(conversation_width(860., &plan(860., 316., false, None)), 472.);
         // 640: the sidebar floats on demand; the conversation is 568.
         assert_eq!(drawn(640., true), (None, "conversation alone"));
         assert_eq!(drawn(640., false), (None, "pane replaces"));
         assert_eq!(conversation_width(640., &plan(640., 316., false, None)), 568.);
         // 1080 is the narrowest window that holds it beside.
-        assert!(narrow(1079., 316., false, 300.) && !narrow(1080., 316., false, 300.));
+        assert!(narrow(1079., RAIL_WIDTH, 316., false, 300.) && !narrow(1080., RAIL_WIDTH, 316., false, 300.));
     }
 }

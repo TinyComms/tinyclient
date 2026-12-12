@@ -2,21 +2,108 @@
 //! (`docs/design/09-settings.md` §4, N1 to N13 and S2 to S4). chatd keeps every value and acts
 //! on it (`chatd/src/notify.rs`); this draws them and stores what is picked.
 
-use super::controls::{caption, card, group_label, reset_slot, row, rule};
+use super::controls::{caption, card, group_label, reset_slot, row, rule, touch, wide_row};
 use super::{rows, SettingsWindow};
 use crate::gui::app::prefs;
 use crate::gui::components::{button, glyph, ButtonKind};
+use crate::gui::phone::{self, tokens};
 use crate::gui::theme::{self, Type};
 use gpui::{canvas, div, prelude::*, px, Context, Div, SharedString, Window};
 use protocol::settings::{self as keys, Values, GLOBAL};
 use protocol::{Request, Response};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 /// How long the test's answer stays under its button.
 const TESTED_SHOWN: Duration = Duration::from_secs(8);
 /// Quiet hours move by this much a press.
 const QUIET_STEP: u32 = 30;
+
+struct Preview {
+    sound: String,
+    report: Option<(gpui::WeakEntity<SettingsWindow>, &'static str)>,
+}
+
+/// Settings and conversation details share one player. Keep one request in flight and
+/// only the latest selection behind it, so a late request cannot restart a stopped sample.
+#[derive(Default)]
+struct Previews {
+    sending: bool,
+    latest: Option<String>,
+    waiting: Option<Preview>,
+    revision: u64,
+}
+
+impl gpui::Global for Previews {}
+
+impl Previews {
+    fn select(&mut self, request: Preview) -> Option<Preview> {
+        self.revision += 1;
+        self.latest = Some(request.sound.clone());
+        self.waiting = Some(request);
+        if self.sending { None } else { self.advance() }
+    }
+
+    fn advance(&mut self) -> Option<Preview> {
+        let next = self.waiting.take();
+        self.sending = next.is_some();
+        next
+    }
+
+    fn begin_import(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    fn current_import(&self, revision: u64) -> bool {
+        self.revision == revision
+    }
+
+    fn cancel(&mut self, removed: Option<&str>) -> Option<Preview> {
+        if removed.is_some() && removed != self.latest.as_deref() {
+            return None;
+        }
+        // Muting must also cancel an import that has not yet completed.
+        self.revision += 1;
+        if matches!(self.latest.as_deref(), None | Some("none")) {
+            return None;
+        }
+        self.select(Preview { sound: "none".to_owned(), report: None })
+    }
+}
+
+fn send_preview(next: Option<Preview>, cx: &mut gpui::App) {
+    let Some(Preview { sound, report }) = next else { return };
+    crate::gui::people::ask_later(cx, Request::PlaySound { sound }, move |answer, cx| {
+        let next = cx.default_global::<Previews>().advance();
+        if next.is_some() {
+            send_preview(next, cx);
+        } else if !matches!(answer, Ok(Response::Ok)) {
+            if let Some((window, id)) = report {
+                let _ = window.update(cx, |this, cx| {
+                    this.failed = Some(id);
+                    cx.notify();
+                });
+            }
+        }
+    });
+}
+
+pub(in crate::gui) fn preview_conversation(sound: String, cx: &mut gpui::App) {
+    let next = cx.default_global::<Previews>().select(Preview { sound, report: None });
+    send_preview(next, cx);
+}
+
+pub(super) fn stop_preview(removed: Option<&str>, cx: &mut gpui::App) {
+    let next = cx.default_global::<Previews>().cancel(removed);
+    send_preview(next, cx);
+}
+
+/// Keep 290 pt for gutters, the keyword label and Save on the desktop.
+fn keyword_width(column: f32) -> f32 {
+    (column - 290.).clamp(152., 260.)
+}
 
 /// The words a word-valued setting takes, and how each is shown.
 pub fn choices(id: &str) -> Option<(&'static str, &'static [&'static str], &'static [&'static str])> {
@@ -27,9 +114,9 @@ pub fn choices(id: &str) -> Option<(&'static str, &'static [&'static str], &'sta
         "NL" => (keys::PREVIEW_LOCKED, &keys::PREVIEW_CHOICES, &["Sender and message", "Sender only", "Nothing"]),
         "N5" => (keys::CALLS, &keys::CALLS_CHOICES, &["Ring", "Silently", "Don't notify"]),
         "N6" => (keys::IN_CALL, &keys::IN_CALL_CHOICES, &["Banners only", "Banners and sounds", "Nothing"]),
-        "S2" => (keys::MESSAGE_SOUND, &keys::SOUND_CHOICES, &["Pebble", "Drop", "Tap", "Chime", "Glass", "Marimba", "Bell", "None"]),
-        "S3" => (keys::MENTION_SOUND, &keys::MENTION_SOUND_CHOICES, &["Same as messages", "Pebble", "Drop", "Tap", "Chime", "Glass", "Marimba", "Bell", "None"]),
-        "S4" => (keys::RING_SOUND, &keys::RING_CHOICES, &["Soft ring", "Classic ring", "Ripple", "None"]),
+        "S2" => (keys::MESSAGE_SOUND, &keys::SOUND_CHOICES, rows::find(id)?.values),
+        "S3" => (keys::MENTION_SOUND, &keys::MENTION_SOUND_CHOICES, rows::find(id)?.values),
+        "S4" => (keys::RING_SOUND, &keys::RING_CHOICES, rows::find(id)?.values),
         _ => return None,
     })
 }
@@ -62,6 +149,9 @@ pub fn sound_hint(label: &str) -> Option<&'static str> {
         "Glass" => "clear, high",
         "Marimba" => "warm, wooden",
         "Bell" => "deep, ringing",
+        "Felt" => "gentle felt piano",
+        "Grove" => "two bamboo notes",
+        "Mist" => "airy bell shimmer",
         "Soft ring" => "two gentle rises",
         "Classic ring" => "a phone, quieter",
         "Ripple" => "three soft drops",
@@ -69,9 +159,40 @@ pub fn sound_hint(label: &str) -> Option<&'static str> {
     })
 }
 
-/// A sound word's name, as the pickers show it.
-pub fn sound_name(word: &str) -> String {
-    prefs::values().sound_name(word).unwrap_or_else(|| "Missing sound".to_owned())
+/// Resolve the inherited selection before checking for silence or a removed custom file.
+fn preview_choice<'a>(values: &'a Values, id: &str) -> Option<&'a str> {
+    let word = match id {
+        "S2" => values.word(GLOBAL, keys::MESSAGE_SOUND),
+        "S3" => match values.word(GLOBAL, keys::MENTION_SOUND) {
+            "same" => values.word(GLOBAL, keys::MESSAGE_SOUND),
+            word => word,
+        },
+        "S4" => values.word(GLOBAL, keys::RING_SOUND),
+        _ => return None,
+    };
+    if let Some(custom) = word.strip_prefix("custom:") {
+        values.stored(&keys::sound_of(custom), keys::CUSTOM_SOUND)?;
+    }
+    (word != "none").then_some(word)
+}
+
+fn sound_description(values: &Values, id: &str) -> Option<String> {
+    match id {
+        "N5" => Some(match values.word(GLOBAL, keys::CALLS) {
+            "off" => "Calls still show in the window, and missed calls are listed.".to_owned(),
+            "silent" => "Posted without a sound.".to_owned(),
+            _ if !values.on(keys::SOUNDS) => "Play sounds is off.".to_owned(),
+            _ => match values.word(GLOBAL, keys::RING_SOUND) {
+                "none" => "No ring sound selected.".to_owned(),
+                word => values.sound_name(word).map_or_else(|| "Ring sound unavailable.".to_owned(), |name| format!("Plays {name}.")),
+            },
+        }),
+        "S3" if values.word(GLOBAL, keys::MENTION_SOUND) == "same" => Some(match values.word(GLOBAL, keys::MESSAGE_SOUND) {
+            "none" => "Messages are silent.".to_owned(),
+            word => values.sound_name(word).map_or_else(|| "Message sound unavailable.".to_owned(), |name| format!("Plays {name}.")),
+        }),
+        _ => None,
+    }
 }
 
 /// "22:00", from minutes after midnight.
@@ -110,17 +231,13 @@ impl SettingsWindow {
     pub(super) fn notifications_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
         let values = prefs::values();
         let on = values.on(keys::NOTIFY);
-        let mut groups = vec![self.group_of(&["N1", "N2"], None, window, cx).child(caption("Conversations you muted never notify. Do Not Disturb you set in Slack or Discord is followed here."))];
+        let mut groups = vec![self.group_of(&["N1", "N2"], None, window, cx).child(caption("Muted conversations stay silent. tinyclient follows Do Not Disturb in Slack and Discord."))];
         if on {
             groups.push(self.group_of(&["ND", "NG", "NM", "NT", "NR", "NF", "NK"], Some("Notify for"), window, cx));
             groups.push(self.group_of(&["N4", "NL"], Some("Privacy"), window, cx));
         }
         groups.push(self.group_of(&["N5", "N6"], Some("Calls"), window, cx).child(caption("Ringing follows Incoming calls even when notifications are off.")));
-        let mut quiet = self.group_of(&["N7", "N8"], Some("Quiet time"), window, cx);
-        if values.on(keys::QUIET_HOURS) {
-            quiet = quiet.child(self.quiet_hours_row(cx).mt(px(-1.)));
-        }
-        groups.push(quiet);
+        groups.push(self.group_of(&["N7", "N8"], Some("Quiet time"), window, cx));
         groups.push(self.group_of(&["N9"], None, window, cx).child(caption(crate::host::FOCUS_CAPTION)));
         groups.push(self.group_of(&["N10", "N11"], Some("Attention"), window, cx));
         groups.push(self.group_of(&["N13"], Some("Test"), window, cx));
@@ -136,18 +253,19 @@ impl SettingsWindow {
         let words = if notifier::SYSTEM_PLAYS_SOUND {
             "Notification sounds use the alert volume in System Settings › Sound."
         } else {
-            "tinyclient plays these itself, on the default speaker. Windows' and your desktop's notification sounds stay off for it."
+            "tinyclient plays these sounds on your default speaker. System notification sounds stay off for this app."
         };
         let pickers = self.group_of(&ids, Some("Notification sounds"), window, cx).child(caption(words));
         let calls = self
             .group_of(&["S14"], Some("Calls"), window, cx)
-            .child(caption("A quiet ring while the other side's phone rings. It stops the moment they answer, or when you cancel."));
+            .child(caption("A quiet ring plays until the other person answers or you cancel."));
         vec![pickers, calls, self.your_sounds(window, cx)]
     }
 
     /// S13: the files the user added, each with a way to remove it, and the row that adds one.
     fn your_sounds(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let customs = prefs::values().custom_sounds();
+        let values = prefs::values();
+        let customs = values.custom_sounds();
         let mut drawn = card();
         for (ix, sound) in customs.iter().enumerate() {
             if ix > 0 {
@@ -156,7 +274,7 @@ impl SettingsWindow {
             let id = sound.id.clone();
             let remove = div()
                 .id(SharedString::from(format!("sound-remove-{}", sound.id)))
-                .size(px(28.))
+                .size(px(if phone::active() { tokens::TOUCH } else { 32. }))
                 .rounded(px(theme::R_CONTROL))
                 .flex()
                 .items_center()
@@ -170,7 +288,9 @@ impl SettingsWindow {
                 .focus_visible(|style| style.shadow(theme::focus_ring()))
                 .child(glyph("icons/trash-2.svg", 15., theme::text_soft()))
                 .on_click(cx.listener(move |this, _, _, cx| this.remove_sound(id.clone(), cx)));
-            drawn = drawn.child(row(sound.name.clone(), None, remove));
+            let play = self.play_button("S13", &values, Some(&sound.word()), cx);
+            let actions = div().flex().flex_none().items_center().gap(px(4.)).child(play).child(remove);
+            drawn = drawn.child(row(sound.name.clone(), None, actions));
         }
         if !customs.is_empty() {
             drawn = drawn.child(rule());
@@ -185,6 +305,9 @@ impl SettingsWindow {
         let mut drawn = card();
         for (ix, id) in ids.iter().enumerate() {
             drawn = drawn.when(ix > 0, |card| card.child(rule())).child(self.control_row(id, window, cx));
+            if *id == "N8" && prefs::values().on(keys::QUIET_HOURS) {
+                drawn = drawn.child(rule()).child(self.quiet_hours_row(cx));
+            }
         }
         div().flex().flex_col().children(label.map(group_label)).child(drawn)
     }
@@ -205,13 +328,14 @@ impl SettingsWindow {
             let Some((choices, current, default)) = super::pages::sound_choice_list(id) else { return None };
             let labels: Vec<&str> = choices.iter().map(|(_, label)| label.as_str()).collect();
             let second = self.word_second(id, &values);
-            let trailing = Some(self.play_button(id, cx).into_any_element());
+            let trailing = Some(self.play_button(id, &values, preview_choice(&values, id), cx).into_any_element());
             return Some(self.menu_choice_row(id, &labels, current, default, second, trailing, cx));
         }
         if id == "S13" {
             let second = self.sound_error.clone().unwrap_or_else(|| "WAV, MP3, M4A, OGG, FLAC or AIFF, up to 30 seconds.".to_owned());
-            let add = button("S13-add", ButtonKind::Secondary, "Choose File…").on_click(cx.listener(|this, _, window, cx| this.add_sound(window, cx)));
-            return Some(row(rows::find(id).map_or("", |row| row.label), Some(second.into()), add));
+            let add = touch(button("S13-add", ButtonKind::Secondary, "Choose File…").h(px(32.)))
+                .on_click(cx.listener(|this, _, window, cx| this.add_sound(window, cx)));
+            return Some(wide_row(rows::find(id).map_or("", |row| row.label), Some(second.into()), add));
         }
         if let Some((key, words, labels)) = choices(id) {
             let current_word = values.word(GLOBAL, key).to_owned();
@@ -233,7 +357,7 @@ impl SettingsWindow {
             "N7" => self.pause_row(&values, cx),
             "N13" => self.test_row(cx),
             "NK" => self.keywords_row(window, cx),
-            "SV" => row(rows::find(id).map_or("", |row| row.label), None, self.slider_control(id, cx)),
+            "SV" => wide_row(rows::find(id).map_or("", |row| row.label), None, self.slider_control(id, cx)),
             _ => return None,
         })
     }
@@ -246,15 +370,17 @@ impl SettingsWindow {
 
     fn keywords_row(&mut self, window: &gpui::Window, cx: &mut Context<Self>) -> Div {
         let focused = gpui::Focusable::focus_handle(self.notify_keywords.read(cx), cx).is_focused(window);
+        let phone = phone::active();
         let field = crate::gui::components::field(focused)
-            .w(px(190.))
+            .when(phone, |field| field.flex_1().min_w_0().h(px(tokens::TOUCH)))
+            .when(!phone, |field| field.w(px(keyword_width(self.width))).h(px(32.)))
             .child(div().flex_1().min_w_0().child(self.notify_keywords.clone()));
-        let save = button("nk-save", ButtonKind::Secondary, "Save")
+        let save = touch(button("nk-save", ButtonKind::Secondary, "Save").h(px(32.)))
             .on_click(cx.listener(|this, _, _, cx| this.save_keywords(cx)));
-        let control = div().flex().items_center().gap(px(6.)).child(field).child(save);
-        row(
+        let control = div().when(phone, |row| row.w_full().min_w_0()).flex().items_center().gap(px(6.)).child(field).child(save);
+        wide_row(
             rows::find("NK").map_or("Keywords", |r| r.label),
-            Some("Comma-separated words, matched on whole words.".into()),
+            Some("Separate whole words with commas.".into()),
             control,
         )
     }
@@ -268,33 +394,23 @@ impl SettingsWindow {
             }
             .to_owned()),
             "NL" => Some("While the screen is locked. The notification centre shows the same.".to_owned()),
-            "N5" => Some(match values.word(GLOBAL, keys::CALLS) {
-                "off" => "Calls still show in the window, and missed calls are listed.".to_owned(),
-                "silent" => "Posted without a sound.".to_owned(),
-                _ => format!("Plays {}, at most 4 seconds.", sound_name(values.word(GLOBAL, keys::RING_SOUND))),
-            }),
-            "S3" if values.word(GLOBAL, keys::MENTION_SOUND) == "same" => Some(format!("Plays {}.", sound_name(values.word(GLOBAL, keys::MESSAGE_SOUND)))),
-            _ => None,
+            _ => sound_description(values, id),
         }
     }
 
-    /// The sound a row's play button plays now.
-    fn sound_of(id: &str) -> Option<String> {
-        let values = prefs::values();
-        let word = match id {
-            "S2" => values.word(GLOBAL, keys::MESSAGE_SOUND),
-            "S3" => match values.word(GLOBAL, keys::MENTION_SOUND) {
-                "same" => values.word(GLOBAL, keys::MESSAGE_SOUND),
-                word => word,
-            },
-            _ => values.word(GLOBAL, keys::RING_SOUND),
-        };
-        (word != "none").then(|| word.to_owned())
+    /// Chatd validates custom ids against its saved list, so wait for the Set acknowledgement.
+    pub(super) fn preview_import(&mut self, scope: &str, revision: u64, cx: &mut Context<Self>) {
+        if !cx.default_global::<Previews>().current_import(revision) {
+            return;
+        }
+        if let Some(sound) = keys::sound_scope(scope).and_then(|id| prefs::values().custom_sound(id)) {
+            self.preview_word("S13", sound.word(), cx);
+        }
     }
 
-    /// S11: plays the row's sound once, as a notification would.
+    /// S11: a silent selection stops the previous sample, including an inherited one.
     pub(super) fn preview_sound(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        let Some(sound) = Self::sound_of(id) else { return };
+        let sound = preview_choice(&prefs::values(), id).unwrap_or("none").to_owned();
         self.preview_word(id, sound, cx);
     }
 
@@ -305,12 +421,11 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
-        self.off_thread(cx, move || crate::client::ask(&Request::PlaySound { sound }), move |this, answer, cx| {
-            if !matches!(answer, Ok(Response::Ok)) {
-                this.failed = Some(id);
-                cx.notify();
-            }
-        });
+        let muted = self.pending.get("SV").copied().unwrap_or_else(|| prefs::values().number(keys::ALERT_VOLUME)) == 0;
+        let sound = if muted { "none".to_owned() } else { sound };
+        let request = Preview { sound, report: Some((cx.weak_entity(), id)) };
+        let next = cx.default_global::<Previews>().select(request);
+        send_preview(next, cx);
     }
 
     /// S13: asks for one audio file, checks it and adds it to every sound picker.
@@ -331,14 +446,12 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = asked.await {
                 if let Some(path) = paths.into_iter().next() {
+                    let revision = cx.update(|cx| cx.default_global::<Previews>().begin_import());
                     let work = cx.background_executor().spawn(async move { import_sound(path) }).await;
                     let _ = this.update(cx, |this, cx| match work {
                         Ok((id, name)) => {
                             this.sound_error = None;
-                            // The row goes before the file is offered: chatd reads the list, and
-                            // the preview plays the file by its id.
-                            this.set("S13", keys::sound_of(&id), keys::CUSTOM_SOUND, Some(name), cx);
-                            this.preview_word("S13", format!("custom:{id}"), cx);
+                            this.set_with_preview("S13", keys::sound_of(&id), keys::CUSTOM_SOUND, Some(name), Some(revision), cx);
                         }
                         Err(words) => {
                             this.sound_error = Some(words);
@@ -354,6 +467,7 @@ impl SettingsWindow {
     /// S13: takes one of the user's sounds off every picker and off the disk.
     pub(super) fn remove_sound(&mut self, id: String, cx: &mut Context<Self>) {
         let word = format!("custom:{id}");
+        stop_preview(Some(&word), cx);
         // A picker that chose it goes back to its default rather than pointing at nothing.
         for (row, key) in [("S2", keys::MESSAGE_SOUND), ("S3", keys::MENTION_SOUND), ("S4", keys::RING_SOUND)] {
             if prefs::values().word(GLOBAL, key) == word {
@@ -366,27 +480,34 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn play_button(&mut self, id: &'static str, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let tip = match Self::sound_of(id) {
-            Some(word) => format!("Play {}", sound_name(&word)),
+    fn play_button(&self, id: &'static str, values: &Values, sound: Option<&str>, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let muted = self.pending.get("SV").copied().unwrap_or_else(|| values.number(keys::ALERT_VOLUME)) == 0;
+        let name = sound.and_then(|word| values.sound_name(word));
+        let enabled = name.is_some() && !muted;
+        let tip = match name {
+            Some(_) if muted => "Notification volume is zero".to_owned(),
+            Some(name) => format!("Play {name}"),
             None => "No sound".to_owned(),
         };
+        let word = sound.unwrap_or("none").to_owned();
+        let element_id = if id == "S13" { format!("{id}-play-{word}") } else { format!("{id}-play") };
         div()
-            .id(SharedString::from(format!("{id}-play")))
-            .size(px(28.))
+            .id(SharedString::from(element_id))
+            .size(px(if phone::active() { tokens::TOUCH } else { 32. }))
+            .flex_none()
             .rounded(px(theme::R_CONTROL))
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
-            .tab_index(0)
             .role(gpui::Role::Button)
+            .aria_disabled(!enabled)
             .aria_label(SharedString::from(tip.clone()))
             .tooltip(crate::gui::components::tip(tip, None))
-            .hover(|style| style.bg(theme::hover()))
-            .focus_visible(|style| style.shadow(theme::focus_ring()))
-            .child(glyph("icons/play.svg", 16., theme::text_soft()))
-            .on_click(cx.listener(move |this, _, _, cx| this.preview_sound(id, cx)))
+            .when(enabled, |play| play.cursor_pointer().tab_index(0)
+                .hover(|style| style.bg(theme::hover()))
+                .focus_visible(|style| style.shadow(theme::focus_ring()))
+                .on_click(cx.listener(move |this, _, _, cx| this.preview_word(id, word.clone(), cx))))
+            .child(glyph("icons/play.svg", 16., if enabled { theme::text_soft() } else { theme::text_disabled() }))
     }
 
     /// N7: Pause opens the three durations, or Resume with until when.
@@ -401,7 +522,7 @@ impl SettingsWindow {
         let pause = div()
             .id("N7-pause")
             .relative()
-            .h(px(theme::CONTROL))
+            .h(px(if phone::active() { tokens::TOUCH } else { 32. }))
             .px(px(12.))
             .rounded(px(theme::R_CONTROL))
             .bg(theme::hover())
@@ -414,7 +535,8 @@ impl SettingsWindow {
             .cursor_pointer()
             .tab_index(0)
             .role(gpui::Role::Button)
-            .aria_label("Pause")
+            .aria_label("Pause notifications")
+            .aria_expanded(self.choice == Some("N7"))
             .type_ui()
             .font_weight(theme::MEDIUM)
             .text_color(theme::text())
@@ -448,7 +570,9 @@ impl SettingsWindow {
             let small = |id: String, icon: &'static str, by: i64, cx: &mut Context<Self>| {
                 div()
                     .id(SharedString::from(id))
-                    .size(px(24.))
+                    .size(px(if phone::active() { tokens::TOUCH } else { 28. }))
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                     .rounded(px(theme::R_CONTROL))
                     .flex()
                     .items_center()
@@ -465,13 +589,16 @@ impl SettingsWindow {
                 .items_center()
                 .gap(px(2.))
                 .child(small(format!("{key}-earlier"), "icons/minus.svg", -i64::from(QUIET_STEP), cx))
-                .child(div().w(px(44.)).flex().justify_center().type_ui().font_weight(theme::MEDIUM).child(time_words(minute)))
+                .child(div().min_w(px(44.)).flex_none().flex().justify_center().type_ui().font_weight(theme::MEDIUM).child(time_words(minute)))
                 .child(small(format!("{key}-later"), "icons/plus.svg", i64::from(QUIET_STEP), cx))
         };
         let from = stepper("From", keys::QUIET_FROM, cx);
         let to = stepper("To", keys::QUIET_TO, cx);
+        if phone::active() {
+            return div().flex().flex_col().child(row("From", None, from)).child(row("To", None, to));
+        }
         let control = div().flex().items_center().gap(px(8.)).child(reset_slot(None)).child(from).child(div().type_ui().text_color(theme::text_soft()).child("to")).child(to);
-        div().child(rule()).child(row("From", None, control))
+        row("From", None, control)
     }
 
     /// N13: posts one real notification and says what came of it, for 8 s.
@@ -506,14 +633,36 @@ impl SettingsWindow {
     }
 }
 
+/// The custom-sound setting has a 48-byte limit. Keep the longest complete UTF-8 prefix.
+fn import_name(stem: &str) -> String {
+    let mut name = String::new();
+    for ch in stem.trim().chars().filter(|ch| !ch.is_control()) {
+        if name.len() + ch.len_utf8() > 48 {
+            break;
+        }
+        name.push(ch);
+    }
+    if name.is_empty() { "My sound".to_owned() } else { name }
+}
+
 /// S13: hashes the file to name it, then asks mediad to check it, level it and save it. The
 /// name is the file's, so a person sees what they added, not a hash.
 fn import_sound(path: std::path::PathBuf) -> Result<(String, String), String> {
-    let bytes = std::fs::read(&path).map_err(|_| "That file could not be read.".to_owned())?;
-    let hash: String = Sha256::digest(&bytes).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
-    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("My sound").trim();
-    let name: String = stem.chars().filter(|c| !c.is_control()).take(48).collect();
-    let name = if name.is_empty() { "My sound".to_owned() } else { name };
+    // The picker accepts arbitrary files. Avoid holding an entire recording while importing it.
+    let unreadable = |_| "That file could not be read.".to_owned();
+    let mut source = std::fs::File::open(&path).map_err(unreadable)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let read = source.read(&mut buffer).map_err(unreadable)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    drop(source);
+    let hash: String = hasher.finalize().iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+    let name = import_name(path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default());
     let output = protocol::launch::no_console(std::process::Command::new(super::mediad_path()).arg("--import-sound").arg(&path).arg(&hash))
         .output()
         .map_err(|_| "tinyclient's sound player could not start. Try again.".to_owned())?;
@@ -531,6 +680,99 @@ fn import_sound(path: std::path::PathBuf) -> Result<(String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(sound: &str) -> Preview {
+        Preview { sound: sound.to_owned(), report: None }
+    }
+
+    #[test]
+    fn previews_send_one_at_a_time_and_none_supersedes_waiting_samples() {
+        let mut queue = Previews::default();
+        assert_eq!(queue.select(sample("bell")).unwrap().sound, "bell");
+        assert!(queue.select(sample("tap")).is_none());
+        assert!(queue.select(sample("none")).is_none());
+        assert_eq!(queue.advance().unwrap().sound, "none");
+        assert!(queue.advance().is_none());
+        assert_eq!(queue.select(sample("pebble")).unwrap().sound, "pebble");
+    }
+
+    #[test]
+    fn stale_imports_and_removing_other_files_cannot_replace_a_newer_preview() {
+        let mut queue = Previews::default();
+        let old = queue.begin_import();
+        queue.select(sample("custom:a"));
+        assert!(!queue.current_import(old));
+        assert!(queue.advance().is_none());
+        assert!(queue.cancel(Some("custom:b")).is_none());
+        assert_eq!(queue.cancel(Some("custom:a")).unwrap().sound, "none");
+        let new = queue.begin_import();
+        assert!(queue.current_import(new));
+        queue.cancel(None);
+        assert!(!queue.current_import(new));
+    }
+
+    #[test]
+    fn muting_while_a_preview_is_in_flight_drops_the_next_sound() {
+        let mut queue = Previews::default();
+        queue.select(sample("bell"));
+        queue.select(sample("custom:a"));
+        assert!(queue.cancel(None).is_none());
+        assert_eq!(queue.advance().unwrap().sound, "none");
+        assert!(queue.advance().is_none());
+    }
+
+    #[test]
+    fn imported_sound_names_fit_the_saved_utf8_byte_limit() {
+        let name = import_name(&"風鈴".repeat(13));
+        assert_eq!(name, "風鈴".repeat(8));
+        assert!(keys::valid(&keys::sound_of("0123456789abcdef"), keys::CUSTOM_SOUND, &name));
+        assert_eq!(import_name("  \n  "), "My sound");
+    }
+
+    #[test]
+    fn preview_follows_message_sound_and_respects_silent_or_missing_choices() {
+        let mut values = Values::default();
+        assert_eq!(preview_choice(&values, "S3"), Some("pebble"));
+        values.set(GLOBAL, keys::MESSAGE_SOUND, Some("none".into()));
+        assert_eq!(preview_choice(&values, "S2"), None);
+        assert_eq!(preview_choice(&values, "S3"), None);
+        assert_eq!(preview_choice(&values, "S4"), Some("soft_ring"));
+        values.set(GLOBAL, keys::MENTION_SOUND, Some("custom:0123456789abcdef".into()));
+        assert_eq!(preview_choice(&values, "S3"), None);
+        values.set(&keys::sound_of("0123456789abcdef"), keys::CUSTOM_SOUND, Some("Rain".into()));
+        assert_eq!(preview_choice(&values, "S3"), Some("custom:0123456789abcdef"));
+        assert_eq!(preview_choice(&values, "unknown"), None);
+    }
+
+    #[test]
+    fn a_silent_ring_or_mention_never_says_missing_sound() {
+        let mut values = Values::default();
+        values.set(GLOBAL, keys::MESSAGE_SOUND, Some("none".into()));
+        values.set(GLOBAL, keys::RING_SOUND, Some("none".into()));
+        assert_eq!(sound_description(&values, "S3").as_deref(), Some("Messages are silent."));
+        assert_eq!(sound_description(&values, "N5").as_deref(), Some("No ring sound selected."));
+    }
+
+    #[test]
+    fn keywords_leave_room_for_the_label_and_save_action() {
+        assert_eq!(keyword_width(428.), 152.);
+        assert_eq!(keyword_width(480.), 190.);
+        assert_eq!(keyword_width(680.), 260.);
+    }
+
+    #[test]
+    fn sound_labels_and_hints_follow_the_same_order_as_the_saved_words() {
+        let values = Values::default();
+        for id in ["S2", "S3", "S4"] {
+            let (_, words, labels) = choices(id).unwrap();
+            for (&word, &label) in words.iter().zip(labels) {
+                if !matches!(word, "none" | "same") {
+                    assert_eq!(values.sound_name(word).as_deref(), Some(label), "{id}: {word}");
+                    assert!(sound_hint(label).is_some(), "{id}: {label}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_picker_offers_the_words_its_setting_takes() {
@@ -556,7 +798,7 @@ mod tests {
         assert_eq!(paused_words(&values, now), None);
         values.set(GLOBAL, keys::PAUSED_UNTIL, Some("resume".into()));
         assert_eq!(paused_words(&values, now).as_deref(), Some("Paused until you resume"));
-        assert_eq!(sound_name("classic_ring"), "Classic ring");
+        assert_eq!(Values::default().sound_name("classic_ring").as_deref(), Some("Classic ring"));
         assert_eq!(sound_hint("Pebble"), Some("soft, low"));
         assert_eq!(sound_hint("Classic ring"), Some("a phone, quieter"));
         assert_eq!(sound_hint("Same as messages"), None);

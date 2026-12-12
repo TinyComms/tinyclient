@@ -77,12 +77,16 @@ fn account_row_copy(account: &AccountStatus, saved_origin: Option<&str>) -> (Str
     (title, subtitle)
 }
 
-fn account_row(network: Network, name: SharedString, line: SharedString, dot: Option<Div>, action: AnyElement) -> Div {
+/// Keep space for the mark, gutters, a readable account name and either one or two actions.
+fn stack_account_actions(width: f32, scale: f32, two_actions: bool) -> bool {
+    let actions = if two_actions { 220. } else { 116. };
+    width < 4. * tokens::GUTTER + 36. + 14. + (140. + actions) * scale
+}
+
+fn account_row(network: Network, name: SharedString, line: SharedString, dot: Option<Div>, action: AnyElement, stacked: bool) -> Div {
     if phone::active() {
-        return div()
-            .min_h(px(68.))
-            .px(px(tokens::GUTTER))
-            .py(px(12.))
+        let identity = div()
+            .when(!stacked, |identity| identity.flex_1().min_w_0())
             .flex()
             .items_center()
             .gap(px(14.))
@@ -95,12 +99,23 @@ fn account_row(network: Network, name: SharedString, line: SharedString, dot: Op
                     .flex_col()
                     .gap(px(2.))
                     .child(div().phone_row().font_weight(theme::MEDIUM).text_color(theme::text()).truncate().child(name))
-                    .child(div().flex().items_center().gap(px(6.)).children(dot).child(div().min_w_0().truncate().phone_preview().text_color(theme::text_soft()).child(line))),
-            )
-            .child(action);
+                    .child(div().flex().items_center().gap(px(6.)).children(dot).child(div().min_w_0().phone_preview().text_color(theme::text_soft()).child(line))),
+            );
+        return div()
+            .min_h(px(68.))
+            .px(px(tokens::GUTTER))
+            .py(px(12.))
+            .flex()
+            .gap(px(8.))
+            .when(stacked, |row| row.flex_col())
+            .when(!stacked, |row| row.items_center())
+            .child(identity)
+            .child(
+                div().flex_none().flex().justify_end().child(action),
+            );
     }
     div()
-        .min_h(px(52.))
+        .min_h(px(60.))
         .px(px(12.))
         .py(px(8.))
         .flex()
@@ -122,8 +137,8 @@ fn account_row(network: Network, name: SharedString, line: SharedString, dot: Op
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().type_ui().text_color(theme::text()).truncate().child(name))
-                .child(div().flex().items_center().gap(px(6.)).children(dot).child(div().type_small().text_color(theme::text_soft()).child(line))),
+                .child(div().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).truncate().child(name))
+                .child(div().flex().items_center().gap(px(6.)).children(dot).child(div().min_w_0().type_small().text_color(theme::text_soft()).child(line))),
         )
         .child(action)
 }
@@ -158,9 +173,9 @@ fn device_row(icon: &'static str, name: &'static str, line: &'static str, action
             .child(action);
     }
     div()
-        .min_h(px(52.))
+        .min_h(px(60.))
         .px(px(12.))
-        .py(px(8.))
+        .py(px(10.))
         .flex()
         .items_center()
         .gap(px(12.))
@@ -172,7 +187,7 @@ fn device_row(icon: &'static str, name: &'static str, line: &'static str, action
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().type_ui().text_color(theme::text()).truncate().child(name))
+                .child(div().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child(name))
                 .child(div().type_small().whitespace_normal().text_color(theme::text_soft()).child(line)),
         )
         .child(action)
@@ -185,9 +200,10 @@ impl SettingsWindow {
         let phone = phone::active();
         let touch = |button: gpui::Stateful<Div>| {
             if phone {
-                button.w_full().h(px(44.)).rounded(px(12.)).text_size(px(tokens::scaled(15.)))
+                button.w_full().h_auto().min_h(px(tokens::TOUCH)).py(px(8.)).rounded(px(12.))
+                    .phone_row().whitespace_normal().text_align(gpui::TextAlign::Center)
             } else {
-                button.min_w(px(120.)).flex_none().justify_center()
+                button.min_w(px(120.)).h(px(32.)).flex_none().justify_center()
             }
         };
         let offer_label = if phone { "Add or move to another device\u{2026}" } else { "Send\u{2026}" };
@@ -214,26 +230,27 @@ impl SettingsWindow {
             }))
             .into_any_element();
         let card = card()
-            .child(device_row("icons/arrow-right-left.svg", "Another device", "Sign in your accounts, settings and sounds on a new PC or phone. Encrypted end to end.", offer))
+            .child(device_row("icons/arrow-right-left.svg", "Set up another device", "Copy your accounts, settings and sounds to a new PC or phone with end-to-end encryption.", offer))
             .child(rule())
-            .child(device_row("icons/smartphone.svg", "Set up this device", "Bring everything over from a device that is already signed in.", receive))
+            .child(device_row("icons/smartphone.svg", "Set up this device", "Copy from a device where you're already signed in.", receive))
             .child(rule())
-            .child(device_row("icons/file.svg", "Transfer file", "Off your network, with no Tiny server in common: a passphrase-protected .tnyt1 file.", file));
+            .child(device_row("icons/file.svg", "Transfer by file", "Use a passphrase-protected .tnyt1 file when the devices share no network or Tiny server.", file));
         div()
             .flex()
             .flex_col()
             .child(group_label("Devices & Transfer"))
             .child(card)
-            .child(caption("Server Settings \u{203a} Encryption \u{203a} Link a device still links one Tiny server on its own."))
+            .child(caption("To link just one Tiny server, go to Server Settings › Encryption › Link a device."))
     }
 
     pub(super) fn accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        // A thumb-sized button on a phone; the desktop's own size elsewhere.
+        let width = self.width - tokens::safe_left() - tokens::safe_right();
+        let stacked = |two| phone::active() && stack_account_actions(width, tokens::scaled(15.) / 15., two);
         let touch = |button: gpui::Stateful<Div>| {
             if phone::active() {
-                button.h(px(36.)).px(px(16.)).rounded(px(18.)).text_size(px(tokens::scaled(15.)))
+                button.h_auto().min_h(px(tokens::TOUCH)).max_w_full().px(px(14.)).py(px(6.)).rounded(px(10.)).phone_row()
             } else {
-                button
+                button.h(px(32.))
             }
         };
         let Some(shell) = self.shell.upgrade() else {
@@ -266,9 +283,10 @@ impl SettingsWindow {
                         .on_click(cx.listener(move |this, _, _, cx| this.sign_in(network, cx)))
                         .into_any_element()
                 };
-                group = group.child(account_row(network, network_name(network).into(), line.into(), None, action));
+                group = group.child(account_row(network, network_name(network).into(), line.into(), None, action, !waiting && stacked(false)));
             }
             for (ix, account) in mine.iter().enumerate() {
+                let can_edit = account.link == Link::Connected && account.can.can_edit_profile();
                 let action = if account.link == Link::Expired {
                     let acc_key = account.key.clone();
                     touch(button(("sign-in-again", ix + 10 * network as usize), ButtonKind::Primary, "Sign in again"))
@@ -276,7 +294,6 @@ impl SettingsWindow {
                         .into_any_element()
                 } else {
                     let account = (*account).clone();
-                    let can_edit = account.link == Link::Connected && account.can.can_edit_profile();
                     let edit_btn = can_edit.then(|| {
                         let acc = account.clone();
                         touch(button(("edit-profile", ix + 10 * network as usize), ButtonKind::Secondary, "Edit profile…"))
@@ -296,11 +313,11 @@ impl SettingsWindow {
                             this.confirm = Some(Confirm::SignOut(Box::new(account.clone())));
                             cx.notify();
                         }));
-                    div().flex().items_center().gap(px(6.)).children(edit_btn).child(sign_out_btn).into_any_element()
+                    div().min_w_0().flex().flex_wrap().justify_end().items_center().gap(px(6.)).children(edit_btn).child(sign_out_btn).into_any_element()
                 };
                 let saved_origin = (network == Network::Tiny).then(|| self.tiny.origin(&account.key)).flatten();
                 let (name, line) = account_row_copy(account, saved_origin);
-                group = group.when(ix > 0, |group| group.child(rule())).child(account_row(network, name.into(), line.into(), Some(dot(account)), action));
+                group = group.when(ix > 0, |group| group.child(rule())).child(account_row(network, name.into(), line.into(), Some(dot(account)), action, stacked(can_edit)));
                 if network == Network::Tiny && account.link == Link::Connected {
                     group = group.child(self.tiny_rows(account, ix, window, cx));
                 }
@@ -331,6 +348,7 @@ impl SettingsWindow {
                     "Sign in to another account".into(),
                     None,
                     action,
+                    stacked(false),
                 ));
             }
             if network == Network::Teams {
@@ -343,6 +361,7 @@ impl SettingsWindow {
                     "Teams free, teams.live.com".into(),
                     None,
                     action,
+                    stacked(false),
                 ));
             }
             if network == Network::Teams && !mine.is_empty() {
@@ -2004,6 +2023,15 @@ impl SettingsWindow {
 mod tests {
     use super::*;
     use protocol::{AccountKey, Capabilities};
+
+    #[test]
+    fn account_actions_leave_space_for_the_server_and_its_state() {
+        assert!(stack_account_actions(360., 1., false));
+        assert!(!stack_account_actions(390., 1., false));
+        assert!(stack_account_actions(390., 1., true));
+        assert!(stack_account_actions(420., 1.5, false));
+        assert!(!stack_account_actions(600., 1., true));
+    }
 
     #[test]
     fn saving_a_profile_sends_only_the_text_that_changed() {

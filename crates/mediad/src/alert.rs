@@ -60,6 +60,9 @@ fn resolve(word: &str) -> Result<Wanted, String> {
 
 /// The samples of one play, at 48 kHz stereo, already at `percent`.
 fn samples(wanted: &Wanted, percent: u8) -> Result<Vec<f32>, String> {
+    if crate::out::over() {
+        return Ok(Vec::new());
+    }
     let gain = f32::from(percent.min(100)) / 100.;
     match wanted {
         Wanted::Bundled(which) => Ok(render(*which, percent)),
@@ -67,6 +70,9 @@ fn samples(wanted: &Wanted, percent: u8) -> Result<Vec<f32>, String> {
             let mut source = Source::open(path)?;
             let mut pcm = Vec::new();
             while pcm.len() < (LONGEST as usize + 2) * RATE as usize * CHANNELS {
+                if crate::out::over() {
+                    return Ok(Vec::new());
+                }
                 if !source.read(&mut pcm)? {
                     break;
                 }
@@ -137,12 +143,12 @@ fn stream_chunks(
     let chunk_samples = CHUNK_FRAMES * CHANNELS;
     for chunk in pcm.chunks(chunk_samples) {
         while speaker.queued() > ahead && !speaker.broken() {
-            if limit.is_some_and(|max| began.elapsed() >= max) {
+            if crate::out::over() || limit.is_some_and(|max| began.elapsed() >= max) {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        if speaker.broken() || limit.is_some_and(|max| began.elapsed() >= max) {
+        if crate::out::over() || speaker.broken() || limit.is_some_and(|max| began.elapsed() >= max) {
             return false;
         }
         speaker.push(chunk);
@@ -153,10 +159,18 @@ fn stream_chunks(
 pub fn run(args: &[String]) -> Result<(), String> {
     let options = options(args)?;
     let wanted = resolve(&options.word)?;
+    // A phone runs mediad in process. Killing its handle sets the exit flag, so playback
+    // must also observe it while opening, filling and draining the speaker.
+    if crate::out::over() || options.percent == 0 {
+        return Ok(());
+    }
     let percent = options.percent;
     let output = options.output.as_deref().filter(|name| !name.is_empty());
     let mut speaker = Speaker::open(output).map_err(|err| format!("speaker: {err:?}"))?;
     let pcm = samples(&wanted, percent)?;
+    if crate::out::over() {
+        return Ok(());
+    }
     // A repeating sound carries its silence with it, so the same buffer is streamed each time.
     let silence = options.gap.map(|ms| vec![0f32; (ms as usize * RATE as usize / 1000) * CHANNELS]);
     let ahead = AHEAD.as_millis() as usize * RATE as usize / 1000;
@@ -181,6 +195,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // The device drains it; a second past its remaining queued audio is as long as anything waits.
     let drain_deadline = Instant::now() + Duration::from_secs_f64(speaker.queued() as f64 / f64::from(RATE)) + Duration::from_secs(1);
     while speaker.queued() > 0 && !speaker.broken() && Instant::now() < drain_deadline {
+        if crate::out::over() {
+            return Ok(());
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     // The last buffer the device took is still sounding.
@@ -250,6 +267,20 @@ pub fn files(dir: &Path) -> Vec<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_in_process_alert_stops_before_loading_its_custom_file() {
+        use crate::out;
+        protocol::media_host::spawn_with(|launch| {
+            let instance = out::Instance::new(launch)?;
+            instance.finish(0);
+            out::enter(Some(instance));
+            let result = samples(&Wanted::Custom(PathBuf::from("missing.wav")), 70);
+            out::enter(None);
+            assert!(result.unwrap().is_empty());
+            Ok(())
+        }, &std::process::Command::new("mediad")).unwrap();
+    }
 
     #[test]
     fn a_sound_is_rendered_in_stereo_at_the_volume_asked() {

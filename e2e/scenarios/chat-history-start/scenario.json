@@ -1,0 +1,13 @@
+{
+  "id": "chat-history-start",
+  "title": "Discord keeps its date and messages when the sidebar hides and returns, and centers one status in an empty channel",
+  "platforms": ["windows", "linux"],
+  "not_applicable": {
+    "macos": "The owned-window capture and OCR helpers support Windows and X11 only.",
+    "android": "This desktop driver uses a seeded local chatd process and a saved window. It does not exercise Android.",
+    "ios": "This desktop driver uses a seeded local chatd process and a saved window. It does not exercise iOS."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

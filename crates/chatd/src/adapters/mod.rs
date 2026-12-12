@@ -2784,6 +2784,18 @@ impl Context {
         Ok(())
     }
 
+    /// Deliver each affected conversation once, after all its badges and mutes are visible.
+    fn tree_state(&self, counts: &[crate::store::ChannelCounts], mutes: &[(&str, bool)]) -> Stores {
+        let changed = self.hub.store().set_tree_state(&self.account, counts, mutes)?;
+        if !changed.is_empty() {
+            for conversation in changed {
+                self.hub.changed(Change::Conversation { conversation });
+            }
+            self.hub.changed(Change::Status);
+        }
+        Ok(())
+    }
+
     /// Writes this server's composer lock onto threads and forum posts already stored.
     /// A tree replacement does not touch a row that names its parent.
     pub fn restamp_threads(&self, space_id: &str, read_only: bool, reason: &str) -> Stores {
@@ -3014,7 +3026,7 @@ impl Context {
     /// How far this user has read one conversation here, as far as the store says. It stays what
     /// they did, and a network count older than it is a lost tell of it, not the truth.
     pub fn read_up_to(&self, conversation_id: &str) -> Option<String> {
-        self.hub.store().conversation(&self.key(conversation_id)).ok().flatten().and_then(|row| row.last_read)
+        self.hub.store().read_up_to(&self.key(conversation_id)).ok().flatten()
     }
 
     /// The network's own mute setting, after its rules (overrides, suppress flags) are applied.

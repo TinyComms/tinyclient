@@ -321,6 +321,9 @@ pub enum Line {
 
 /// The key under which an uncategorized group folds.
 pub const LOOSE: &str = "";
+// Local folding keys on a phone. Never sent as category ids to the server.
+const PHONE_TEXT: &str = "phone:text";
+pub(super) const PHONE_VOICE: &str = "phone:voice";
 
 enum Entry<'a> {
     Channel(&'a TinyChannel),
@@ -372,6 +375,17 @@ pub fn lines_with_expanded(
     mine: Option<&str>,
     unread: &HashSet<String>,
 ) -> Vec<Line> {
+    directory_lines(community, folded, expanded, mine, unread, false)
+}
+
+pub(super) fn directory_lines(
+    community: &TinyCommunity,
+    folded: &HashSet<String>,
+    expanded: &HashSet<String>,
+    mine: Option<&str>,
+    unread: &HashSet<String>,
+    phone: bool,
+) -> Vec<Line> {
     let mixed = community.has(TINY_FEATURE_CHANNEL_LAYOUT);
     let mut entries: Vec<Entry<'_>> = community
         .channels
@@ -396,13 +410,13 @@ pub fn lines_with_expanded(
     categories.sort_by_key(|category| category.position);
     let known = |id: &Option<String>| id.as_ref().is_some_and(|id| categories.iter().any(|category| &category.id == id));
     let mut out = Vec::new();
-    let mut group = |id: Option<String>, name: String, members: Vec<&Entry<'_>>, headed: bool| {
-        let key = id.clone().unwrap_or_else(|| LOOSE.to_owned());
+    let mut group = |id: Option<String>, name: String, members: &[&Entry<'_>], local: Option<&str>| {
+        let key = id.clone().unwrap_or_else(|| local.unwrap_or(LOOSE).to_owned());
         let is_folded = folded.contains(&key);
-        if headed {
+        if id.is_some() || local.is_some() {
             out.push(Line::Category { id: id.clone(), name, folded: is_folded, key, channels: members.len() });
         }
-        for entry in members {
+        for &entry in members {
             match entry {
                 Entry::Channel(ch) => {
                     if is_folded && !unread.contains(&ch.id) {
@@ -455,16 +469,28 @@ pub fn lines_with_expanded(
     };
     let loose: Vec<&Entry<'_>> = entries.iter().filter(|entry| !known(entry.category_id())).collect();
     if categories.is_empty() {
+        // Servers without custom placement already sort text before voice. Name
+        // both sections on the phone, where the tab above is itself "Channels".
+        if phone && !mixed && !loose.is_empty() {
+            let (text, voice) = loose.split_at(loose.partition_point(|entry| !entry.is_room()));
+            if !text.is_empty() {
+                group(None, "Text channels".into(), text, Some(PHONE_TEXT));
+            }
+            if !voice.is_empty() {
+                group(None, "Voice channels".into(), voice, Some(PHONE_VOICE));
+            }
+            return out;
+        }
         // A server with no categories: one header over everything.
-        group(None, "Channels".to_owned(), loose, true);
+        group(None, "Channels".to_owned(), &loose, Some(LOOSE));
         return out;
     }
     if !loose.is_empty() {
-        group(None, String::new(), loose, false);
+        group(None, String::new(), &loose, None);
     }
     for category in categories {
         let inside: Vec<&Entry<'_>> = entries.iter().filter(|entry| entry.category_id().as_deref() == Some(category.id.as_str())).collect();
-        group(Some(category.id.clone()), category.name.clone(), inside, true);
+        group(Some(category.id.clone()), category.name.clone(), &inside, None);
     }
     out
 }
@@ -872,6 +898,29 @@ pub(super) fn blank_community() -> TinyCommunity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_sections_fold_independently_and_keep_the_servers_custom_order() {
+        let mut server = legacy("member");
+        server.channels.push(protocol::TinyChannel::new("chat", "lobby"));
+        server.rooms = vec![TinyRoom::new("room", "games")];
+        let rows = |server: &TinyCommunity, folded: &HashSet<String>| {
+            directory_lines(server, folded, &HashSet::new(), None, &HashSet::new(), true)
+        };
+        assert!(matches!(&rows(&server, &HashSet::new())[..], [
+            Line::Category { name: first, .. }, Line::Channel { .. },
+            Line::Category { name: second, .. }, Line::Room { .. }
+        ] if first == "Text channels" && second == "Voice channels"));
+        let folded = HashSet::from([PHONE_VOICE.to_owned()]);
+        assert!(matches!(&rows(&server, &folded)[..], [
+            Line::Category { .. }, Line::Channel { .. }, Line::Category { folded: true, .. }
+        ]));
+        server.capabilities.features.push(TINY_FEATURE_CHANNEL_LAYOUT.into());
+        server.channels[0].position = 2;
+        assert!(matches!(&rows(&server, &folded)[..], [
+            Line::Category { .. }, Line::Room { .. }, Line::Channel { .. }
+        ]));
+    }
     use protocol::{TinyAccess, TinyCapabilities, TinyCategory, TINY_ALL, TINY_EVERYONE_DEFAULT};
 
     fn member(id: &str, name: &str, role: &str, roles: &[&str]) -> TinyMember {

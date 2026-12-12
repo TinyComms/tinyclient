@@ -223,8 +223,9 @@ pub struct State {
     /// What the server said no to, under the channel.
     pub(in crate::gui) call_error: Option<String>,
 
-    /// The channel on show. None is the server's home.
+    /// The voice room on show. Without one, a phone shows its server tab.
     pub(in crate::gui) channel: Option<String>,
+    phone_tab: pane::PhoneTab,
     /// A room deep link waiting for its server page to finish loading.
     pending_room_link: Option<(AccountKey, String)>,
     /// The share picker's screens and windows, `None` while `mediad --screens` looks.
@@ -360,6 +361,7 @@ impl State {
             warmed: None,
             call_error: None,
             channel: None,
+            phone_tab: pane::PhoneTab::default(),
             pending_room_link: None,
             screens: None,
             screen_windows: false,
@@ -416,6 +418,7 @@ impl State {
         self.community = None;
         self.error = None;
         self.channel = None;
+        self.phone_tab = pane::PhoneTab::default();
         self.directs_expanded = false;
         self.drawer_asked = false;
         self.home_filter = home::Filter::default();
@@ -1516,8 +1519,7 @@ impl Shell {
         if crate::gui::phone::active() {
             return false;
         }
-        let sidebar = if self.layout_state.sidebar_hidden { 0. } else { self.layout_state.sidebar_width };
-        drawer_fits(f32::from(window.viewport_size().width) - crate::gui::layout::RAIL_WIDTH - sidebar)
+        drawer_fits(self.tiny_drawer_room(window))
     }
 
     /// The header's People button. Where Details holds the right slot, it gives way; beside the
@@ -2167,6 +2169,9 @@ impl Shell {
             .collect();
         let seats: Vec<String> = community.rooms.iter().flat_map(|room| room.participants.iter().map(|seat| seat.user_id.clone())).filter(|id| *id != community.me).collect();
         let at = Point::new(gpui::px(420.), gpui::px(220.));
+        if flag("--tiny-tab").as_deref() == Some("home") {
+            self.tiny_state.phone_tab = pane::PhoneTab::Home;
+        }
         if let Some(ix) = flag("--tiny-room").and_then(|n| n.parse::<usize>().ok()) {
             self.tiny_state.channel = rooms.get(ix).cloned();
         }

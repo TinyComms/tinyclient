@@ -14,6 +14,12 @@ use gpui::{div, prelude::*, px, Context, Div, MouseButton, Rgba, SharedString, S
 use protocol::{Badge, Conversation, ConversationKind, Key, Mark, Network, Receipt, Special};
 use std::rc::Rc;
 
+/// Leave the title and time intact before adding a separator and at least six letters of context.
+fn context_fits(available: f32, title_chars: usize, stamp_chars: usize, scale: f32) -> bool {
+    let fixed_text = stamp_chars as f32 * 6.5 + title_chars.min(24) as f32 * 7.6;
+    available > (fixed_text + 6. * 7. + 14.) * scale
+}
+
 /// How a list draws its two-line rows.
 #[derive(Clone, Copy, Default)]
 pub struct Look {
@@ -60,6 +66,16 @@ pub fn strip_me<'a>(preview: &'a str, me: &str) -> &'a str {
         Some(rest) if rest.is_empty() || rest.starts_with([' ', ',', ':']) => rest.trim_start_matches([',', ':']).trim_start(),
         _ => preview,
     }
+}
+
+/// Resolving a name reads a person from the hub. Ordinary previews never need those reads.
+fn strip_my_mention(preview: &str, names: impl Iterator<Item = String>) -> &str {
+    if !preview.starts_with('@') {
+        return preview;
+    }
+    names.map(|name| strip_me(preview, &name))
+        .find(|stripped| stripped.len() != preview.len())
+        .unwrap_or(preview)
 }
 
 /// The words a stored preview uses for an attachment, and the glyph that goes before them.
@@ -180,23 +196,21 @@ impl Shell {
         self.snapshot.as_ref().is_some_and(|snapshot| snapshot.signed_in().len() >= 2)
     }
 
-    /// The names I go by: this account's me, and the people the other accounts are (a
-    /// workspace account is named for the workspace, so its own name may be unknown).
-    fn my_names(&self, c: &Conversation) -> Vec<String> {
+    /// Try the current account first. A workspace can be named for the workspace itself,
+    /// so only Discord and Telegram fall back to their account names.
+    fn preview_text<'a>(&self, c: &'a Conversation) -> &'a str {
         let Some(snapshot) = self.snapshot.as_ref() else {
-            return Vec::new();
+            return &c.preview;
         };
         let hub = self.people_state.hub();
-        let mut names: Vec<String> = Vec::new();
-        let ordered = snapshot.accounts.iter().filter(|a| a.key == c.key.account()).chain(snapshot.accounts.iter().filter(|a| a.key != c.key.account()));
-        for account in ordered {
+        let current = |a: &protocol::AccountStatus| a.key.network == c.key.network && a.key.account == c.key.account;
+        let ordered = snapshot.accounts.iter().filter(|a| current(a)).chain(snapshot.accounts.iter().filter(|a| !current(a)));
+        let names = ordered.filter_map(|account| {
             let me = Key::new(&account.key, account.me.clone());
-            let name = hub.person(&me).map(|person| person.name).or_else(|| matches!(account.key.network, Network::Discord | Network::Telegram).then(|| account.name.clone()));
-            if let Some(name) = name.filter(|name| !name.is_empty() && !names.contains(name)) {
-                names.push(name);
-            }
-        }
-        names
+            hub.person(&me).map(|person| person.name)
+                .or_else(|| matches!(account.key.network, Network::Discord | Network::Telegram).then(|| account.name.clone()))
+        });
+        strip_my_mention(&c.preview, names)
     }
 
     /// The picture of a conversation: a person round with their presence, a group as two of its
@@ -316,8 +330,10 @@ impl Shell {
         }
         // A muted row is one grey throughout (C7): `color` is already its faint.
         let quiet = |lit: Rgba| if c.muted { color } else { lit };
-        if let Some(doing) = self.doing(c, c.muted.then_some(color)).filter(|_| look.status) {
-            return doing;
+        if look.status {
+            if let Some(doing) = self.doing(c, c.muted.then_some(color)) {
+                return doing;
+            }
         }
         let draft = self.draft_of(c);
         if !draft.is_empty() && c.badge() == Badge::None {
@@ -329,8 +345,7 @@ impl Shell {
         if self.age_gated(c) {
             return line.text_color(color).child(AGE_GATE_LINE);
         }
-        let names = self.my_names(c);
-        let preview = names.iter().map(|me| strip_me(&c.preview, me)).find(|stripped| stripped.len() != c.preview.len()).unwrap_or(&c.preview);
+        let preview = self.preview_text(c);
         if preview.starts_with("Missed call") {
             let tone = quiet(theme::danger());
             return line
@@ -396,9 +411,10 @@ impl Shell {
         let surface = theme::row_surface(selected);
         let several = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.accounts_of(c.key.network) > 1);
         let place = (look.context && (!c.kind.is_direct() || several) && !c.space_title.is_empty()).then(|| c.space_title.clone()).unwrap_or_default();
-        let account_name = self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&c.key.account()).map(|account| account.name.clone())).unwrap_or_default();
-        let labeled = if c.key.network == Network::Discord {
-            super::switcher::discord_context(&place, &account_name, several)
+        let labeled = if c.key.network == Network::Discord && several {
+            let account_name = self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&c.key.account()))
+                .map(|account| account.name.as_str()).unwrap_or_default();
+            super::switcher::discord_context(&place, account_name, several)
         } else {
             place
         };
@@ -415,17 +431,15 @@ impl Shell {
         };
         // The Space gives way first and goes when fewer than six letters of it would show (C11).
         let avatar_size = theme::row_avatar();
-        let mark_w = if name_mark(c).is_some() { 56. } else { 0. };
+        let badge = name_mark(c);
+        let mark_w = if badge.is_some() { 56. } else { 0. };
         let pin_w = if look.pin && c.pin.is_some() { 18. } else { 0. };
-        let scale = (13. + theme::text_step() as f32) / 13.;
+        let scale = f32::from(theme::sized(13.)) / 13.;
         let room = self.sidebar_state.width.get() - 2. * theme::INSET - 16. - avatar_size - 10. - 12.
             - if look.mark { 20. } else { 0. }
             - pin_w
-            - mark_w
-            - stamp.len() as f32 * 6.5 * scale
-            - title.chars().count().min(24) as f32 * 7.6 * scale;
-        // Six letters and the ellipsis, or nothing.
-        let context = context.filter(|_| room > (6. * 7. + 14.) * scale);
+            - mark_w;
+        let context = context.filter(|_| context_fits(room, title.chars().count(), stamp.chars().count(), scale));
         let has_context = context.is_some();
         let title_el = div()
             .min_w_0()
@@ -449,7 +463,7 @@ impl Shell {
             .map(|line| match context {
                 Some(context) => line
                     .child(title_el)
-                    .children(name_mark(c))
+                    .children(badge)
                     .child(div().flex_1().min_w_0().truncate().type_small().text_color(faint).child(format!("· {}", one_line(&context)))),
                 None => line.child(
                     div()
@@ -460,7 +474,7 @@ impl Shell {
                         .items_center()
                         .gap(px(6.))
                         .child(title_el)
-                        .children(name_mark(c)),
+                        .children(badge),
                 ),
             })
             .when(!stamp.is_empty(), |line| {
@@ -497,7 +511,9 @@ impl Shell {
             );
         let (picked, menu_row) = (c.clone(), c.clone());
         let accessible = c.clone();
-        let row = list_row(row_id(id, &c.key), theme::row_height(theme::ROW_TWO), selected, focused, content)
+        // Keep the target visible while the pointer moves into its menu, without changing selection.
+        let menu_open = matches!(&self.layout_state.menu, Some(Menu::Row(row, _)) if row.key == c.key);
+        let row = list_row(row_id(id, &c.key), theme::row_height(theme::ROW_TWO), selected || menu_open, focused, content)
             .role(gpui::Role::ListItem)
             .aria_label(conversation_label(c))
             .aria_selected(selected)
@@ -529,6 +545,7 @@ impl Shell {
             )
         };
         row.on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+            cx.stop_propagation();
             this.open_menu(Menu::Row(menu_row.clone(), event.position), cx);
         }))
     }
@@ -620,6 +637,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn context_yields_to_the_chat_name_and_time_at_large_text_sizes() {
+        assert!(context_fits(185., 9, 3, 1.));
+        assert!(!context_fits(185., 9, 3, 1.7));
+        assert!(!context_fits(130., 9, 3, 1.));
+    }
+
+    #[test]
     fn multiline_previews_and_drafts_stay_on_one_sidebar_line() {
         for (text, expected) in [
             ("@everyone\n\nWe will be performing network upgrade…", "@everyone We will be performing network upgrade…"),
@@ -631,6 +655,19 @@ mod tests {
         }
         assert!(matches!(one_line("You: Nice."), std::borrow::Cow::Borrowed(_)));
         assert_eq!(one_line("two  spaces"), "two  spaces");
+    }
+
+    #[test]
+    fn preview_looks_up_names_only_for_leading_mentions_and_stops_at_the_first_match() {
+        let names = || ["Someone", "Robin", "Robin Vale"].into_iter().map(str::to_owned);
+        for text in ["", "Photo", "hello @Robin", "Meeting tomorrow"] {
+            assert_eq!(strip_my_mention(text, names().inspect(|_| panic!("unnecessary lookup"))), text);
+        }
+        let mut reads = 0;
+        let stripped = strip_my_mention("@Robin Vale hi", names().inspect(|_| reads += 1));
+        assert_eq!(stripped, "Vale hi");
+        assert_eq!(reads, 2, "the current account's name takes precedence");
+        assert_eq!(strip_my_mention("@other hi", names()), "@other hi");
     }
 
     #[test]

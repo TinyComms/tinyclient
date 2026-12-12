@@ -17,6 +17,24 @@ use std::sync::{Arc, Mutex};
 
 static NEXT: AtomicI64 = AtomicI64::new(1);
 
+// Android delivers system Back on the Activity thread. Wake the owning GPUI window
+// immediately, including when no frames are being drawn. Rebind on Activity restart.
+static BACK: Mutex<Option<futures_channel::mpsc::UnboundedSender<()>>> = Mutex::new(None);
+
+pub(crate) fn back_events() -> futures_channel::mpsc::UnboundedReceiver<()> {
+    let (sender, events) = futures_channel::mpsc::unbounded();
+    *BACK.lock().unwrap_or_else(|err| err.into_inner()) = Some(sender);
+    events
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_tinyclient_app_TinyPlatform_nativeBack(_env: JNIEnv, _class: JClass) -> jni::sys::jboolean {
+    catch_unwind(|| {
+        let sender = BACK.lock().unwrap_or_else(|err| err.into_inner());
+        u8::from(sender.as_ref().is_some_and(|tx| tx.unbounded_send(()).is_ok()))
+    }).unwrap_or(0)
+}
+
 /// A fresh number for something Java will name back.
 pub fn next_id() -> i64 {
     NEXT.fetch_add(1, Ordering::Relaxed)

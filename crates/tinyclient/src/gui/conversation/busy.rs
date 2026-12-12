@@ -1,16 +1,14 @@
 //! When the open conversation shows that it is waiting on data.
 //!
-//! The pane is waiting while a page of history is on its way, a file it drew is not on disk
-//! yet, or it has no messages at all, which is how a conversation opened for the first time
-//! looks while chatd fetches its history from the network. Most waits are over in a few milliseconds, and a mark that flashed for each would be
-//! noise, so it appears only after a wait has lasted [`DELAY`], stays [`HOLD`] once it has, and
-//! gives up after [`GIVE_UP`] so a file that never lands cannot leave it on for good.
+//! A blank conversation has one centered status. Once there are messages, the only
+//! background feedback is a hairline under the header, clear of the rows and composer.
 
 use std::time::{Duration, Instant};
 
 use super::icons::{icon, Icon};
-use crate::gui::theme;
-use gpui::{prelude::*, px, radians, Animation, AnimationExt, Div, Stateful, Transformation};
+use crate::gui::components::{glyph, spoken};
+use crate::gui::theme::{self, Type};
+use gpui::{div, prelude::*, px, radians, relative, Animation, AnimationExt, Div, Stateful, Transformation};
 
 /// How long a wait goes on before the mark shows.
 pub const DELAY: Duration = Duration::from_millis(400);
@@ -19,25 +17,72 @@ pub const HOLD: Duration = Duration::from_millis(600);
 /// How long one wait may keep the mark up.
 pub const GIVE_UP: Duration = Duration::from_secs(15);
 
-/// The mark: a small arc turning in the strip under the last message, above the composer, at the
-/// left, in line with the messages' text. It takes no room, so nothing moves when it comes and goes.
-pub fn mark() -> Stateful<Div> {
-    let arc = icon(Icon::Loader, 24., theme::text_faint());
-    let arc = if crate::gui::app::reduce_motion() {
-        arc.into_any_element()
+/// chatd can answer from an empty cache before its network backfill starts. Once this
+/// grace period ends, describe what is on screen without claiming the channel is new.
+const BACKFILL: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Surface {
+    #[default]
+    Hidden,
+    Blank,
+    History,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Loading,
+    Empty,
+    Background,
+}
+
+pub struct Presentation {
+    pub status: Option<Status>,
+    pub wake: Option<Duration>,
+}
+
+pub fn mark(status: Status) -> Stateful<Div> {
+    let still = crate::gui::app::reduce_motion();
+    if status == Status::Background {
+        let line = div().absolute().h_full().w(relative(0.25)).bg(theme::accent());
+        let segment = if still {
+            line.left(relative(0.375)).into_any_element()
+        } else {
+            line.with_animation(
+                "history-progress",
+                Animation::new(Duration::from_millis(1600)).repeat(),
+                |line, phase| line.left(relative(0.375 * (1. - (phase * std::f32::consts::TAU).cos()))),
+            ).into_any_element()
+        };
+        return spoken(gpui::Role::Status, "Loading").absolute().top_0().left_0().w_full().h(px(2.)).child(segment);
+    }
+    let (words, symbol) = if status == Status::Empty {
+        ("No messages to show", glyph("icons/message-square.svg", 16., theme::text_faint()).into_any_element())
     } else {
-        arc.with_animation(
-            "busy-mark-turning",
-            Animation::new(Duration::from_millis(900)).repeat(),
-            |arc, turned| arc.with_transformation(Transformation::rotate(radians(turned * std::f32::consts::TAU))),
-        )
-        .into_any_element()
+        let arc = icon(Icon::Loader, 16., theme::text_soft());
+        let arc = if still {
+            arc.into_any_element()
+        } else {
+            arc.with_animation(
+                "history-loading",
+                Animation::new(Duration::from_millis(900)).repeat(),
+                |arc, turn| arc.with_transformation(Transformation::rotate(radians(turn * std::f32::consts::TAU))),
+            ).into_any_element()
+        };
+        ("Loading messages…", arc)
     };
-    crate::gui::components::spoken(gpui::Role::Status, "Loading").absolute().bottom(px(0.)).left(px(theme::PANE_PAD)).child(arc)
+    spoken(gpui::Role::Status, words)
+        .absolute().inset_0()
+        .flex().items_center().justify_center()
+        .px(px(theme::PANE_PAD)).gap(px(8.))
+        .type_ui().text_color(theme::text_soft())
+        .child(div().flex_none().child(symbol))
+        .child(div().min_w_0().child(words))
 }
 
 #[derive(Default)]
 pub struct Busy {
+    surface: Surface,
     /// When the wait now going on began.
     since: Option<Instant>,
     /// The wait the mark was shown for, and when it appeared: (the wait's start, the mark's).
@@ -53,6 +98,31 @@ pub struct Verdict {
 }
 
 impl Busy {
+    pub fn present(&mut self, surface: Surface, waiting: bool, now: Instant) -> Presentation {
+        // A hold must never carry a centered loader over newly arrived messages or Retry.
+        if self.surface != surface {
+            self.reset();
+            self.surface = surface;
+        }
+        if surface == Surface::Hidden {
+            return Presentation { status: None, wake: None };
+        }
+        let blank = surface == Surface::Blank;
+        let verdict = self.observe(waiting || blank, now);
+        if blank {
+            let elapsed = now.saturating_duration_since(self.since.unwrap_or(now));
+            let limit = if waiting { GIVE_UP } else { BACKFILL };
+            if elapsed >= limit {
+                return Presentation { status: Some(Status::Empty), wake: None };
+            }
+            return Presentation {
+                status: verdict.visible.then_some(Status::Loading),
+                wake: verdict.wake.map(|wake| wake.min(limit - elapsed)),
+            };
+        }
+        Presentation { status: verdict.visible.then_some(Status::Background), wake: verdict.wake }
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -106,6 +176,26 @@ mod tests {
 
     fn at(start: Instant, millis: u64) -> Instant {
         start + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn an_empty_cache_stops_spinning_and_the_first_message_clears_the_status_immediately() {
+        let start = Instant::now();
+        let mut busy = Busy::default();
+        let first = busy.present(Surface::Blank, false, start);
+        assert_eq!(first.status, None);
+        assert_eq!(first.wake, Some(DELAY));
+        let waiting = busy.present(Surface::Blank, false, at(start, 500));
+        assert_eq!(waiting.status, Some(Status::Loading));
+        assert_eq!(waiting.wake, Some(Duration::from_millis(3500)));
+        assert_eq!(busy.present(Surface::Blank, false, at(start, 4000)).status, Some(Status::Empty));
+        assert_eq!(busy.present(Surface::History, false, at(start, 4010)).status, None);
+
+        busy.present(Surface::Blank, true, at(start, 5000));
+        assert_eq!(busy.present(Surface::Blank, true, at(start, 5500)).status, Some(Status::Loading));
+        assert_eq!(busy.present(Surface::History, true, at(start, 5510)).status, None);
+        assert_eq!(busy.present(Surface::History, true, at(start, 6010)).status, Some(Status::Background));
+        assert_eq!(busy.present(Surface::Hidden, false, at(start, 6020)).status, None);
     }
 
     #[test]

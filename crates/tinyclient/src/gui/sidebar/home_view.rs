@@ -548,23 +548,11 @@ impl Shell {
                 .unwrap_or_default(),
             (Mode::Network(_), Some(_)) => state.home.drilled.iter().cloned().map(Item::Chat).collect(),
             (Mode::Network(Network::Discord), None) | (Mode::Space(Key { network: Network::Discord, .. }), None) => {
-                let spaces: Vec<protocol::Space> = self.spaces.iter().filter(|s| s.key.network == Network::Discord).cloned().collect();
                 let open_space = match &state.mode {
-                    Mode::Space(space) => Some(space.id.clone()),
-                    _ => self.snapshot.as_ref().and_then(|s| s.open.as_ref()).and_then(|open| open.space.clone()),
+                    Mode::Space(space) => Some(space.id.as_str()),
+                    _ => self.snapshot.as_ref().and_then(|s| s.open.as_ref()).and_then(|open| open.space.as_deref()),
                 };
-                let items = home::discord(&state.home, &spaces, open_space.as_deref(), state.home_unread);
-                // The servers' indexes are into the shell's whole list of Spaces.
-                items
-                    .into_iter()
-                    .map(|item| match item {
-                        Item::Space { index, child, open } => {
-                            let at = self.spaces.iter().position(|s| s.key == spaces[index].key).unwrap_or(index);
-                            Item::Space { index: at, child, open }
-                        }
-                        other => other,
-                    })
-                    .collect()
+                home::discord(&state.home, &self.spaces, open_space, state.home_unread)
             }
             (Mode::Network(Network::Telegram), None) => home::telegram(&state.home),
             (Mode::Network(Network::Signal), None) => home::signal(&state.home),
@@ -579,8 +567,7 @@ impl Shell {
         };
         let news = if self.sidebar_state.mode.network() == Some(Network::Discord) && self.sidebar_state.drill.is_none() {
             let state = &self.sidebar_state;
-            let spaces: Vec<protocol::Space> = self.spaces.iter().filter(|s| s.key.network == Network::Discord).cloned().collect();
-            home::discord(&state.home, &spaces, None, true).iter().filter(|item| matches!(item, Item::Chat(_) | Item::Space { .. } | Item::Folder { .. })).count() as u32
+            home::discord(&state.home, &self.spaces, None, true).iter().filter(|item| matches!(item, Item::Chat(_) | Item::Space { .. } | Item::Folder { .. })).count() as u32
         } else {
             0
         };
@@ -927,6 +914,7 @@ impl Shell {
                 let label = which.label();
                 let mut row = section_header(label, first)
                     .id(("home-section", ix))
+                    .when(phone, |row| row.h(px(theme::row_height(theme::ROW_ONE))).pb(px(0.)).items_center())
                     .pr(px(theme::PANE_PAD))
                     .cursor_pointer()
                     .role(gpui::Role::Button)
@@ -944,7 +932,8 @@ impl Shell {
                     if can_group {
                         row = row.child(
                             icon_button("discord-new-group", "icons/plus.svg", false)
-                                .size(px(20.))
+                                .aria_label("New group DM")
+                                .size(px(if phone { crate::gui::phone::tokens::TOUCH } else { 20. }))
                                 .tooltip(tip("New group DM", None))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, window, cx| this.open_switcher("@", window, cx))),
@@ -1294,6 +1283,9 @@ impl Shell {
             div().absolute().left(px(16.)).top_0().bottom_0().w(px(3.)).bg(color).opacity(0.7)
         });
         list_row(super::row_id("space", &space.key), theme::row_height(theme::ROW_ONE), here, focused, content)
+            .role(gpui::Role::ListItem)
+            .aria_label(space.name.clone())
+            .aria_selected(here)
             .tooltip(crate::gui::components::tip(space.name.clone(), None))
             .relative()
             .children(spine)

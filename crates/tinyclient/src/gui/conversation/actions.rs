@@ -637,6 +637,11 @@ fn sheet_quick(width: f32, adds: bool) -> usize {
     discs.saturating_sub(usize::from(adds)).clamp(1, 6)
 }
 
+/// A landscape window still keeps reactions and actions within thumb reach.
+fn sheet_width(width: f32, left: f32, right: f32) -> f32 {
+    (width - left - right).clamp(0., 480.)
+}
+
 fn glyph_of(emoji: &str) -> Div {
     div().text_size(px(15.)).line_height(px(20.)).child(SharedString::from(emoji::display(emoji)))
 }
@@ -2413,12 +2418,14 @@ impl Pane {
     }
 
     /// A phone's message menu: a sheet from the bottom with the message it is about, the quick
-    /// reactions as a row of 44 pt discs, then the desktop menu's groups as 48 pt rows. What opens
-    /// a list beside the desktop menu (Seen by, Remind me) is spelled out in the sheet.
+    /// reactions as a row of 44 pt discs, then the desktop menu's groups as 48 pt rows.
+    /// Reminder choices expand in place so Copy and Select stay near the top.
     fn menu_sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::gui::composer::picker::{sheet_panel, sheet_scrim};
         use crate::gui::phone::tokens::{self, PhoneType};
-        let Menu { message, at, reminder, .. } = self.menu.as_ref()?;
+        let Menu { message, at, reminder, sub, sub_cursor, .. } = self.menu.as_ref()?;
+        let expanded = *sub == Some(Submenu::Remind);
+        let width = sheet_width(f32::from(window.viewport_size().width), tokens::safe_left(), tokens::safe_right());
         let reminder = *reminder;
         let can = self.can(message);
         let network = self.network_label();
@@ -2428,6 +2435,9 @@ impl Pane {
             let tone = if danger { theme::danger() } else { theme::text() };
             div()
                 .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(words.clone())
+                .flex_none()
                 .h(px(row_height))
                 .mx(px(8.))
                 .px(px(12.))
@@ -2436,6 +2446,7 @@ impl Pane {
                 .items_center()
                 .gap(px(14.))
                 .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()))
                 .active(|style| style.bg(theme::pressed()))
                 .child(crate::gui::components::glyph(icon, 20., if danger { theme::danger() } else { theme::text_soft() }))
                 .child(
@@ -2513,7 +2524,7 @@ impl Pane {
             if can.act && !message.protected {
                 let label = if can.forward { "Forward…" } else { "Copy to…" };
                 respond.push(
-                    row("sheet-forward".into(), "icons/corner-up-right.svg", label.into(), false)
+                    row("sheet-forward".into(), "icons/send-horizontal.svg", label.into(), false)
                         .on_click(then(|this, message, window, cx| {
                             let native = this.can(message).forward;
                             this.open_forward(message.clone(), native, window, cx);
@@ -2552,14 +2563,26 @@ impl Pane {
                 );
             }
             if can.remind {
-                for (ix, when) in remind_rows(reminder).into_iter().enumerate() {
-                    let words = match (when, reminder) {
-                        (RemindIn::Cancel, Some(due)) => format!("Cancel reminder ({})", time::tooltip(due)),
-                        (RemindIn::Tomorrow, _) => "Remind me tomorrow at 9:00".to_owned(),
-                        _ => format!("Remind me {}", when.label().to_lowercase()),
-                    };
+                let title = if reminder.is_some() { "Change reminder" } else { "Remind me" };
+                let chevron = if expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" };
+                own.push(
+                    row("sheet-reminder".into(), "icons/clock.svg", title.into(), false)
+                        .aria_expanded(expanded)
+                        .child(crate::gui::components::glyph(chevron, 16., theme::text_faint()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if expanded {
+                                this.hide_sub(cx);
+                            } else {
+                                this.show_sub(Submenu::Remind, cx);
+                            }
+                        }))
+                        .into_any_element(),
+                );
+                for (ix, when) in remind_rows(reminder).into_iter().enumerate().filter(|_| expanded) {
                     own.push(
-                        row(("sheet-remind", ix).into(), "icons/clock.svg", words.into(), false)
+                        row(("sheet-remind", ix).into(), "icons/clock.svg", when.label().into(), false)
+                            .pl(px(36.))
+                            .when(*sub_cursor == ix, |choice| choice.bg(theme::selected()))
                             .on_click({
                                 let target = message.clone();
                                 cx.listener(move |this, _, _, cx| {
@@ -2747,7 +2770,7 @@ impl Pane {
             let adds = self.adds(message);
             // As many 44 pt discs as fit 8 apart inside the 16 pt gutters: six and the picker at
             // 390, five and the picker at 360.
-            let fit = sheet_quick(f32::from(window.viewport_size().width), adds);
+            let fit = sheet_quick(width, adds);
             let quick = emoji::quick(self.rules(), &message.reactions, fit);
             let disc = |id: ElementId| {
                 div()
@@ -2813,13 +2836,25 @@ impl Pane {
                     .into_any_element()
             })
             .collect();
-        let panel = sheet_panel()
-            .max_h(px(f32::from(window.viewport_size().height) * 0.85))
+        // Keep the grab handle still. Scroll everything else together, including
+        // previews and reactions that can fill a short screen on their own.
+        let contents = div()
+            .id("sheet-rows")
+            .flex_initial()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .child(about)
             .child(div().flex_none().h(px(1.)).bg(theme::hairline()))
-            .children(reacted_by)
             .children(quick_row.map(|strip| div().flex_none().flex().flex_col().child(strip).child(div().h(px(1.)).mt(px(4.)).bg(theme::hairline()))))
-            .child(div().id("sheet-rows").flex_1().min_h_0().overflow_y_scroll().pt(px(4.)).flex().flex_col().children(rows));
+            .children(reacted_by)
+            .children(rows);
+        let panel = sheet_panel()
+            .w(px(width))
+            .self_center()
+            .max_h(px(f32::from(window.viewport_size().height) * 0.85))
+            .child(contents);
         let scrim = sheet_scrim(window)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_menu(cx)))
             .child(panel);
@@ -3024,7 +3059,7 @@ impl Pane {
             }
             if can.act && !message.protected {
                 let label = if can.forward { "Forward…" } else { "Copy to…" };
-                respond.push(item("forward", "icons/corner-up-right.svg", label.into(), None, MenuAct::Forward));
+                respond.push(item("forward", "icons/send-horizontal.svg", label.into(), None, MenuAct::Forward));
             }
             // The message itself.
             let mut own = Vec::new();
@@ -3436,18 +3471,20 @@ impl Pane {
         let picking = self.picker.as_ref()?;
         let place = Place::Pointer(picking.at);
         let viewport = window.viewport_size();
+        let width = emoji::WIDTH.min((f32::from(viewport.width) - 16.).max(200.));
         let room = max_height(
             place,
             (f32::from(viewport.width), f32::from(viewport.height)),
         );
         picking.picker.update(cx, |picker, cx| {
+            picker.set_width(width, cx);
             picker.set_height(room.min(emoji::HEIGHT), cx)
         });
         let toggle = self.super_react_toggle(picking.burst, cx);
         let panel = popover()
             .p(px(0.))
-            .w(px(emoji::WIDTH))
-            .max_w(px(emoji::WIDTH))
+            .w(px(width))
+            .max_w(px(width))
             .flex()
             .flex_col()
             .children(toggle)
@@ -4938,6 +4975,14 @@ mod tests {
         assert!(reactors_stale(&message, "🎉", false, 3, false), "the reaction is gone");
         message.reactions[0].burst = 0;
         assert!(reactors_stale(&message, "🔥", true, 2, false));
+    }
+
+    #[test]
+    fn message_sheet_keeps_reactions_in_the_usable_width() {
+        assert_eq!(sheet_width(390., 0., 0.), 390.);
+        assert_eq!(sheet_width(760., 36., 36.), 480.);
+        assert_eq!(sheet_width(390., 12., 18.), 360.);
+        assert_eq!(sheet_quick(sheet_width(390., 12., 18.), true), 5);
     }
 
     #[test]

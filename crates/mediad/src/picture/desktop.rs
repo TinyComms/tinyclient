@@ -1369,9 +1369,17 @@ fn fetch() -> &'static Mutex<Fetch> {
     FETCH.get_or_init(|| Mutex::new(Fetch::Idle))
 }
 
+/// A local attachment preview may use an installed decoder, never fetch one.
+fn local_codecs_only() -> bool {
+    crate::out::var_os("TINYCLIENT_MEDIAD_LOCAL_CODECS_ONLY").is_some()
+}
+
 /// Starts the download when the binary is not here yet, and returns at once. One already on
 /// disk (a download that worked before is kept for every start after it) needs no network.
 pub fn warm() {
+    if local_codecs_only() {
+        return;
+    }
     let Ok(path) = library_path() else {
         return;
     };
@@ -1429,6 +1437,11 @@ fn load_api() -> Result<OpenH264API, String> {
     let path = library_path()?;
     if let Some(api) = open_cached(&path) {
         return Ok(api);
+    }
+    // CODEC_LATER makes playback wait for a download. A poster needs an
+    // immediate, final answer so the composer can keep its metadata tile.
+    if local_codecs_only() {
+        return Err("OpenH264 is not installed.".to_owned());
     }
     match fetch().lock() {
         Ok(state) => match &*state {

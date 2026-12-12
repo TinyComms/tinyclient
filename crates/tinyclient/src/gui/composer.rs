@@ -744,8 +744,42 @@ fn supports_formatting(network: Network) -> bool {
     format::supports_any(network)
 }
 
-/// Minimum composer dock width (in pt) required to lay out the leading action, all formatting
-/// button groups, and the right-hand send controls on a single unified bottom toolbar row.
+/// Keep a long SIM or channel label from pushing Send out of the card.
+const SEND_AS_WIDTH: f32 = 76.;
+
+/// Two SIMs can have the same carrier. Keep the last digits of the already masked
+/// number visible even when neither carrier name would fit in the control.
+fn sender_label(network: Network, sender: &protocol::SendAs) -> String {
+    if network == Network::Messages {
+        if let Some((_, masked)) = sender.detail.rsplit_once('·') {
+            // Messages preserves the country code and only the final two digits.
+            let mut digits = masked.chars().rev().take_while(|&c| c != '•').filter(char::is_ascii_digit);
+            if let (Some(last), Some(previous)) = (digits.next(), digits.next()) {
+                return format!("••{previous}{last}");
+            }
+        }
+    }
+    sender.label.clone()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormatLayout {
+    Inline,
+    Separate,
+    Hidden,
+}
+
+fn format_layout(phone: bool, thread: bool, expanded: bool, card_width: f32, inline_width: f32) -> FormatLayout {
+    if phone && !expanded {
+        FormatLayout::Hidden
+    } else if !phone && !thread && card_width >= inline_width {
+        FormatLayout::Inline
+    } else {
+        FormatLayout::Separate
+    }
+}
+
+/// Minimum card width including its border, toolbar padding, and the spacer before Send.
 pub(super) fn unified_toolbar_min_width(
     network: Network,
     has_leading: bool,
@@ -756,13 +790,14 @@ pub(super) fn unified_toolbar_min_width(
     let groups = format::toolbar_groups(network);
     let buttons: usize = groups.iter().map(Vec::len).sum();
     let dividers = groups.len().saturating_sub(1);
-    let inner_gaps = buttons.saturating_sub(groups.len());
-    let fmt_w = buttons as f32 * theme::CONTROL + inner_gaps as f32 * 1. + dividers as f32 * 7.;
+    // Dividers are children of the flex row too, with a 1 pt gap on each side.
+    let gaps = (buttons + dividers).saturating_sub(1);
+    let fmt_w = buttons as f32 * theme::CONTROL + gaps as f32 + dividers as f32 * 7.;
     let left_w = if has_leading { theme::CONTROL + 9. } else { 0. };
-    let right_count = usize::from(has_smile) + usize::from(has_mic) + 1;
-    let right_w = right_count as f32 * (theme::CONTROL + 4.) + if has_sim { 76. } else { 0. };
-    // Horizontal padding (12) + breathing room between format groups and right actions (12).
-    left_w + fmt_w + right_w + 24.
+    let sim_w = if has_sim { SEND_AS_WIDTH + 4. } else { 0. };
+    let smile_w = if has_smile { theme::CONTROL + if has_mic { 2. } else { 4. } } else { 0. };
+    let mic_w = if has_mic { theme::CONTROL + 4. } else { 0. };
+    2. + 12. + left_w + fmt_w + 6. + sim_w + smile_w + mic_w + theme::CONTROL
 }
 
 pub struct Composer {
@@ -817,6 +852,7 @@ pub struct Composer {
     /// The chip whose description is being typed, and the field.
     alt_for: Option<(u64, Entity<TextInput>)>,
     thumbs: Images,
+    video_posters: tray::VideoPosters,
     drag: Option<DragOver>,
     // The picker and `:`.
     picking: Option<Picking>,
@@ -836,6 +872,7 @@ pub struct Composer {
     counts: HashMap<Key, (Option<u32>, Option<u32>)>,
     send_menu: bool,
     actions_menu: bool,
+    phone_format_open: bool,
     mic_menu: bool,
     subject_open: bool,
     /// The day whose hours are open in the send menu. None: the presets and the days.
@@ -1086,6 +1123,7 @@ impl Composer {
             alt_for: None,
             // Chips and the `:` list are small: each moving one holds little.
             thumbs: Images::with_limits(crate::frames::SMALL),
+            video_posters: tray::VideoPosters::default(),
             drag: None,
             picking: None,
             colon: None,
@@ -1098,6 +1136,7 @@ impl Composer {
             counts: HashMap::new(),
             send_menu: false,
             actions_menu: false,
+            phone_format_open: false,
             mic_menu: false,
             subject_open: false,
             schedule_day: None,
@@ -1751,6 +1790,7 @@ impl Composer {
         self.save_draft(cx);
         self.send_menu = false;
         self.actions_menu = false;
+        self.phone_format_open = false;
         self.mic_menu = false;
         self.subject_open = false;
         self.schedule_day = None;
@@ -1981,6 +2021,8 @@ impl Composer {
             self.actions_menu = false;
             self.mic_menu = false;
             self.schedule_day = None;
+        } else if self.phone_format_open && crate::gui::phone::active() {
+            self.phone_format_open = false;
         } else if self.poll_composer.take().is_some()
             || self.location_composer.take().is_some()
             || self.thread_composer.take().is_some()
@@ -2032,6 +2074,14 @@ impl Composer {
             self.schedule_at = None;
             return;
         }
+        // An unavailable replacement must not silently become a caption-only edit.
+        // The caption below the card follows the live tray, including conversions.
+        if attach::blocking_chip(&self.tray).is_some() {
+            self.schedule_at = None;
+            self.send_menu = false;
+            cx.notify();
+            return;
+        }
         if self.editing.is_some() {
             self.schedule_at = None;
             self.save_edit(&target, cx);
@@ -2063,12 +2113,6 @@ impl Composer {
                 self.caption = Some(("Write a message to schedule.".to_owned(), Tone::Refused));
                 cx.notify();
             }
-            return;
-        }
-        if let Some(why) = attach::blocker(&self.tray) {
-            self.schedule_at = None;
-            self.caption = Some((why, Tone::Refused));
-            cx.notify();
             return;
         }
         if !live() {
@@ -2198,6 +2242,7 @@ impl Composer {
         self.importance = protocol::Importance::Normal;
         self.broadcast = false;
         self.effect = None;
+        self.phone_format_open = false;
         let (shown, wire) = match as_file {
             true => (String::new(), String::new()),
             false => {
@@ -5307,8 +5352,43 @@ impl Composer {
             }))
     }
 
-    /// Grouped formatting buttons for the current network, always visible with live active states.
-    /// A click does not steal focus from the field: the card's own press would, so the button stops it.
+    /// Keep the phone's formatting tools out of the way until requested, including in a thread.
+    fn phone_format_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let open = self.phone_format_open;
+        div()
+            .id("phone-format-toggle")
+            .role(gpui::Role::Button)
+            .aria_label("Text formatting")
+            .aria_expanded(open)
+            .tab_index(0)
+            .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+            .size(px(card_control()))
+            .flex_none()
+            .rounded(px(theme::R_CONTROL))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(16.))
+            .line_height(px(20.))
+            .font_weight(theme::SEMIBOLD)
+            .text_color(if open { theme::accent_text() } else { theme::text_soft() })
+            .when(open, |button| button.bg(theme::accent_soft()))
+            .when(!open, |button| button.hover(|style| style.bg(theme::hover())))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.actions_menu = false;
+                this.send_menu = false;
+                this.mic_menu = false;
+                this.close_picker(cx);
+                this.phone_format_open = !this.phone_format_open;
+                cx.notify();
+            }))
+            .child("Aa")
+    }
+
+    /// Grouped formatting buttons for the current network. Stop the card's own press to
+    /// preserve the selection while applying a style.
     fn format_controls(&self, network: Network, wrap: bool, cx: &mut Context<Self>) -> Div {
         let phone = crate::gui::phone::active();
         let active = {
@@ -5316,19 +5396,21 @@ impl Composer {
             format::active(input.text(), input.selection())
         };
         let groups = format::toolbar_groups(network);
-        let btn_size = if phone { 32. } else { theme::CONTROL };
-        let icon_size = if phone { 16. } else { 15. };
+        let btn_size = card_control();
+        let icon_size = if phone { 18. } else { 15. };
         let mut bar = div()
             .flex()
             .items_center()
             .when(wrap, |bar| bar.flex_wrap().gap(px(2.)))
             .when(!wrap, |bar| bar.flex_none().gap(px(1.)));
         for (group_ix, group) in groups.into_iter().enumerate() {
-            if group_ix > 0 {
+            // Keep separators on the single-line toolbar. In a compact row a trailing
+            // divider can push just one control onto a line by itself.
+            if group_ix > 0 && !wrap {
                 bar = bar.child(
                     div()
                         .w(px(1.))
-                        .h(px(if phone { 16. } else { 14. }))
+                        .h(px(14.))
                         .mx(px(3.))
                         .flex_none()
                         .bg(theme::hairline()),
@@ -5343,6 +5425,8 @@ impl Composer {
                         .id(spec.id)
                         .role(gpui::Role::Button)
                         .aria_label(spec.name)
+                        .tab_index(0)
+                        .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                         .size(px(btn_size))
                         .flex_none()
                         .rounded(px(theme::R_CONTROL))
@@ -5849,10 +5933,13 @@ impl Composer {
         if editing.attachments.is_empty() {
             return None;
         }
+        let phone = crate::gui::phone::active();
+        let action = if phone { crate::gui::phone::tokens::TOUCH } else { 28. };
         let chips = editing.attachments.iter().enumerate().map(|(ix, (id, name))| {
             let remove_id = id.clone();
             div()
-                .h(px(24.))
+                .flex_none()
+                .h(px(action + 2.))
                 .pl(px(8.))
                 .pr(px(4.))
                 .rounded(px(theme::R_CHIP))
@@ -5865,11 +5952,15 @@ impl Composer {
                 .type_small()
                 .text_color(theme::text())
                 .child(glyph("icons/paperclip.svg", 12., theme::text_soft()))
-                .child(div().max_w(px(180.)).truncate().child(name.clone()))
+                .child(div().max_w(px(if phone { 132. } else { 180. })).truncate().child(tray::middle(name, if phone { 15 } else { 22 })))
                 .child(
                     div()
                         .id(("edit-att-remove", ix))
-                        .size(px(18.))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("Remove {name}"))
+                        .tab_index(0)
+                        .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                        .size(px(action))
                         .rounded(px(theme::R_CONTROL))
                         .flex()
                         .items_center()
@@ -5884,28 +5975,21 @@ impl Composer {
                                 cx.notify();
                             }
                         }))
-                        .child(glyph("icons/x.svg", 12., theme::text_soft())),
+                        .child(glyph("icons/x.svg", 16., theme::text_soft())),
                 )
         });
-        Some(
-            div()
-                .px(px(12.))
-                .py(px(6.))
-                .border_b_1()
-                .border_color(theme::hairline())
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.))
-                .children(chips),
-        )
+        let row = div().id("edit-attachments").px(px(8.)).py(px(6.)).flex().gap(px(6.)).overflow_x_scroll().children(chips);
+        Some(div().flex_none().border_b_1().border_color(theme::hairline())
+            .child(crate::gui::components::scroll::scroll_content("edit-attachments-scroll", row)))
     }
 
     fn card(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let controls = self.controls();
         let editing_media = self.editing.as_ref().is_some_and(|e| e.has_media);
         let slowmode_wait = self.slowmode_wait();
+        let blocked = attach::blocker(&self.tray);
         let ready = !self.sending
+            && blocked.is_none()
             && slowmode_wait == 0
             && !self.scan_blocks_current()
             && (self.editing.is_some() || !self.slowmode_blocks())
@@ -5913,7 +5997,9 @@ impl Composer {
         let focus = self.input.focus_handle(cx);
         let open_tab = self.picking.as_ref().map(|picking| picking.picker.read(cx).tab());
         let send_icon = if self.editing.is_some() { "icons/check.svg" } else { "icons/send-horizontal.svg" };
-        let send_tip = if slowmode_wait > 0 {
+        let send_tip = if let Some(why) = blocked {
+            why
+        } else if slowmode_wait > 0 {
             format!("Slow mode: wait {}", format_countdown(slowmode_wait))
         } else {
             let mut tip_text = match (self.editing.is_some(), controls.silent) {
@@ -5984,16 +6070,22 @@ impl Composer {
                     .unwrap_or(0);
                 let active = &options[idx];
                 let next_id = options[(idx + 1) % options.len()].id.clone();
-                let tip_text = if active.detail.is_empty() {
-                    format!("Sending via {} (click to switch)", active.label)
+                let identity = if active.detail.is_empty() {
+                    active.label.clone()
                 } else {
-                    format!("Sending via {} · {} (click to switch)", active.label, active.detail)
+                    format!("{} · {}", active.label, active.detail)
                 };
                 div()
                     .id("send-as")
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Sending via {identity}. Switch sender"))
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                     .h(px(card_control()))
+                    .max_w(px(SEND_AS_WIDTH))
+                    .min_w_0()
                     .px(px(8.))
-                    .flex_none()
+                    .flex_initial()
                     .rounded(px(theme::R_CONTROL))
                     .bg(theme::canvas())
                     .border_1()
@@ -6003,14 +6095,15 @@ impl Composer {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .tooltip(tip(tip_text, None))
+                    .tooltip(tip(format!("Sending via {identity} (click to switch)"), None))
                     .children(active.color.map(|rgb| {
                         div()
+                            .flex_none()
                             .size(px(7.))
                             .rounded_full()
                             .bg(gpui::rgb(rgb))
                     }))
-                    .child(div().type_small().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(active.label.clone()))
+                    .child(div().min_w_0().truncate().type_small().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(sender_label(key.network, active)))
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.send_as.insert(key.clone(), next_id.clone());
@@ -6035,7 +6128,14 @@ impl Composer {
         let send = div()
             .id("send")
             .role(gpui::Role::Button)
-            .aria_label(if self.editing.is_some() { "Save edited message" } else { "Send message" })
+            .aria_label(match (self.editing.is_some(), self.tray.len()) {
+                (true, _) if self.sending => "Saving changes".to_owned(),
+                (false, _) if self.sending => "Sending message".to_owned(),
+                (true, _) => "Save edited message".to_owned(),
+                (_, 0) => "Send message".to_owned(),
+                (_, 1) => format!("Send message with {}", self.tray[0].name),
+                (_, n) => format!("Send message with {n} attachments"),
+            })
             .aria_disabled(!ready)
             .when(ready, |send| send.tab_index(0))
             .focus_visible(|style| style.shadow(theme::focus_ring_gap(theme::canvas())))
@@ -6115,10 +6215,11 @@ impl Composer {
         let has_sim = sim_btn.is_some();
         let has_smile = smile.is_some();
         let has_mic = mic.is_some();
-        let dock_w = self.anchors.dock.get().map(|b| f32::from(b.size.width)).unwrap_or(0.);
+        // The dock includes both outside gutters. Only the card is available to the controls.
+        let card_w = self.anchors.card.get().map(|b| f32::from(b.size.width)).unwrap_or(0.);
         let row = if let Some(network) = fmt_network {
             let single_toolbar_w = unified_toolbar_min_width(network, has_leading, has_sim, has_smile, has_mic);
-            let unified_row = !phone && !self.thread && (dock_w == 0. || dock_w >= single_toolbar_w);
+            let layout = format_layout(phone, self.thread, self.phone_format_open, card_w, single_toolbar_w);
             let input_area = div()
                 .w_full()
                 .px(px(if phone { 10. } else { 12. }))
@@ -6130,7 +6231,7 @@ impl Composer {
                     }
                 }))
                 .child(field);
-            if unified_row {
+            if layout == FormatLayout::Inline {
                 div()
                     .flex()
                     .flex_col()
@@ -6160,15 +6261,15 @@ impl Composer {
                     .flex()
                     .flex_col()
                     .child(input_area)
-                    .child(
+                    .children((layout == FormatLayout::Separate).then(|| {
                         div()
                             .w_full()
                             .px(px(6.))
                             .py(px(4.))
                             .border_t_1()
                             .border_color(theme::hairline())
-                            .child(self.format_controls(network, true, cx)),
-                    )
+                            .child(self.format_controls(network, true, cx))
+                    }))
                     .child(
                         div()
                             .w_full()
@@ -6178,6 +6279,7 @@ impl Composer {
                             .flex()
                             .items_center()
                             .children(leading.map(|btn| btn.mr(px(2.))))
+                            .children(phone.then(|| self.phone_format_toggle(cx)))
                             .child(div().flex_1())
                             .children(sim_btn.map(|btn| btn.mr(px(4.))))
                             .children(smile.map(|smile| smile.mr(px(if has_mic { 2. } else { 4. }))))
@@ -6190,11 +6292,11 @@ impl Composer {
             // and phones with extra controls (e.g. dual-SIM selector) by stacking controls onto row 2.
             let two_row = if phone {
                 let controls_w = (usize::from(has_leading) + usize::from(has_smile) + usize::from(has_mic) + 1) as f32 * 46.
-                    + if has_sim { 76. } else { 0. }
+                    + if has_sim { SEND_AS_WIDTH } else { 0. }
                     + 24.;
-                dock_w > 0. && dock_w - controls_w < 140.
+                card_w - controls_w < 140.
             } else {
-                self.thread || (dock_w > 0. && dock_w < 340.)
+                self.thread || card_w < 340.
             };
             if two_row {
                 div()
@@ -6319,9 +6421,40 @@ impl Composer {
             (unlocked && target.kind == ConversationKind::Thread && target.archived)
                 .then(|| ("This thread is archived. Send a message to reopen it.".to_owned(), Tone::Note))
         };
+        let blocker = attach::blocking_chip(&self.tray);
+        let issue = blocker.map(|chip| {
+            let name = tray::middle(&chip.name, 22);
+            match chip.refused.as_deref() {
+                Some(reason) => (format!("{name} · {reason}"), Tone::Refused),
+                None => (format!("Preparing {name} as a JPEG…"), Tone::Note),
+            }
+        });
+        // A failed file can be beyond the visible end of a horizontal tray.
+        let remove = blocker.filter(|chip| chip.refused.is_some() && self.caption.is_none()).map(|chip| {
+            let id = chip.id;
+            div()
+                .id(("blocked-file-remove", id))
+                .role(gpui::Role::Button)
+                .aria_label(format!("Remove {}", chip.name))
+                .tab_index(0)
+                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                .h(px(card_control()))
+                .flex_none()
+                .px(px(6.))
+                .rounded(px(theme::R_CONTROL))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()))
+                .text_color(theme::text())
+                .font_weight(theme::MEDIUM)
+                .child("Remove")
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_chip(id, cx)))
+        });
         let said = self
             .caption
             .clone()
+            .or(issue)
             .or(recording)
             .or_else(length_note)
             .or_else(slowmode_active)
@@ -6369,6 +6502,7 @@ impl Composer {
         if said.is_none() && chip.is_none() {
             return None;
         }
+        let wrap = !self.tray.is_empty() && said.is_some();
         let said = said.map(|(words, tone)| {
             let (icon, color): (_, Rgba) = match tone {
                 Tone::Offline => ("icons/wifi-off.svg", theme::warning()),
@@ -6387,7 +6521,8 @@ impl Composer {
                 .gap(px(6.))
                 .text_color(words_color)
                 .child(glyph(icon, 12., color))
-                .child(div().min_w_0().truncate().child(words))
+                .child(div().min_w_0().map(|line| if wrap { line.line_clamp(2) } else { line.truncate() }).child(words))
+                .children(remove)
         });
         Some(
             div()
@@ -6397,6 +6532,7 @@ impl Composer {
                 .items_center()
                 .gap(px(10.))
                 .type_small()
+                .when(wrap && chip.is_some(), |row| row.flex_col().items_start().gap(px(4.)))
                 .children(chip)
                 .children(said),
         )
@@ -7176,12 +7312,20 @@ impl Composer {
             self.set_field(&field("And the thermos", Vec::new()), cx);
             self.tray = shot_chips(&target, 2);
             self.caption = Some(("Files need a connection. Your text and files are kept.".to_owned(), Tone::Offline));
+        } else if staged("video") || staged("mixed-media") {
+            self.set_field(&field("Last night on camera 2", Vec::new()), cx);
+            let clip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../chatd/src/demo/photos/camera2-clip.mp4");
+            let mut chips = vec![match clip.metadata() {
+                Ok(meta) => Staged::new(5, clip, Found::File(meta.len()), &target.can, target.key.network),
+                Err(_) => shot_chip(&target, 5, "marten-night.mp4", Found::File(4_600_000)),
+            }];
+            if staged("mixed-media") {
+                chips.extend(shot_chips(&target, 4));
+            }
+            self.tray = chips;
         } else if staged("chips") || staged("toobig") || staged("chip-menu") {
             self.set_field(&field("Last night on camera 2", Vec::new()), cx);
             self.tray = shot_chips(&target, if staged("chips") { 4 } else { 5 });
-            if staged("toobig") {
-                self.caption = attach::blocker(&self.tray).map(|why| (why, Tone::Refused));
-            }
             if staged("chip-menu") {
                 self.chip_menu = self.tray.get(1).map(|chip| chip.id);
             }
@@ -7430,6 +7574,7 @@ impl Render for Composer {
         if self.tray.is_empty() && self.colon.is_none() && self.thumbs.bytes() > 0 {
             self.thumbs.clear(window, cx);
         }
+        self.update_video_posters(window, cx);
         #[cfg(feature = "gui-shot")]
         self.stage_picker(window, cx);
         self.load_effects(cx);
@@ -7500,7 +7645,13 @@ impl Render for Composer {
                     .children(undo)
                     .child(body)
                     .child(
-                        canvas(move |bounds, _, _| card_anchors.card.set(Some(bounds)), |_, _, _, _| {})
+                        canvas(move |bounds, window, _| {
+                            // A resize can cross a toolbar breakpoint without another input event.
+                            let previous = card_anchors.card.replace(Some(bounds));
+                            if previous.map(|b| b.size.width) != Some(bounds.size.width) {
+                                window.request_animation_frame();
+                            }
+                        }, |_, _, _, _| {})
                             .absolute()
                             .top_0()
                             .left_0()
@@ -8809,6 +8960,41 @@ mod tests {
         assert_eq!(slack_slash_trigger("/to", 3), Some("/to"));
         assert_eq!(slack_slash_trigger("/topic hello", 12), None);
         assert_eq!(slack_slash_trigger("hello /me", 9), None);
+    }
+
+    #[test]
+    fn same_carrier_senders_keep_their_masked_number_suffix() {
+        let mut sender = protocol::SendAs {
+            id: "one".into(), label: "Example Wireless".into(), color: None, detail: "RCS · +1 ••• ••• ••13".into(),
+        };
+        assert_eq!(sender_label(Network::Messages, &sender), "••13");
+        assert_eq!(sender_label(Network::Telegram, &sender), "Example Wireless");
+        sender.detail = "SMS · +44 •••• ••••21".into();
+        assert_eq!(sender_label(Network::Messages, &sender), "••21");
+        sender.detail = "SMS".into();
+        assert_eq!(sender_label(Network::Messages, &sender), "Example Wireless");
+    }
+
+    #[test]
+    fn composer_toolbar_fits_inside_card() {
+        // Discord has eleven buttons and four dividers. Every neighboring pair has a gap.
+        let width = unified_toolbar_min_width(Network::Discord, true, false, true, true);
+        assert_eq!(width, 2. + 12. + 37. + 11. * 28. + 4. * 7. + 14. + 6. + 90.);
+        assert_eq!(unified_toolbar_min_width(Network::Discord, true, true, true, true), width + 76. + 4.);
+        // A 500 pt pane leaves a 460 pt card after the desktop gutters.
+        assert_eq!(format_layout(false, false, false, 460., width), FormatLayout::Separate);
+        assert_eq!(format_layout(false, false, false, width, width), FormatLayout::Inline);
+        assert_eq!(format_layout(false, true, false, 720., width), FormatLayout::Separate);
+    }
+
+    #[test]
+    fn composer_phone_formatting_opens_on_demand() {
+        let width = unified_toolbar_min_width(Network::Tiny, true, false, true, true);
+        for card_width in [328., 780.] {
+            assert_eq!(format_layout(true, false, false, card_width, width), FormatLayout::Hidden);
+            assert_eq!(format_layout(true, false, true, card_width, width), FormatLayout::Separate);
+            assert_eq!(format_layout(true, true, true, card_width, width), FormatLayout::Separate);
+        }
     }
 
     #[test]

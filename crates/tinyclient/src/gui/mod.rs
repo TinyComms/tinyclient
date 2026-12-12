@@ -1877,6 +1877,23 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                 }
             };
             cx.default_global::<MainWindowHost>().window = Some(window);
+            #[cfg(all(target_os = "android", feature = "mobile"))]
+            {
+                use futures_lite::StreamExt;
+                let mut events = crate::mobile::android::back_events();
+                cx.spawn(async move |cx| {
+                    while events.next().await.is_some() {
+                        let handled = window.update(cx, |shell, window, cx| {
+                            !lock::held() && shell.close_top(window, cx)
+                        });
+                        match handled {
+                            Ok(true) => {}
+                            Ok(false) => crate::mobile::android::leave_task(),
+                            Err(_) => break,
+                        }
+                    }
+                }).detach();
+            }
             // The HWND can die while GPUI's loop keeps spinning on "Invalid window handle"
             // and never drains timers. Watch from a plain OS thread so a hung UI still exits.
             watch_for_vanished_window();

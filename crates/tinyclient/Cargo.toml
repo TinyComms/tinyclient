@@ -84,6 +84,7 @@ mediad = { path = "../mediad", optional = true }
 ureq = { version = "3", default-features = false, features = ["native-tls"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
+futures-lite = { version = "2", optional = true }
 # Provides ANativeActivity_onCreate and calls our `android_main`. Only linked on Android, so a
 # host build never sees it. `native-activity` is the plain NativeActivity glue (no GameActivity).
 android-activity = { version = "0.6", optional = true, default-features = false, features = ["native-activity"] }
