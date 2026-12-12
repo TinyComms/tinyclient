@@ -180,8 +180,6 @@ pub(super) struct Open {
     kind: ConversationKind,
     /// My own id on this account.
     me: String,
-    /// The conversation's picture: a direct one's is the other person's.
-    picture: Option<MediaFile>,
     /// Where the user had read to on opening. The "New" line stays there until they leave.
     last_read: Option<String>,
     marker_known: bool,
@@ -1050,7 +1048,7 @@ impl Pane {
         .detach();
     }
 
-    /// Shows this conversation. The same one again only takes its new title, picture and the
+    /// Shows this conversation. The same one again only takes its new title and the
     /// mark on my newest message.
     /// `typing`: it has a composer, which takes the focus; otherwise the messages do.
     fn show(
@@ -1058,7 +1056,6 @@ impl Pane {
         conversation: &Conversation,
         me: &str,
         can: protocol::Capabilities,
-        picture: Option<MediaFile>,
         typing: bool,
         gated: bool,
         cx: &mut Context<Self>,
@@ -1068,7 +1065,6 @@ impl Pane {
         if let Some(open) = self.open.as_mut().filter(|open| open.key == conversation.key) {
             let unlocked = open.gated && !gated;
             if open.title != conversation.title
-                || open.picture != picture
                 || open.receipt != receipt
                 || open.can != can
                 || open.rights != conversation.rights
@@ -1083,7 +1079,6 @@ impl Pane {
                 || open.encrypted != encrypted
             {
                 open.title.clone_from(&conversation.title);
-                open.picture = picture;
                 open.receipt = receipt;
                 open.can = can;
                 open.rights = conversation.rights;
@@ -1125,7 +1120,6 @@ impl Pane {
         );
         self.wants_focus = !typing;
         if let Some(open) = self.open.as_mut() {
-            open.picture = picture;
             open.receipt = receipt;
             open.rights = conversation.rights;
             open.moderate = conversation.moderate;
@@ -1207,7 +1201,6 @@ impl Pane {
             title: title.to_owned(),
             kind,
             me: me.to_owned(),
-            picture: None,
             last_read: None,
             marker_known: false,
             root,
@@ -2032,6 +2025,14 @@ impl Pane {
             return;
         }
         if file.failed.is_none() {
+            // Keep asking for a sharper copy, but a usable file on disk is already
+            // displayable. A size upgrade must not put the whole chat into loading.
+            if let Some(path) = file.path.as_ref().filter(|path| !path.is_empty()) {
+                if !file.id.is_empty() && !self.known.contains_key(&file.id) {
+                    self.fetching.remove(&file.id);
+                    self.known.insert(file.id.clone(), path.clone());
+                }
+            }
             self.want.push((file.id.clone(), size));
         }
     }
@@ -2154,7 +2155,7 @@ impl Pane {
         let Some(account) = self.key().map(Key::account) else {
             return;
         };
-        self.fetching.extend(ids.iter().cloned());
+        self.fetching.extend(ids.iter().filter(|id| !self.known.contains_key(*id)).cloned());
         let asked = ids.clone();
         let request = Request::Fetch { retry, size, span: None, account: account.clone(), ids };
         cx.spawn(async move |this, cx| {
@@ -4172,13 +4173,19 @@ impl Render for Pane {
         .absolute()
         .size_0();
         let showing_app_tab = self.is_slack_app() && self.app_tab != AppTab::Messages;
-        // chatd answers a page from what it has stored and fetches the rest from the network
-        // behind that answer, so a conversation opened for the first time is answered at once,
-        // empty, with no request left in flight. Blank is the one sign the pane has that its
-        // first messages are on their way.
-        let awaiting_first = !showing_app_tab && !self.is_thread() && self.window.messages.is_empty() && self.older_failed.is_none();
-        let waiting = self.loading_older || self.loading_newer || self.refreshing > 0 || !self.fetching.is_empty() || awaiting_first;
-        let verdict = self.busy.observe(waiting, Instant::now());
+        // Older pages and failed opens already have an inline loading or Retry row.
+        let surface = if showing_app_tab || self.open.is_none() || self.older_failed.is_some() || self.history_miss.is_some() {
+            busy::Surface::Hidden
+        } else if self.items.is_empty() && !self.is_thread() {
+            busy::Surface::Blank
+        } else if self.loading_older || self.window.messages.is_empty() {
+            busy::Surface::Hidden
+        } else {
+            busy::Surface::History
+        };
+        let waiting = self.loading_older || self.loading_newer || self.refreshing > 0
+            || (surface == busy::Surface::History && !self.fetching.is_empty());
+        let verdict = self.busy.present(surface, waiting, Instant::now());
         if let Some(wake) = verdict.wake {
             let deadline = Instant::now() + wake;
             if self.busy_timer.is_none_or(|pending| deadline < pending) {
@@ -4195,7 +4202,7 @@ impl Render for Pane {
                 .detach();
             }
         }
-        let busy_mark = verdict.visible.then(busy::mark);
+        let busy_mark = verdict.status.map(busy::mark);
         let app_bar = self.app_tabs_bar(cx);
         let pin_bar = self.pin_bar(cx);
         let ephemeral_strip = (!self.ephemeral.is_empty() && !showing_app_tab).then(|| {
@@ -4614,11 +4621,10 @@ impl Shell {
             return div().size_full().flex().items_center().justify_center().type_ui().text_color(theme::text_soft()).child("Opening chat…");
         };
         let me = self.me(&open.key);
-        let picture = self.conversation_picture(&open, cx);
         let gated = self.age_gated(&open);
         let typing = open.special != Special::Service && !gated;
         let pane = self.pane(cx);
-        pane.update(cx, |pane, cx| pane.show(&open, &me, can, picture, typing, gated, cx));
+        pane.update(cx, |pane, cx| pane.show(&open, &me, can, typing, gated, cx));
         div()
             .size_full()
             .flex()
@@ -4667,12 +4673,11 @@ impl Shell {
         let board = forum_board.then(|| self.forum_board(cx));
         let me = self.me(&open.key);
         let can = snapshot.account(&open.key.account()).map(|status| status.can).unwrap_or_default();
-        let picture = self.conversation_picture(open, cx);
         let gated = self.age_gated(open);
         // With no composer to type in, the messages take the keys after an open.
         let typing = open.special != Special::Service && !gated;
         if let Some(pane) = &pane {
-            pane.update(cx, |pane, cx| pane.show(open, &me, can, picture, typing, gated, cx));
+            pane.update(cx, |pane, cx| pane.show(open, &me, can, typing, gated, cx));
         }
         if let Some(board) = &board {
             board.update(cx, |board, cx| board.show(open, cx));
@@ -4940,7 +4945,7 @@ pub(crate) fn prove_stale_page() -> Result<(), &'static str> {
 pub(crate) fn prove_return_to_bottom() -> Result<(), &'static str> {
     let key = Key { network: Network::Discord, account: "1".into(), id: "c1".into() };
     let items = vec![
-        Item::Start,
+        Item::Day(10),
         Item::Message { message: Rc::new(Message::plain("m1", "Mara", "one", 10, false)), head: true },
         Item::Message { message: Rc::new(Message::plain("m2", "Mara", "two", 20, false)), head: false },
         Item::Message { message: Rc::new(Message::plain("m3", "Mara", "three", 30, false)), head: false },
@@ -5180,7 +5185,7 @@ mod tests {
 
         // Verify across every chat network and verify `is_away` transitions.
         let items = vec![
-            Item::Start,
+            Item::Day(10),
             Item::Message { message: Rc::new(Message::plain("m1", "Ada", "first", 10, false)), head: true },
             Item::Message { message: Rc::new(Message::plain("m2", "Ada", "last", 20, false)), head: false },
         ];

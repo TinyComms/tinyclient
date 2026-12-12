@@ -420,7 +420,8 @@ impl Shell {
     }
 
     pub(super) fn close_menu(&mut self, cx: &mut Context<Self>) {
-        if self.layout_state.menu.take().is_some() {
+        let header = self.close_header_overflow();
+        if self.layout_state.menu.take().is_some() || header {
             cx.notify();
         }
     }
@@ -429,6 +430,7 @@ impl Shell {
     /// size changes or a pane divider drag starts. Leaves modals open.
     pub(in crate::gui) fn dismiss_transient_overlays(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.layout_state.menu.take().is_some();
+        changed |= self.close_header_overflow();
         if self.close_slack_menu(cx) {
             changed = true;
         }
@@ -2423,12 +2425,18 @@ impl Render for Shell {
                     first.children(window_chrome(window))
                 };
             }
-            // A phone has no window buttons to clear, and every pane it shows is the whole
-            // screen: never beside the conversation, so sticky Details waits until asked.
+            // A narrow desktop window uses the phone pages but keeps its caption controls.
+            // Their band replaces the status bar where there is one (e.g. a phone preview).
             chrome::clear_end();
             self.note_room(true, Some(width));
             let screen = self.phone_screen(snapshot, window, cx);
-            let root = root.child(screen);
+            let root = if !super::phone::HANDHELD && chrome::width(window) > 0. {
+                let extra = (TOP_BAR - super::phone::tokens::status_bar()).max(0.);
+                root.child(div().size_full().pt(px(extra)).child(screen))
+                    .child(drags_window(div().absolute().top_0().left_0().w_full().h(px(TOP_BAR))))
+            } else {
+                root.child(screen)
+            };
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let root = root.children(self.phone_share_layer(window, cx));
             let root = self.mount_shared_modals(root, window, cx);

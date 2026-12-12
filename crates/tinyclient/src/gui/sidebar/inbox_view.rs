@@ -12,6 +12,33 @@ use protocol::{Badge, Conversation, InboxCounts, InboxFilter, Network};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+fn inbox_guidance(signed_in: bool) -> &'static str {
+    if signed_in { "Recent chats from your networks will appear here." } else { "Sign in to a network to see your chats." }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MentionsView {
+    Loading,
+    Failed,
+    Empty,
+    List,
+}
+
+/// Unread conversations and network history arrive independently.
+fn mentions_view(has_rows: bool, inbox_pending: bool, history_pending: bool, failed: bool, more: bool) -> MentionsView {
+    if has_rows || more {
+        MentionsView::List
+    } else if history_pending {
+        MentionsView::Loading
+    } else if failed {
+        MentionsView::Failed
+    } else if inbox_pending {
+        MentionsView::Loading
+    } else {
+        MentionsView::Empty
+    }
+}
+
 impl Shell {
     /// The Inbox's items again, from the rows held. The list keeps its place by the first
     /// visible row's key.
@@ -29,6 +56,11 @@ impl Shell {
     /// The whole Inbox as chatd has it now. While the list is held, rows change in place and
     /// the new order waits behind the pill.
     pub(in crate::gui) fn inbox_read(&mut self, epoch: u64, rows: Vec<Conversation>, total: u32, counts: InboxCounts, cx: &mut Context<Self>) {
+        // Reject an old filter before it can replace counts or queue rows behind the pill.
+        // The queued rows would otherwise be applied later under the current epoch.
+        if epoch != self.sidebar_state.inbox.epoch() {
+            return;
+        }
         let fresh: Vec<Rc<Conversation>> = rows.into_iter().map(Rc::new).collect();
         let before = self.sidebar_state.inbox.all().to_vec();
         let state = &mut self.sidebar_state;
@@ -264,7 +296,10 @@ impl Shell {
             }
             InboxFilter::Mentions => empty_state("icons/at-sign.svg", "No one's waiting on you", "Mentions from the last 30 days show here."),
             InboxFilter::Activity => empty_state("icons/bell.svg", "No recent activity", "Reactions to your messages, replies in followed threads and keyword hits show here."),
-            InboxFilter::All | InboxFilter::Directs => empty_state("icons/inbox.svg", "No conversations yet", "Sign in to a network to see your chats."),
+            InboxFilter::All | InboxFilter::Directs => {
+                let signed_in = self.snapshot.as_ref().is_some_and(|s| !s.signed_in().is_empty());
+                empty_state("icons/inbox.svg", "No conversations yet", inbox_guidance(signed_in))
+            }
         }
         .px(px(24.))
         .into_any_element()
@@ -287,8 +322,16 @@ impl Shell {
         if state.filter == InboxFilter::Activity && (!state.activity_items.is_empty() || state.activity_loading || self.has_activity_feed()) {
             return self.activity_feed_view(cx);
         }
-        if state.filter == InboxFilter::Mentions && (!state.mentions_items.is_empty() || state.mentions_loading || self.has_mentions_history()) {
+        if state.filter == InboxFilter::Mentions && (state.mentions_loading || !state.mentions_retry.is_empty()
+            || !state.mentions_items.is_empty() || !state.mentions_more.is_empty() || self.has_mentions_history()) {
             return self.mentions_history_view(cx);
+        }
+        if state.inbox.failed {
+            let retry = button("retry-inbox", ButtonKind::Secondary, "Retry")
+                .h(px(if crate::gui::phone::active() { crate::gui::phone::tokens::TOUCH } else { 28. }))
+                .on_click(cx.listener(|this, _, _, cx| this.retry_inbox(cx)));
+            return empty_state_with("icons/circle-alert.svg", "Couldn't load conversations", "Try loading this list again.", retry)
+                .px(px(24.)).into_any_element();
         }
         if state.inbox.fresh {
             return div().pt(px(4.)).children((0..6).map(Self::inbox_placeholder)).into_any_element();
@@ -362,6 +405,12 @@ impl Shell {
             .is_some_and(|s| s.accounts.iter().any(|a| a.can.mentions_history))
     }
 
+    fn retry_inbox(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_state.inbox.reset();
+        self.load_inbox(vec![0], cx);
+        cx.notify();
+    }
+
     fn mentions_history_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.sidebar_state;
         let toggle_chip = |id: &'static str, label: &'static str, on: bool| {
@@ -396,9 +445,33 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_mentions_roles(cx))),
             );
 
-        let body: AnyElement = if state.mentions_loading && state.mentions_items.is_empty() && state.inbox_items.is_empty() {
+        let failed = state.inbox.failed || !state.mentions_retry.is_empty();
+        let view = mentions_view(
+            !state.mentions_items.is_empty() || !state.inbox_items.is_empty(),
+            state.inbox.fresh,
+            state.mentions_loading,
+            failed,
+            !state.mentions_more.is_empty(),
+        );
+        let page_button = |retry: bool, cx: &mut Context<Self>| {
+            let (id, label) = if retry { ("mentions-retry", "Retry") } else { ("mentions-more", "Load more") };
+            button(id, ButtonKind::Secondary, label)
+                .h(px(if crate::gui::phone::active() { crate::gui::phone::tokens::TOUCH } else { 28. }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if retry && this.sidebar_state.inbox.failed {
+                        this.retry_inbox(cx);
+                    }
+                    if !retry || !this.sidebar_state.mentions_retry.is_empty() {
+                        this.load_more_mentions(retry, cx);
+                    }
+                }))
+        };
+        let body: AnyElement = if view == MentionsView::Loading {
             div().pt(px(4.)).children((0..5).map(Self::inbox_placeholder)).into_any_element()
-        } else if state.mentions_items.is_empty() && state.inbox_items.is_empty() {
+        } else if view == MentionsView::Failed {
+            empty_state_with("icons/circle-alert.svg", "Couldn't load mentions", "Check your connection and try again.", page_button(true, cx))
+                .into_any_element()
+        } else if view == MentionsView::Empty {
             self.inbox_empty(cx)
         } else {
             let mut list_box = div().id("mentions-history-list").size_full().overflow_y_scroll().flex().flex_col();
@@ -482,17 +555,21 @@ impl Shell {
                     );
                 }
             }
-            if !state.mentions_more.is_empty() {
+            if state.mentions_loading {
+                list_box = list_box.child(div().flex_none().py(px(8.)).flex().justify_center().type_small()
+                    .text_color(theme::text_soft()).child("Loading mentions…"));
+            } else if failed || !state.mentions_more.is_empty() {
                 list_box = list_box.child(
                     div()
+                        .flex_none()
                         .py(px(8.))
                         .flex()
-                        .justify_center()
-                        .child(
-                            button("mentions-more", ButtonKind::Secondary, "Load more")
-                                .h(px(28.))
-                                .on_click(cx.listener(|this, _, _, cx| this.load_more_mentions(cx))),
-                        ),
+                        .flex_col()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(failed.then(|| div().type_small().text_color(theme::text_soft()).child("Some mentions couldn't load.")))
+                        .children(failed.then(|| page_button(true, cx)))
+                        .children((!state.mentions_more.is_empty()).then(|| page_button(false, cx))),
                 );
             }
             crate::gui::components::scroll::scroll_page("mentions-scroll-frame", list_box).into_any_element()
@@ -659,5 +736,29 @@ impl Shell {
         };
 
         div().size_full().flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(body)).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_empty_guidance_only_asks_signed_out_users_to_sign_in() {
+        assert!(!inbox_guidance(true).contains("Sign in"));
+        assert!(inbox_guidance(false).contains("Sign in"));
+    }
+
+    #[test]
+    fn mentions_wait_for_both_sources_and_show_failures_before_empty() {
+        assert_eq!(mentions_view(false, true, false, false, false), MentionsView::Loading);
+        assert_eq!(mentions_view(false, false, true, false, false), MentionsView::Loading);
+        assert_eq!(mentions_view(false, false, false, true, false), MentionsView::Failed);
+        assert_eq!(mentions_view(false, true, false, true, false), MentionsView::Failed);
+        assert_eq!(mentions_view(false, false, true, true, false), MentionsView::Loading);
+        assert_eq!(mentions_view(true, false, false, true, false), MentionsView::List);
+        assert_eq!(mentions_view(false, false, false, false, true), MentionsView::List);
+        assert_eq!(mentions_view(false, false, false, true, true), MentionsView::List);
+        assert_eq!(mentions_view(false, false, false, false, false), MentionsView::Empty);
     }
 }

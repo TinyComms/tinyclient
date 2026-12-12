@@ -11,7 +11,40 @@ use crate::gui::theme::{self, Type};
 use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, MouseButton, Window};
 use protocol::{Conversation, ConversationKind, Key, Link, Mark, MediaFile, Network};
 
+// Space between the avatar and the window controls. No history buttons live here.
+fn header_room(width: f32, end_pad: f32, sidebar_shown: bool) -> f32 {
+    let panel = if sidebar_shown { 0. } else { theme::CONTROL + 8. };
+    let divider = if end_pad > 12. { 9. } else { 0. };
+    (width - theme::PANE_PAD - panel - 24. - 8. - end_pad - divider).max(0.)
+}
+
+/// Reserve the title and More first. Search has priority over Members.
+fn inline_actions(room: f32, reserved: f32) -> (bool, bool) {
+    let free = room - reserved - 96. - (8. + theme::CONTROL);
+    let action = theme::CONTROL + 4.;
+    (free >= action, free >= 2. * action)
+}
+
+fn header_action(
+    inline: bool,
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    lit: bool,
+) -> gpui::Stateful<Div> {
+    if inline {
+        icon_button(id, icon, lit).aria_label(label).tooltip(tip(label, shortcut))
+    } else {
+        menu_item(id, Some(icon), label, shortcut)
+    }
+}
+
 impl Shell {
+    pub(in crate::gui) fn close_header_overflow(&self) -> bool {
+        self.conversation_state.header_overflow.replace(false)
+    }
+
     /// The picture of a conversation: its own, or for a direct one the other person's as the
     /// people hub knows it. Asked for when it is not on disk.
     pub(super) fn conversation_picture(&self, open: &Conversation, cx: &mut Context<Self>) -> Option<MediaFile> {
@@ -38,8 +71,8 @@ impl Shell {
         accounts.filter(|status| status.key == account).find_map(|status| status.avatar.clone())
     }
 
-    /// The strip above the messages (07 §1): panel, back and forward, picture, title and the
-    /// line after it on one center, the call, then search and the pane's buttons, Details last.
+    /// The strip above the messages (07 §1): optional panel button, picture, title, then
+    /// the primary action and as many secondary actions as fit beside More.
     /// The encryption chip carries an icon, so the row centers instead of sharing a text
     /// baseline: a baseline puts that chip below the name and the presence word.
     pub(super) fn strip(&self, open: &Conversation, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -91,26 +124,18 @@ impl Shell {
         // The network's icon leads a title only where networks are mixed: a conversation in
         // no Space was reached from the Inbox, which lists every network together. One with a
         // Space says where it is in words.
-        let mixed = open.space.is_none();
-        let controls = self.strip_controls(window, cx);
-        let sidebar_shown = self.panel_button(window, cx).is_none();
-        // True usable width in the conversation header, subtracting left chrome and
-        // Windows/Linux caption buttons (`chrome::end_pad`).
+        let mixed = open.space.is_none() && self.snapshot.as_ref().is_some_and(|s| s.signed_in().len() >= 2);
+        let panel = self.panel_button(window, cx);
+        let sidebar_shown = panel.is_none();
         let raw_room = self.conversation_room();
         let room = if raw_room > 0. { raw_room } else { f32::from(window.viewport_size().width) };
-        let left_chrome = (if !sidebar_shown { 36. } else { 0. }) + 56. + 44.;
         let end_pad = chrome::end_pad(End::Conversation, 12.);
-        let usable = (room - theme::PANE_PAD - end_pad - left_chrome).max(0.);
+        let usable = header_room(room, end_pad, sidebar_shown);
         // Two breakpoints. Below `compact` the call pill is an icon and the line after the title
         // goes; below `tiny` the passive lock and clock glyphs go too.
         let compact = usable < 480.;
         let tiny = usable < 380.;
         let beside = (!compact).then(|| self.beside(open)).flatten();
-        let search = icon_button("search", "icons/search.svg", self.pane_shows(|layer| matches!(layer, Layer::Search)))
-            .aria_label("Search in conversation")
-            .tooltip(tip("Search in conversation", Some("⌘F")))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_conversation_search(window, cx)));
         let can_add = self.can_add_people(open);
         let can_threads = open.key.network == Network::Discord
             && matches!(open.kind, ConversationKind::Channel | ConversationKind::Announcement);
@@ -120,13 +145,31 @@ impl Shell {
         let can_setup = open.key.network == Network::Discord && open.space.is_some();
         // When the sidebar is visible, the call dock already shows the active call; only show the
         // top-bar live-call hint when the sidebar is collapsed/hidden.
-        let live_hint = (!sidebar_shown)
-            .then(|| self.snapshot.as_ref().and_then(|snapshot| self.call_live_hint(snapshot, cx)))
-            .flatten();
+        let live_hint = self.snapshot.as_ref().filter(|_| !sidebar_shown).and_then(|snapshot| {
+            if compact {
+                self.call_live_hint_sized(snapshot, true, cx)
+            } else {
+                self.call_live_hint(snapshot, cx)
+            }
+        });
         let call = self.snapshot.as_ref().and_then(|snapshot| self.call_pill(snapshot, compact, cx)).map(|call| {
             div().flex_none().ml(px(8.)).child(call.whitespace_nowrap()).into_any_element()
         });
-        let stage_pill = self.snapshot.as_ref().and_then(|snapshot| self.call_return_stage_pill(snapshot, cx));
+        let stage_pill = self.snapshot.as_ref().and_then(|snapshot| self.call_return_stage_pill(snapshot, cx)).map(|pill| {
+            if !compact {
+                return pill;
+            }
+            let key = open.key.clone();
+            icon_button("call-return-stage", "icons/phone.svg", true)
+                .aria_label("Show call")
+                .tooltip(tip("Show call", None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.call_state.stage_dismissed_for = None;
+                    this.call_open_view(key.clone(), cx);
+                }))
+                .into_any_element()
+        });
         // One primary live/call action. On Teams the official app's hand-off lives in the More
         // menu, so "Meet" is the single button instead of "Open in Teams ↗" beside it.
         let meet = self.meeting_button(open, link, compact, cx).map(|meet| meet.into_any_element());
@@ -139,6 +182,22 @@ impl Shell {
         });
         // The window's own buttons sit over the strip's right end: a hairline keeps the actions off them.
         let window_buttons = end_pad > 12.;
+        let mark = mark(open);
+        let warning = !open.encryption.is_unknown() && !open.encryption.is_sealed();
+        let reserved = if primary.is_some() { 36. } else { 0. }
+            + if live_hint.is_some() { 36. } else { 0. }
+            + if warning { 28. } else { 0. }
+            + if mark.is_some() { 68. } else { 0. };
+        let (search_inline, members_inline) = inline_actions(usable, reserved);
+        let search = header_action(
+            search_inline, "search", "icons/search.svg", "Search in conversation", Some("⌘F"),
+            self.pane_shows(|layer| matches!(layer, Layer::Search)),
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_header_overflow();
+            this.toggle_conversation_search(window, cx);
+        }));
         // Lit means "this kind is in the pane now". Beside a Tiny conversation the button is the
         // Tiny drawer, even on a direct one. In a channel Members and Details are two values of
         // one switch; beside a direct conversation Details is the other person.
@@ -146,21 +205,39 @@ impl Shell {
         let members = if tiny_drawer {
             let lit = self.tiny_drawer_visible(window);
             Some(
-                icon_button("members", "icons/users.svg", lit)
-                    .aria_label("People")
-                    .tooltip(tip("People", None))
+                header_action(members_inline, "members", "icons/users.svg", "People", None, lit)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_header_overflow();
+                        this.tiny_toggle_drawer(Some(window), cx);
+                    })),
             )
         } else {
             (!direct && !teams_channel).then(|| {
-                icon_button("members", "icons/users.svg", self.pane_shows(|layer| matches!(layer, Layer::Members(_))))
-                    .aria_label("Members")
-                    .tooltip(tip("Members", None))
+                let lit = self.pane_shows(|layer| matches!(layer, Layer::Members(_)));
+                header_action(members_inline, "members", "icons/users.svg", "Members", None, lit)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_member_list(cx)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_header_overflow();
+                        this.toggle_member_list(cx);
+                    }))
             })
         };
+        let mut actions = div().flex_none().ml(px(8.)).flex().gap(px(4.));
+        let mut secondary = Vec::new();
+        for (inline, button) in [(search_inline, Some(search)), (members_inline, members)] {
+            if let Some(button) = button {
+                if inline {
+                    actions = actions.child(button);
+                } else {
+                    secondary.push(button);
+                }
+            }
+        }
+        let mut meeting = self.meeting_chip(open, compact && !tiny, cx);
+        if tiny {
+            secondary.extend(meeting.take());
+        }
         // Always there: secondary and network-specific actions live behind it.
         let overflow_open = self.conversation_state.header_overflow.get();
         let overflow_btn = {
@@ -168,7 +245,8 @@ impl Shell {
             icon_button("header-overflow", "icons/ellipsis.svg", overflow_open)
                 .relative()
                 .aria_label("More conversation actions")
-                .tooltip(tip("More actions", None))
+                .aria_expanded(overflow_open)
+                .when(!overflow_open, |button| button.tooltip(tip("More actions", None)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     let next = !this.conversation_state.header_overflow.get();
@@ -184,11 +262,12 @@ impl Shell {
                 )
         };
         let overflow_menu = overflow_open
-            .then(|| self.header_overflow_menu(open, direct, can_setup, can_thread_settings, can_threads, can_add, window, cx))
+            .then(|| self.header_overflow_menu(open, direct, can_setup, can_thread_settings, can_threads, can_add, secondary, window, cx))
             .flatten();
         // The title keeps 96 (48 when narrow), or its whole width when shorter, so a short name is
         // not padded away from what follows. The line after it truncates first, then the title.
-        let title_tip = if direct { "Open profile".to_owned() } else { open.title.clone() };
+        let account = self.discord_account_label(&open.key);
+        let title_tip = if direct { format!("Open profile for {}", open.title) } else { open.title.clone() };
         let title_cap = if compact { 48. } else { 96. };
         let title = div()
             .id("conversation-title")
@@ -213,6 +292,21 @@ impl Shell {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx)))
         } else {
             title
+        };
+        // A second line fits in the existing strip. Keep connection trouble and account
+        // identity visible even when they would take the entire title's width beside it.
+        let title = if tiny && (account.is_some() || trouble.is_some()) {
+            let context = [trouble, account.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            div()
+                .flex_initial()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(title)
+                .child(div().truncate().type_micro().text_color(theme::text_soft()).child(context))
+                .into_any_element()
+        } else {
+            title.into_any_element()
         };
         let space = open.space.clone().map(|id| Key { id, ..open.key.clone() });
         let line = beside.map(|beside| match beside {
@@ -254,12 +348,12 @@ impl Shell {
             .items_center()
             .border_b_1()
             .border_color(theme::hairline())
-            .child(controls)
+            .children(panel)
             .child(
                 div()
                     .id("conversation-face")
                     .flex_none()
-                    .ml(px(12.))
+                    .when(!sidebar_shown, |face| face.ml(px(8.)))
                     .mr(px(8.))
                     .when_some(self.presence_words(open), |face, words| face.tooltip(tip(words, None)))
                     .child(face),
@@ -273,22 +367,23 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .children(mixed.then(|| div().flex_none().self_center().mr(px(-2.)).child(network_icon(open.key.network, 14.))))
+                    .children((mixed && !tiny).then(|| div().flex_none().self_center().mr(px(-2.)).child(network_icon(open.key.network, 14.))))
                     .child(title)
-                    .children(self.discord_account_label(&open.key).map(|name| div().flex_none().type_small().text_color(theme::text_faint()).child(name)))
-                    .children(mark(open))
                     .children(self.encryption_chip(open, compact, tiny, cx))
+                    .children(mark)
+                    .children(account.filter(|_| !tiny).map(|name| {
+                        div().min_w_0().max_w(px(120.)).truncate().type_small().text_color(theme::text_faint()).child(name)
+                    }))
                     .children(self.disappearing_chip(open, tiny, cx))
-                    .children(self.meeting_chip(open, compact, cx))
+                    .children(meeting)
                     .children(line)
-                    .children(trouble.map(|words| div().flex_none().type_small().text_color(theme::text_faint()).child(words))),
+                    .children(trouble.filter(|_| !tiny).map(|words| {
+                        div().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(words)
+                    })),
             )
             .children(live_hint.map(|hint| div().flex_none().ml(px(8.)).child(hint)))
             .children(primary)
-            .child(
-                // At most: the primary action, Search, Members and More.
-                div().flex_none().ml(px(8.)).flex().gap(px(4.)).child(search).children(members).child(overflow_btn),
-            )
+            .child(actions.child(overflow_btn))
             .children(overflow_menu)
             .when(window_buttons, |bar| bar.child(div().flex_none().ml(px(8.)).w(px(1.)).h(px(16.)).bg(theme::hairline())))
     }
@@ -302,12 +397,13 @@ impl Shell {
         can_thread_settings: bool,
         can_threads: bool,
         can_add: bool,
+        secondary: Vec<gpui::Stateful<Div>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let anchor = self.conversation_state.header_overflow_anchor.get()?;
         let max_w = (f32::from(window.viewport_size().width) - 16.).max(180.);
-        let mut items = menu().w(px(240.0_f32.min(max_w)));
+        let mut items = menu().w(px(240.0_f32.min(max_w))).children(secondary);
         // Details (Profile beside a person) and the pinned messages over it.
         items = items.child(
             menu_item("header-ov-details", Some("icons/info.svg"), if direct { "Profile" } else { "Details" }, Some("⌘.")).on_click(
@@ -398,9 +494,11 @@ impl Shell {
         ));
         let items = items
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.conversation_state.header_overflow.set(false);
-                cx.notify();
+            .on_mouse_down_out(cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                // Let the trigger's click toggle it once, instead of closing and immediately reopening.
+                if !anchor.contains(&event.position) && this.close_header_overflow() {
+                    cx.notify();
+                }
             }));
         Some(placed("header-overflow-menu", Place::Below(anchor), OverlayLayer::Menu, window, items))
     }
@@ -526,6 +624,7 @@ impl Shell {
                         .hover(|style| style.text_color(theme::text()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_header_overflow();
                             let pane = this.pane(cx);
                             pane.update(cx, |pane, cx| pane.open_external_link(&join, window, cx));
                         }))
@@ -658,7 +757,32 @@ fn mark(c: &Conversation) -> Option<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{path_line, tiny_channel_line};
+    use super::{header_room, inline_actions, path_line, tiny_channel_line};
+
+    #[test]
+    fn the_narrow_windows_header_keeps_the_chat_name_and_warning_clear_of_the_caption() {
+        // Three 46 pt caption buttons and their 8 pt clearance. A 392 pt
+        // conversation occurs both beside the sidebar and in Discord's split view.
+        let room = header_room(392., 146., true);
+        assert_eq!(room, 189.);
+        let (search, members) = inline_actions(room, 0.);
+        assert!(search && !members);
+        let (search, members) = inline_actions(room, 36. + 28.); // Call and plaintext warning.
+        assert!(!search && !members);
+        assert!(room - 36. - 28. - 36. >= 80.); // Call, warning and More.
+    }
+
+    #[test]
+    fn the_header_spends_only_the_space_taken_by_visible_controls() {
+        // No caption buttons when the right pane is beside the conversation.
+        let room = header_room(392., 12., true);
+        assert_eq!(room, 332.);
+        assert_eq!(inline_actions(room, 36. + 28.), (true, true));
+        assert_eq!(header_room(392., 12., false), room - 36.); // Show sidebar and gap.
+        assert_eq!(inline_actions(196., 0.), (true, true));
+        assert_eq!(inline_actions(195., 0.), (true, false));
+        assert_eq!(inline_actions(163., 0.), (false, false));
+    }
 
     #[test]
     fn the_path_reads_with_one_glyph() {

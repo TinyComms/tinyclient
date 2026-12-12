@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+from marker_pixels import conversation_marker
+
 
 class NativeError(RuntimeError):
     pass
@@ -124,27 +126,9 @@ def ocr_words(path):
     return words
 
 
-def conversation_marker(words, marker):
-    anchors = []
-    for word in words:
-        if word["text"].casefold() != "this" or word["x"] < 300 or word["y"] < 50:
-            continue
-        nearby = [item for item in words if item["x"] >= word["x"]
-                  and word["y"] - 2 <= item["y"] <= word["y"] + 2 * word["height"] + 4]
-        phrase = "".join(item["text"] for item in nearby).casefold()
-        if phrase.startswith("thisisthestartofyourconversation"):
-            anchors.append((word, max(item["y"] + item["height"] for item in nearby)))
-    if not anchors:
-        return None
-    anchor, bottom = min(anchors, key=lambda item: (item[0]["x"], item[0]["y"]))
-    text = "".join(word["text"] for word in words
-                   if word["x"] >= anchor["x"] and word["y"] > bottom)
-    return marker.casefold() in "".join(text.split()).casefold()
-
-
-def conversation_mentions_marker(path, marker):
+def conversation_mentions_marker(path, marker, peer):
     try:
-        return conversation_marker(ocr_words(path), marker)
+        return conversation_marker(ocr_words(path), marker, peer)
     except (NativeError, OSError, ValueError, subprocess.TimeoutExpired):
         return None
 

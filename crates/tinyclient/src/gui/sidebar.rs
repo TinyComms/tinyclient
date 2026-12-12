@@ -76,6 +76,38 @@ fn mention_cursor(items: &[protocol::MentionHit], more: bool, cursor: Option<Str
     cursor.filter(|id| !id.is_empty()).or_else(|| items.last().map(|item| item.message_id.clone()))
 }
 
+/// An absent cursor asks for the first page. Keep the original cursor on a failed read.
+type MentionPage = (AccountKey, Option<String>);
+
+#[derive(Default)]
+struct MentionBatch {
+    items: Vec<protocol::MentionHit>,
+    more: Vec<(AccountKey, String)>,
+    retry: Vec<MentionPage>,
+}
+
+fn read_mentions(
+    pending: Vec<MentionPage>,
+    everyone: bool,
+    roles: bool,
+    mut read: impl FnMut(&Request) -> std::io::Result<Response>,
+) -> MentionBatch {
+    let mut batch = MentionBatch::default();
+    for (account, before) in pending {
+        let req = Request::Mentions { account: account.clone(), before: before.clone(), everyone, roles, space: None, limit: 25 };
+        match read(&req) {
+            Ok(Response::Mentions { items, more, cursor }) => {
+                if let Some(next) = mention_cursor(&items, more, cursor) {
+                    batch.more.push((account, next));
+                }
+                batch.items.extend(items);
+            }
+            _ => batch.retry.push((account, before)),
+        }
+    }
+    batch
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Mode {
     Inbox,
@@ -171,6 +203,7 @@ pub struct State {
     pub(super) mentions_items: Vec<protocol::MentionHit>,
     /// One cursor per account that still has another page.
     pub(super) mentions_more: Vec<(AccountKey, String)>,
+    mentions_retry: Vec<MentionPage>,
     pub(super) mentions_loading: bool,
     pub(super) mentions_everyone: bool,
     pub(super) mentions_roles: bool,
@@ -500,6 +533,7 @@ impl State {
             activity_epoch: 0,
             mentions_items: Vec::new(),
             mentions_more: Vec::new(),
+            mentions_retry: Vec::new(),
             mentions_loading: false,
             mentions_everyone: true,
             mentions_roles: true,
@@ -1379,112 +1413,62 @@ impl Shell {
     }
 
     pub(super) fn load_mentions_history(&mut self, cx: &mut Context<Self>) {
-        let accounts: Vec<AccountKey> = self
-            .snapshot
-            .as_ref()
-            .map(|s| {
-                s.accounts
-                    .iter()
-                    .filter(|a| a.can.mentions_history && a.link == Link::Connected)
-                    .map(|a| a.key.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pending = self.snapshot.iter().flat_map(|s| &s.accounts)
+            .filter(|a| a.can.mentions_history && a.link != Link::SignedOut)
+            .map(|a| (a.key.clone(), None))
+            .collect();
         self.sidebar_state.mentions_epoch += 1;
-        let epoch = self.sidebar_state.mentions_epoch;
         self.sidebar_state.mentions_items.clear();
         self.sidebar_state.mentions_more.clear();
-        if accounts.is_empty() {
-            self.sidebar_state.mentions_loading = false;
-            return;
-        }
-        self.sidebar_state.mentions_loading = true;
-        let everyone = self.sidebar_state.mentions_everyone;
-        let roles = self.sidebar_state.mentions_roles;
-        cx.spawn(async move |this, cx| {
-            let (merged, more) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut merged = Vec::new();
-                    let mut more = Vec::new();
-                    for account in accounts {
-                        let req = Request::Mentions {
-                            account: account.clone(),
-                            before: None,
-                            everyone,
-                            roles,
-                            space: None,
-                            limit: 25,
-                        };
-                        if let Ok(Response::Mentions { items, more: has_more, cursor }) = ask(&req) {
-                            if let Some(before) = mention_cursor(&items, has_more, cursor) {
-                                more.push((account, before));
-                            }
-                            merged.extend(items);
-                        }
-                    }
-                    merged.sort_by_key(|item| std::cmp::Reverse(item.sent));
-                    (merged, more)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.sidebar_state.mentions_epoch != epoch {
-                    return;
-                }
-                this.sidebar_state.mentions_loading = false;
-                this.sidebar_state.mentions_items = merged;
-                this.sidebar_state.mentions_more = more;
-                cx.notify();
-            });
-        })
-        .detach();
+        self.sidebar_state.mentions_retry.clear();
+        self.request_mentions(pending, cx);
     }
 
-    pub(super) fn load_more_mentions(&mut self, cx: &mut Context<Self>) {
-        let pending = std::mem::take(&mut self.sidebar_state.mentions_more);
-        if pending.is_empty() {
+    fn load_more_mentions(&mut self, retry: bool, cx: &mut Context<Self>) {
+        let state = &mut self.sidebar_state;
+        if state.mentions_loading {
             return;
         }
-        let epoch = self.sidebar_state.mentions_epoch;
-        let everyone = self.sidebar_state.mentions_everyone;
-        let roles = self.sidebar_state.mentions_roles;
-        self.sidebar_state.mentions_loading = true;
+        // Retry just the failed pages. Other accounts keep both their results and next cursors.
+        let pending = if retry {
+            std::mem::take(&mut state.mentions_retry)
+        } else {
+            state.mentions_more.drain(..).map(|(account, cursor)| (account, Some(cursor))).collect()
+        };
+        self.request_mentions(pending, cx);
+    }
+
+    fn request_mentions(&mut self, pending: Vec<MentionPage>, cx: &mut Context<Self>) {
+        let state = &mut self.sidebar_state;
+        let mut ready = Vec::new();
+        for page in pending {
+            let Some(account) = self.snapshot.as_ref().and_then(|s| s.account(&page.0)) else { continue };
+            if account.link == Link::Connected {
+                ready.push(page);
+            } else if account.link != Link::SignedOut {
+                state.mentions_retry.push(page);
+            }
+        }
+        state.mentions_loading = !ready.is_empty();
+        cx.notify();
+        if ready.is_empty() {
+            return;
+        }
+        let epoch = state.mentions_epoch;
+        let everyone = state.mentions_everyone;
+        let roles = state.mentions_roles;
         cx.spawn(async move |this, cx| {
-            let (extra, next) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut extra = Vec::new();
-                    let mut next = Vec::new();
-                    for (account, before) in pending {
-                        let req = Request::Mentions {
-                            account: account.clone(),
-                            before: Some(before.clone()),
-                            everyone,
-                            roles,
-                            space: None,
-                            limit: 25,
-                        };
-                        match ask(&req) {
-                            Ok(Response::Mentions { items, more, cursor }) => {
-                                if let Some(before) = mention_cursor(&items, more, cursor) {
-                                    next.push((account, before));
-                                }
-                                extra.extend(items);
-                            }
-                            _ => next.push((account, before)),
-                        }
-                    }
-                    (extra, next)
-                })
-                .await;
+            let batch = cx.background_executor().spawn(async move { read_mentions(ready, everyone, roles, ask) }).await;
             let _ = this.update(cx, |this, cx| {
-                if this.sidebar_state.mentions_epoch != epoch {
+                let state = &mut this.sidebar_state;
+                if state.mentions_epoch != epoch {
                     return;
                 }
-                this.sidebar_state.mentions_loading = false;
-                this.sidebar_state.mentions_items.extend(extra);
-                this.sidebar_state.mentions_items.sort_by_key(|item| std::cmp::Reverse(item.sent));
-                this.sidebar_state.mentions_more = next;
+                state.mentions_loading = false;
+                state.mentions_items.extend(batch.items);
+                state.mentions_items.sort_by_key(|item| std::cmp::Reverse(item.sent));
+                state.mentions_more.extend(batch.more);
+                state.mentions_retry.extend(batch.retry);
                 cx.notify();
             });
         })
@@ -2605,10 +2589,13 @@ impl Shell {
         &self,
         choices: &[(&'static str, &'static str, u32, bool)],
         show_counts: bool,
+        inbox_widths: Option<[f32; 4]>,
         cx: &mut Context<Self>,
         pick: impl Fn(&mut Shell, usize, &mut Context<Shell>) + Clone + 'static,
     ) -> Div {
-        let mut out = super::components::segmented_compact();
+        let phone = super::phone::active();
+        let mut out = super::components::segmented_compact()
+            .when(inbox_widths.is_some(), |bar| bar.h_auto().flex_wrap());
         for (ix, (id, label, count, on)) in choices.iter().copied().enumerate() {
             let pick = pick.clone();
             let counted = (count > 0 && show_counts).then(|| {
@@ -2626,6 +2613,19 @@ impl Shell {
             });
             out = out.child(
                 super::components::segment_compact(id, label, on)
+                    .when_some(inbox_widths, |segment, widths| {
+                        let target = if phone { super::phone::tokens::TOUCH } else { 24. };
+                        let words = if count > 0 { format!("{label}, {count}") } else { label.to_owned() };
+                        segment
+                            .flex_basis(px(widths[ix]))
+                            .min_w(px(widths[ix]))
+                            .h(px(target).max(theme::line(16.) + px(8.)))
+                            .role(gpui::Role::Button)
+                            .aria_label(words)
+                            .when(on, |button| button.aria_description("Selected"))
+                            .tab_index(0)
+                            .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                    })
                     .children(counted)
                     .when_some(mention_tip, |segment, words| segment.tooltip(tip(words, None)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2719,21 +2719,49 @@ impl Shell {
                     this.set_filter([InboxFilter::All, InboxFilter::Unread, InboxFilter::Mentions, InboxFilter::Activity][ix], cx);
                 };
                 let has_unread = counts.unread > 0 || counts.mentions > 0;
+                let phone = super::phone::active();
                 let fit = inbox_strip_fit(
                     effective_width,
-                    super::phone::active(),
-                    if super::phone::active() { super::phone::tokens::text_scale() } else { 1. },
+                    phone,
+                    if phone { super::phone::tokens::text_scale() } else { 1. },
                     has_unread,
                 );
+                // Equal quarters waste room on "All" and cut into "Mentions". Measure the
+                // same font, count cap and padding the compact segments draw, then share extra space.
+                let measure = |words: &str, size: Pixels, weight: FontWeight| {
+                    let mut style = window.text_style();
+                    style.font_weight = weight;
+                    let run = style.to_run(words.len());
+                    f32::from(window.text_system().shape_line(words.to_owned().into(), size, &[run]).width.ceil())
+                };
+                let names = choices.map(|(_, label, _, _)| {
+                    let width = measure(label, theme::sized(12.), theme::MEDIUM) + 12.;
+                    if phone { width.max(super::phone::tokens::TOUCH) } else { width }
+                });
+                let numbers = choices.map(|(_, _, count, _)| {
+                    if !fit.counts || count == 0 {
+                        return 0.;
+                    }
+                    let words = if count > 99 { "99+".to_owned() } else { count.to_string() };
+                    measure(&words, px(11.), theme::MEDIUM) + 4.
+                });
+                // Desktop has a 1 pt sidebar border. The filter track has 2 pt padding per side.
+                let inner = self.sidebar_state.width.get() - if phone { 0. } else { 1. };
+                let inline = inner - theme::PANE_PAD - end_pad - measure("Inbox", theme::sized(16.), theme::SEMIBOLD)
+                    - 8. - if fit.mark_all { theme::CONTROL + 8. } else { 0. };
+                let stacked = fit.stacked || names.iter().sum::<f32>() + 6. + 4. > inline;
+                let track = if stacked { inner - 2. * theme::INSET } else { inline };
+                let (widths, show_counts) = inbox_filter_widths((track - 4.).floor().max(0.), names, numbers);
+                let segments = self.segments_compact(&choices, fit.counts && show_counts, Some(widths), cx, pick);
                 // Fixed label: never use pane_title (flex_1 + truncate) for "Inbox".
+                let strip = strip.min_h(theme::line(22.) + px(8.));
                 let title = div().flex_none().type_title().text_color(theme::text()).child("Inbox");
                 let mark = fit.mark_all.then(|| {
                     quiet(icon_button("mark-all", "icons/check-check.svg", false))
                         .tooltip(tip("Mark all as read", None))
                         .on_click(cx.listener(|this, _, _, cx| this.mark_all_read(cx)))
                 });
-                if fit.stacked {
-                    let segments = self.segments_compact(&choices, fit.counts, cx, pick);
+                if stacked {
                     return div()
                         .flex_none()
                         .flex()
@@ -2741,8 +2769,7 @@ impl Shell {
                         .child(strip.child(title).child(div().flex_1()).children(mark))
                         .child(div().flex_none().px(px(theme::INSET)).pb(px(8.)).flex().child(segments));
                 }
-                let segments = self.segments(&choices, fit.counts, cx, pick);
-                strip.child(title).child(segments).child(div().flex_1()).children(mark)
+                strip.child(title).child(div().flex_1().min_w_0().child(segments)).children(mark)
             }
             Mode::People => strip.child(pane_title("People")),
             Mode::Network(Network::Slack) => self.slack_title(strip, effective_width, cx),
@@ -2796,7 +2823,7 @@ impl Shell {
                                 .child(glyph("icons/chevron-down.svg", 12., theme::text_faint())),
                         );
                         if effective_width < 320. {
-                            let tabs = self.segments_compact(&choices, effective_width >= 240., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
+                            let tabs = self.segments_compact(&choices, effective_width >= 240., None, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
                             div()
                                 .flex_none()
                                 .flex()
@@ -2896,7 +2923,7 @@ impl Shell {
                 ),
         );
         if effective_width < 320. {
-            let tabs = self.segments_compact(&choices, effective_width >= 240., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
+            let tabs = self.segments_compact(&choices, effective_width >= 240., None, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
             div()
                 .flex_none()
                 .flex()
@@ -3132,7 +3159,7 @@ impl Shell {
                 ),
         );
         if effective_width < 320. {
-            let tabs = self.segments_compact(&choices, effective_width >= 240., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
+            let tabs = self.segments_compact(&choices, effective_width >= 240., None, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
             div()
                 .flex_none()
                 .flex()
@@ -7502,21 +7529,34 @@ pub(super) struct InboxStripFit {
     pub mark_all: bool,
 }
 
-/// Squeeze ladder for the Inbox strip: fixed title never truncates; counts, mark-all, then stack.
+/// The phone needs a full row for four touch targets beside the rail. Desktop can share
+/// the title row when wide enough. Actual labels and counts are measured before rendering.
 pub(super) fn inbox_strip_fit(width: f32, phone: bool, text_scale: f32, has_unread: bool) -> InboxStripFit {
-    // Phone large type always stacks. Desktop stacks below 370 so All/Unread/Mentions/Activity + mark-all stay whole.
-    let stacked = (phone && text_scale > 1.25) || (!phone && width < 370.);
-    // Phone keeps its ≥310 one-line count rule. Desktop: counts at ≥390 one-line, or ≥270 when stacked.
+    let stacked = phone || width < 370.;
     let counts = if phone {
-        !stacked && width >= 310.
+        text_scale <= 1.25 && width >= 310.
     } else if stacked {
         width >= 270.
     } else {
         width >= 390.
     };
-    // Mark-all stays out of the phone strip; on desktop it yields before the title or filters.
-    let mark_all = has_unread && !phone && (stacked || width >= 370.);
+    let mark_all = has_unread && !phone;
     InboxStripFit { stacked, counts, mark_all }
+}
+
+/// Minimum widths for All, Unread, Mentions and Activity within the padded track.
+/// Use the same 2 pt gap as segmented_compact. Larger type gets two rows, then four.
+fn inbox_filter_widths(available: f32, names: [f32; 4], counts: [f32; 4]) -> ([f32; 4], bool) {
+    let with_counts: [f32; 4] = std::array::from_fn(|i| names[i] + counts[i]);
+    if with_counts.iter().sum::<f32>() + 6. <= available {
+        return (with_counts, true);
+    }
+    if names.iter().sum::<f32>() + 6. <= available {
+        return (names, false);
+    }
+    let half = ((available - 2.) / 2.).floor();
+    let cell = if names.iter().all(|&w| w <= half) { half } else { available };
+    ([cell; 4], false)
 }
 
 #[cfg(test)]
@@ -7885,10 +7925,60 @@ pub(crate) mod tests {
 
         assert!(!inbox_strip_fit(400., false, 1., false).mark_all);
 
-        // Phone: no mark-all; large type stacks; baseline keeps the ≥310 count rule.
+        // The phone rail leaves 326 pt of a 390 pt window, or 296 pt of a 360 pt window.
+        // Filters get their own row in both cases, even at the default text scale.
         assert_eq!(inbox_strip_fit(326., true, 1.3, true), InboxStripFit { stacked: true, counts: false, mark_all: false });
-        assert_eq!(inbox_strip_fit(326., true, 1., true), InboxStripFit { stacked: false, counts: true, mark_all: false });
-        assert_eq!(inbox_strip_fit(296., true, 1., true), InboxStripFit { stacked: false, counts: false, mark_all: false });
+        assert_eq!(inbox_strip_fit(326., true, 1., true), InboxStripFit { stacked: true, counts: true, mark_all: false });
+        assert_eq!(inbox_strip_fit(296., true, 1., true), InboxStripFit { stacked: true, counts: false, mark_all: false });
+    }
+
+    #[test]
+    fn mentions_retry_only_failed_accounts_at_the_original_cursor() {
+        let account = |id: &str| AccountKey { network: Network::Discord, account: id.to_owned() };
+        let good = account("one");
+        let failed = vec![(account("two"), None), (account("three"), Some("before-3".to_owned()))];
+        let mut pending = vec![(good.clone(), None)];
+        pending.extend(failed.clone());
+        let page = read_mentions(pending, true, true, |request| {
+            let Request::Mentions { account, .. } = request else { panic!("unexpected request") };
+            match account.account.as_str() {
+                "one" => Ok(Response::Mentions {
+                    items: vec![protocol::MentionHit {
+                        conversation: Key { network: Network::Discord, account: "one".into(), id: "general".into() },
+                        message_id: "m1".into(), sent: 1, sender: String::new(), sender_avatar: None, text: "hello".into(),
+                        title: String::new(), space_title: String::new(), mentions_everyone: false, mentions_role: false,
+                    }],
+                    more: true,
+                    cursor: Some("older".into()),
+                }),
+                "two" => Ok(Response::Error { code: protocol::ErrorCode::Offline, detail: String::new() }),
+                _ => Err(std::io::ErrorKind::TimedOut.into()),
+            }
+        });
+        assert_eq!(page.items[0].message_id, "m1");
+        assert_eq!(page.more, [(good, "older".to_owned())]);
+        assert_eq!(page.retry, failed);
+        let recovered = read_mentions(page.retry, true, true, |_| {
+            Ok(Response::Mentions { items: vec![], more: false, cursor: None })
+        });
+        assert!(recovered.retry.is_empty());
+    }
+
+    #[test]
+    fn inbox_filter_widths_preserve_names_before_counts_and_wrap_large_type() {
+        let names = [44., 61., 75., 58.];
+        let counts = [0., 14., 14., 0.];
+        let (widths, shown) = inbox_filter_widths(306., names, counts);
+        assert!(shown);
+        assert_eq!(widths, [44., 75., 89., 58.]);
+        let (widths, shown) = inbox_filter_widths(276., names, [0., 28., 28., 28.]);
+        assert!(!shown);
+        assert_eq!(widths, names);
+        let (widths, shown) = inbox_filter_widths(306., [44., 100., 131., 108.], counts);
+        assert!(!shown);
+        assert_eq!(widths, [152.; 4], "a two-column grid leaves a 2 pt gap");
+        let (widths, _) = inbox_filter_widths(276., [54., 138., 178., 143.], counts);
+        assert_eq!(widths, [276.; 4], "give larger text a full line");
     }
 
     #[test]

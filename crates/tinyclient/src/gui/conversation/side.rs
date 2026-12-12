@@ -479,6 +479,7 @@ impl Shell {
             self.take_in(cx);
             return;
         }
+        self.close_header_overflow();
         let in_tiny_drawer = self.in_tiny_drawer(to.as_ref());
         let side = &mut self.conversation_state.side;
         // Tiny's right pane is its own drawer: Discord/Slack's sticky switches must not cover it.
@@ -1806,7 +1807,7 @@ impl Shell {
         let viewer = self.conversation_state.pane.get().is_some_and(|pane| pane.read(cx).viewer.is_some());
         Showing {
             autocomplete: false,
-            menu: self.layout_state.menu.is_some(),
+            menu: self.layout_state.menu.is_some() || self.conversation_state.header_overflow.get(),
             card: self.pane_card_open(cx),
             viewer,
             switcher: self.sidebar_state.switcher.is_some(),

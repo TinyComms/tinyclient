@@ -910,6 +910,9 @@ impl Shell {
         };
         self.off_thread(cx, read, move |this, answer, cx| {
             let Ok((rows, total, counts)) = answer else {
+                if this.sidebar_state.inbox.fail(epoch) {
+                    cx.notify();
+                }
                 return;
             };
             #[cfg(feature = "gui-shot")]

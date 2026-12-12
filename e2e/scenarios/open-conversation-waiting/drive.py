@@ -4,20 +4,10 @@
 Everything chatd serves here is invented and scripted (crates/chatd/src/adapters/telegram/
 fake.rs); the window reads it through the real chatd, as a person's would.
 
-Three pictures of the same window say it:
-
-1. **A loaded conversation has no mark.** Field Notes (9001) is posted by the scripted wire at
-   sign-on and stored before the window opens, so chatd answers its page at once. The strip is
-   read from its own frame alone: the window's canvas never gets ink below `PALE` there, and
-   the strip has no message row in its left part.
-2. **A conversation waiting on its page does.** A group that is not part of the dialogs seed
-   ("Weather desk", 9006) has no page on this device: opening it sends `GetHistory`, and the
-   script holds the answer at the wire (`TINYCLIENT_TELEGRAM_HOLD`, let go by `dialogs-go`).
-   While that hold lasts, the same strip of the same window gains the ink of the mark, and it
-   does not come back once `dialogs-go` lands the page: the strip has ink only while the page
-   is held, and not after.
-
-So a build that draws no mark fails at step 2; one that never takes it away fails at step 3.
+Field Notes is already in the cache. Weather desk is in the dialogs but has
+no stored messages. Its first history request returns an empty page, so the
+app waits for the first message. A scripted Telegram update delivers it.
+Only the waiting pane should show a centered status.
 
 What it does not prove: the 400 ms delay and the 600 ms hold themselves (the timing rules'
 `#[test]`s in `conversation/busy.rs`), Reduce Motion (a still window cannot tell a still arc
@@ -46,25 +36,22 @@ T0 = float(os.environ.get("E2E_T0") or time.time())
 PLATFORM = "windows" if sys.platform == "win32" else ("macos" if sys.platform == "darwin" else "linux")
 HELPER = os.environ.get("E2E_HELPER", "")
 NO_WINDOW = 0x08000000 if PLATFORM == "windows" else 0
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(os.environ["E2E_SRC_DIR"]) if os.environ.get("E2E_SRC_DIR") else Path(__file__).resolve().parents[3]
 WIN_WINDOW = ROOT / "scripts" / "e2e" / "win-window.ps1"
 
 # The window this driver opens, in points (`--size`).
 SIZE = "1120x720"
 WIDE, TALL = 1120, 720
 
-# The strip the mark sits in, in window points: under the message list and above the composer
-# card. The conversation starts at the rail (72) plus the sidebar (about 300); its rows draw
-# from PANE_PAD (16) in. The last 60 pt of the pane, 60 to 16 from its bottom, hold the strip
-# and none of the last message's rows (they wrap above it), and the mark's 24 pt arc is the one
-# thing drawn at 16 from the conversation's left in that band. `PALE` is what separates it from
-# the canvas, whose brightest channel never falls this low.
-PALE = 140
-LEAST = 20
-
+# The horizontal center of the conversation, below the strip and above the composer.
+# Allow for window borders and platform insets. Both fixture histories fit below it.
+STATUS = (686, 280, 822, 370)
+# Include the body of the first line even in a one-message history.
+MESSAGES = (410, 446, 684, 592)
+LEAST = 30
 
 def plain():
-    return {name: value for name, value in os.environ.items() if not name.startswith("TINYCLIENT_SESSION_")}
+    return {name: value for name, value in os.environ.items() if not name.upper().startswith("TINYCLIENT_")}
 
 
 def app_folder():
@@ -128,9 +115,14 @@ def grab(name, pid):
     path = OUT / (name + ".bmp")
     path.unlink(missing_ok=True)
     if PLATFORM == "windows":
+        # win-window always writes PNG, regardless of the requested extension.
+        png = path.with_suffix(".png")
         subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(WIN_WINDOW),
-                        "-ProcessId", str(pid), "-Action", "shot", "-Path", str(path)],
+                        "-ProcessId", str(pid), "-Action", "shot", "-Path", str(png)],
                        check=True, timeout=60, capture_output=True, creationflags=NO_WINDOW)
+        subprocess.run([os.environ.get("E2E_FFMPEG") or "ffmpeg", "-loglevel", "error", "-y",
+                        "-i", str(png), "-pix_fmt", "bgr24", str(path)],
+                       check=True, timeout=20, creationflags=NO_WINDOW)
     elif PLATFORM == "macos":
         subprocess.run(["screencapture", "-x", "-o", "-l", str(window_id(pid)), "-t", "bmp", str(path)],
                        check=True, timeout=60)
@@ -177,14 +169,15 @@ class Frame:
         return self.data[begin + r], self.data[begin + g], self.data[begin + b]
 
     def ink(self, box):
-        """Pixels in the box whose brightest channel is below `PALE`."""
+        """Count text and icon pixels against this frame's canvas in either theme."""
         left, top, right, bottom = box
+        background = self.at(850, 180)
         found = 0
         y = top
         while y < bottom:
             x = left
             while x < right:
-                if max(self.at(x, y)) < PALE:
+                if max(abs(a - b) for a, b in zip(self.at(x, y), background)) > 60:
                     found += 1
                 x += 0.5
             y += 0.5
@@ -203,27 +196,23 @@ def calls(data):
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
-def open_window(data, env, log, key, name):
+def open_window(env, log, key, name):
+    # A child still exiting on Windows can pin its inherited working directory.
+    # Keep that handle outside the temporary profile named by TINYCLIENT_DIR.
     window = subprocess.Popen([str(program("tinyclient")), "--open=" + json.dumps(key), "--size", SIZE],
-                              cwd=data, env=env, stdout=log, stderr=log)
+                              cwd=OUT, env=env, stdout=log, stderr=log)
     (OUT / (name + ".pid")).write_text(str(window.pid), encoding="utf-8")
     return window
-
-
-def mark_box(frame):
-    """The mark's box: the left of the strip, 24 pt tall, its bottom 12 pt off the pane's."""
-    del frame
-    return (102 + 16, TALL - 22 - 24, 102 + 16 + 64, TALL - 22)
 
 
 def run(data):
     env = plain()
     env.update(TINYCLIENT_DIR=str(data), TINYCLIENT_TELEGRAM_FAKE="60", TINYCLIENT_TELEGRAM_T0=str(int(time.time())),
                TINYCLIENT_SESSION_TELEGRAM='{"user":7001,"name":"Mira Kessler","home":2,"dcs":[]}',
-               TINYCLIENT_TELEGRAM_HOLD="1", TINYCLIENT_LOG_LEVEL="info")
+               TINYCLIENT_TELEGRAM_PRIVATE_OFF_PAGE="1", TINYCLIENT_LOG_LEVEL="info")
     windows = []
     with (OUT / "app.log").open("wb") as log:
-        daemon = subprocess.Popen([str(program("chatd"))], cwd=data, env=env, stdout=log, stderr=log,
+        daemon = subprocess.Popen([str(program("chatd"))], cwd=OUT, env=env, stdout=log, stderr=log,
                                   creationflags=NO_WINDOW)
         try:
             def connected():
@@ -235,29 +224,36 @@ def run(data):
 
             # 1. A conversation whose page is stored: Field Notes was posted by the wire at
             #    sign-on and is read from the store. There is no wait and no mark.
-            loaded = open_window(data, env, log, {"network": "telegram", "account": "7001", "id": "c9001"}, "loaded")
+            loaded = open_window(env, log, {"network": "telegram", "account": "7001", "id": "c9001"}, "loaded")
             windows.append(loaded)
             time.sleep(3)
             quiet = Frame(grab("01-loaded", loaded.pid).read_bytes())
-            box = mark_box(quiet)
-            quiet_ink = quiet.ink(box)
+            quiet_ink = quiet.ink(STATUS)
             step("A conversation whose page is already stored shows no mark (%d px)" % quiet_ink,
-                 quiet_ink <= 2, "01-loaded.bmp")
+                 quiet_ink <= 2 and quiet.ink(MESSAGES) > LEAST, "01-loaded.bmp")
             stop(windows.pop())
 
-            # 2. Weather desk is not in the dialogs seed: opening it asks for its history, and
-            #    the wire holds that answer.
-            held = open_window(data, env, log, {"network": "telegram", "account": "7001", "id": "c9006"}, "held")
+            # 2. PRIVATE_OFF_PAGE includes the empty Weather desk in the last dialog
+            #    page. Without a dialog chatd cannot open it. The fake's HOLD
+            #    switch only pauses later GetDialogs calls, never GetHistory.
+            held = open_window(env, log, {"network": "telegram", "account": "7001", "id": "c9006"}, "held")
             windows.append(held)
-            step("Opening Weather desk asks Telegram for its history, and the wire holds the page",
-                 until(lambda: "GetHistory c9006" in calls(data), 40))
-            waiting = until(lambda: (lambda f: f.ink(box) > LEAST and f)(Frame(grab("02-waiting", held.pid).read_bytes())), 10, 0.25)
-            step("The mark comes up while the page is on its way", bool(waiting), "02-waiting.bmp")
+            step("Opening Weather desk asks Telegram for its empty history",
+                 until(lambda: "GetHistory c9006" in calls(data), 12))
+            def observed(name, waiting):
+                frame = Frame(grab(name, held.pid).read_bytes())
+                status, messages = frame.ink(STATUS), frame.ink(MESSAGES)
+                if waiting:
+                    return status > LEAST and messages <= 2
+                return status <= 2 and messages > LEAST
 
-            # 3. Let the page through: the mark goes.
-            steer(data, "dialogs-go")
-            landed = until(lambda: (lambda f: f.ink(box) <= 2 and f)(Frame(grab("03-landed", held.pid).read_bytes())), 30, 0.5)
-            step("The page lands and the mark goes", bool(landed), "03-landed.bmp")
+            step("The centered status appears while waiting for the first message",
+                 until(lambda: observed("02-waiting", True), 10), "02-waiting.bmp")
+
+            # 3. Deliver an actual Telegram update to this same open conversation.
+            steer(data, "off-page-group 101")
+            step("The first message arrives and the status goes away",
+                 until(lambda: observed("03-landed", False), 30, 0.5), "03-landed.bmp")
             stop(windows.pop())
         finally:
             stop(daemon)
@@ -273,5 +269,5 @@ if __name__ == "__main__":
             raise RuntimeError(name + " is missing from E2E_APP_DIR")
     if PLATFORM == "macos" and not HELPER:
         raise RuntimeError("TinyLabHelper is needed to read the window on macOS (E2E_HELPER)")
-    with tempfile.TemporaryDirectory(prefix="open-conversation-waiting-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="open-conversation-waiting-", dir=None if PLATFORM == "windows" else "/tmp") as directory:
         run(Path(directory))

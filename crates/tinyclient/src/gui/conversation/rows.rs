@@ -10,8 +10,6 @@ pub const GROUP_SECONDS: i64 = 5 * 60;
 
 #[derive(Clone, Debug)]
 pub enum Item {
-    /// History is exhausted: who or what this conversation is.
-    Start,
     /// Older messages exist and are being asked for.
     Older,
     /// The message a thread hangs off, at the top of the thread pane.
@@ -28,7 +26,7 @@ impl PartialEq for Item {
     fn eq(&self, other: &Item) -> bool {
         let same = |a: &Rc<Message>, b: &Rc<Message>| Rc::ptr_eq(a, b) || a == b;
         match (self, other) {
-            (Item::Start, Item::Start) | (Item::Older, Item::Older) | (Item::New, Item::New) => true,
+            (Item::Older, Item::Older) | (Item::New, Item::New) => true,
             (Item::Replies(a), Item::Replies(b)) => a == b,
             (Item::Day(a), Item::Day(b)) => a == b,
             (Item::Root(a), Item::Root(b)) | (Item::System(a), Item::System(b)) => same(a, b),
@@ -65,7 +63,7 @@ pub struct Build<'a> {
     /// Where the user had read to when the conversation was opened.
     pub last_read: Option<&'a str>,
     pub older: bool,
-    /// The thread pane: its root on top, and no start-of-conversation header.
+    /// The thread pane keeps its root and reply count above the messages.
     pub root: Option<(Rc<Message>, u32)>,
     pub same_day: fn(i64, i64) -> bool,
 }
@@ -100,7 +98,8 @@ pub fn build(messages: &[Rc<Message>], build: &Build) -> Vec<Item> {
             items.push(Item::Replies(*replies));
         }
         None if build.older => items.push(Item::Older),
-        None => items.push(Item::Start),
+        // The strip already identifies the conversation. Let the first day head the list.
+        None => {}
     }
     // Slack's reply page includes the parent. It is already the root row, so it is not a reply.
     let root_id = build.root.as_ref().map(|(root, _)| root.id.as_str());
@@ -194,12 +193,11 @@ mod tests {
         build(messages, &Build { last_read, older: false, root: None, same_day: utc_day })
     }
 
-    /// One letter per row: `S`tart, `D`ay, `N`ew, `H`ead, `c`ontinuation, `s`ystem.
+    /// One letter per row: `D`ay, `N`ew, `H`ead, `c`ontinuation, `s`ystem.
     fn shape(items: &[Item]) -> String {
         items
             .iter()
             .map(|item| match item {
-                Item::Start => 'S',
                 Item::Older => 'O',
                 Item::Root(_) => 'R',
                 Item::Replies(_) => '#',
@@ -210,6 +208,16 @@ mod tests {
                 Item::System(_) => 's',
             })
             .collect()
+    }
+
+    #[test]
+    fn the_first_day_is_the_only_heading_above_fully_loaded_history() {
+        let messages = [said("1", "Ada", DAY)];
+        assert_eq!(shape(&lay(&messages, None)), "DH");
+        assert!(lay(&[], None).is_empty(), "an empty cache must not announce the start of history");
+        let pages = Build { last_read: None, older: true, root: None, same_day: utc_day };
+        assert_eq!(shape(&build(&messages, &pages)), "ODH");
+        assert_eq!(shape(&build(&[], &pages)), "O", "keep the retry row on an empty first page");
     }
 
     #[test]
@@ -229,7 +237,7 @@ mod tests {
             said("9", "Dev", t + DAY),
             said("10", "Dev", t + DAY + 1),
         ];
-        assert_eq!(shape(&lay(&messages, None)), "SDHccHHHsHDHc");
+        assert_eq!(shape(&lay(&messages, None)), "DHccHHHsHDHc");
     }
 
     #[test]
@@ -237,7 +245,7 @@ mod tests {
         let t = 10 * DAY;
         let ci = with(said("1", "CI", t), |m| m.sender.id = "B1".into());
         let deploys = with(said("2", "Deploys", t + 1), |m| m.sender.id = "B1".into());
-        assert_eq!(shape(&lay(&[ci, deploys], None)), "SDHH");
+        assert_eq!(shape(&lay(&[ci, deploys], None)), "DHH");
     }
 
     #[test]
@@ -245,7 +253,7 @@ mod tests {
         let t = 10 * DAY;
         let first = with(said("1", "Saved message", t), |m| m.sender.id.clear());
         let second = with(said("2", "Saved message", t + 1), |m| m.sender.id.clear());
-        assert_eq!(shape(&lay(&[first, second], None)), "SDHH");
+        assert_eq!(shape(&lay(&[first, second], None)), "DHH");
     }
 
     #[test]
@@ -257,13 +265,13 @@ mod tests {
             said("3", "Mara", t + 2),
             said("4", "Mara", t + DAY),
         ];
-        assert_eq!(shape(&lay(&messages, Some("1"))), "SDHNHcDH");
-        assert_eq!(shape(&lay(&messages, Some("3"))), "SDHccDNH");
+        assert_eq!(shape(&lay(&messages, Some("1"))), "DHNHcDH");
+        assert_eq!(shape(&lay(&messages, Some("3"))), "DHccDNH");
         // Everything read, or only my own messages after the marker: no divider.
-        assert_eq!(shape(&lay(&messages, Some("4"))), "SDHccDH");
+        assert_eq!(shape(&lay(&messages, Some("4"))), "DHccDH");
         let mine = [said("1", "Mara", t), said("2", "You", t + 1)];
-        assert_eq!(shape(&lay(&mine, Some("1"))), "SDHH");
-        assert_eq!(shape(&lay(&messages, Some("gone"))), "SDHccDH");
+        assert_eq!(shape(&lay(&mine, Some("1"))), "DHH");
+        assert_eq!(shape(&lay(&messages, Some("gone"))), "DHccDH");
     }
 
     #[test]
@@ -275,7 +283,7 @@ mod tests {
             with(said("3", "Mara", t + 20), |m| m.starred = true),
             said("4", "Mara", t + 30),
         ];
-        assert_eq!(shape(&lay(&messages, None)), "SDHHHc");
+        assert_eq!(shape(&lay(&messages, None)), "DHHHc");
     }
 
     #[test]
@@ -284,9 +292,9 @@ mod tests {
         let read = [said("1", "Mara", t), said("2", "You", t + 400)];
         let arrived = [read[0].clone(), read[1].clone(), said("3", "Mara", t + 800)];
         // The marker frozen at the opening puts a line above a reply read as it came.
-        assert_eq!(shape(&lay(&arrived, Some("2"))), "SDHHNH");
+        assert_eq!(shape(&lay(&arrived, Some("2"))), "DHHNH");
         // Moved on to that reply, it draws none.
-        assert_eq!(shape(&lay(&arrived, Some("3"))), "SDHHH");
+        assert_eq!(shape(&lay(&arrived, Some("3"))), "DHHH");
     }
 
     #[test]
@@ -332,24 +340,24 @@ mod tests {
         // A reaction on message 3: one row.
         let mut reacted = messages.clone();
         reacted[3] = with(reacted[3].clone(), |m| m.edited = true);
-        assert_eq!(changed(&old, &lay(&reacted, None)), Some((5..6, 1)));
+        assert_eq!(changed(&old, &lay(&reacted, None)), Some((4..5, 1)));
 
         // A new message at the end: nothing replaced, one row added.
         let mut longer = messages.clone();
         longer.push(said("6", "Mara", t + 6));
-        assert_eq!(changed(&old, &lay(&longer, None)), Some((8..8, 1)));
+        assert_eq!(changed(&old, &lay(&longer, None)), Some((7..7, 1)));
 
         // Message 2 deleted: its row goes and nothing else is touched.
         let mut shorter = messages.clone();
         shorter.remove(2);
-        assert_eq!(changed(&old, &lay(&shorter, None)), Some((4..5, 0)));
+        assert_eq!(changed(&old, &lay(&shorter, None)), Some((3..4, 0)));
 
         // Older history arriving: the day line now belongs to the first of the page.
         let mut earlier: Vec<_> = (0..3).map(|i| said(&format!("e{i}"), "Dev", t - 100 + i)).collect();
         earlier.extend(messages.iter().cloned());
         let new = lay(&earlier, None);
-        assert_eq!(shape(&new), "SDHccHccccc");
-        assert_eq!(changed(&old, &new), Some((1..2, 4)));
+        assert_eq!(shape(&new), "DHccHccccc");
+        assert_eq!(changed(&old, &new), Some((0..1, 4)));
     }
 
     #[test]
@@ -357,19 +365,19 @@ mod tests {
         let t = 10 * DAY + 3_600;
         let messages: Vec<_> = (0..6).map(|i| said(&i.to_string(), "Mara", t + i)).collect();
         let old = lay(&messages, None);
-        // Reading message 3 (row 5), 12 px into it.
+        // Reading message 3 (row 4), 12 px into it.
         let mut earlier: Vec<_> = (0..40).map(|i| said(&format!("e{i}"), "Dev", t - 100 + i)).collect();
         earlier.extend(messages.iter().cloned());
-        assert_eq!(anchor(&old, &lay(&earlier, None), 5, 12.), Some((45, 12.)));
+        assert_eq!(anchor(&old, &lay(&earlier, None), 4, 12.), Some((44, 12.)));
 
         // The row being read is deleted: the next one takes its place at its top.
         let mut shorter = messages.clone();
         shorter.remove(3);
-        assert_eq!(anchor(&old, &lay(&shorter, None), 5, 12.), Some((5, 0.)));
+        assert_eq!(anchor(&old, &lay(&shorter, None), 4, 12.), Some((4, 0.)));
 
         // An edit above changes nothing about where the viewport is.
         let mut edited = messages.clone();
         edited[1] = with(edited[1].clone(), |m| m.text = "longer\nnow".into());
-        assert_eq!(anchor(&old, &lay(&edited, None), 5, 12.), Some((5, 12.)));
+        assert_eq!(anchor(&old, &lay(&edited, None), 4, 12.), Some((4, 12.)));
     }
 }

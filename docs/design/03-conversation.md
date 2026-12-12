@@ -139,8 +139,11 @@ All cards: no proxied image means a text-only card. No favicon. Clicking a card 
   it is below the viewport, otherwise to the bottom.
 - **Older messages.** Fetch starts 600 px from the top. A 44 px row "Loading earlier messages…" 12 `text_faint` with a 14 px loader glyph that rotates
   only while the row is on screen. Failure: "Couldn't load earlier messages · Retry". Offline: "Earlier messages need Slack to be online."
-- **Start of conversation.** When history is exhausted: 56 px avatar, title 20 bold, one line 13 `text_soft`: "This is the start of #launch-week.
-  Created by Ines Vauquelin on March 4, 2026." For a DM: "This is the start of your conversation with Mara Okafor."
+- **Start of conversation.** The header identifies the chat. On phones and desktop alike, the first day divider leads straight into the oldest messages.
+  Threads keep their root and reply count.
+- **First load.** After 400 ms, show one small centered loader beside “Loading messages…”. If the cache stays empty and there is no active page request,
+  show “No messages to show” after four seconds. A failed open shows Retry. Once messages arrive, any slow background work gets a thin indicator under
+  the header, clear of the last message and the composer. Both indicators stay still under Reduce Motion.
 
 ## 7. Image viewer
 Opens over the whole window on a flat `scrim` at 94%. Top bar 52: 24 px avatar, name 13 semibold, "Monday 5:02 PM · #launch-week · hero-final.png ·

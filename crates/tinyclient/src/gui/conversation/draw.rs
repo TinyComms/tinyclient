@@ -735,7 +735,6 @@ impl Pane {
         };
         let metrics = self.metrics;
         let body = match &item {
-            Item::Start => self.start_row(window, cx).into_any_element(),
             Item::Older => self.older_row(cx).into_any_element(),
             Item::Root(message) if self.slack_huddle(message) => self.huddle_card(message, window, cx),
             Item::Root(message) => self.message_row(message, true, true, window, cx),
@@ -1048,74 +1047,6 @@ impl Pane {
             )
             .children(rate_pill)
             .children(pill)
-    }
-
-    fn start_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let Some(open) = &self.open else {
-            return div();
-        };
-        let phone = self.metrics == Metrics::PHONE;
-        let size: f32 = if phone { 48. } else { 80. };
-        let direct = open.kind.is_direct();
-        let words = if direct {
-            format!("This is the start of your conversation with {}.", open.title)
-        } else {
-            format!("This is the start of #{}.", open.title.trim_start_matches('#'))
-        };
-        // A phone's header already carries the face and the name, so the opening is one quiet
-        // line, not a cover that floats in the middle of a short conversation.
-        if phone {
-            return div()
-                .px(px(self.metrics.inset))
-                .pt(px(16.))
-                .pb(px(12.))
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .max_w(px(300.))
-                        .text_align(gpui::TextAlign::Center)
-                        .text_size(px(tokens_phone::scaled(13.)))
-                        .line_height(px(tokens_phone::scaled(18.)))
-                        .text_color(theme::text_faint())
-                        .child(words),
-                );
-        }
-        let plate = if direct { Avatar::new(&open.key, &open.title, size) } else { Avatar::channel("icons/hash.svg", size) };
-        let shape = if direct { Shape::Person } else { Shape::Place };
-        let (title, file) = (open.title.clone(), open.picture.clone());
-        let picture = self.face(plate.shape(shape), file.as_ref(), size, shape, window, cx);
-        let gap = if phone { 12. } else { 8. };
-        let head: AnyElement = if phone {
-            div()
-                .text_size(px(tokens_phone::scaled(17.)))
-                .line_height(px(tokens_phone::scaled(22.)))
-                .font_weight(theme::SEMIBOLD)
-                .child(title)
-                .into_any_element()
-        } else {
-            div().type_headline().child(title).into_any_element()
-        };
-        let line: AnyElement = if phone {
-            div()
-                .text_size(px(tokens_phone::scaled(13.)))
-                .line_height(px(tokens_phone::scaled(18.)))
-                .text_color(theme::text_soft())
-                .child(words)
-                .into_any_element()
-        } else {
-            div().type_ui().text_color(theme::text_soft()).child(words).into_any_element()
-        };
-        div()
-            .px(px(self.metrics.inset))
-            .pt(px(if phone { 16. } else { 32. }))
-            .pb(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(gap))
-            .child(picture)
-            .child(head)
-            .child(line)
     }
 
     /// An avatar with its picture drawn from this pane's own decodes, asked for at the size it
@@ -5811,8 +5742,8 @@ impl Pane {
             .id("reply")
             .max_w(px(MEASURE + metrics.avatar + metrics.gap))
             .when(self.multi_select.active, |line| line.pl(px(18. + metrics.gap)))
-            .when(!hide_reply, |line| line.h(px(20.)))
-            .when(hide_reply, |line| line.min_h(px(20.)))
+            .min_w_0()
+            .min_h(px(20.))
             .flex()
             .items_center()
             .gap(px(6.))
@@ -5837,9 +5768,16 @@ impl Pane {
                         .rounded_tl(px(6.)),
                 ),
             )
-            .children(face)
+            .children(face.map(|face| face.flex_none()))
             .children((!gone && !label.is_empty()).then(|| {
-                div().flex_none().font_weight(theme::SEMIBOLD).text_color(theme::text_soft()).child(label)
+                // Leave room for the actual quote even if the sender has a long display name.
+                div()
+                    .min_w_0()
+                    .when(!snippet.is_empty(), |sender| sender.max_w(gpui::relative(0.35)))
+                    .truncate()
+                    .font_weight(theme::SEMIBOLD)
+                    .text_color(theme::text_soft())
+                    .child(label)
             }))
             .children(thumb)
             .children(if hide_reply {
@@ -5856,7 +5794,7 @@ impl Pane {
                     .into_any_element(),
                 )
             } else {
-                (!snippet.is_empty()).then(|| div().min_w_0().truncate().when(gone, |snippet| snippet.italic()).child(snippet).into_any_element())
+                (!snippet.is_empty()).then(|| div().flex_1().min_w_0().truncate().when(gone, |snippet| snippet.italic()).child(snippet).into_any_element())
             })
     }
 

@@ -61,8 +61,6 @@ impl Shell {
         // The network's icon leads the title where networks are mixed, as on the desktop.
         let mixed = open.space.is_none();
         let place = open.space_title.trim().to_owned();
-        let subtitle = (!direct && !place.is_empty())
-            .then(|| div().flex_none().max_w(px(120.)).truncate().phone_stamp().font_weight(theme::REGULAR).text_color(theme::text_faint()).child(place));
         // Whether it is end-to-end encrypted, where the network says: the desktop strip's chip,
         // as the subtitle's line here (a lock and the words, or that the server can read it).
         // A tap opens Encryption, where the safety numbers are.
@@ -108,23 +106,6 @@ impl Shell {
                 .child(div().flex_none().child(glyph("icons/clock.svg", 11., theme::text_soft())))
                 .child(label)
         });
-        let meta_dot = || div().flex_none().phone_stamp().text_color(theme::text_faint()).child("·");
-        let mut meta_items: Vec<gpui::AnyElement> = Vec::new();
-        if let Some(sub) = subtitle {
-            meta_items.push(sub.into_any_element());
-        }
-        if let Some(enc) = encryption {
-            if !meta_items.is_empty() {
-                meta_items.push(meta_dot().into_any_element());
-            }
-            meta_items.push(enc.into_any_element());
-        }
-        if let Some(dis) = disappearing {
-            if !meta_items.is_empty() {
-                meta_items.push(meta_dot().into_any_element());
-            }
-            meta_items.push(dis.into_any_element());
-        }
         // The call is one of the strip's glyphs (`call_pill` draws it so on a phone): 44 pt, no
         // box, beside Members and Details.
         let call = self.snapshot.as_ref().and_then(|snapshot| self.call_pill(snapshot, false, cx));
@@ -143,7 +124,8 @@ impl Shell {
         });
         // On narrow 360 pt phones, cap trailing actions at 3 so the title stays readable;
         // Add people and Members remain reachable inside Details.
-        if f32::from(window.viewport_size().width) <= 360. {
+        let width = f32::from(window.viewport_size().width) - tokens::safe_left() - tokens::safe_right();
+        if width <= 360. {
             let count = |add: bool, mem: bool| usize::from(call.is_some()) + usize::from(meeting.is_some()) + usize::from(add) + usize::from(mem) + 1;
             if count(add_people.is_some(), members.is_some()) > 3 {
                 add_people = None;
@@ -155,9 +137,29 @@ impl Shell {
         let details = action("phone-details", if direct { "icons/user.svg" } else { "icons/info.svg" })
             .aria_label(if direct { "Profile details" } else { "Conversation details" })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx)));
+        let actions = [call.is_some(), meeting.is_some(), add_people.is_some(), members.is_some(), true]
+            .into_iter().filter(|&shown| shown).count();
+        let room = width - 6. - size - 10. - tokens::TOUCH * (1 + actions) as f32;
+        let meta_dot = || div().flex_none().phone_stamp().text_color(theme::text_faint()).child("·");
+        let mut meta_items: Vec<gpui::AnyElement> = Vec::new();
+        // A long server name yields to encryption and expiry. Don't leave a stray separator
+        // beside a label squeezed down to a single ellipsis.
+        let reserve = if encryption.is_some() { tokens::scaled(112.) } else { 0. }
+            + if disappearing.is_some() { tokens::scaled(56.) } else { 0. };
+        if !direct && !place.is_empty() && room - reserve >= tokens::scaled(36.) {
+            meta_items.push(div().min_w_0().max_w(px(room - reserve)).truncate().phone_stamp()
+                .font_weight(theme::REGULAR).text_color(theme::text_faint()).child(place).into_any_element());
+        }
+        for item in [encryption.map(|item| item.into_any_element()), disappearing.map(|item| item.into_any_element())].into_iter().flatten() {
+            if !meta_items.is_empty() {
+                meta_items.push(meta_dot().into_any_element());
+            }
+            meta_items.push(item);
+        }
         let strip = div()
             .flex_none()
-            .h(px(tokens::NAV))
+            .min_h(px(tokens::NAV))
+            .py(px(3.))
             .pl(px(2.))
             .pr(px(4.))
             .flex()
@@ -187,7 +189,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .children(mixed.then(|| div().flex_none().child(network_icon(open.key.network, 14.))))
+                            .children((mixed && room >= tokens::scaled(132.)).then(|| div().flex_none().child(network_icon(open.key.network, 14.))))
                             .child(div().id("phone-conversation-title").role(gpui::Role::Heading).aria_label(open.title.clone())
                                 .min_w_0().truncate().phone_title().child(open.title.clone())),
                     )
