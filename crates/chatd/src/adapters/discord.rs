@@ -3167,7 +3167,7 @@ impl Discord {
         let Some(newest) = newest.filter(|id| !id.is_empty()) else {
             return (unread, mentions, marker);
         };
-        let stored = self.ctx.known(channel).ok().flatten().and_then(|row| row.last_read).filter(|id| !id.is_empty());
+        let stored = self.ctx.read_up_to(channel);
         let Some(stored) = stored else {
             return (unread, mentions, marker);
         };

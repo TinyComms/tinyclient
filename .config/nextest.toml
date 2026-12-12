@@ -35,6 +35,13 @@ success-output = "never"
 [profile.ci.junit]
 path = "junit.xml"
 
+# Measure large Discord accounts without the other Linux test processes competing
+# for CPU and disk. Keep the eight-second target and the existing memory limits.
+[[profile.ci.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = 'binary_id(chatd::discord) & test(=a_ready_of_real_size_connects_quickly_within_the_memory_budget_and_is_not_kept)'
+threads-required = "num-test-threads"
+
 # Known to fail now and then on a loaded runner and pass on the next run. More tries here
 # keep it from failing the build while it is looked into. This retry, the one above and the test
 # left out above are TCI-8 in TinyComms/tinyclient#1026: the retries go when the tests are fixed.

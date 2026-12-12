@@ -11,7 +11,7 @@ use super::model::{
 };
 use super::{proto, Discord, GuildInfo, Quiet, Resumable, RoleInfo, WARM};
 use crate::hub::{lock, now};
-use crate::store::{ConversationRow, Filing, FolderRow, PersonRow, SpaceRow};
+use crate::store::{ChannelCounts, ConversationRow, Filing, FolderRow, PersonRow, SpaceRow};
 use protocol::{CallSupport, ConversationKind, Group, MediaFile, Presence, Relation, Special};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -474,7 +474,7 @@ struct Tree {
     rows: Vec<ConversationRow>,
     /// A forum's posts: recorded, but with no place in the tree (`polish/01` §3).
     posts: Vec<ConversationRow>,
-    counts: Vec<(String, u32, u32, Option<String>, i64, Option<String>)>,
+    counts: Vec<ChannelCounts>,
 }
 
 impl Discord {
@@ -584,14 +584,14 @@ impl Discord {
             });
             let read_to = (marker > 0).then(|| marker.to_string());
             let mentions = state.map_or(0, |state| state.mention_count);
-            (
-                channel.id.clone(),
-                u32::from(unread).max(u32::from(mentions > 0)),
+            ChannelCounts {
+                id: channel.id.clone(),
+                unread: u32::from(unread).max(u32::from(mentions > 0)),
                 mentions,
-                read_to,
-                last.map_or(0, seconds),
-                last.map(str::to_owned),
-            )
+                last_read: read_to,
+                updated: last.map_or(0, seconds),
+                newest: last.filter(|_| unread || mentions > 0).map(str::to_owned),
+            }
         };
         for channel in &guild.channels {
             if channel.kind == model::CATEGORY || !info.can_view(&guild.id, me, channel) {
@@ -700,7 +700,7 @@ impl Discord {
         for channel in &guild.channels {
             self.note_channel_kind(&channel.id, channel.kind);
         }
-        let tree = self.tree(guild, info, me, read);
+        let mut tree = self.tree(guild, info, me, read);
         self.ctx.tree(&guild.id, &tree.groups, &tree.rows)?;
         for group in &tree.groups {
             self.ctx.set_collapsed(&guild.id, &group.id, group.collapsed)?;
@@ -713,26 +713,16 @@ impl Discord {
         }
         self.release_idle_slowmode(&tree.posts);
         let now = now();
-        // CONTRACT: unread state and mute are written a row at a time, each its own commit.
-        // The first connect of an account with 3,000 channels is some 6,000 of them and takes
-        // about 2.5 s (`tests/discord.rs`, the READY of real size); later ones change little.
-        for (id, unread, mentions, read_to, updated, newest) in &tree.counts {
-            let interesting = *unread > 0 || *mentions > 0;
-            if interesting {
-                if let Some(newest) = newest {
-                    self.ctx.note_newest(id, newest)?;
-                }
-            }
-            let (unread, mentions, read_to) = if interesting {
-                self.settled(id, newest.as_deref(), *unread, *mentions, read_to.clone())
-            } else {
-                (*unread, *mentions, read_to.clone())
-            };
-            self.ctx.counts(id, unread, mentions, read_to.as_deref(), *updated)?;
+        // Read local markers before taking the store for the server's write.
+        for row in &mut tree.counts {
+            (row.unread, row.mentions, row.last_read) = self.settled(
+                &row.id, row.newest.as_deref(), row.unread, row.mentions, row.last_read.take(),
+            );
         }
-        for row in &tree.rows {
-            self.ctx.muted(&row.id, info.quiet.mutes(&row.id, row.group.as_deref(), now))?;
-        }
+        let mutes: Vec<_> = tree.rows.iter()
+            .map(|row| (row.id.as_str(), info.quiet.mutes(&row.id, row.group.as_deref(), now)))
+            .collect();
+        self.ctx.tree_state(&tree.counts, &mutes)?;
         let nsfw: Vec<String> = guild.channels.iter().filter(|ch| ch.nsfw).map(|ch| ch.id.clone()).collect();
         if !nsfw.is_empty() {
             lock(&self.state).nsfw_channels.extend(nsfw);
