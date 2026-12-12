@@ -8241,7 +8241,7 @@ impl Chat {
             },
             Request::MeetingRsvp { account, id, response, propose } => self.meeting_rsvp(account, id, response, propose),
             Request::PlaySound { sound } => {
-                let known = sound != "none" && settings::sound_word(&sound) && match sound.strip_prefix("custom:") {
+                let known = settings::sound_word(&sound) && match sound.strip_prefix("custom:") {
                     Some(id) => self.hub.settings().custom_sound(id).is_some(),
                     None => true,
                 };

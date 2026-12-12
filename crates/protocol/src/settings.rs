@@ -8,6 +8,7 @@
 use crate::{AccountKey, Key, Network};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// One stored setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -720,13 +721,18 @@ impl DeviceChoice {
     }
 }
 
-/// Every stored value, read with defaults.
+/// A render often reads just one setting from a snapshot containing overrides for
+/// many conversations. Share snapshots until edited and borrow both lookup keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Values(BTreeMap<(String, String), String>);
+pub struct Values(Arc<BTreeMap<String, BTreeMap<String, String>>>);
 
 impl Values {
     pub fn new(settings: impl IntoIterator<Item = Setting>) -> Values {
-        Values(settings.into_iter().map(|s| ((s.scope, s.key), s.value)).collect())
+        let mut values = BTreeMap::<String, BTreeMap<String, String>>::new();
+        for setting in settings {
+            values.entry(setting.scope).or_default().insert(setting.key, setting.value);
+        }
+        Values(Arc::new(values))
     }
 
     /// Whether Streamer mode is active given whether the user is sharing a screen
@@ -741,15 +747,22 @@ impl Values {
 
     /// The stored value, if one is.
     pub fn stored(&self, scope: &str, key: &str) -> Option<&str> {
-        self.0.get(&(scope.to_owned(), key.to_owned())).map(String::as_str).filter(|value| valid(scope, key, value))
+        self.0.get(scope)?.get(key).map(String::as_str).filter(|value| valid(scope, key, value))
     }
 
     pub fn set(&mut self, scope: &str, key: &str, value: Option<String>) {
-        let at = (scope.to_owned(), key.to_owned());
-        match value {
-            Some(value) => self.0.insert(at, value),
-            None => self.0.remove(&at),
-        };
+        if self.0.get(scope).and_then(|entries| entries.get(key)) == value.as_ref() {
+            return;
+        }
+        let scopes = Arc::make_mut(&mut self.0);
+        if let Some(value) = value {
+            scopes.entry(scope.to_owned()).or_default().insert(key.to_owned(), value);
+        } else if let Some(entries) = scopes.get_mut(scope) {
+            entries.remove(key);
+            if entries.is_empty() {
+                scopes.remove(scope);
+            }
+        }
     }
 
     /// A global switch.
@@ -916,9 +929,10 @@ impl Values {
     pub fn gains(&self, account: &AccountKey) -> Vec<(String, u16, bool)> {
         let scope = account_scope(account);
         self.0
-            .iter()
-            .filter(|((at, _), _)| *at == scope)
-            .filter_map(|((_, key), value)| {
+            .get(&scope)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| {
                 let (percent, muted) = parse_gain(value)?;
                 Some((gain_user(key)?.to_owned(), percent, muted))
             })
@@ -953,7 +967,9 @@ impl Values {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Setting> + '_ {
-        self.0.iter().map(|((scope, key), value)| Setting { scope: scope.clone(), key: key.clone(), value: value.clone() })
+        self.0.iter().flat_map(|(scope, entries)| {
+            entries.iter().map(move |(key, value)| Setting { scope: scope.clone(), key: key.clone(), value: value.clone() })
+        })
     }
 }
 
@@ -978,8 +994,7 @@ impl Values {
         let mut rows: Vec<CustomSound> = self
             .0
             .iter()
-            .filter(|((_, key), _)| key == CUSTOM_SOUND)
-            .filter_map(|((scope, _), value)| Some(CustomSound { id: sound_scope(scope)?.to_owned(), name: value.clone() }))
+            .filter_map(|(scope, entries)| Some(CustomSound { id: sound_scope(scope)?.to_owned(), name: entries.get(CUSTOM_SOUND)?.clone() }))
             .filter(|sound| valid(&sound_of(&sound.id), CUSTOM_SOUND, &sound.name))
             .collect();
         rows.sort_by_key(|sound| sound.name.to_lowercase());
@@ -1151,6 +1166,22 @@ pub fn keyword_matches(text: &str, keywords: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_share_reads_and_isolate_edits_and_removals() {
+        let mut draft = Values::default();
+        draft.set(GLOBAL, MESSAGE_SOUND, Some("pebble".into()));
+        let saved = draft.clone();
+        draft.set(GLOBAL, MESSAGE_SOUND, Some("pebble".into()));
+        assert!(Arc::ptr_eq(&saved.0, &draft.0));
+        draft.set(GLOBAL, MESSAGE_SOUND, Some("drop".into()));
+        assert_eq!(saved.stored(GLOBAL, MESSAGE_SOUND), Some("pebble"));
+        assert_eq!(draft.stored(GLOBAL, MESSAGE_SOUND), Some("drop"));
+        assert_eq!(Values::new(saved.iter().chain(draft.iter())), draft);
+        draft.set(GLOBAL, MESSAGE_SOUND, None);
+        assert_eq!(draft, Values::default());
+        assert_eq!(saved.iter().count(), 1);
+    }
 
     fn account(network: Network) -> AccountKey {
         AccountKey { network, account: "T1".into() }
