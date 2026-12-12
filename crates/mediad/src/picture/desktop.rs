@@ -927,7 +927,6 @@ struct Painters {
     done: Option<(Sender<Done>, Receiver<Done>)>,
     /// Pictures from before the last `forget` are not shown.
     epoch: u64,
-    generation: u64,
 }
 
 struct Worker {
@@ -993,8 +992,7 @@ impl Painters {
                 continue;
             }
             self.next = (at + 1) % count;
-            self.generation = self.generation.wrapping_add(1);
-            let job = Job::Paint { colors, width, height, generation: self.generation, epoch: self.epoch, tag };
+            let job = Job::Paint { colors, width, height, generation: super::received_generation(), epoch: self.epoch, tag };
             if worker.jobs.send(job).is_err() {
                 worker.busy.store(false, Ordering::Release);
             }
@@ -1645,6 +1643,31 @@ pub fn probe_camera() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pinned_feed_gets_a_newer_generation_even_on_a_less_busy_slot() {
+        // Hold the JPEG jobs so the last frame on the old slot can finish after the move.
+        fn slot() -> (Painters, Receiver<Job>) {
+            let (jobs, rx) = channel();
+            let worker = Worker { jobs, busy: Arc::new(AtomicBool::new(false)) };
+            (Painters { workers: vec![worker], ..Default::default() }, rx)
+        }
+        fn submit((painters, rx): &mut (Painters, Receiver<Job>), small: bool) -> u64 {
+            let tag = Tag { user: "ada".into(), kind: protocol::PictureKind::Camera, small };
+            painters.paint(vec![0; 12], 2, 2, tag);
+            let Job::Paint { generation, .. } = rx.try_recv().unwrap() else { panic!("missing paint job") };
+            painters.workers[0].busy.store(false, Ordering::Release);
+            generation
+        }
+        let (mut tile, mut stage) = (slot(), slot());
+        for _ in 0..20 {
+            submit(&mut tile, true);
+        }
+        let last_tile = submit(&mut tile, true);
+        let first_stage = submit(&mut stage, false);
+        assert!(first_stage > last_tile);
+        assert!(submit(&mut tile, true) > first_stage);
+    }
 
     /// A refusal of the hardware settles on the software encoder, and the software
     /// encoder's own answer is what the track gets: the hardware's words are said in the

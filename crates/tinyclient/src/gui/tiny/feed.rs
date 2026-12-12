@@ -42,6 +42,7 @@ impl<I> Feed<I> {
     fn offer(&mut self, picture: Option<(u64, String)>) -> (Option<(u64, String)>, Option<I>) {
         let Some(picture) = picture else {
             self.newest = None;
+            self.reading = None;
             return (None, self.shown.take());
         };
         if self
@@ -58,6 +59,11 @@ impl<I> Feed<I> {
     /// A read finished. What comes back is the frame it replaced, or itself if nobody wants it
     /// any more, and the next file to read.
     fn landed(&mut self, generation: u64, image: Option<I>) -> (Option<I>, Option<(u64, String)>) {
+        // The user can stop and resume (or change sources) while a JPEG is being decoded.
+        // A completion from the previous feed must not paint over the new one.
+        if self.reading != Some(generation) {
+            return (image, None);
+        }
         self.reading = None;
         let wanted = self.newest.is_some();
         let gone = match image {
@@ -105,16 +111,14 @@ fn frame(path: &Path) -> Option<Arc<RenderImage>> {
 /// Which of the three feeds: the picture being watched, my own camera, or my own share.
 #[derive(Clone, Copy)]
 pub(in crate::gui) enum Which {
-    Watched,
     Mine,
     Screen,
 }
 
 /// The frame a call names for each feed: its generation and file.
-pub(in crate::gui) fn named(call: Option<&Call>) -> [(Which, Option<(u64, String)>); 3] {
+pub(in crate::gui) fn named(call: Option<&Call>) -> [(Which, Option<(u64, String)>); 2] {
     let frame = |picture: Option<&protocol::CallPicture>| picture.map(|picture| (picture.generation, picture.path.clone()));
     [
-        (Which::Watched, frame(call.and_then(|call| call.picture.as_ref()))),
         (Which::Mine, frame(call.and_then(|call| call.self_view.as_ref()))),
         (Which::Screen, frame(call.and_then(|call| call.share_view.as_ref()))),
     ]
@@ -123,7 +127,6 @@ pub(in crate::gui) fn named(call: Option<&Call>) -> [(Which, Option<(u64, String
 impl Shell {
     fn feed_of(&mut self, which: Which) -> &mut Feed<Arc<RenderImage>> {
         match which {
-            Which::Watched => &mut self.call_state.feed,
             Which::Mine => &mut self.call_state.self_feed,
             Which::Screen => &mut self.call_state.screen_feed,
         }
@@ -147,12 +150,16 @@ impl Shell {
         let mut to_read: Vec<((String, PictureKind), (u64, String))> = Vec::new();
         let mut dropped: Vec<Arc<RenderImage>> = Vec::new();
         if let Some(call) = call {
-            for pic in &call.pictures {
+            // A legacy primary picture is often also listed among the video slots. Decode it
+            // just once, and never display a previous slot owner's last frame under a new name.
+            for pic in call.pictures.iter().chain(&call.picture) {
                 if pic.path.is_empty() {
                     continue;
                 }
                 let key = (pic.user_id.clone(), pic.kind);
-                active.insert(key.clone());
+                if !active.insert(key.clone()) {
+                    continue;
+                }
                 let feed = self.call_state.feeds.entry(key.clone()).or_default();
                 let (read, gone) = feed.offer(Some((pic.generation, pic.path.clone())));
                 if let Some(gone) = gone {
@@ -182,6 +189,7 @@ impl Shell {
             for gone in dropped {
                 cx.drop_image(gone, None);
             }
+            self.call_refresh_popout(cx);
             cx.notify();
         }
         for (key, read) in to_read {
@@ -211,6 +219,7 @@ impl Shell {
                 if let Some(gone) = gone {
                     cx.drop_image(gone, None);
                 }
+                this.call_refresh_popout(cx);
                 cx.notify();
                 if let Some(next) = next {
                     this.feed_read_key(key, next, cx);
@@ -299,6 +308,18 @@ mod tests {
             "nobody wants it any more"
         );
         assert_eq!(feed.shown(), None);
+    }
+
+    #[test]
+    fn a_late_image_after_restart_cannot_replace_the_new_feed() {
+        let mut feed = Feed::<u64>::default();
+        feed.offer(at(7));
+        feed.offer(None);
+        assert_eq!(feed.offer(at(8)), (at(8), None));
+        assert_eq!(feed.landed(7, Some(7)), (Some(7), None));
+        assert_eq!(feed.shown(), None);
+        assert_eq!(feed.landed(8, Some(8)), (None, None));
+        assert_eq!(feed.shown(), Some(&8));
     }
 
     #[test]

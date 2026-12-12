@@ -192,6 +192,9 @@ fn key(id: &str) -> Key {
 
 pub(super) fn call(snapshot: &Snapshot) -> Option<Call> {
     let name = named()?;
+    if let Some(call) = video_fixture(&name) {
+        return Some(call);
+    }
     if name.starts_with("phone_") {
         return phone_shot().and_then(|shot| shot.call);
     }
@@ -405,6 +408,13 @@ fn mara() -> Subject {
 /// Who the made-up call is with, or the voice channel of the channel shots. `None` with a
 /// conversation open: the call is in it, and its row says who.
 pub(super) fn subject(snapshot: &Snapshot) -> Option<Subject> {
+    match named()?.as_str() {
+        "view_tiny_direct" => return Some(direct("Halvard Eide")),
+        "view_tiny_group" | "view_tiny_share" | "view_tiny_pin" => return Some(Subject {
+            title: "Design review".to_owned(), kind: ConversationKind::Group, ..lounge()
+        }),
+        _ => {}
+    }
     if tiny() {
         return None;
     }
@@ -621,6 +631,53 @@ fn group(joined: i64) -> Call {
     call
 }
 
+/// Desktop design-review fixtures use the same keyed image feeds as an actual call.
+/// `view_tiny_direct` and `view_tiny_share` include the presenter's face alongside the screen.
+/// `view_tiny_pin` pins that face. `view_tiny_group` is the gallery without a screen.
+fn video_fixture(name: &str) -> Option<Call> {
+    if !matches!(name, "view_tiny_direct" | "view_tiny_group" | "view_tiny_share" | "view_tiny_pin") {
+        return None;
+    }
+    let mut call = group(now() - 724);
+    if name == "view_tiny_direct" {
+        call.participants.truncate(1);
+    }
+    for p in call.participants.iter().filter(|p| p.camera) {
+        call.pictures.push(protocol::CallPicture {
+            user_id: p.id.clone(), kind: protocol::PictureKind::Camera,
+            path: photo(&format!("avatar-{}.jpg", p.id)).display().to_string(),
+            width: 360, height: 360, generation: 1,
+        });
+    }
+    if name != "view_tiny_group" {
+        static SCREEN: std::sync::OnceLock<Option<protocol::CallPicture>> = std::sync::OnceLock::new();
+        let presenter = &mut call.participants[0];
+        presenter.sharing = true;
+        if let Some(mut picture) = SCREEN.get_or_init(screen_picture).clone() {
+            picture.user_id = presenter.id.clone();
+            call.pictures.push(picture);
+        }
+    }
+    Some(call)
+}
+
+impl crate::gui::state::Shell {
+    pub(in crate::gui) fn prepare_video_shot(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(name) = named() else { return };
+        let Some(call) = video_fixture(&name).or_else(|| phone_shot()?.call) else { return };
+        if let Some(presenter) = call.participants.iter().find(|p| p.sharing) {
+            self.call_state.tiny_watched_share = Some(presenter.id.clone());
+            self.call_state.focus = Some(if name == "view_tiny_pin" {
+                super::stage::Focus::Person(presenter.id.clone())
+            } else {
+                super::stage::Focus::Stream(presenter.id.clone())
+            });
+        }
+        self.feed_follow(Some(&call), cx);
+        cx.notify();
+    }
+}
+
 /// Lounge with Farah sharing her screen.
 fn sharing(joined: i64) -> Call {
     let farah = Participant { sharing: true, speaking: true, ..seat("farah-siddiqui", "Farah Siddiqui") };
@@ -699,6 +756,11 @@ pub(super) fn phone_shot() -> Option<PhoneShot> {
         "phone_share" | "phone_people" => {
             let view = if name == "phone_people" { Shown::People } else { screen };
             let mut call = sharing(now() - 1_204);
+            static SCREEN: std::sync::OnceLock<Option<protocol::CallPicture>> = std::sync::OnceLock::new();
+            if let Some(mut picture) = SCREEN.get_or_init(screen_picture).clone() {
+                picture.user_id = call.participants[0].id.clone();
+                call.pictures.push(picture);
+            }
             if name == "phone_people" {
                 camera_on(&mut call);
             }

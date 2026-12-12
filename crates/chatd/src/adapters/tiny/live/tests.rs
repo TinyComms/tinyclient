@@ -2410,6 +2410,33 @@ fn group_call(running: &Running) -> Option<protocol::Call> {
     running.hub.calls.describe().0.filter(|call| call.conversation == running.key(GROUP))
 }
 
+#[test]
+fn only_a_share_conflict_is_described_as_someone_else_sharing() {
+    assert_eq!(video_refusal("share_taken"), "Someone else is already sharing.");
+    for code in ["bad_sdp", "slow_down", "media_unavailable", "not_found", "forbidden"] {
+        assert_ne!(video_refusal(code), video_refusal("share_taken"));
+    }
+}
+
+#[test]
+fn the_group_roster_never_replaces_the_media_id_used_for_slots() {
+    let hub = Arc::new(Hub::new(Store::open(std::path::Path::new(":memory:")).unwrap()));
+    let (_adapter, ctx, _inbox) = local(AccountKey { network: Network::Tiny, account: ME.into() }, hub);
+    let joined = json!({"type": "call.group.joined", "group_id": GROUP, "call_id": CALL, "user_id": ME});
+    for answer_first in [false, true] {
+        let mut seat = new_seat(&saved_for("http://127.0.0.1"));
+        ensure_group(&mut seat, GROUP, CALL, ME);
+        seat.wanted = Some(GROUP.to_owned());
+        if answer_first {
+            seat.call_id = Some("media-session".to_owned());
+        }
+        hear_group_person(&ctx, &mut seat, &joined, true);
+        assert_eq!(seat.call_id.as_deref(), answer_first.then_some("media-session"));
+        assert_eq!(seat.groups[GROUP].call_id, CALL);
+        assert!(seat.groups[GROUP].seated);
+    }
+}
+
 /// A group call is `call.group.start`, then `call.join` of the group, and leaving sends
 /// `call.leave` for that call only. The other person stays.
 #[test]

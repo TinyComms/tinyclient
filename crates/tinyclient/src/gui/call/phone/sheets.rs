@@ -136,7 +136,10 @@ impl Shell {
                     this.call_phone_close_sheet(cx);
                     this.open_voice_status(&channel, cx);
                 })));
-        let share_on = sending(call, Content::Share);
+        // A compact desktop still needs a window or display ID on every live change.
+        let sharing = sending(call, Content::Share);
+        let share_on = sharing && crate::gui::phone::HANDHELD;
+        let desktop_live = sharing && !crate::gui::phone::HANDHELD;
         let res = values.share_resolution();
         let next_res = match res {
             ShareResolution::P720 => ShareResolution::P1080,
@@ -171,7 +174,15 @@ impl Shell {
             )
             .children(security)
             .child(label("SCREEN SHARE"))
-            .child(
+            .when(desktop_live, |sheet| sheet.child(
+                row("call-phone-more-share-edit", "icons/monitor-up.svg", "Change screen or quality",
+                    Some(format!("{res_label} · {fps} fps · {sq_label}")), Some(chevron()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.call_phone_close_sheet(cx);
+                        this.tiny_share(window, cx);
+                    })),
+            ))
+            .when(!desktop_live, |sheet| sheet.child(
                 row("call-phone-more-share-res", "icons/monitor-up.svg", "Resolution", Some(format!("{res_label} (tap to change)")), None)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let mut values = crate::gui::app::prefs::values();
@@ -218,7 +229,7 @@ impl Shell {
                         }
                         cx.notify();
                     })),
-            )
+            ))
             .children(status)
             .children((call.conversation.network == protocol::Network::Discord && call.state == protocol::CallState::Joined).then(|| {
                 let key = call.conversation.clone();

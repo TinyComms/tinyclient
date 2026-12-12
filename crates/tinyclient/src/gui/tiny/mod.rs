@@ -32,7 +32,6 @@ pub(super) mod panel;
 pub(super) mod settings;
 mod setup;
 mod share;
-pub(in crate::gui) use share::{share_preview_flag, share_sound_flag};
 
 use super::input::{InputEvent, InputKey, TextInput};
 use super::sidebar::Mode;
@@ -234,6 +233,11 @@ pub struct State {
     screen_windows: bool,
     /// The one picked in the picker, by id.
     screen_pick: Option<String>,
+    /// Invalidates a previous asynchronous enumeration when the picker is reopened.
+    screen_request: u64,
+    share_resolution: protocol::ShareResolution,
+    share_fps: u32,
+    share_advanced: bool,
     /// How much the share spends, as the picker has it. Kept for the next share.
     share_quality: protocol::ShareQuality,
     /// Whether my share shows my pointer, as the picker has it. Kept for the next share.
@@ -360,6 +364,10 @@ impl State {
             screens: None,
             screen_windows: false,
             screen_pick: None,
+            screen_request: 0,
+            share_resolution: protocol::ShareResolution::default(),
+            share_fps: 60,
+            share_advanced: false,
             share_quality: protocol::ShareQuality::default(),
             share_cursor: true,
             share_sound: true,
