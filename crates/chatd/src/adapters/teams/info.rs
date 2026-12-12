@@ -812,6 +812,14 @@ impl Teams {
             });
         }
         let is_channel = super::tree::is_channel(thread);
+        // A listed channel that is read-only is in an archived team, or archived itself. Its name
+        // and its description stay, as it stays when its delete is asked for.
+        if is_channel && row.as_ref().is_some_and(|r| r.read_only && r.joined) {
+            return Err(Fault::Refused {
+                status: 400,
+                message: "This channel is archived, so its name and description cannot be changed here.".to_owned(),
+            });
+        }
         if let Some(name) = title.map(str::trim).filter(|s| !s.is_empty()) {
             if is_channel
                 && row
