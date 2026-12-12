@@ -591,26 +591,25 @@ impl Shell {
 
     /// Settings sits on the avatar so it is reachable without the macOS menu bar.
     fn settings_cog(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        // On a phone the 20 pt badge sits centered in a thumb-sized hit area over the avatar's corner.
+        let (hit, at) = if super::phone::active() { (tokens::TOUCH, 11. - tokens::TOUCH / 2.) } else { (20., 1.) };
         div()
             .id("rail-settings")
+            .group("rail-settings")
             .role(gpui::Role::Button)
             .aria_label("Settings")
             .tab_index(0)
             .focus_visible(|style| style.shadow(theme::focus_ring()))
             .absolute()
-            .bottom(px(1.))
-            .left(px(1.))
-            .size(px(20.))
-            .rounded(px(10.))
+            .bottom(px(at))
+            .left(px(at))
+            .size(px(hit))
+            .rounded(px(hit / 2.))
             .flex()
             .items_center()
             .justify_center()
             .occlude()
             .cursor_pointer()
-            .bg(theme::overlay())
-            .border_2()
-            .border_color(theme::rail())
-            .hover(|style| style.bg(theme::over(theme::hover(), theme::overlay())))
             .tooltip(tip("Settings", Some("⌘,")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
@@ -618,7 +617,19 @@ impl Shell {
                 this.close_menu(cx);
                 super::settings::open(super::settings::Section::last(), cx);
             }))
-            .child(glyph("icons/settings.svg", 12., theme::text()))
+            .child(
+                div()
+                    .size(px(20.))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme::overlay())
+                    .border_2()
+                    .border_color(theme::rail())
+                    .group_hover("rail-settings", |style| style.bg(theme::over(theme::hover(), theme::overlay())))
+                    .child(glyph("icons/settings.svg", 12., theme::text())),
+            )
     }
 }
 

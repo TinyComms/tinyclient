@@ -632,6 +632,24 @@ pub(crate) fn prove_calls_tiny_responsive() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The lab's tiny-phone-channels driver. A Tiny server on a phone opens on its channel list,
+/// and a channel or the server's Home is pushed over it.
+pub(crate) fn prove_tiny_phone_channels() -> Result<(), &'static str> {
+    if phone::tiny_pushed(true, false, false) {
+        return Err("a Tiny server on a phone did not open on its channel list");
+    }
+    if !phone::tiny_pushed(true, true, false) {
+        return Err("a picked Tiny channel was not pushed over the channel list");
+    }
+    if !phone::tiny_pushed(true, false, true) {
+        return Err("the server's Home was not reachable from the channel list");
+    }
+    if phone::tiny_pushed(false, true, true) {
+        return Err("a Tiny page was pushed while another network was on show");
+    }
+    Ok(())
+}
+
 /// The lab's slack-channel-visibility driver. Verifies that a Slack workspace whose channel
 /// sections were persisted with `unread_only: true` still shows its channel sections and read
 /// channels in All mode, while Unread mode filters them out.
@@ -1347,6 +1365,7 @@ mod shot {
                 match flag("--menu").as_deref() {
                     Some("add") => shell.open_menu(Menu::Add, cx),
                     Some("own" | "account") => shell.open_menu(Menu::Own, cx),
+                    Some("more") => shell.set_header_more(true, cx),
                     Some("network") => shell.open_menu(Menu::Network(shell.sidebar_state.mode.network().unwrap_or(Network::Discord)), cx),
                     Some("space") => {
                         if let Mode::Space(space) = shell.sidebar_state.mode.clone() {
@@ -2178,6 +2197,7 @@ mod tests {
     #[test]
     fn calls_tiny_discord_responsive_invariants_hold() {
         assert_eq!(prove_calls_tiny_responsive(), Ok(()));
+        assert_eq!(prove_tiny_phone_channels(), Ok(()));
     }
 
 }

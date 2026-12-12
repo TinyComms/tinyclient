@@ -34,7 +34,7 @@ pub fn phone_words(encryption: protocol::Encryption) -> &'static str {
 
 impl Shell {
     /// The desktop strip at a phone's size: back where the desktop has its travel buttons, the
-    /// conversation's picture and title, the call, then Members and Details as the desktop
+    /// conversation's picture and title, the call, then Members, Details and More as the desktop
     /// strip has them. Under it the banner when the link is in trouble.
     pub(in crate::gui) fn phone_strip(&self, open: &Conversation, link: Link, window: &Window, cx: &mut Context<Self>) -> Div {
         let direct = open.kind == ConversationKind::Direct;
@@ -141,9 +141,10 @@ impl Shell {
                 .aria_label("Add people")
                 .on_click(cx.listener(move |this, _, window, cx| this.open_add_people(&conversation, window, cx)))
         });
-        // On narrow 360 pt phones, cap trailing actions at 3 so the title stays readable;
-        // Add people and Members remain reachable inside Details.
-        if f32::from(window.viewport_size().width) <= 360. {
+        // On narrow 360 pt phones, cap trailing actions at 3 so the title stays readable: Details
+        // moves into More, then Add people and Members go (both are in Details, Add people in More).
+        let narrow = f32::from(window.viewport_size().width) <= 360.;
+        if narrow {
             let count = |add: bool, mem: bool| usize::from(call.is_some()) + usize::from(meeting.is_some()) + usize::from(add) + usize::from(mem) + 1;
             if count(add_people.is_some(), members.is_some()) > 3 {
                 add_people = None;
@@ -152,9 +153,13 @@ impl Shell {
                 members = None;
             }
         }
-        let details = action("phone-details", if direct { "icons/user.svg" } else { "icons/info.svg" })
+        let details = (!narrow).then(|| action("phone-details", if direct { "icons/user.svg" } else { "icons/info.svg" })
             .aria_label(if direct { "Profile details" } else { "Conversation details" })
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))));
+        // Search, pins, threads and the network's own actions: the desktop's More, as a sheet.
+        let more = action("phone-more", "icons/ellipsis.svg")
+            .aria_label("More conversation actions")
+            .on_click(cx.listener(|this, _, _, cx| this.set_header_more(true, cx)));
         let strip = div()
             .flex_none()
             .h(px(tokens::NAV))
@@ -200,7 +205,8 @@ impl Shell {
             .children(meeting)
             .children(add_people)
             .children(members)
-            .child(details);
+            .children(details)
+            .child(more);
         let state = trouble(link).map(|(words, tone, sign_in)| {
             let row = banner(tone, words);
             let row = if sign_in {

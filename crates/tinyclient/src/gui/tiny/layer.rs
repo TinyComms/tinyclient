@@ -121,6 +121,27 @@ impl Shell {
             menu.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.call_track(event, cx)))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.call_slide_end(cx)))
         };
+        // On a phone a menu is a bottom sheet of the menu's own rows, not a float at a point.
+        if crate::gui::phone::active() && !matches!(float, Float::Stats) {
+            let rows = match float {
+                Float::Header => Some(menu_events(self.tiny_header_menu(page, cx), cx)),
+                Float::Person { user_id, .. } => Some(menu_events(self.tiny_person_menu(page, user_id, cx), cx)),
+                Float::Channel { room_id, .. } => Some(self.tiny_channel_menu(page, room_id, cx)),
+                Float::TextChannel { id, .. } => self.tiny_text_channel_menu(page, id, cx),
+                Float::Category { key, .. } => Some(self.tiny_category_menu(page, key, cx)),
+                Float::Stats => None,
+            };
+            if let Some(rows) = rows {
+                let rows = rows.w_full().max_w_full().p_0().border_0().rounded_none().shadow_none();
+                let body = div().w_full().flex().flex_col().when(matches!(float, Float::Header), |col| col.child(crate::gui::phone::sheet_title(page.name.clone()))).child(rows);
+                let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.tiny_close_float(cx));
+                out.push(crate::gui::phone::sheet("tiny-menu-sheet", tall, body, close).into_any_element());
+            }
+            if let (Float::Person { user_id, .. }, Some(sub), Some(bounds)) = (float, self.tiny_state.sub, self.tiny_state.sub_anchor.get()) {
+                out.push(placed("tiny-person-sub", Place::Submenu(bounds), Layer::Submenu, window, self.tiny_person_sub(page, user_id, sub, cx)));
+            }
+            return out;
+        }
         match float {
             Float::Header => {
                 let at = HEADER_BOUNDS

@@ -1,0 +1,16 @@
+{
+  "id": "tiny-phone-channels",
+  "title": "A Tiny server in a phone-sized window opens on its channel list, and its rows push Home or a voice channel over it",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The driver reads and clicks a desktop window narrower than layout::PHONE, which takes the same phone layout (gui/phone) the Android app draws; no Android driver here opens a Tiny server yet.",
+    "ios": "The driver reads and clicks a desktop window narrower than layout::PHONE, which takes the same phone layout (gui/phone) the iOS app draws; no iOS driver here opens a Tiny server yet."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

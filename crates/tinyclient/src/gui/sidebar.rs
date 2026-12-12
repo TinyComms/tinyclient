@@ -2251,21 +2251,19 @@ impl Shell {
                 list_row((gpui::ElementId::from("group"), id.clone()), height, false, focused, content)
                     .map(|row| self.tap(row, super::phone::token(&["tree", &ix.to_string()]), None, move |this, _, cx| this.activate(ix, cx), cx))
                     .when(discord, |row| {
+                        let menu = Rc::new(move |at| Menu::Group { space: menu_space.clone(), id: menu_id.clone(), name: menu_name.clone(), muted: menu_muted, at });
+                        let held = menu.clone();
                         row.on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                                this.open_menu(
-                                    Menu::Group {
-                                        space: menu_space.clone(),
-                                        id: menu_id.clone(),
-                                        name: menu_name.clone(),
-                                        muted: menu_muted,
-                                        at: event.position,
-                                    },
-                                    cx,
-                                );
-                            }),
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_menu(menu(event.position), cx)),
                         )
+                        // `tap` made a phone's row relative; a finger's long press is its right click.
+                        .when(super::phone::active(), |row| {
+                            row.child(super::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                                this.phone_state.press_cancel();
+                                this.open_menu(held(event.start_position), cx);
+                            })))
+                        })
                     })
                     .when(slack, |row| row
                         .on_drag(moved_section, |dragged, _, _, cx| cx.new(|_| home_view::MoveGhost(SharedString::from(dragged.name.clone()))))
@@ -2749,7 +2747,16 @@ impl Shell {
             Mode::Network(Network::Mattermost) => self.mattermost_title(strip, effective_width, cx),
             // A Tiny server's strip is its header: its icon and name, which open its menu.
             Mode::Network(Network::Tiny) if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.link(Network::Tiny) == Link::Connected) => {
-                strip.child(self.tiny_header(cx))
+                let strip = strip.child(self.tiny_header(cx));
+                // A phone's server page is its channel list: People opens from here.
+                strip.when(crate::gui::phone::active(), |strip| {
+                    strip.child(
+                        icon_button("tiny-strip-people", "icons/users.svg", false)
+                            .size(px(crate::gui::phone::tokens::TOUCH))
+                            .tooltip(tip("People", None))
+                            .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx))),
+                    )
+                })
             }
             Mode::Network(network) => {
                 let network = *network;

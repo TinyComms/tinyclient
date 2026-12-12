@@ -3402,11 +3402,10 @@ impl Pane {
                         .child(div().truncate().type_small().text_color(theme::text_soft()).child(said)),
                 )
                 .child(
-                    div()
-                        .id("pin-bar-list")
+                    // On a phone the padding grows to a thumb's reach and a negative margin gives it back.
+                    crate::gui::phone::tokens::reach(div().id("pin-bar-list").py(px(2.)), 13.)
                         .flex_none()
                         .px(px(6.))
-                        .py(px(2.))
                         .rounded(px(theme::R_CONTROL))
                         .type_micro()
                         .text_color(theme::text_soft())

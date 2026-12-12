@@ -434,7 +434,7 @@ impl Shell {
         let filter = clamp_filter(self.tiny_state.home_filter, &offered);
         let at = now();
 
-        let mut column = div().w_full().max_w(px(READABLE)).px(px(32.)).pt(px(24.)).pb(px(40.)).flex().flex_col().gap(px(24.)).child(self.tiny_home_header(page, tier, cx));
+        let mut column = div().w_full().max_w(px(READABLE)).px(px(if crate::gui::phone::active() { crate::gui::phone::tokens::GUTTER } else { 32. })).pt(px(24.)).pb(px(40.)).flex().flex_col().gap(px(24.)).child(self.tiny_home_header(page, tier, cx));
         // A device of the person that this one did not add: said here too, where it is seen.
         if let Some(notice) = super::settings::linking::added_notice("tiny-home-added", &page.community.new_devices, cx) {
             column = column.child(notice);
