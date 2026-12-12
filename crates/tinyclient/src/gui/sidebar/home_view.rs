@@ -568,7 +568,10 @@ impl Shell {
             }
             (Mode::Network(Network::Telegram), None) => home::telegram(&state.home),
             (Mode::Network(Network::Signal), None) => home::signal(&state.home),
-            (Mode::Network(Network::Messages), None) => home::messages(&state.home),
+            (Mode::Network(Network::Messages), None) => {
+                let accounts = self.snapshot.as_ref().map(|s| s.accounts.as_slice()).unwrap_or(&[]);
+                home::messages(&state.home, home::offers_new_group(Network::Messages, accounts))
+            }
             (Mode::Network(Network::Teams), None) => {
                 let channels = |team: &Key| -> Vec<Rc<Conversation>> {
                     self.trees.get(team).map(|tree| tree.conversations.iter().filter(|c| c.kind != ConversationKind::Thread).cloned().collect()).unwrap_or_default()
@@ -765,6 +768,8 @@ impl Shell {
                 }
                 Act::Discover => return self.open_discover(cx),
                 Act::JoinFound(id) => return self.join_discovered(id, cx),
+                // `@` lists people, each with "+ Group".
+                Act::NewGroup => return self.open_switcher("@", window, cx),
             },
             Item::Folder { key, .. } => {
                 let id = key.id.clone();
@@ -905,11 +910,7 @@ impl Shell {
             Item::Header { label, first } => {
                 let mut row = section_header(label, first);
                 if label == "Direct messages" && network == Some(Network::Discord) {
-                    let can_group = self.snapshot.as_ref().is_some_and(|s| {
-                        s.accounts
-                            .iter()
-                            .any(|a| a.key.network == Network::Discord && a.link == protocol::Link::Connected && a.can.groups > 0)
-                    });
+                    let can_group = self.snapshot.as_ref().is_some_and(|s| home::offers_new_group(Network::Discord, &s.accounts));
                     if can_group {
                         row = row.justify_between().child(
                             icon_button("discord-new-group", "icons/plus.svg", false)
