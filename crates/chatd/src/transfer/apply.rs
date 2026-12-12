@@ -18,7 +18,7 @@ use e2ee::archive::ArchiveKey;
 use e2ee::link::ApproveSigner;
 use e2ee::transfer::{
     self as wire, CommittedResult, CommittedSummary, ExistingAccount, HelloNew, OfferSummary, OfflineSound, OfflineTransferBundle,
-    OtherSessionTransfer, PlatformKind, ReadyForTransfer, SecretString, TelegramHandoffOutcome, TelegramTokenRequest, TinyEnrollmentRequest,
+    NetworkOffer, OtherSessionTransfer, PlatformKind, ReadyForTransfer, SecretString, TelegramHandoffOutcome, TelegramTokenRequest, TinyEnrollmentRequest,
     TinyHandoffResult, TinyServerOffer, TransferChannel, TransferPayload, TransferWire, TransferredSetting, TransferredSoundMeta,
 };
 use protocol::settings;
@@ -67,6 +67,8 @@ struct Enrolled {
     user_id: String,
     verifier: Zeroizing<String>,
     device: Option<NewTinyDevice>,
+    /// The server's account is encrypted: with no device made here, the encryption did not come.
+    e2ee: bool,
 }
 
 /// The new device's half of the conversation.
@@ -134,7 +136,7 @@ pub(crate) fn run_new(session: &Arc<Session>, link: &mut dyn Link, channel: &mut
             view.done = 0;
         });
         link.receive_bulk(&specs, &dir, &moved)?;
-        let incoming = stage(host.as_ref(), payload, &offer, enrolled, &dir, channel.session_id())?;
+        let incoming = stage(host.as_ref(), payload, &offer, &preview.networks, enrolled, &dir, channel.session_id())?;
         let conflicts = incoming.conflicts(host.as_ref());
         session.show(|view| {
             view.phase = DeviceTransferPhase::Staged;
@@ -145,9 +147,13 @@ pub(crate) fn run_new(session: &Arc<Session>, link: &mut dyn Link, channel: &mut
         let policy = session.wait_for(PERSON, |inner| inner.apply.take())?;
         session.show(|view| view.phase = DeviceTransferPhase::Applying);
         let (shell_prefs, outcomes, results) = commit(host.as_ref(), incoming, policy, channel.session_id());
-        link.send(channel, &TransferWire::Committed(CommittedSummary { results }))?;
-        link.linger();
+        // Written in already: the old device not hearing it does not undo that here. It keeps
+        // everything it has (a Move it cannot confirm signs nothing out).
         session.inner().applied = Some(Ok((shell_prefs, outcomes.clone())));
+        match link.send(channel, &TransferWire::Committed(CommittedSummary { results })) {
+            Ok(()) => link.linger(),
+            Err(why) => tracing::warn!("chatd: transfer: the other device did not hear that this one finished: {why}"),
+        }
         session.show(|view| {
             view.phase = DeviceTransferPhase::Done;
             view.outcomes = outcomes;
@@ -208,7 +214,7 @@ fn prepare(host: &dyn Host, offer: &OfferSummary) -> Result<(ReadyForTransfer, V
             signature_pub: device.as_ref().map(|device| b64(&device.signature_key)).unwrap_or_default(),
             pkce_challenge: challenge,
         });
-        enrolled.push(Enrolled { origin: server.origin.clone(), user_id: server.user_id.clone(), verifier, device });
+        enrolled.push(Enrolled { origin: server.origin.clone(), user_id: server.user_id.clone(), verifier, device, e2ee: server.e2ee });
     }
     let mut telegram_tokens = Vec::new();
     let telegram = offer.networks.iter().find(|network| network.network == "telegram" && network.transferable);
@@ -273,8 +279,11 @@ pub(crate) struct Incoming {
     /// Telegram accounts offered with no result: a sign-in button.
     pub telegram_missing: Vec<String>,
     pub sessions: Vec<OtherSessionTransfer>,
-    /// Accounts that cannot travel: a card to finish on the phone, or a sign-in.
-    pub not_moved: Vec<(Network, String, String)>,
+    /// Accounts that did not travel: (network, account, label, chosen). Not chosen on the other
+    /// device, or never able to travel: a card to finish on the phone, or a sign-in.
+    pub not_moved: Vec<(Network, String, String, bool)>,
+    /// What the other device calls each account, for the checklist.
+    pub names: Vec<(Network, String, String)>,
     pub settings: Vec<TransferredSetting>,
     pub sounds: Vec<(TransferredSoundMeta, Vec<u8>)>,
     pub shell_prefs: Option<PortableShellPrefs>,
@@ -285,6 +294,16 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
+    /// The other device's name for an account, or the network's.
+    fn name(&self, network: Network, account: &str) -> String {
+        self.names
+            .iter()
+            .find(|(net, id, _)| *net == network && id == account)
+            .map(|(_, _, label)| label.clone())
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| network.label().to_owned())
+    }
+
     /// Settings here that hold another value than the one arriving.
     pub(crate) fn conflicts(&self, host: &dyn Host) -> u32 {
         let current: BTreeMap<(String, String), String> = host.settings().into_iter().map(|row| ((row.scope, row.key), row.value)).collect();
@@ -349,7 +368,15 @@ fn checked_session(session: &OtherSessionTransfer) -> Option<Network> {
 }
 
 /// Checks every part of the payload against what this device made and what it is.
-fn stage(host: &dyn Host, payload: TransferPayload, offer: &OfferSummary, enrolled: Vec<Enrolled>, dir: &Path, session_id: &[u8; 16]) -> Result<Incoming, String> {
+fn stage(
+    host: &dyn Host,
+    payload: TransferPayload,
+    offer: &OfferSummary,
+    preview: &[NetworkOffer],
+    enrolled: Vec<Enrolled>,
+    dir: &Path,
+    session_id: &[u8; 16],
+) -> Result<Incoming, String> {
     let to_desktop = !host.mobile();
     let mut enrolled: Vec<Option<Enrolled>> = enrolled.into_iter().map(Some).collect();
     let mut tiny = Vec::new();
@@ -372,7 +399,7 @@ fn stage(host: &dyn Host, payload: TransferPayload, offer: &OfferSummary, enroll
             archive: None,
             verified: BTreeMap::new(),
             sign_in: sign_in_required,
-            e2ee_problem: false,
+            e2ee_problem: made.e2ee && made.device.is_none(),
         };
         if item.grant.is_none() && item.legacy_token.is_none() {
             item.sign_in = true;
@@ -413,11 +440,29 @@ fn stage(host: &dyn Host, payload: TransferPayload, offer: &OfferSummary, enroll
         .map(|network| network.account.clone())
         .collect();
     let sessions: Vec<OtherSessionTransfer> = payload.other_sessions.into_iter().take(64).filter(|session| checked_session(session).is_some()).collect();
-    let not_moved = offer
+    // Everything the other device has: what was chosen but cannot travel, and what was not chosen
+    // (the first offer lists every account; the second only the chosen ones).
+    let chosen = |network: &NetworkOffer| offer.networks.iter().find(|have| have.network == network.network && have.account == network.account);
+    let mut not_moved: Vec<(Network, String, String, bool)> = offer
         .networks
         .iter()
         .filter(|network| !network.transferable)
-        .filter_map(|network| Some((network_of(&network.network)?, network.account.clone(), network.label.clone())))
+        .filter_map(|network| Some((network_of(&network.network)?, network.account.clone(), network.label.clone(), true)))
+        .collect();
+    let here = host.network_accounts();
+    not_moved.extend(
+        preview
+            .iter()
+            .take(256)
+            .filter(|network| chosen(network).is_none())
+            .filter(|network| !here.iter().any(|have| network_word(have.account.network) == network.network && have.account.account == network.account))
+            .filter_map(|network| Some((network_of(&network.network)?, network.account.clone(), network.label.clone(), false))),
+    );
+    let names = offer
+        .networks
+        .iter()
+        .chain(preview.iter().take(256))
+        .filter_map(|network| Some((network_of(&network.network)?, network.account.clone(), network.label.chars().filter(|c| !c.is_control()).take(120).collect())))
         .collect();
     let mut sounds = Vec::new();
     for meta in payload.custom_sounds.into_iter().take(MAX_SOUNDS) {
@@ -443,6 +488,7 @@ fn stage(host: &dyn Host, payload: TransferPayload, offer: &OfferSummary, enroll
         telegram_missing,
         sessions,
         not_moved,
+        names,
         settings: checked_settings(host, payload.settings),
         sounds,
         shell_prefs: checked_prefs(payload.shell_prefs, to_desktop),
@@ -480,7 +526,7 @@ fn tiny_saved(origin: &str, answer: &Value, token: &str, secrets: Option<&Value>
 
 /// Writes in what arrived, additively. Answers the shell's preferences, the outcomes for the
 /// checklist, and the results the old device reads in `committed`.
-pub(crate) fn commit(host: &dyn Host, incoming: Incoming, policy: DeviceTransferSettingsPolicy, link_id: &[u8]) -> (Option<PortableShellPrefs>, Vec<DeviceTransferOutcome>, Vec<CommittedResult>) {
+pub(crate) fn commit(host: &dyn Host, mut incoming: Incoming, policy: DeviceTransferSettingsPolicy, link_id: &[u8]) -> (Option<PortableShellPrefs>, Vec<DeviceTransferOutcome>, Vec<CommittedResult>) {
     let mut outcomes = Vec::new();
     let mut results = Vec::new();
     let said = |outcome: DeviceTransferOutcome, results: &mut Vec<CommittedResult>, outcomes: &mut Vec<DeviceTransferOutcome>| {
@@ -493,7 +539,7 @@ pub(crate) fn commit(host: &dyn Host, incoming: Incoming, policy: DeviceTransfer
         outcomes.push(outcome);
     };
     let here: HashSet<String> = host.tiny_accounts().into_iter().map(|account| account.origin).collect();
-    for item in incoming.tiny {
+    for item in std::mem::take(&mut incoming.tiny) {
         let name = if item.server_name.is_empty() { bundle::host_of(&item.origin) } else { item.server_name.clone() };
         if here.contains(&item.origin) {
             said(outcome(Network::Tiny, &item.origin, &name, true, None, "Already on this device: kept as it was.".to_owned()), &mut results, &mut outcomes);
@@ -503,7 +549,20 @@ pub(crate) fn commit(host: &dyn Host, incoming: Incoming, policy: DeviceTransfer
         match result {
             Ok(detail) => {
                 let follow = follow_up.or(item.e2ee_problem.then_some(DeviceTransferFollowUp::E2eeLink));
-                said(outcome(Network::Tiny, &item.origin, &name, true, follow, detail), &mut results, &mut outcomes);
+                let done = outcome(Network::Tiny, &item.origin, &name, true, follow, detail);
+                if follow == Some(DeviceTransferFollowUp::E2eeLink) {
+                    // Signed in here, but the keys or the history did not land: the other device
+                    // is the only one holding them, so a Move must not sign it out.
+                    results.push(CommittedResult {
+                        network: network_word(Network::Tiny),
+                        account: item.origin.clone(),
+                        ok: false,
+                        detail: Some("Signed in, but the encryption did not come. The other device keeps its own.".to_owned()),
+                    });
+                    outcomes.push(done);
+                } else {
+                    said(done, &mut results, &mut outcomes);
+                }
             }
             Err(why) => {
                 let follow = follow_up.unwrap_or(DeviceTransferFollowUp::SignIn);
@@ -526,51 +585,26 @@ pub(crate) fn commit(host: &dyn Host, incoming: Incoming, policy: DeviceTransfer
             TelegramHandoffOutcome::Needs2fa => (false, Some(DeviceTransferFollowUp::TelegramPassword), bundle::follow_up_words(DeviceTransferFollowUp::TelegramPassword, Network::Telegram, "Telegram")),
             TelegramHandoffOutcome::Fallback => (false, Some(DeviceTransferFollowUp::SignIn), bundle::follow_up_words(DeviceTransferFollowUp::SignIn, Network::Telegram, "Telegram")),
         };
-        said(outcome(Network::Telegram, account, "", ok, follow, detail), &mut results, &mut outcomes);
+        let label = incoming.name(Network::Telegram, account);
+        said(outcome(Network::Telegram, account, &label, ok, follow, detail), &mut results, &mut outcomes);
     }
     for account in &incoming.telegram_missing {
+        let label = incoming.name(Network::Telegram, account);
         said(
-            outcome(Network::Telegram, account, "", false, Some(DeviceTransferFollowUp::SignIn), bundle::follow_up_words(DeviceTransferFollowUp::SignIn, Network::Telegram, "Telegram")),
+            outcome(Network::Telegram, account, &label, false, Some(DeviceTransferFollowUp::SignIn), bundle::follow_up_words(DeviceTransferFollowUp::SignIn, Network::Telegram, "Telegram")),
             &mut results,
             &mut outcomes,
         );
     }
-    let accounts = host.network_accounts();
-    for session in &incoming.sessions {
-        let Some(network) = checked_session(session) else {
-            continue;
-        };
-        let name = network.label();
-        if accounts.iter().any(|have| have.account.network == network && have.account.account == session.account) {
-            said(outcome(network, &session.account, "", true, None, "Already on this device: kept as it was.".to_owned()), &mut results, &mut outcomes);
-            continue;
-        }
-        // Slack's and Messages' sessions are one item each: taking another would replace the
-        // one this device has. The person signs in to add it instead.
-        let replaces = matches!(network, Network::Slack | Network::Messages) && accounts.iter().any(|have| have.account.network == network);
-        if replaces {
-            said(
-                outcome(network, &session.account, "", false, Some(DeviceTransferFollowUp::SignIn), format!("This device is already signed in to {name}. Sign in to add this account too.")),
-                &mut results,
-                &mut outcomes,
-            );
-            continue;
-        }
-        match host.adopt(network, session.session.expose()) {
-            Ok(_) => said(outcome(network, &session.account, "", true, None, format!("Signed in to {name}.")), &mut results, &mut outcomes),
-            Err(why) => {
-                tracing::info!("chatd: transfer: a {name} session was not taken: {why}");
-                let follow = if network == Network::Messages { DeviceTransferFollowUp::LinkFromPhone } else { DeviceTransferFollowUp::SignIn };
-                said(outcome(network, &session.account, "", false, Some(follow), bundle::follow_up_words(follow, network, name)), &mut results, &mut outcomes);
-            }
-        }
-    }
-    for (network, account, label) in &incoming.not_moved {
+    sessions_commit(host, &incoming, &mut results, &mut outcomes);
+    for (network, account, label, chosen) in &incoming.not_moved {
         let follow = match network {
             Network::Signal | Network::Messages => DeviceTransferFollowUp::LinkFromPhone,
             _ => DeviceTransferFollowUp::SignIn,
         };
-        outcomes.push(outcome(*network, account, label, false, Some(follow), bundle::follow_up_words(follow, *network, network.label())));
+        let steps = bundle::follow_up_words(follow, *network, network.label());
+        let detail = if *chosen { steps } else { format!("Not sent from the other device. {steps}") };
+        outcomes.push(outcome(*network, account, label, false, Some(follow), detail));
     }
     // Settings, by the person's choice.
     let current: BTreeMap<(String, String), String> = host.settings().into_iter().map(|row| ((row.scope, row.key), row.value)).collect();
@@ -606,6 +640,93 @@ pub(crate) fn commit(host: &dyn Host, incoming: Incoming, policy: DeviceTransfer
         reapply_later(host, incoming.starred, incoming.collapsed);
     }
     (incoming.shell_prefs, outcomes, results)
+}
+
+/// The other networks' sessions: each network's folded into one item (with what this device has,
+/// for Slack, which keeps one sign-in per item) and adopted once. An account counts as moved only
+/// when it started here.
+fn sessions_commit(host: &dyn Host, incoming: &Incoming, results: &mut Vec<CommittedResult>, outcomes: &mut Vec<DeviceTransferOutcome>) {
+    let mut say = |outcome: DeviceTransferOutcome| {
+        results.push(CommittedResult {
+            network: network_word(outcome.network),
+            account: outcome.account.clone(),
+            ok: outcome.ok,
+            detail: (!outcome.detail.is_empty()).then(|| outcome.detail.clone()),
+        });
+        outcomes.push(outcome);
+    };
+    let here = host.network_accounts();
+    // (network, the folded session, the accounts it brings)
+    let mut groups: Vec<(Network, Zeroizing<String>, Vec<&OtherSessionTransfer>)> = Vec::new();
+    for session in &incoming.sessions {
+        let Some(network) = checked_session(session) else {
+            continue;
+        };
+        let (name, label) = (network.label(), incoming.name(network, &session.account));
+        if here.iter().any(|have| have.account.network == network && have.account.account == session.account) {
+            say(outcome(network, &session.account, &label, true, None, "Already on this device: kept as it was.".to_owned()));
+            continue;
+        }
+        // One pairing per device: taking another would end the one this device has.
+        if network == Network::Messages && here.iter().any(|have| have.account.network == network) {
+            say(outcome(network, &session.account, &label, false, Some(DeviceTransferFollowUp::LinkFromPhone), format!("This device is already paired with {name}.")));
+            continue;
+        }
+        let group = match groups.iter().position(|(net, _, _)| *net == network) {
+            Some(index) => Some(index),
+            None => {
+                // Slack's item is replaced on adopt, not folded: start from what is here.
+                let mine: Vec<&str> = here.iter().filter(|have| network == Network::Slack && have.account.network == network).map(|have| have.session.expose()).collect();
+                match mine.split_first() {
+                    None => None,
+                    Some((first, rest)) => {
+                        let base = rest.iter().try_fold((*first).to_owned(), |left, more| crate::adapters::fold(network, &left, more));
+                        match base {
+                            Ok(base) => {
+                                groups.push((network, Zeroizing::new(base), Vec::new()));
+                                Some(groups.len() - 1)
+                            }
+                            Err(why) => {
+                                tracing::warn!("chatd: transfer: this device's own {name} session could not be read: {why}");
+                                say(outcome(network, &session.account, &label, false, Some(DeviceTransferFollowUp::SignIn), format!("Sign in to {label} on this device.")));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        match group {
+            None => groups.push((network, Zeroizing::new(session.session.expose().to_owned()), vec![session])),
+            Some(index) => match crate::adapters::fold(network, &groups[index].1, session.session.expose()) {
+                Ok(folded) => {
+                    groups[index].1 = Zeroizing::new(folded);
+                    groups[index].2.push(session);
+                }
+                Err(why) => {
+                    tracing::warn!("chatd: transfer: a {name} session could not join the others: {why}");
+                    let follow = if network == Network::Messages { DeviceTransferFollowUp::LinkFromPhone } else { DeviceTransferFollowUp::SignIn };
+                    say(outcome(network, &session.account, &label, false, Some(follow), format!("This device is already signed in to {name} another way. Sign in to add {label} too.")));
+                }
+            },
+        }
+    }
+    for (network, folded, sessions) in groups.into_iter().filter(|(_, _, sessions)| !sessions.is_empty()) {
+        let name = network.label();
+        let started = host.adopt(network, &folded).unwrap_or_else(|why| {
+            tracing::warn!("chatd: transfer: the {name} sessions were not taken: {why}");
+            Vec::new()
+        });
+        for session in sessions {
+            let label = incoming.name(network, &session.account);
+            if started.iter().any(|account| account.network == network && account.account == session.account) {
+                say(outcome(network, &session.account, &label, true, None, format!("Signed in to {label}.")));
+            } else {
+                let follow = if network == Network::Messages { DeviceTransferFollowUp::LinkFromPhone } else { DeviceTransferFollowUp::SignIn };
+                say(outcome(network, &session.account, &label, false, Some(follow), bundle::follow_up_words(follow, network, &label)));
+            }
+        }
+    }
 }
 
 /// The accounts just started fill the store over the next minutes: the stars and collapsed
@@ -708,8 +829,8 @@ fn tiny_commit(host: &dyn Host, item: &TinyIncoming, link_id: &[u8]) -> (Result<
 // The offline transfer file.
 
 /// Writes a `TNYT1` file. Never a Tiny private key, MLS state or Signal vault: Tiny servers go as
-/// origins, and only the sessions the design allows in a file (Discord; Slack, Teams and Google
-/// Messages in Move mode). A file cannot say it arrived, so nothing is ever signed out here.
+/// origins, and only the sessions the design allows in a file (Discord and Mattermost; Slack and
+/// Teams in Move mode). A file cannot say it arrived, so nothing is ever signed out here.
 pub(crate) fn export_file(
     host: &dyn Host,
     path: &Path,
@@ -757,7 +878,9 @@ pub(crate) fn export_file_with(
         let network = account.account.network;
         let allowed = match network {
             Network::Discord | Network::Mattermost => true,
-            Network::Slack | Network::Teams | Network::Messages => mode == DeviceTransferMode::Move,
+            Network::Slack | Network::Teams => mode == DeviceTransferMode::Move,
+            // Google Messages too: a file never signs this device out, so a copied pairing
+            // would run on two devices.
             _ => false,
         };
         if allowed && selection.networks.contains(&account.account) {
@@ -843,6 +966,7 @@ pub(crate) fn import_file(host: &dyn Host, path: &Path, passphrase: &str, policy
         telegram_missing: Vec::new(),
         sessions: bundle.other_sessions.into_iter().take(64).filter(|session| checked_session(session).is_some()).collect(),
         not_moved: Vec::new(),
+        names: Vec::new(),
         settings: checked_settings(host, bundle.settings),
         sounds,
         shell_prefs: checked_prefs(bundle.shell_prefs, to_desktop),

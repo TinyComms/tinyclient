@@ -378,6 +378,8 @@ pub(crate) struct MemHost {
     pub approvals: AtomicUsize,
     pub siblings: AtomicUsize,
     pub revoked: AtomicUsize,
+    /// The Telegram account has a two-step password: accepting a token answers `Needs2fa`.
+    pub telegram_password: std::sync::atomic::AtomicBool,
 }
 
 impl MemHost {
@@ -402,6 +404,7 @@ impl MemHost {
             approvals: AtomicUsize::new(0),
             siblings: AtomicUsize::new(0),
             revoked: AtomicUsize::new(0),
+            telegram_password: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -433,6 +436,31 @@ impl MemHost {
             label: format!("{account}"),
             session: SecretString::new(json!({ "account": account, "secret": secret() }).to_string()),
         });
+    }
+
+    /// A network's session in the real stored shape, kept as chatd keeps it: folded into what is
+    /// here (Slack's item is replaced instead), then every account in it started.
+    fn adopt_stored(&self, network: Network, session: &str) -> Result<Vec<AccountKey>, String> {
+        let mut networks = lock(&self.networks);
+        let mine: Vec<NetworkAccount> = networks.iter().filter(|have| have.account.network == network).cloned().collect();
+        let whole = if network == Network::Slack {
+            session.to_owned()
+        } else {
+            mine.iter().try_fold(session.to_owned(), |left, have| crate::adapters::fold(network, have.session.expose(), &left))?
+        };
+        let found = super::own_sessions(network, &whole);
+        if found.is_empty() {
+            return Err(format!("{} names no account", network.label()));
+        }
+        networks.retain(|have| have.account.network != network);
+        let started = found.iter().map(|account| account.account.clone()).collect();
+        networks.extend(found);
+        Ok(started)
+    }
+
+    /// Every account of a real stored session, as chatd lists them for a transfer.
+    fn sign_in_stored(&self, network: Network, session: &Value) {
+        lock(&self.networks).extend(super::own_sessions(network, &session.to_string()));
     }
 
     fn has(&self, network: Network, account: &str) -> bool {
@@ -534,7 +562,9 @@ impl Host for MemHost {
             tiny.push(TinyAccount { origin, user_id: user_id.clone(), token: SecretString::new(token), display_name: "Ada".into(), role: "member".into(), e2ee });
             return Ok(vec![AccountKey { network, account: user_id }]);
         }
-        let account = value["account"].as_str().ok_or("no account")?.to_owned();
+        let Some(account) = value["account"].as_str().map(str::to_owned) else {
+            return self.adopt_stored(network, session);
+        };
         lock(&self.networks).push(NetworkAccount { account: AccountKey { network, account: account.clone() }, label: account.clone(), session: SecretString::new(session) });
         Ok(vec![AccountKey { network, account }])
     }
@@ -613,6 +643,9 @@ impl Host for MemHost {
     }
     fn telegram_accept_token(&self, _account: &AccountKey, token: &[u8]) -> Result<TelegramHandoffOutcome, String> {
         lock(&self.accepted).push(token.to_vec());
+        if self.telegram_password.load(Ordering::SeqCst) {
+            return Ok(TelegramHandoffOutcome::Needs2fa);
+        }
         Ok(TelegramHandoffOutcome::Accepted)
     }
 }
@@ -951,6 +984,142 @@ fn offline_file() -> Result<(), String> {
     check(!new.has(Network::Signal, "+15550001"), "Signal never travels in a file")?;
     check(outcomes.iter().any(|outcome| outcome.network == Network::Tiny && outcome.account == server.origin && outcome.follow_up == Some(DeviceTransferFollowUp::SignIn)), "the Tiny server came as a sign-in button")?;
     check(lock(&old.retired).is_empty(), "a file signs nothing out")?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Several accounts of one network (`TINYCLIENT_PROVE=device-transfer-accounts`).
+
+/// One Slack sign-in with two workspaces, under one `d` cookie.
+fn slack_two(cookie: &str) -> Value {
+    json!({
+        "cookie": cookie, "user_agent": "Test",
+        "teams": [
+            { "id": "T01PREMIER", "name": "Premier Studio", "token": "xoxc-premier", "url": "https://premier.slack.com/" },
+            { "id": "T02PALAM", "name": "Palam Health", "token": "xoxc-palam", "url": "https://palam.slack.com/" },
+        ],
+    })
+}
+
+/// One Teams sign-in that reached two tenants.
+fn teams_two() -> Value {
+    json!({
+        "client_id": "client", "user_agent": "Test", "oid": "oid", "name": "Ada", "cloud": "work",
+        "tenants": [
+            { "id": "tenant-contoso", "name": "Contoso", "refresh_token": "refresh-contoso" },
+            { "id": "tenant-fabrikam", "name": "Fabrikam", "refresh_token": "refresh-fabrikam" },
+        ],
+    })
+}
+
+/// A desktop with two Slack workspaces, two Teams tenants, Telegram and Signal.
+fn several_old() -> Result<Arc<MemHost>, String> {
+    let host = MemHost::new("several-old")?;
+    host.sign_in_stored(Network::Slack, &slack_two("xoxd-same"));
+    host.sign_in_stored(Network::Teams, &teams_two());
+    host.sign_in(Network::Telegram, "t1");
+    host.sign_in(Network::Signal, "+15550001");
+    check(lock(&host.networks).len() == 6, "the old device lists both workspaces and both tenants")?;
+    Ok(host)
+}
+
+/// A whole LAN transfer from `old` to `new` with `selection`. Answers the new device's
+/// outcomes and the old device's finished state.
+fn transfer(old: &Arc<MemHost>, new: &Arc<MemHost>, mode: DeviceTransferMode, selection: DeviceTransferSelection) -> Result<(Vec<protocol::DeviceTransferOutcome>, DeviceTransferState), String> {
+    let a = Manager::with_options(old.clone(), quiet(), lan_only());
+    let b = Manager::with_options(new.clone(), quiet(), lan_only());
+    let code = code_of(a.handle(Request::TransferOffer { shell_prefs: PortableShellPrefs::default() }).ok_or("offer")?)?;
+    b.handle(Request::TransferJoin { code: Some(code), lan_peer_id: None, pin: None, shell_prefs: None });
+    let digits = digits_of(&wait_for(&b, "the new device's digits", at(DeviceTransferPhase::Confirm))?)?;
+    wait_for(&a, "the old device's sheet", at(DeviceTransferPhase::Confirm))?;
+    let approved = a.handle(Request::TransferApprove { digits, mode, selection });
+    check(matches!(approved, Some(Response::Transfer(_))), "the digits are taken")?;
+    wait_for(&b, "the staged import", at(DeviceTransferPhase::Staged))?;
+    let applied = b.handle(Request::TransferApply { settings_policy: DeviceTransferSettingsPolicy::Apply }).ok_or("apply")?;
+    let Response::TransferApplied { outcomes, .. } = applied else {
+        return Err(format!("device-transfer: apply answered {applied:?}"));
+    };
+    let done = wait_for(&a, "the old device's done", at(DeviceTransferPhase::Done))?;
+    Ok((outcomes, done))
+}
+
+fn named<'a>(outcomes: &'a [protocol::DeviceTransferOutcome], network: Network, account: &str) -> Option<&'a protocol::DeviceTransferOutcome> {
+    outcomes.iter().find(|outcome| outcome.network == network && outcome.account == account)
+}
+
+/// Both Slack workspaces and both Teams tenants arrive, by name; Telegram, left unticked, and
+/// Signal, which never travels, are on the checklist anyway.
+fn several_add() -> Result<(), String> {
+    let old = several_old()?;
+    let new = MemHost::new("several-new")?;
+    let mut chosen = selection(&old);
+    chosen.networks.retain(|account| account.network != Network::Telegram);
+    let (outcomes, done) = transfer(&old, &new, DeviceTransferMode::Add, chosen)?;
+    for (network, account, label) in [
+        (Network::Slack, "T01PREMIER", "Premier Studio"),
+        (Network::Slack, "T02PALAM", "Palam Health"),
+        (Network::Teams, "tenant-contoso", "Contoso"),
+        (Network::Teams, "tenant-fabrikam", "Fabrikam"),
+    ] {
+        check(new.has(network, account), &format!("{label} is on the new device"))?;
+        check(named(&outcomes, network, account).is_some_and(|outcome| outcome.ok && outcome.label == label), &format!("the new device's checklist names {label} as signed in"))?;
+        check(named(&done.outcomes, network, account).is_some_and(|outcome| outcome.ok && outcome.label == label), &format!("the old device's checklist names {label}"))?;
+    }
+    let telegram = named(&outcomes, Network::Telegram, "t1");
+    check(telegram.is_some_and(|outcome| !outcome.ok && outcome.follow_up == Some(DeviceTransferFollowUp::SignIn) && outcome.detail.starts_with("Not sent")), "an unticked Telegram is on the checklist with a sign-in")?;
+    let signal = named(&outcomes, Network::Signal, "+15550001");
+    check(signal.is_some_and(|outcome| outcome.follow_up == Some(DeviceTransferFollowUp::LinkFromPhone)), "Signal is on the checklist with link-from-phone")?;
+    check(lock(&old.retired).is_empty(), "Add mode signs nothing out")?;
+    Ok(())
+}
+
+/// The new device is already signed in to Slack another way. Moving the old device's
+/// workspaces must not replace that sign-in, and the old device must keep the workspaces
+/// that did not arrive.
+fn several_move_other_slack() -> Result<(), String> {
+    let old = several_old()?;
+    let new = MemHost::new("several-other")?;
+    new.sign_in_stored(
+        Network::Slack,
+        &json!({ "cookie": "xoxd-other", "user_agent": "Test", "teams": [{ "id": "T09OWN", "name": "Own", "token": "xoxc-own", "url": "https://own.slack.com/" }] }),
+    );
+    let mut chosen = selection(&old);
+    chosen.networks.retain(|account| account.network == Network::Slack);
+    let (outcomes, _) = transfer(&old, &new, DeviceTransferMode::Move, chosen)?;
+    check(new.has(Network::Slack, "T09OWN"), "the new device kept its own Slack sign-in")?;
+    check(!new.has(Network::Slack, "T01PREMIER") && !new.has(Network::Slack, "T02PALAM"), "a different sign-in's workspaces were not folded in")?;
+    for account in ["T01PREMIER", "T02PALAM"] {
+        check(named(&outcomes, Network::Slack, account).is_some_and(|outcome| !outcome.ok && outcome.follow_up == Some(DeviceTransferFollowUp::SignIn)), "a workspace that did not arrive asks for a sign-in")?;
+        check(!lock(&old.retired).iter().any(|(key, _)| key.network == Network::Slack && key.account == account), "Move keeps a workspace that did not arrive")?;
+        check(old.has(Network::Slack, account), "the old device still has the workspace")?;
+    }
+    Ok(())
+}
+
+/// A Telegram account with a two-step password: the new device asks for it instead of waiting
+/// unseen, and Move keeps the old device signed in until it is given.
+fn telegram_password_move() -> Result<(), String> {
+    let old = several_old()?;
+    old.telegram_password.store(true, Ordering::SeqCst);
+    let new = MemHost::new("telegram-password")?;
+    let mut chosen = selection(&old);
+    chosen.networks.retain(|account| account.network == Network::Telegram);
+    let (outcomes, _) = transfer(&old, &new, DeviceTransferMode::Move, chosen)?;
+    check(lock(&old.accepted).len() == 1, "the old device accepted the new one's login token")?;
+    check(
+        named(&outcomes, Network::Telegram, "t1").is_some_and(|outcome| !outcome.ok && outcome.follow_up == Some(DeviceTransferFollowUp::TelegramPassword)),
+        "the new device asks for the two-step password",
+    )?;
+    check(old.has(Network::Telegram, "t1") && lock(&old.retired).is_empty(), "Move keeps Telegram on the old device until the password is given")?;
+    Ok(())
+}
+
+/// Several accounts of one network, in turn.
+pub fn prove_device_transfer_accounts() -> Result<(), String> {
+    for (name, scenario) in [("several-add", several_add as fn() -> Result<(), String>), ("several-move-other-slack", several_move_other_slack), ("telegram-password-move", telegram_password_move)] {
+        scenario().map_err(|why| format!("{name}: {why}"))?;
+        eprintln!("prove-device-transfer-accounts: {name} ok");
+    }
     Ok(())
 }
 
