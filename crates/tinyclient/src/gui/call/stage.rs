@@ -377,7 +377,7 @@ pub(in crate::gui) struct Stream {
     pub user_id: String,
     pub share: bool,
     pub mine: bool,
-    /// False for a peer's camera while a screen share is live in the room on a single-slot server.
+    /// False when a single-picture network gives priority to a screen share.
     pub watchable: bool,
 }
 
@@ -421,13 +421,14 @@ pub(in crate::gui) fn watch_words(asked: bool, paused: bool) -> &'static str {
 pub(in crate::gui) fn watch_trouble(
     call: &Call,
     user_id: &str,
+    requested: PictureKind,
     owner_name: impl Fn(&str) -> String,
     since: Duration,
 ) -> Option<Trouble> {
     if call.deafened {
         return Some(Trouble::Deafened);
     }
-    if call.watch_refused.iter().any(|(uid, _)| uid == user_id) {
+    if call.watch_refused.iter().any(|(uid, kind)| uid == user_id && *kind == requested) {
         return Some(Trouble::BudgetFull);
     }
     if call.pictures.is_empty() {
@@ -486,7 +487,7 @@ pub(in crate::gui) fn streams(stage: &Stage, me: &str, sending: Option<Sending>)
         });
     }
     let any_share = found.iter().any(|stream| stream.share);
-    if any_share && stage.key.network != Network::Discord {
+    if any_share && !matches!(stage.key.network, Network::Discord | Network::Tiny) {
         for stream in &mut found {
             if !stream.share && !stream.mine {
                 stream.watchable = false;
@@ -549,6 +550,16 @@ pub(in crate::gui) fn toggle(focus: Option<&Focus>, clicked: Focus) -> Option<Fo
     (focus != Some(&clicked)).then_some(clicked)
 }
 
+/// Pinning the presenter's face and opening their screen are independent actions.
+pub(in crate::gui) fn presentation(stage: &Stage, streams: &[Stream], focus: &Focus) -> Option<Stream> {
+    match focus {
+        Focus::Stream(id) => streams.iter().find(|s| s.user_id == *id).cloned(),
+        Focus::Person(id) => stage.seats.iter()
+            .find(|seat| seat.id == *id && seat.camera && stage.video)
+            .map(|seat| Stream { user_id: id.clone(), share: false, mine: seat.me, watchable: true }),
+    }
+}
+
 /// The focus as it can still be drawn: a person who left, or a stream that ended, is the grid.
 pub(in crate::gui) fn still<'a>(
     focus: Option<&'a Focus>,
@@ -557,7 +568,9 @@ pub(in crate::gui) fn still<'a>(
 ) -> Option<&'a Focus> {
     focus.filter(|focus| match focus {
         Focus::Person(user_id) => stage.seats.iter().any(|seat| seat.id == *user_id),
-        Focus::Stream(user_id) => streams.iter().any(|stream| stream.user_id == *user_id),
+        Focus::Stream(user_id) => streams.iter().any(|stream| {
+            stream.user_id == *user_id && (stage.key.network != Network::Tiny || stream.share)
+        }),
     })
 }
 
@@ -624,12 +637,26 @@ mod tests {
         assert_eq!(
             found,
             vec![
-                Stream { user_id: "ada".into(), share: false, mine: false, watchable: false },
+                Stream { user_id: "ada".into(), share: false, mine: false, watchable: true },
                 Stream { user_id: "cal".into(), share: true, mine: false, watchable: true },
             ]
         );
         let quiet = Stage { video: false, ..stage };
         assert!(streams(&quiet, "me", None).is_empty(), "a stage with video off has no streams");
+    }
+
+    #[test]
+    fn switching_back_to_the_presenters_face_does_not_open_their_screen() {
+        let mut stage = stage_of(vec![seat("ada", true, true)]);
+        let face = Focus::Person("ada".into());
+        let screen = Focus::Stream("ada".into());
+        let both = streams(&stage, "me", None);
+        assert!(!presentation(&stage, &both, &face).unwrap().share);
+        assert!(presentation(&stage, &both, &screen).unwrap().share);
+        stage.seats[0].sharing = false;
+        let camera = streams(&stage, "me", None);
+        assert_eq!(still(Some(&screen), &stage, &camera), None);
+        assert_eq!(still(Some(&face), &stage, &camera), Some(&face));
     }
 
     #[test]
@@ -680,18 +707,21 @@ mod tests {
     fn watch_trouble_diagnoses_deafened_other_source_slow_and_failed() {
         let mut call = sample_call(CallState::Joined, Vec::new());
         let name = |id: &str| if id == "dev" { "Dev".into() } else { "Mara".into() };
-        assert_eq!(watch_trouble(&call, "mara", name, Duration::from_secs(1)), None);
-        assert_eq!(watch_trouble(&call, "mara", name, Duration::from_secs(3)), Some(Trouble::Slow));
-        assert_eq!(watch_trouble(&call, "mara", name, Duration::from_secs(10)), Some(Trouble::Failed));
+        assert_eq!(watch_trouble(&call, "mara", PictureKind::Share, name, Duration::from_secs(1)), None);
+        assert_eq!(watch_trouble(&call, "mara", PictureKind::Share, name, Duration::from_secs(3)), Some(Trouble::Slow));
+        assert_eq!(watch_trouble(&call, "mara", PictureKind::Share, name, Duration::from_secs(10)), Some(Trouble::Failed));
 
         call.picture_source = Some(("dev".into(), PictureKind::Share));
         assert_eq!(
-            watch_trouble(&call, "mara", name, Duration::from_secs(1)),
+            watch_trouble(&call, "mara", PictureKind::Share, name, Duration::from_secs(1)),
             Some(Trouble::OtherSource { name: "Dev".into(), kind: PictureKind::Share })
         );
 
+        call.watch_refused.push(("mara".into(), PictureKind::Camera));
+        assert_eq!(watch_trouble(&call, "mara", PictureKind::Camera, name, Duration::ZERO), Some(Trouble::BudgetFull));
+        assert!(!matches!(watch_trouble(&call, "mara", PictureKind::Share, name, Duration::ZERO), Some(Trouble::BudgetFull)));
         call.deafened = true;
-        assert_eq!(watch_trouble(&call, "mara", name, Duration::from_secs(0)), Some(Trouble::Deafened));
+        assert_eq!(watch_trouble(&call, "mara", PictureKind::Share, name, Duration::from_secs(0)), Some(Trouble::Deafened));
     }
 
     #[test]

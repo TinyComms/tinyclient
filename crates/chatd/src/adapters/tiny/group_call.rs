@@ -263,10 +263,30 @@ fn follow_move(ctx: &Context, seat: &mut Seat, group_id: &str, frame: &Value) ->
     let Some(direct) = seat.direct.clone() else {
         return false;
     };
+    // The new audience hasn't been approved for the screen. Stop even a pending share before
+    // reusing this media session, leaving the camera and microphone as the user set them.
+    let (call, running) = ctx.hub.calls.describe();
+    let Some(call) = call.filter(|call| call.conversation == ctx.key(&direct.direct_id)) else {
+        return false;
+    };
+    let sharing = call.video.iter().any(|stream| {
+        stream.direction == protocol::Direction::Encode && stream.content == protocol::Content::Share
+    });
+    if running && !matches!(
+        ctx.hub.calls.request(&ctx.hub, &stop_share()),
+        Ok(protocol::MediaResponse::Streams { .. } | protocol::MediaResponse::Done)
+    ) {
+        ctx.set_move_notice(&direct.direct_id, Some("Couldn't stop screen sharing. Stop sharing before joining the group.".into()));
+        return false;
+    }
     if !ctx.tiny_moved(&direct.direct_id, group_id) {
         return false;
     }
-    let words = move_words(ctx, seat, group_id, frame);
+    let mut words = move_words(ctx, seat, group_id, frame);
+    if sharing {
+        words.push_str(" Screen sharing stopped. Share again to show the group.");
+    }
+    ctx.set_viewers(group_id, Vec::new());
     ctx.set_moved_from(group_id, Some(ctx.key(&direct.direct_id)));
     ctx.hub.calls.set_state(&ctx.hub, &ctx.key(group_id), CallState::Reconnecting);
     ctx.set_move_notice(group_id, Some(words));
@@ -274,6 +294,7 @@ fn follow_move(ctx: &Context, seat: &mut Seat, group_id: &str, frame: &Value) ->
         seat.wanted = None;
     }
     seat.call_id = None;
+    drop_watch(seat);
     if seat.starting.as_deref() == Some(group_id) {
         seat.starting = None;
     }
@@ -377,13 +398,11 @@ fn hear_group_person(ctx: &Context, seat: &mut Seat, frame: &Value, joined: bool
         }
     }
     if user == seat.me && joined {
-        seat.wanted = Some(group_id.to_owned());
-        if let Some(id) = text(frame, "call_id").filter(|id| !id.is_empty()) {
-            seat.call_id = Some(id.to_owned());
-        } else if let Some(group) = seat.groups.get(group_id) {
-            if !group.call_id.is_empty() {
-                seat.call_id = Some(group.call_id.clone());
-            }
+        // The group call id identifies the shared roster. Only call.answer identifies this
+        // device's media session for call.slots. The roster may arrive after that answer.
+        // A join on a different device must not retarget this device's call either.
+        if seat.wanted.is_none() {
+            seat.wanted = Some(group_id.to_owned());
         }
     }
     publish_group(ctx, seat, group_id);
@@ -573,19 +592,7 @@ fn publish_group(ctx: &Context, seat: &Seat, group_id: &str) {
     ctx.set_ringing(group_id, ringing);
 }
 
-fn note_group_join(seat: &mut Seat, group_id: &str, frame: &Value) {
-    if let Some(id) = text(frame, "call_id").filter(|id| !id.is_empty()) {
-        seat.call_id = Some(id.to_owned());
-        if let Some(group) = seat.groups.get_mut(group_id) {
-            if group.call_id.is_empty() {
-                group.call_id = id.to_owned();
-            }
-        }
-    } else if let Some(group) = seat.groups.get(group_id) {
-        if !group.call_id.is_empty() {
-            seat.call_id = Some(group.call_id.clone());
-        }
-    }
+fn note_group_join(seat: &mut Seat, group_id: &str) {
     let me = seat.me.clone();
     if let Some(group) = seat.groups.get_mut(group_id) {
         group.joining = false;

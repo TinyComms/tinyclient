@@ -585,6 +585,44 @@ fn closed(code: u16, reason: &str) -> End {
     }
 }
 
+fn video_refusal(code: &str) -> &'static str {
+    match code {
+        "share_taken" => "Someone else is already sharing.",
+        "slow_down" => words(false, code),
+        "video_disabled" | "forbidden" => "Video is disabled in this call.",
+        "not_found" => "The call is no longer connected.",
+        "media_unavailable" => "Video is unavailable on this server. Try again later.",
+        _ => "The server couldn't apply the video change. Try again.",
+    }
+}
+
+fn stop_share() -> MediaRequest {
+    MediaRequest::ShareSend {
+        on: false,
+        screen: None,
+        quality: None,
+        show_cursor: None,
+        sound: None,
+        preview: None,
+        resolution: None,
+        fps: None,
+    }
+}
+
+/// A reply or timeout for the previous call must not complete a new call's pending change.
+fn finish_video_offer(ctx: &Context, seat: &Seat, id: &str, answer: Result<&str, &str>) {
+    if seat.call_id.as_deref() != Some(id) {
+        return;
+    }
+    if let Some(room) = &seat.wanted {
+        let request = match answer {
+            Ok(sdp) => MediaRequest::TinyRenegotiation { sdp: sdp.to_owned() },
+            Err(detail) => MediaRequest::TinyRenegotiationFailed { detail: detail.to_owned() },
+        };
+        ctx.tell_media(room, request);
+    }
+}
+
 /// What a refused call request says. `someone`: the request was about another person.
 fn words(someone: bool, code: &str) -> &'static str {
     match code {
@@ -621,9 +659,8 @@ fn live_url(base: &str, since: Option<i64>) -> Option<String> {
     })
 }
 
-/// Keeps the socket up until the adapter stops, the session ends, or the account is removed.
-pub(super) fn keep_live(ctx: &Context, saved: &Saved, live: &Live, timing: &Timing) {
-    let mut seat = Seat {
+fn new_seat(saved: &Saved) -> Seat {
+    Seat {
         saved: saved.clone(),
         since: None,
         me: saved.user_id.clone(),
@@ -666,7 +703,12 @@ pub(super) fn keep_live(ctx: &Context, saved: &Saved, live: &Live, timing: &Timi
         groups: HashMap::new(),
         starting: None,
         join_group: None,
-    };
+    }
+}
+
+/// Keeps the socket up until the adapter stops, the session ends, or the account is removed.
+pub(super) fn keep_live(ctx: &Context, saved: &Saved, live: &Live, timing: &Timing) {
+    let mut seat = new_seat(saved);
     let mut pause = timing.first;
     while !ctx.stopped() {
         let generation = ctx.stop.recovery.load(Ordering::Relaxed);
@@ -850,8 +892,8 @@ enum Asked {
     State,
     /// Server mute or deafen, or a move: about someone else.
     Moderate,
-    /// A `call.offer`. The answer is `call.answer`, or `share_taken`.
-    Offer,
+    /// The media session that asked for a camera or share change.
+    Offer(String),
     /// A `call.watch` subscription update, the list that was sent, and its generation.
     Watch { sources: Vec<protocol::WatchSource>, epoch: u64 },
     /// `call.cancel`, `call.decline`, or `call.leave` of a direct. A room seat is left alone.
@@ -878,6 +920,9 @@ fn connect(ctx: &Context, saved: &Saved, live: &Live, seat: &mut Seat, timing: &
     let mut pending = Vec::new();
     let end = serve(ctx, saved, live, seat, timing, &mut wire, &mut pending);
     for pending in pending {
+        if let Asked::Offer(id) = &pending.asked {
+            finish_video_offer(ctx, seat, id, Err("The connection was lost during the video change."));
+        }
         if let Some(reply) = pending.reply {
             // A join with audio that never got its answer has a mediad waiting for nothing.
             if let Asked::Join(room, true, _) | Asked::GroupStart(room) = &pending.asked {
@@ -1097,7 +1142,7 @@ fn serve(
                         let reference = refs.to_string();
                         pending.push(Pending {
                             reference: reference.clone(),
-                            asked: Asked::Offer,
+                            asked: Asked::Offer(seat.call_id.clone().expect("checked media session")),
                             until: Instant::now() + timing.answer,
                             reply: None,
                         });
@@ -1284,13 +1329,8 @@ fn serve(
             if let Asked::Join(id, _, Some(intent)) = &late.asked {
                 if ctx.hub.calls.call_intent(&ctx.key(id)) != Some(*intent) { continue; }
             }
-            if let Asked::Offer = &late.asked {
-                if let Some(room) = seat.wanted.clone() {
-                    ctx.tell_media(
-                        &room,
-                        MediaRequest::TinyRenegotiation { sdp: String::new() },
-                    );
-                }
+            if let Asked::Offer(id) = &late.asked {
+                finish_video_offer(ctx, seat, id, Err(NO_ANSWER));
             }
             if let Asked::Watch { .. } = &late.asked {
                 restore_watch(ctx, seat);
@@ -2128,19 +2168,7 @@ fn heard_frame(
                     let reread = who.reread(&before);
                     if user == seat.me && before.sharing && !who.sharing {
                         ctx.set_viewers(room, Vec::new());
-                        ctx.tell_media(
-                            room,
-                            MediaRequest::ShareSend {
-                                on: false,
-                                screen: None,
-                                quality: None,
-                                show_cursor: None,
-                                sound: None,
-                                preview: None,
-                                resolution: None,
-                                fps: None,
-                            },
-                        );
+                        ctx.tell_media(room, stop_share());
                     }
                     if user == seat.me && before.camera && !who.camera {
                         ctx.tell_media(room, MediaRequest::Camera { on: false });
@@ -3022,19 +3050,8 @@ fn direct_state(ctx: &Context, seat: &mut Seat, direct_id: &str, user: &str, fra
     let share_off = user == seat.me && before.sharing && !who.sharing;
     let camera_off = user == seat.me && before.camera && !who.camera;
     if share_off {
-        ctx.tell_media(
-            direct_id,
-            MediaRequest::ShareSend {
-                on: false,
-                screen: None,
-                quality: None,
-                show_cursor: None,
-                sound: None,
-                preview: None,
-                resolution: None,
-                fps: None,
-            },
-        );
+        ctx.set_viewers(direct_id, Vec::new());
+        ctx.tell_media(direct_id, stop_share());
     }
     if camera_off {
         ctx.tell_media(direct_id, MediaRequest::Camera { on: false });
@@ -3607,7 +3624,7 @@ fn answered(ctx: &Context, seat: &mut Seat, pending: &mut Vec<Pending>, frame: &
                     ctx.tiny_answer(room, sdp.to_owned());
                 }
                 if group {
-                    note_group_join(seat, room, frame);
+                    note_group_join(seat, room);
                     publish_group(ctx, seat, room);
                     // The group join landed. The direct call is no longer somewhere to return to.
                     seat.moving = None;
@@ -3637,15 +3654,9 @@ fn answered(ctx: &Context, seat: &mut Seat, pending: &mut Vec<Pending>, frame: &
                 // A newer list may already be the one mediad is on. This ack must not rewind it.
                 keep_watch(ctx, seat, sources, *epoch);
             }
-            Asked::Offer => {
-                if let (Some(sdp), Some(room)) = (text(frame, "sdp"), seat.wanted.clone()) {
-                    ctx.tell_media(
-                        &room,
-                        MediaRequest::TinyRenegotiation {
-                            sdp: sdp.to_owned(),
-                        },
-                    );
-                }
+            Asked::Offer(id) => {
+                let sdp = text(frame, "sdp").filter(|sdp| !sdp.is_empty()).ok_or("The server didn't confirm the video change.");
+                finish_video_offer(ctx, seat, id, sdp);
             }
         }
         Ok(())
@@ -3726,13 +3737,8 @@ fn answered(ctx: &Context, seat: &mut Seat, pending: &mut Vec<Pending>, frame: &
         if matches!(pending.asked, Asked::State) {
             tracing::warn!("chatd: Tiny server: call.state refused ({code})");
         }
-        if let Asked::Offer = &pending.asked {
-            if let Some(room) = seat.wanted.clone() {
-                ctx.tell_media(
-                    &room,
-                    MediaRequest::TinyRenegotiation { sdp: String::new() },
-                );
-            }
+        if let Asked::Offer(id) = &pending.asked {
+            finish_video_offer(ctx, seat, id, Err(video_refusal(code)));
         }
         if let Asked::Watch { .. } = &pending.asked {
             restore_watch(ctx, seat);
@@ -3740,7 +3746,7 @@ fn answered(ctx: &Context, seat: &mut Seat, pending: &mut Vec<Pending>, frame: &
         // A rejoin nobody asked for that fails is not tried again. A refused renegotiation
         // leaves the seat. A refused watch keeps the last list the server accepted.
         if pending.reply.is_none()
-            && !matches!(pending.asked, Asked::Offer | Asked::Direct | Asked::Watch { .. } | Asked::Group | Asked::GroupStart(_) | Asked::GroupLeave(_))
+            && !matches!(pending.asked, Asked::Offer(_) | Asked::Direct | Asked::Watch { .. } | Asked::Group | Asked::GroupStart(_) | Asked::GroupLeave(_))
         {
             seat.wanted = None;
         }

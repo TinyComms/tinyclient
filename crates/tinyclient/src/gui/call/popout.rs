@@ -78,6 +78,7 @@ pub fn should_auto_popout(
     main_window_active: bool,
     already_open: bool,
     call: Option<&Call>,
+    tiny_watched_share: Option<&str>,
 ) -> bool {
     if !setting_on || main_window_active || already_open {
         return false;
@@ -85,6 +86,9 @@ pub fn should_auto_popout(
     let Some(call) = call.filter(|c| c.state == CallState::Joined) else {
         return false;
     };
+    if call.conversation.network == protocol::Network::Tiny {
+        return !call.deafened && tiny_watched_share.is_some_and(|id| super::watching(call, id));
+    }
     let watching_share = call
         .pictures
         .iter()
@@ -487,8 +491,15 @@ impl Render for CallPopout {
                     if camera_on { "Turn camera off" } else { "Turn camera on" },
                 )
                 .on_click(move |_, _, cx| {
+                    if !camera_on {
+                        crate::gui::activate_main_window(cx);
+                    }
                     let _ = shell_cam.update(cx, |shell, cx| {
-                        shell.call_ask(Request::Media(MediaRequest::Camera { on: !camera_on }), cx);
+                        if camera_on {
+                            shell.call_ask(Request::Media(MediaRequest::Camera { on: false }), cx);
+                        } else if let Some(call) = shell.call_now().cloned() {
+                            shell.call_camera_clicked(&call, false, cx);
+                        }
                     });
                 })
             });
@@ -502,27 +513,15 @@ impl Render for CallPopout {
                     if share_on { "Stop sharing" } else { "Share screen" },
                 )
                 .on_click(move |_, _, cx| {
-                    let _ = shell_share.update(cx, |shell, cx| {
-                        if share_on {
-                            shell.tiny_stop_share(cx);
-                        } else {
-                            let sound = crate::gui::tiny::share_sound_flag(shell.tiny_state.share_sound);
-                            let preview = crate::gui::tiny::share_preview_flag(shell.tiny_state.share_preview);
-                            shell.call_ask(
-                                Request::Media(MediaRequest::ShareSend {
-                                    on: true,
-                                    screen: None,
-                                    quality: None,
-                                    show_cursor: None,
-                                    sound,
-                                    preview,
-                                    resolution: None,
-                                    fps: None,
-                                }),
-                                cx,
-                            );
+                    if share_on {
+                        let _ = shell_share.update(cx, |shell, cx| shell.tiny_stop_share(cx));
+                    } else {
+                        // A mini-player must never start broadcasting the default monitor.
+                        crate::gui::activate_main_window(cx);
+                        if let Some(main) = cx.default_global::<crate::gui::MainWindowHost>().window {
+                            let _ = main.update(cx, |shell, window, cx| shell.tiny_share(window, cx));
                         }
-                    });
+                    }
                 })
             });
 
@@ -627,13 +626,15 @@ mod tests {
     #[test]
     fn auto_popout_triggers_only_when_enabled_blurred_and_watching_a_share() {
         let mut call = sample_call();
-        assert!(!should_auto_popout(false, false, false, Some(&call)));
-        assert!(!should_auto_popout(true, true, false, Some(&call)));
-        assert!(!should_auto_popout(true, false, false, Some(&call)), "not watching a share yet");
+        assert!(!should_auto_popout(false, false, false, Some(&call), Some("u1")));
+        assert!(!should_auto_popout(true, true, false, Some(&call), Some("u1")));
+        assert!(!should_auto_popout(true, false, false, Some(&call), Some("u1")), "not watching a share yet");
 
         call.video.push(VideoStream { direction: Direction::Decode, content: Content::Share, source: "u1".into() });
-        assert!(should_auto_popout(true, false, false, Some(&call)));
-        assert!(!should_auto_popout(true, false, true, Some(&call)), "already popped out");
+        assert!(should_auto_popout(true, false, false, Some(&call), Some("u1")));
+        assert!(!should_auto_popout(true, false, true, Some(&call), Some("u1")), "already popped out");
+        assert!(!should_auto_popout(true, false, false, Some(&call), None), "stopped watching");
+        assert!(!should_auto_popout(true, false, false, Some(&call), Some("u2")), "old subscription");
 
         call.video.clear();
         call.picture = Some(CallPicture {
@@ -644,7 +645,8 @@ mod tests {
             user_id: "u1".into(),
             kind: PictureKind::Share,
         });
-        assert!(should_auto_popout(true, false, false, Some(&call)));
+        assert!(should_auto_popout(true, false, false, Some(&call), Some("u1")));
+        assert!(!should_auto_popout(true, false, false, Some(&call), None));
     }
 
     #[test]

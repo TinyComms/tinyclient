@@ -1054,7 +1054,7 @@ impl Shell {
             return None;
         }
         let sharer_id = self.call_state.share_prompt.as_deref()?;
-        if super::watching(call, sharer_id) {
+        if call.conversation.network != protocol::Network::Tiny && super::watching(call, sharer_id) {
             return None;
         }
         let sharer = call.participants.iter().find(|p| p.id == sharer_id && !p.ringing && p.sharing)?;
@@ -1900,13 +1900,16 @@ impl Shell {
         let share_on = encoding(call, Content::Share);
         let camera_on = encoding(call, Content::Camera);
         let share_limit = call.video_limit_reason(share_on);
+        let presenter = super::tiny_presenter(call);
         let share_enabled = enabled && share_limit.is_none();
         let share_tip: gpui::SharedString = match &share_limit {
             Some(reason) => reason.clone().into(),
             None if share_on => "Stop sharing".into(),
+            None if presenter.is_some() => "View shared screen".into(),
             None => "Share your screen".into(),
         };
         let share = pictures.then(|| {
+            let screen = presenter.map(|p| (p.id.clone(), subject.title.clone()));
             control(
                 "call-share",
                 "icons/monitor-up.svg",
@@ -1920,6 +1923,10 @@ impl Shell {
                     cx.stop_propagation();
                     if share_on {
                         this.tiny_stop_share(cx);
+                    } else if let Some((id, title)) = &screen {
+                        if let Some(call) = this.call_now().cloned() {
+                            this.call_watch_stream(&call, id.clone(), title, cx);
+                        }
                     } else {
                         this.tiny_share(window, cx);
                     }

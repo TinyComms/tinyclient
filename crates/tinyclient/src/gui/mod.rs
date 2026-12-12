@@ -1589,6 +1589,7 @@ mod shot {
                 let _ = window.update(cx, |shell, window, cx| stage(shell, step, window, cx));
                 cx.background_executor().timer(settle).await;
             }
+            let _ = window.update(cx, |shell, _, cx| shell.prepare_video_shot(cx));
             if has("--mark-all") {
                 let _ = window.update(cx, |shell, _, cx| shell.mark_all_read(cx));
                 cx.background_executor().timer(Duration::from_millis(1200)).await;

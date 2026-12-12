@@ -3,20 +3,20 @@
 //! or a screen share with everyone in a strip under it. My own camera, when others have
 //! pictures, is a tile in a corner that a finger can move to another corner.
 //!
-//! Pictures: the room forwards one picture (`Call::picture`, 06 §Pictures), so one person's
-//! tile shows their camera and anyone else whose camera is on offers Watch. My own camera has
-//! no picture of its own here until the platform hands one over (`self_frame`).
+//! Camera and screen are different feeds, even when they belong to the same person. A pin
+//! follows the selected feed across roster changes. The filmstrip always shows cameras.
 
 use super::{first, in_call, sending, Corner, Drag, Shell, HEADER};
-use crate::gui::call::Subject;
+use crate::gui::call::{stage::Focus, video_frame, Subject};
 use crate::gui::components::{glyph, tint_of, Avatar};
 use crate::gui::phone::tokens::{self, PhoneType};
 use crate::gui::theme;
 use gpui::{div, img, prelude::*, px, AnyElement, Context, Div, MouseButton, ObjectFit, SharedString, Stateful};
-use protocol::{Call, CallState, Content, ConversationKind, Key, PictureKind};
+use protocol::{Call, CallState, Content, ConversationKind, Key, Network, Participant, PictureKind};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-const GAP: f32 = 8.;
+pub(super) const GAP: f32 = 8.;
 const RADIUS: f32 = 18.;
 /// My camera's corner tile.
 const PIP_W: f32 = 100.;
@@ -35,8 +35,32 @@ pub(in crate::gui) enum Layout {
     Solo,
     /// Everyone as tiles.
     Grid,
-    /// A screen share on the stage, everyone in a strip under it.
-    Share,
+    /// The participant index is resolved from the id for this render only.
+    Focus(usize, PictureKind),
+}
+
+/// Live frames use the same bounded, asynchronous renderer as desktop. Platform camera
+/// previews and shot fixtures still arrive as ordinary image files.
+#[derive(Clone)]
+enum Frame {
+    Live(Arc<gpui::RenderImage>),
+    File(PathBuf),
+}
+
+fn display_name(who: &Participant) -> &str {
+    if who.name.trim().is_empty() { &who.id } else { &who.name }
+}
+
+/// Never let the participant strip force the shared image beyond the edge of a short stage.
+fn strip_geometry(wide: f32, tall: f32) -> (bool, bool) {
+    let side = wide >= 440. && wide > tall;
+    (side, if side { tall >= 100. } else { tall >= STRIP_H + GAP + 152. })
+}
+
+/// In landscape keep Grid and Stop beside the title to free a row for the picture.
+pub(super) fn inline_tools(call: &Call, layout: Layout, wide: f32, tall: f32) -> bool {
+    matches!(layout, Layout::Focus(_, PictureKind::Share))
+        && call.conversation.network == Network::Tiny && wide >= 530. && wide > tall
 }
 
 /// One person on the stage.
@@ -51,8 +75,44 @@ struct Tile {
     camera: bool,
     sharing: bool,
     me: bool,
-    /// Their camera's picture, when it is the one on screen.
-    frame: Option<PathBuf>,
+    frame: Option<Frame>,
+}
+
+fn video_layout(
+    people: &[Participant],
+    direct: bool,
+    focus: Option<&Focus>,
+    grid: bool,
+    selected: impl Fn(&str) -> bool,
+    ready: impl Fn(&str, PictureKind) -> bool,
+) -> Layout {
+    let available = |p: &Participant| p.sharing && !p.ringing && selected(&p.id);
+    match focus {
+        Some(Focus::Stream(id)) => {
+            if let Some(i) = people.iter().position(|p| p.id == *id && available(p)) {
+                return Layout::Focus(i, PictureKind::Share);
+            }
+        }
+        Some(Focus::Person(id)) => {
+            if let Some(i) = people.iter().position(|p| p.id == *id && p.camera && !p.ringing) {
+                return Layout::Focus(i, PictureKind::Camera);
+            }
+        }
+        None => {}
+    }
+    if grid {
+        return Layout::Grid;
+    }
+    if let Some(i) = people.iter().position(|p| available(p) && ready(&p.id, PictureKind::Share)) {
+        return Layout::Focus(i, PictureKind::Share);
+    }
+    if direct && people.len() <= 1 {
+        return match people.first() {
+            Some(p) if !p.ringing && ready(&p.id, PictureKind::Camera) => Layout::Solo,
+            _ => Layout::Hero,
+        };
+    }
+    Layout::Grid
 }
 
 /// How many columns and rows `n` tiles take on a phone held upright.
@@ -68,7 +128,8 @@ pub(super) fn grid(n: usize) -> (usize, usize) {
 }
 
 /// A picture filling its box, cut to fit or shown whole.
-fn picture(path: PathBuf, radius: f32, whole: bool) -> Div {
+fn picture(frame: Frame, radius: f32, whole: bool) -> Div {
+    let fit = if whole { ObjectFit::Contain } else { ObjectFit::Cover };
     div()
         .absolute()
         .top_0()
@@ -76,7 +137,10 @@ fn picture(path: PathBuf, radius: f32, whole: bool) -> Div {
         .size_full()
         .rounded(px(radius))
         .overflow_hidden()
-        .child(img(path).size_full().rounded(px(radius)).object_fit(if whole { ObjectFit::Contain } else { ObjectFit::Cover }))
+        .child(match frame {
+            Frame::Live(image) => video_frame(image, fit),
+            Frame::File(path) => img(path).size_full().rounded(px(radius)).object_fit(fit).into_any_element(),
+        })
 }
 
 /// A dark chip over a picture or a tile: a name, a state.
@@ -140,14 +204,14 @@ impl Shell {
                 let key = Key { id: who.id.clone(), ..call.conversation.clone() };
                 Tile {
                     id: who.id.clone(),
-                    name: who.name.clone(),
+                    name: display_name(who).to_owned(),
                     face: self.call_phone_face(call, subject, &who.id, cx),
                     key,
                     speaking: who.speaking && !who.server_muted && !who.suppressed,
                     muted: who.muted || who.server_muted,
                     deafened: who.deafened || who.server_deafened,
-                    camera: who.camera,
-                    sharing: who.sharing,
+                    camera: who.camera && !who.ringing,
+                    sharing: who.sharing && !who.ringing,
                     me: false,
                     frame: self.call_phone_frame(call, &who.id, PictureKind::Camera),
                 }
@@ -166,35 +230,38 @@ impl Shell {
             camera,
             sharing: sending(call, Content::Share),
             me: true,
-            frame: camera.then(|| self.call_phone_self_frame()).flatten(),
+            frame: camera.then(|| self.call_phone_self_frame(call)).flatten(),
         });
         tiles
     }
 
-    /// The picture of `id`'s camera or screen, when it is the one on screen.
-    fn call_phone_frame(&self, call: &Call, id: &str, kind: PictureKind) -> Option<PathBuf> {
+    fn call_phone_frame(&self, call: &Call, id: &str, kind: PictureKind) -> Option<Frame> {
+        if let Some(frame) = self.call_frame(Some(call), id, kind) {
+            return Some(Frame::Live(frame));
+        }
         #[cfg(feature = "gui-shot")]
         if let Some(frame) = crate::gui::call::shot::phone_frame(id, kind == PictureKind::Share) {
-            return Some(frame);
+            return Some(Frame::File(frame));
         }
-        let picture = call.picture.as_ref().filter(|picture| !picture.path.is_empty() && picture.user_id == id && picture.kind == kind)?;
-        Some(PathBuf::from(&picture.path))
+        None
     }
 
     /// My own camera's picture, as the platform last wrote it (`hooks::self_frame`); without
     /// one the tile says the camera is on instead.
-    fn call_phone_self_frame(&self) -> Option<PathBuf> {
+    fn call_phone_self_frame(&self, call: &Call) -> Option<Frame> {
         #[cfg(feature = "gui-shot")]
         if let Some(frame) = crate::gui::call::shot::phone_frame("", false) {
-            return Some(frame);
+            return Some(Frame::File(frame));
         }
-        // A platform's own camera first; the demo has none, so its own call shows my portrait.
+        if let Some(frame) = self.call_self_frame(Some(call), false) {
+            return Some(Frame::Live(frame));
+        }
         if let Some(frame) = super::hooks::self_frame() {
-            return Some(frame);
+            return Some(Frame::File(frame));
         }
         #[cfg(any(feature = "gui-shot", feature = "demo"))]
         if crate::gui::shot_demo::on() {
-            return crate::gui::shot_demo::live::self_frame().map(PathBuf::from);
+            return crate::gui::shot_demo::live::self_frame().map(PathBuf::from).map(Frame::File);
         }
         None
     }
@@ -204,18 +271,19 @@ impl Shell {
         if !in_call(call) {
             return Layout::Hero;
         }
-        let sharer = call.participants.iter().find(|who| who.sharing);
-        if sharer.is_some_and(|who| self.call_phone_frame(call, &who.id, PictureKind::Share).is_some()) {
-            return Layout::Share;
-        }
-        let direct = subject.kind == ConversationKind::Direct && call.participants.len() <= 1;
-        if !direct {
-            return Layout::Grid;
-        }
-        match call.participants.first() {
-            Some(peer) if self.call_phone_frame(call, &peer.id, PictureKind::Camera).is_some() => Layout::Solo,
-            _ => Layout::Hero,
-        }
+        let tiny = call.conversation.network == Network::Tiny;
+        #[cfg(feature = "gui-shot")]
+        let fixture = crate::gui::call::shot::phone_view().is_some();
+        #[cfg(not(feature = "gui-shot"))]
+        let fixture = false;
+        video_layout(
+            &call.participants,
+            subject.kind == ConversationKind::Direct,
+            self.call_state.focus.as_ref().filter(|_| tiny),
+            tiny && self.call_state.grid_choice_for.as_ref() == Some(&call.conversation),
+            |id| !tiny || fixture || self.call_state.tiny_watched_share.as_deref() == Some(id),
+            |id, kind| self.call_phone_frame(call, id, kind).is_some(),
+        )
     }
 
     /// My camera sits in a corner instead of in the grid: it is on, and someone else's picture
@@ -226,8 +294,9 @@ impl Shell {
         }
         match layout {
             Layout::Hero | Layout::Solo => true,
-            Layout::Share => false,
-            Layout::Grid => call.participants.iter().any(|who| self.call_phone_frame(call, &who.id, PictureKind::Camera).is_some()),
+            Layout::Focus(..) => false,
+            Layout::Grid => call.conversation.network != Network::Tiny
+                && call.participants.iter().any(|who| self.call_phone_frame(call, &who.id, PictureKind::Camera).is_some()),
         }
     }
 
@@ -242,8 +311,124 @@ impl Shell {
                 }
             }
             Layout::Grid => self.call_phone_grid(call, subject, layout, wide, tall, cx),
-            Layout::Share => self.call_phone_share(call, subject, wide, tall, cx).into_any_element(),
+            Layout::Focus(index, kind) => self.call_phone_focus(call, subject, (index, kind), wide, tall, cx).into_any_element(),
         }
+    }
+
+    /// A landscape presentation can use the full screen without losing the exit or mute controls.
+    pub(super) fn call_phone_expanded(&self, call: &Call, layout: Layout, cx: &mut Context<Self>) -> Option<Div> {
+        let (id, kind) = self.call_state.phone.expanded.as_ref()?;
+        let Layout::Focus(index, shown) = layout else { return None };
+        let who = &call.participants[index];
+        if *kind != shown || who.id != *id {
+            return None;
+        }
+        let frame = self.call_phone_frame(call, id, shown);
+        let muted = call.muted || call.deafened || call.server_muted || call.suppressed;
+        let source = if shown == PictureKind::Share { "screen" } else { "camera" };
+        let heading = format!("{}’s {source}", display_name(who));
+        let close = super::strip_button("call-phone-restore-video", "icons/minimize.svg")
+            .role(gpui::Role::Button).aria_label("Exit full screen").tab_index(0)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.call_state.phone.expanded = None;
+                cx.notify();
+            }));
+        let mute = super::strip_button("call-phone-expanded-mute", if muted { "icons/mic-off.svg" } else { "icons/mic.svg" })
+            .role(gpui::Role::Button)
+            .aria_label(if muted { "Unmute" } else { "Mute" })
+            .tab_index(0)
+            .when(!call.server_muted && !call.suppressed, |button| button.on_click(cx.listener(|this, _, _, cx| this.call_mute(cx))));
+        let stop = sending(call, Content::Share).then(|| {
+            super::strip_button("call-phone-expanded-stop", "icons/monitor-off.svg")
+                .role(gpui::Role::Button).aria_label("Stop sharing your screen").tab_index(0)
+                .bg(theme::danger_soft())
+                .on_click(cx.listener(|this, _, _, cx| this.tiny_stop_share(cx)))
+        });
+        Some(
+            div().size_full().flex().flex_col().bg(theme::media_stage())
+                .pt(px(tokens::safe_top())).pb(px(tokens::safe_bottom()))
+                .pl(px(tokens::safe_left())).pr(px(tokens::safe_right()))
+                .child(
+                    div().flex_none().flex().items_center().gap(px(8.)).px(px(4.)).bg(theme::canvas())
+                        .child(close)
+                        .child(div().flex_1().min_w_0().truncate().phone_stamp().child(heading))
+                        .children(stop).child(mute),
+                )
+                .child(div().flex_1().min_h_0().relative().flex().items_center().justify_center()
+                    .when(frame.is_none(), |body| body.child(div().phone_stamp().text_color(theme::on_media()).child("Waiting for video…")))
+                    .children(frame.map(|f| picture(f, 0., true)))),
+        )
+    }
+
+    /// Keep the actions outside the picture so even the corners of a presentation remain legible.
+    /// Each live screen gets its own target, including when its owner also has a camera on.
+    pub(super) fn call_phone_video_tools(&self, call: &Call, layout: Layout, cx: &mut Context<Self>) -> Option<Div> {
+        if !in_call(call) {
+            return None;
+        }
+        let tiny = call.conversation.network == Network::Tiny;
+        let share = match layout {
+            Layout::Focus(i, PictureKind::Share) => Some(&call.participants[i]),
+            _ => None,
+        };
+        let grid = tiny && matches!(layout, Layout::Solo | Layout::Focus(..));
+        let choices = call.participants.iter().filter(|p| {
+            tiny && p.sharing && !p.ringing && share.is_none_or(|shown| shown.id != p.id)
+        });
+        if !grid && share.is_none() && choices.clone().next().is_none() {
+            return None;
+        }
+        let action = |id: SharedString, icon: &'static str, label: String| {
+            div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .tab_index(0)
+                .flex_none()
+                .h(px(tokens::TOUCH))
+                .px(px(12.))
+                .max_w(px(208.))
+                .rounded_full()
+                .bg(theme::raised())
+                .border_1()
+                .border_color(theme::hairline())
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .active(|style| style.bg(theme::pressed()))
+                .focus_visible(|style| style.shadow(theme::focus_ring()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(glyph(icon, 16., theme::text()))
+                .child(div().min_w_0().truncate().phone_stamp().child(label))
+        };
+        let mut row = div().id("call-phone-video-tools").flex_1().min_w_0().overflow_x_scroll().flex().items_center().gap(px(GAP));
+        if grid {
+            row = row.child(action("call-phone-grid-view".into(), "icons/users.svg", "Grid".into())
+                .on_click(cx.listener(|this, _, _, cx| this.call_show_grid(cx))));
+        }
+        if share.is_some() {
+            row = row.child(action("call-phone-stop-watching".into(), "icons/x.svg", "Stop watching".into())
+                .on_click(cx.listener(|this, _, _, cx| this.call_stop_watch_user(cx))));
+        }
+        for who in choices {
+            let id = who.id.clone();
+            let watching = self.call_state.tiny_watched_share.as_deref() == Some(&id);
+            let verb = if watching { "Show" } else { "Watch" };
+            let label = format!("{verb} {}’s screen", display_name(who));
+            let thumbnail = watching.then(|| self.call_phone_frame(call, &id, PictureKind::Share)).flatten();
+            row = row.child(
+                action(format!("call-phone-watch-{id}").into(), "icons/monitor-up.svg", label)
+                    .bg(theme::accent_wash())
+                    .children(thumbnail.map(|frame| div().relative().flex_none().w(px(44.)).h(px(26.)).child(picture(frame, 4., true))))
+                    .on_click(cx.listener(move |this, _, _, cx| this.call_watch_user(id.clone(), cx))),
+            );
+            if watching {
+                row = row.child(action("call-phone-stop-watching".into(), "icons/x.svg", "Stop watching".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.call_stop_watch_user(cx))));
+            }
+        }
+        Some(div().flex_none().h(px(tokens::TOUCH + GAP)).pt(px(GAP)).w_full().flex().child(row))
     }
 
     /// One face large in the middle: who is rung, who it is with, a voice channel's plate.
@@ -326,10 +511,15 @@ impl Shell {
     fn call_phone_grid(&self, call: &Call, subject: &Subject, layout: Layout, wide: f32, tall: f32, cx: &mut Context<Self>) -> AnyElement {
         let pip = self.call_phone_pip_shown(call, layout);
         let tiles: Vec<Tile> = self.call_phone_tiles(call, subject, cx).into_iter().filter(|tile| !(pip && tile.me)).collect();
-        let (cols, rows) = grid(tiles.len());
+        let (cols, rows) = if wide > tall && wide >= 480. {
+            let cols = tiles.len().clamp(1, 4);
+            (cols, tiles.len().div_ceil(cols))
+        } else {
+            grid(tiles.len())
+        };
         let tile_w = (wide - (cols as f32 - 1.) * GAP) / cols as f32;
         let fit = (tall - (rows as f32 - 1.) * GAP) / rows as f32;
-        let tile_h = if fit < 100. { (tile_w * 1.1).round() } else { fit };
+        let tile_h = fit.max(100.);
         let mut column = centered_stage().gap(px(GAP));
         for row in tiles.chunks(cols) {
             column = column.child(
@@ -372,8 +562,9 @@ impl Shell {
             .gap(px(4.))
             .children(tile.deafened.then(|| chip().px(px(6.)).child(glyph("icons/headphone-off.svg", 13., theme::on_media()))))
             .children(tile.sharing.then(|| chip().px(px(6.)).child(glyph("icons/monitor-up.svg", 13., theme::on_media()))));
-        // Their camera or screen share is on and someone else's picture is the one on screen: Watch theirs.
-        let watch = ((tile.camera || tile.sharing) && tile.frame.is_none() && !tile.me).then(|| {
+        let tiny = tile.key.network == Network::Tiny;
+        let pin = tiny && tile.camera && !tile.me;
+        let watch = (!tiny && (tile.camera || tile.sharing) && tile.frame.is_none() && !tile.me).then(|| {
             let source = tile.id.clone();
             let icon = if tile.sharing && !tile.camera { "icons/monitor-up.svg" } else { "icons/video.svg" };
             div()
@@ -408,6 +599,7 @@ impl Shell {
                 .child(super::super::ringed(Avatar::new(&tile.key, &tile.name, avatar).image_at(tile.face.clone()).build(), avatar, false))
                 .children(watch),
         };
+        let tile_id = tile.id.clone();
         div()
             .relative()
             .flex_none()
@@ -419,6 +611,20 @@ impl Shell {
             .child(div().absolute().top_0().left_0().size_full().p(px(2.)).child(div().relative().size_full().child(body)))
             .child(div().absolute().left(px(10.)).bottom(px(10.)).child(label))
             .child(marks)
+            .when(pin, |body| {
+                body.child(
+                    div().id(SharedString::from(format!("call-phone-pin-{tile_id}")))
+                        .absolute().top_0().left_0().size_full().rounded(px(RADIUS))
+                        .tab_index(0)
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("Pin {}’s camera", tile.name))
+                        .cursor_pointer()
+                        .focus_visible(|style| style.shadow(theme::focus_ring()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| this.call_toggle_focus(&tile_id, window, cx)))
+                        .child(chip().absolute().left(px(8.)).top(px(8.)).child(glyph("icons/pin.svg", 14., theme::on_media()))),
+                )
+            })
             .child(
                 div()
                     .absolute()
@@ -432,81 +638,101 @@ impl Shell {
             )
     }
 
-    /// Someone's screen on the stage, whole, on black; everyone in a strip under it.
-    fn call_phone_share(&self, call: &Call, subject: &Subject, wide: f32, tall: f32, cx: &mut Context<Self>) -> Div {
-        let tiles = self.call_phone_tiles(call, subject, cx);
-        let sharer = tiles.iter().find(|tile| tile.sharing && !tile.me && super::super::watching(call, &tile.id))
-            .or_else(|| tiles.iter().find(|tile| tile.sharing && !tile.me));
-        let frame = sharer.and_then(|tile| self.call_phone_frame(call, &tile.id, PictureKind::Share));
-        let caption = sharer.map(|tile| format!("{} is sharing", first(&tile.name))).unwrap_or_else(|| "Screen share".into());
-        let stage_h = (tall - STRIP_H - 12.).max(120.);
-        let stop = div()
-            .id("call-phone-stop-watching")
-            .flex_none()
-            .h(px(30.))
-            .px(px(12.))
-            .rounded_full()
-            .bg(theme::media_chip())
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .cursor_pointer()
-            .active(|style| style.bg(theme::media_pressed()))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| this.call_stop_watch_user(cx)))
-            .child(glyph("icons/x.svg", 13., theme::on_media()))
-            .child(div().phone_stamp().text_color(theme::on_media()).child("Stop watching"));
+    /// A screen or pinned camera is always shown whole. In landscape the other cameras
+    /// move to the side, so their strip does not consume the height of the presentation.
+    fn call_phone_focus(
+        &self, call: &Call, subject: &Subject, source: (usize, PictureKind), wide: f32, tall: f32, cx: &mut Context<Self>,
+    ) -> Div {
+        let (index, kind) = source;
+        let who = &call.participants[index];
+        let share = kind == PictureKind::Share;
+        let frame = self.call_phone_frame(call, &who.id, kind);
+        let name = display_name(who);
+        let caption = if share { format!("{name}’s screen") } else { format!("{name} · Pinned") };
+        let icon = if share { "icons/monitor-up.svg" } else { "icons/pin.svg" };
+        let (side, show_strip) = strip_geometry(wide, tall);
+        let inline = inline_tools(call, Layout::Focus(index, kind), wide, tall);
+        let tools = inline.then(|| self.call_phone_video_tools(call, Layout::Focus(index, kind), cx))
+            .flatten().map(|row| row.w(px(214.)).pt(px(0.)).h(px(tokens::TOUCH)));
+        let expand = (frame.is_some() && call.conversation.network == Network::Tiny).then(|| {
+            let id = who.id.clone();
+            div().id("call-phone-expand-video")
+                .role(gpui::Role::Button).aria_label("Full screen").tab_index(0)
+                .flex_none().size(px(tokens::TOUCH)).rounded_full().flex().items_center().justify_center()
+                .cursor_pointer().active(|style| style.bg(theme::media_pressed()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.call_state.phone.expanded = Some((id.clone(), kind));
+                    cx.notify();
+                }))
+                .child(glyph("icons/maximize.svg", 18., theme::on_media()))
+        });
+        let waiting = frame.is_none().then(|| {
+            let blocked = call.deafened || call.server_deafened;
+            let refused = call.watch_refused.iter().any(|(id, k)| id == &who.id && *k == kind);
+            let message = if blocked {
+                "Undeafen to watch"
+            } else if refused {
+                "Too many videos open"
+            } else if call.state == CallState::Reconnecting {
+                "Reconnecting…"
+            } else if share {
+                "Connecting to screen…"
+            } else {
+                "Connecting to camera…"
+            };
+            let retry = share && !blocked && !refused && call.state == CallState::Joined;
+            let id = who.id.clone();
+            div()
+                .flex_1().min_h_0().flex().flex_col().gap(px(6.)).items_center().justify_center()
+                .child(div().phone_stamp().text_color(theme::on_media_soft()).child(message))
+                .when(retry, |body| body.child(
+                    div().id("call-phone-share-retry").role(gpui::Role::Button).aria_label("Retry screen share").tab_index(0)
+                        .h(px(tokens::TOUCH)).px(px(14.)).rounded_full().bg(theme::media_chip())
+                        .flex().items_center().gap(px(6.)).cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.call_retry_watch(id.clone(), cx)))
+                        .child(glyph("icons/refresh-cw.svg", 15., theme::on_media()))
+                        .child(div().phone_stamp().child("Retry")),
+                ))
+        });
         let screen = div()
-            .relative()
-            .flex_none()
-            .w(px(wide))
-            .h(px(stage_h))
-            .rounded(px(RADIUS))
-            .bg(theme::media_stage())
-            .border_1()
-            .border_color(theme::hairline())
-            .children(frame.map(|frame| picture(frame, RADIUS, true)))
-            .children(sharer
-                .and_then(|tile| self.call_stream_volume(call, &tile.id, cx))
-                .map(|controls| controls.absolute().bottom(px(10.)).left(px(10.))))
+            .relative().flex_1().min_w_0().min_h_0().rounded(px(RADIUS)).overflow_hidden()
+            .bg(theme::media_stage()).border_1().border_color(theme::hairline())
+            .flex().flex_col()
             .child(
-                div()
-                    .absolute()
-                    .top(px(10.))
-                    .left(px(10.))
-                    .right(px(10.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        chip()
-                            .flex_initial()
-                            .min_w_0()
-                            .h(px(30.))
-                            .px(px(10.))
-                            .child(glyph("icons/monitor-up.svg", 14., theme::on_media()))
-                            .child(div().min_w_0().truncate().phone_stamp().text_color(theme::on_media()).child(caption)),
-                    )
-                    .child(stop),
-            );
-        let strip = div()
-            .id("call-phone-strip")
-            .flex_none()
-            .w(px(wide))
-            .h(px(STRIP_H))
-            .overflow_x_scroll()
-            .flex()
-            .gap(px(GAP))
-            .children(tiles.iter().map(|tile| self.call_phone_tile(tile, STRIP_W, STRIP_H, cx)));
-        div().size_full().flex().flex_col().gap(px(12.)).child(screen).child(strip)
+                div().flex_none().h(px(if inline || expand.is_some() { tokens::TOUCH } else { 30. })).pl(px(12.)).pr(px(4.)).flex().items_center().gap(px(6.))
+                    .child(glyph(icon, 14., theme::on_media()))
+                    .child(div().flex_1().min_w_0().truncate().phone_stamp().text_color(theme::on_media()).child(caption))
+                    .children(tools)
+                    .children(expand),
+            )
+            .children(waiting)
+            .children(frame.map(|f| div().flex_1().relative().min_h_0().child(picture(f, 0., true))))
+            .children(self.call_stream_volume(call, &who.id, cx).map(|card| card.absolute().bottom(px(10.)).left(px(10.))));
+        let mut body = div().size_full().flex().gap(px(GAP)).when(!side, |body| body.flex_col()).child(screen);
+        if show_strip {
+            let mut tiles = self.call_phone_tiles(call, subject, cx);
+            tiles.sort_by_key(|tile| !tile.camera);
+            let tile_h = if side { ((tall - GAP) / 2.).floor().clamp(74., STRIP_H) } else { STRIP_H };
+            let strip = div()
+                .id("call-phone-strip")
+                .flex_none()
+                .when(side, |strip| strip.w(px(STRIP_W)).h_full().overflow_y_scroll().flex_col())
+                .when(!side, |strip| strip.h(px(STRIP_H)).w_full().overflow_x_scroll())
+                .flex()
+                .gap(px(GAP))
+                .children(tiles.iter()
+                    .filter(|tile| share || tile.id != who.id)
+                    .map(|tile| self.call_phone_tile(tile, STRIP_W, tile_h, cx)));
+            body = body.child(strip);
+        }
+        body
     }
 
     /// Where my camera's tile sits: a corner, moved by the finger while it is dragged.
     fn call_phone_pip_at(&self, wide: f32, tall: f32, controls_h: f32) -> (f32, f32) {
         let top = tokens::safe_top() + HEADER + PIP_INSET;
         let bottom = tall - controls_h - PIP_INSET - PIP_H;
-        let (left, right) = (PIP_INSET + 4., wide - PIP_INSET - 4. - PIP_W);
+        let (left, right) = (tokens::safe_left() + PIP_INSET + 4., wide - tokens::safe_right() - PIP_INSET - 4. - PIP_W);
         let (x, y) = match self.call_state.phone.corner {
             Corner::TopLeft => (left, top),
             Corner::TopRight => (right, top),
@@ -525,7 +751,7 @@ impl Shell {
         let (x, y) = self.call_phone_pip_at(wide, tall, controls_h);
         let (name, face) = self.call_phone_me();
         let key = Key { id: "me".into(), ..call.conversation.clone() };
-        let body = match self.call_phone_self_frame() {
+        let body = match self.call_phone_self_frame(call) {
             Some(frame) => div().size_full().relative().child(picture(frame, 14., false)),
             None => div()
                 .size_full()
@@ -544,7 +770,7 @@ impl Shell {
             .absolute()
             .right(px(6.))
             .bottom(px(6.))
-            .size(px(30.))
+            .size(px(tokens::TOUCH))
             .rounded_full()
             .bg(theme::media_chip())
             .flex()
@@ -632,6 +858,48 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn presenter(id: &str) -> Participant {
+        Participant { id: id.into(), camera: true, sharing: true, ..Default::default() }
+    }
+
+    #[test]
+    fn share_selection_follows_the_owner_not_the_first_camera_or_sharer() {
+        let mut peers = [presenter("ada"), presenter("bea")];
+        let selected = |id: &str| id == "bea";
+        let share = Focus::Stream("bea".into());
+        let camera = Focus::Person("bea".into());
+        let layout = |people: &[Participant], focus: Option<&Focus>, grid| {
+            video_layout(people, false, focus, grid, selected, |_, _| true)
+        };
+        assert_eq!(layout(&peers, None, false), Layout::Focus(1, PictureKind::Share));
+        assert_eq!(layout(&peers, Some(&camera), false), Layout::Focus(1, PictureKind::Camera));
+        assert_eq!(layout(&peers, None, true), Layout::Grid);
+        peers.swap(0, 1);
+        assert_eq!(layout(&peers, Some(&share), true), Layout::Focus(0, PictureKind::Share));
+        peers[0].sharing = false;
+        assert_eq!(layout(&peers, Some(&share), false), Layout::Grid);
+    }
+
+    #[test]
+    fn direct_call_stop_ignores_late_share_frames_and_retains_the_camera() {
+        let peer = [presenter("ada")];
+        let screen = Focus::Stream("ada".into());
+        let stopped = video_layout(&peer, true, Some(&screen), false, |_| false, |_, _| true);
+        assert_eq!(stopped, Layout::Solo);
+        let pending = video_layout(&peer, true, Some(&screen), false, |_| true, |_, _| false);
+        assert_eq!(pending, Layout::Focus(0, PictureKind::Share));
+        let grid = video_layout(&peer, true, None, true, |_| false, |_, _| true);
+        assert_eq!(grid, Layout::Grid);
+    }
+
+    #[test]
+    fn filmstrip_fits_beside_landscape_video_or_below_portrait_video() {
+        assert_eq!(strip_geometry(360., 440.), (false, true));
+        assert_eq!(strip_geometry(360., 190.), (false, false));
+        assert_eq!(strip_geometry(660., 150.), (true, true));
+        assert_eq!(strip_geometry(660., 90.), (true, false));
+    }
 
     #[test]
     fn the_grid_adapts_to_how_many_are_in_the_call() {

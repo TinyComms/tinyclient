@@ -1,11 +1,15 @@
 {
   "id": "call-video-seen",
-  "title": "One person shares their screen in a call and the other person's window shows it",
+  "title": "Stop and resume a live screen share in a direct call and a room",
   "platforms": [
     "windows",
     "macos",
     "linux"
   ],
+  "not_applicable": {
+    "android": "This fixture drives two desktop windows and the desktop capture picker. Android's system sharing prompt and touch controls need separate device coverage.",
+    "ios": "This fixture drives two desktop windows and the desktop capture picker. iOS broadcast sharing and touch controls need separate device coverage."
+  },
   "needs": [
     "server",
     "two-people"
