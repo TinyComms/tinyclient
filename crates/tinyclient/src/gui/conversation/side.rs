@@ -107,6 +107,7 @@ pub struct SearchPage {
     pub network: Option<NetworkFound>,
     /// Active search filters (has file/image/link, mentions me, etc.).
     pub filters: protocol::SearchFilters,
+    filters_open: bool,
     /// Cursor for "Load more" network results.
     pub network_cursor: Option<String>,
     /// Total hits reported by the network for the current search, when known.
@@ -362,6 +363,22 @@ fn lit() -> HighlightStyle {
 }
 
 impl Side {
+    fn toggle_info(&mut self, open: &pane::Open, tiny_drawer: bool) {
+        // Explicit requests on a phone open one page. A desktop drawer alone
+        // would be tucked away immediately and make the info button a no-op.
+        let wanted = if open.direct.is_some() { pane::ChannelSwitch::Off } else { pane::ChannelSwitch::Details };
+        if self.reveal_once(wanted, open) {
+            return;
+        }
+        let before = self.stack.clone();
+        let (stack, switches) = pane::toggle_details(&before, self.switches, open);
+        if !tiny_drawer {
+            self.switches = switches;
+        }
+        self.stack = stack;
+        pane::keep_thread(&before, &self.stack, &mut self.threads);
+    }
+
     /// A Details or Members button pressed in a window too narrow for the pane beside the
     /// conversation: it opens once, in place of the conversation, and a second press puts it
     /// away again. The switches are left as they were. False when the window has room.
@@ -772,18 +789,7 @@ impl Shell {
             return;
         };
         let in_tiny_drawer = self.in_tiny_drawer(Some(&open));
-        let side = &mut self.conversation_state.side;
-        let wanted = if open.direct.is_some() { pane::ChannelSwitch::Off } else { pane::ChannelSwitch::Details };
-        if in_tiny_drawer {
-            // Transient: the drawer's own layer, with the sticky switches left untouched.
-            let before = side.stack.clone();
-            (side.stack, _) = pane::toggle_details(&side.stack, side.switches, &open);
-            pane::keep_thread(&before, &side.stack, &mut side.threads);
-        } else if !side.reveal_once(wanted, &open) {
-            let before = side.stack.clone();
-            (side.stack, side.switches) = pane::toggle_details(&side.stack, side.switches, &open);
-            pane::keep_thread(&before, &side.stack, &mut side.threads);
-        }
+        self.conversation_state.side.toggle_info(&open, in_tiny_drawer);
         self.install(cx);
     }
 
@@ -1844,7 +1850,10 @@ impl Shell {
 
     fn escape_step(&mut self, step: Step, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
         match step {
-            Step::Menu => self.close_menu(cx),
+            Step::Menu => {
+                self.menu_back();
+                cx.notify();
+            }
             Step::Switcher => match window {
                 Some(window) => self.close_switcher(window, cx),
                 None => return false,
@@ -2088,6 +2097,39 @@ fn draw_search(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> A
                 .child(glyph("icons/search.svg", 14., theme::text_soft()))
                 .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(page.words.clone()))
                 .into_any_element(),
+        })
+        .when(matches!(page.tab, SearchTab::Messages | SearchTab::Files), |head| {
+            let label = if page.tab == SearchTab::Files { "Sort" } else { "Filters" };
+            let arrow = if page.filters_open { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" };
+            let tone = if page.filters_open || !page.filters.is_empty() { theme::accent_text() } else { theme::text_soft() };
+            head.child(
+                div()
+                    .id("search-options-toggle")
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .aria_expanded(page.filters_open)
+                    .tab_index(0)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(30.))
+                    .px(px(6.))
+                    .rounded(px(theme::R_CONTROL))
+                    .type_small()
+                    .text_color(tone)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::hover()))
+                    .focus_visible(|s| s.shadow(theme::focus_ring_inset()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(page) = this.conversation_state.side.search.as_mut() {
+                            page.filters_open = !page.filters_open;
+                            cx.notify();
+                        }
+                    }))
+                    .child(label)
+                    .child(glyph(arrow, 13., tone)),
+            )
         });
     // The scope's chips: the conversation open now, its Space, Discord's direct messages, or
     // the whole cache. One is the scope asked; a chip that cannot be asked is not drawn.
@@ -2143,25 +2185,173 @@ fn draw_search(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> A
             Err(why) => why.clone(),
         })
     };
+    let mut tabs_bar = div().flex_none().px(px(8.)).pt(px(4.)).pb(px(2.)).flex().flex_wrap().gap(px(4.));
+    for tab in [SearchTab::Messages, SearchTab::Files, SearchTab::Channels, SearchTab::People] {
+        let lit = page.tab == tab;
+        tabs_bar = tabs_bar.child(
+            div()
+                .id(("search-tab", tab as usize))
+                .px(px(8.))
+                .h(px(22.))
+                .rounded(px(theme::R_CONTROL))
+                .flex()
+                .items_center()
+                .type_small()
+                .cursor_pointer()
+                .text_color(if lit { theme::text() } else { theme::text_soft() })
+                .when(lit, |chip| chip.bg(theme::selected()))
+                .hover(|style| style.bg(theme::hover()))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_search_tab(tab, cx)))
+                .child(tab.label()),
+        );
+    }
+
+    let advanced = page.filters_open && matches!(page.tab, SearchTab::Messages | SearchTab::Files);
+    let options = div()
+        .id("search-options")
+        .flex_none()
+        .max_h(px(search_options_height(f32::from(window.viewport_size().height))))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .pb(px(6.))
+        .border_b_1()
+        .border_color(theme::hairline())
+        .child(tabs_bar)
+        .child(chips)
+        .children(advanced.then(|| search_filters(shell, page, cx)));
+    let body = search_results(shell, page, cx);
+    let load_more = match page.tab {
+        SearchTab::Messages => page.network_cursor.clone().map(|cursor| {
+            div()
+                .flex_none()
+                .px(px(12.))
+                .py(px(6.))
+                .border_t_1()
+                .border_color(theme::hairline())
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("search-load-more")
+                        .px(px(12.))
+                        .py(px(4.))
+                        .rounded(px(theme::R_CONTROL))
+                        .bg(theme::raised())
+                        .type_small()
+                        .text_color(theme::accent_text())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.ask_network(Some(cursor.clone()), cx)))
+                        .child("Load more"),
+                )
+        }),
+        SearchTab::Files => page.files_cursor.clone().map(|cursor| {
+            div()
+                .flex_none()
+                .px(px(12.))
+                .py(px(6.))
+                .border_t_1()
+                .border_color(theme::hairline())
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("search-files-load-more")
+                        .px(px(12.))
+                        .py(px(4.))
+                        .rounded(px(theme::R_CONTROL))
+                        .bg(theme::raised())
+                        .type_small()
+                        .text_color(theme::accent_text())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.ask_files(Some(cursor.clone()), cx)))
+                        .child("Load more"),
+                )
+        }),
+        SearchTab::Channels | SearchTab::People => None,
+    };
+
+    let footer = (!page.not_searched.is_empty()).then(|| {
+        let names: Vec<&'static str> = page.not_searched.iter().map(|n| n.label()).collect();
+        div()
+            .flex_none()
+            .px(px(12.))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(theme::hairline())
+            .type_micro()
+            .text_color(theme::text_faint())
+            .child(format!("Not searched: {} — only what is on this PC", names.join(", ")))
+    });
+
+    let is_e2ee = |enc: protocol::Encryption| {
+        matches!(enc, protocol::Encryption::EndToEnd | protocol::Encryption::EndToEndAfterPlain)
+    };
+    let encrypted_note = !page.words.trim().is_empty()
+        && match page.scope {
+            Scope::Conversation => shell.open_key().is_some_and(|key| {
+                key.network == Network::Tiny
+                    && shell.held_rows().any(|r| r.key == *key && is_e2ee(r.encryption))
+            }),
+            Scope::Space => shell.open_key().is_some_and(|key| {
+                key.network == Network::Tiny
+                    && shell.held_rows().any(|r| r.key.account() == key.account() && is_e2ee(r.encryption))
+            }),
+            Scope::Everywhere | Scope::AllDms | Scope::Home => false,
+        };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(theme::canvas())
+        .child(head)
+        .child(options)
+        .children(said.map(|line| div().flex_none().px(px(12.)).pb(px(4.)).type_small().text_color(theme::text_soft()).child(line)))
+        .child(body)
+        .children(load_more)
+        .children(footer)
+        .children(encrypted_note.then(|| {
+            div()
+                .flex_none()
+                .px(px(12.))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(theme::hairline())
+                .type_small()
+                .text_color(theme::text_faint())
+                .child("Encrypted conversations are searched on this device only. Messages this device hasn't loaded aren't included.")
+        }))
+        .into_any_element()
+}
+
+
+// Preserve room for results on a short window or at a large text size.
+fn search_options_height(viewport: f32) -> f32 {
+    (viewport * 0.35).clamp(76., 272.)
+}
+
+fn message_hits(shell: &Shell, page: &SearchPage, cx: &mut Context<Shell>) -> AnyElement {
     let listed = page.listed();
-    let body = if page.words.trim().is_empty() && page.filters.is_empty() {
-        empty_state("icons/search.svg", "Search the cache.", "What was said in what tinyclient has read.").into_any_element()
+    if page.words.trim().is_empty() && page.filters.is_empty() {
+        empty_state("icons/search.svg", "Search messages", "Type a word or phrase to find messages on this device.").into_any_element()
     } else if page.failed {
-        empty_state("icons/search.svg", "tinyclient isn't answering.", "The cache could not be asked. Try again in a moment.")
+        empty_state("icons/search.svg", "Search unavailable", "Try again in a moment.")
             .into_any_element()
     } else if page.hits.is_none() && page.network.is_none() && page.network_asking.is_none() {
-        empty_state("icons/search.svg", "Asking the cache…", "The hits land here as they are read.").into_any_element()
+        empty_state("icons/search.svg", "Searching messages…", "").into_any_element()
     } else if listed.is_empty() {
         let why = if page.network_asking.is_some() {
             "Searching…"
         } else {
             match page.network.as_ref().map(|found| &found.result) {
-                Some(Ok(_)) => "The network found nothing here.",
+                Some(Ok(_)) => "Try another word or a different search scope.",
                 Some(Err(why)) => why.as_str(),
-                None => "The networks are not asked yet.",
+                None => "No results on this device.",
             }
         };
-        empty_state("icons/search.svg", "Nothing in the cache yet.", why).into_any_element()
+        empty_state("icons/search.svg", "No matching messages", why).into_any_element()
     } else {
         let mut rows = div().id("search-hits").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().p(px(4.));
         for (ix, (hit, cached)) in listed.iter().enumerate() {
@@ -2229,7 +2419,10 @@ fn draw_search(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> A
             );
         }
         crate::gui::components::scroll::scroll_page("search-scroll-frame", rows).into_any_element()
-    };
+    }
+}
+
+fn search_filters(shell: &Shell, page: &SearchPage, cx: &mut Context<Shell>) -> AnyElement {
     let mut filter_chips = div().flex_none().px(px(8.)).pb(px(4.)).flex().flex_wrap().gap(px(4.));
     for (id, label, has) in [
         ("sf-files", "Has file", protocol::SearchHas::Files),
@@ -2357,29 +2550,20 @@ fn draw_search(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> A
     } else {
         None
     };
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .pt(px(6.))
+        .gap(px(4.))
+        .when(page.tab == SearchTab::Messages, |filters| filters.child(filter_chips))
+        .child(sort_row)
+        .when(page.tab == SearchTab::Messages, |filters| filters.children(modifier_suggestions))
+        .into_any_element()
+}
 
-    let mut tabs_bar = div().flex_none().px(px(8.)).pt(px(4.)).pb(px(2.)).flex().flex_wrap().gap(px(4.));
-    for tab in [SearchTab::Messages, SearchTab::Files, SearchTab::Channels, SearchTab::People] {
-        let lit = page.tab == tab;
-        tabs_bar = tabs_bar.child(
-            div()
-                .id(("search-tab", tab as usize))
-                .px(px(8.))
-                .h(px(22.))
-                .rounded(px(theme::R_CONTROL))
-                .flex()
-                .items_center()
-                .type_small()
-                .cursor_pointer()
-                .text_color(if lit { theme::text() } else { theme::text_soft() })
-                .when(lit, |chip| chip.bg(theme::selected()))
-                .hover(|style| style.bg(theme::hover()))
-                .on_click(cx.listener(move |this, _, _, cx| this.select_search_tab(tab, cx)))
-                .child(tab.label()),
-        );
-    }
-
-    let body = match page.tab {
+fn search_results(shell: &Shell, page: &SearchPage, cx: &mut Context<Shell>) -> AnyElement {
+    match page.tab {
         SearchTab::Files => {
             if page.words.trim().is_empty() {
                 empty_state("icons/file.svg", "Search files.", "Type a filename or keyword.").into_any_element()
@@ -2522,116 +2706,8 @@ fn draw_search(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> A
                 }
             }
         }
-        SearchTab::Messages => body,
-    };
-
-    let load_more = match page.tab {
-        SearchTab::Messages => page.network_cursor.clone().map(|cursor| {
-            div()
-                .flex_none()
-                .px(px(12.))
-                .py(px(6.))
-                .border_t_1()
-                .border_color(theme::hairline())
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("search-load-more")
-                        .px(px(12.))
-                        .py(px(4.))
-                        .rounded(px(theme::R_CONTROL))
-                        .bg(theme::raised())
-                        .type_small()
-                        .text_color(theme::accent_text())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::hover()))
-                        .on_click(cx.listener(move |this, _, _, cx| this.ask_network(Some(cursor.clone()), cx)))
-                        .child("Load more"),
-                )
-        }),
-        SearchTab::Files => page.files_cursor.clone().map(|cursor| {
-            div()
-                .flex_none()
-                .px(px(12.))
-                .py(px(6.))
-                .border_t_1()
-                .border_color(theme::hairline())
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("search-files-load-more")
-                        .px(px(12.))
-                        .py(px(4.))
-                        .rounded(px(theme::R_CONTROL))
-                        .bg(theme::raised())
-                        .type_small()
-                        .text_color(theme::accent_text())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::hover()))
-                        .on_click(cx.listener(move |this, _, _, cx| this.ask_files(Some(cursor.clone()), cx)))
-                        .child("Load more"),
-                )
-        }),
-        SearchTab::Channels | SearchTab::People => None,
-    };
-
-    let footer = (!page.not_searched.is_empty()).then(|| {
-        let names: Vec<&'static str> = page.not_searched.iter().map(|n| n.label()).collect();
-        div()
-            .flex_none()
-            .px(px(12.))
-            .py(px(6.))
-            .border_t_1()
-            .border_color(theme::hairline())
-            .type_micro()
-            .text_color(theme::text_faint())
-            .child(format!("Not searched: {} — only what is on this PC", names.join(", ")))
-    });
-
-    let is_e2ee = |enc: protocol::Encryption| {
-        matches!(enc, protocol::Encryption::EndToEnd | protocol::Encryption::EndToEndAfterPlain)
-    };
-    let encrypted_note = !page.words.trim().is_empty()
-        && match page.scope {
-            Scope::Conversation => shell.open_key().is_some_and(|key| {
-                key.network == Network::Tiny
-                    && shell.held_rows().any(|r| r.key == *key && is_e2ee(r.encryption))
-            }),
-            Scope::Space => shell.open_key().is_some_and(|key| {
-                key.network == Network::Tiny
-                    && shell.held_rows().any(|r| r.key.account() == key.account() && is_e2ee(r.encryption))
-            }),
-            Scope::Everywhere | Scope::AllDms | Scope::Home => false,
-        };
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .bg(theme::canvas())
-        .child(head)
-        .child(tabs_bar)
-        .child(chips)
-        .child(filter_chips)
-        .child(sort_row)
-        .children(modifier_suggestions)
-        .children(said.map(|line| div().flex_none().px(px(12.)).pb(px(4.)).type_small().text_color(theme::text_soft()).child(line)))
-        .child(body)
-        .children(load_more)
-        .children(footer)
-        .children(encrypted_note.then(|| {
-            div()
-                .flex_none()
-                .px(px(12.))
-                .py(px(8.))
-                .border_t_1()
-                .border_color(theme::hairline())
-                .type_small()
-                .text_color(theme::text_faint())
-                .child("Encrypted conversations are searched on this device only. Messages this device hasn't loaded aren't included.")
-        }))
-        .into_any_element()
+        SearchTab::Messages => message_hits(shell, page, cx),
+    }
 }
 
 /// The thread and its composer. The composer posts to the thread's own key, and only while
@@ -3328,6 +3404,28 @@ pub fn parse_search_query(
 mod tests {
     use super::*;
     use protocol::{AccountKey, Network, ReplyTo, ThreadSummary};
+
+    #[test]
+    fn tiny_phone_info_opens_a_visible_page_without_changing_desktop_preferences() {
+        let mut side = Side::default();
+        side.narrow.set(true);
+        let key = Key::new(&AccountKey { network: Network::Tiny, account: "example".into() }, "lobby");
+        let open = pane::Open { key: key.clone(), direct: None };
+        side.toggle_info(&open, true);
+        assert_eq!(side.stack.top(), Some(&Layer::Details(key)));
+        assert!(!pane::tucked(&side.stack, true, side.asked));
+        assert_eq!(side.switches.channel, pane::ChannelSwitch::Off);
+        side.toggle_info(&open, true);
+        assert!(side.stack.top().is_none());
+    }
+
+    #[test]
+    fn search_keeps_filters_out_of_the_way_until_requested() {
+        assert!(!fresh_page(Scope::Conversation, "").filters_open);
+        assert_eq!(search_options_height(720.), 252.);
+        assert!(search_options_height(380.) < 140.);
+        assert_eq!(search_options_height(1200.), 272.);
+    }
 
     #[test]
     fn unpin_all_is_offered_on_telegram_with_more_than_one_pin() {

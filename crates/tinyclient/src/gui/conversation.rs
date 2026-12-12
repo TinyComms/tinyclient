@@ -1743,11 +1743,14 @@ impl Pane {
             return;
         };
         let messages = held_in_place(&self.window.messages, &mut self.pending_at);
-        let new = rows::build(&messages, &rows::Build {
+        let build = rows::Build {
             last_read: open.last_read.as_deref(),
             older: self.window.older,
             root: open.root.clone(),
-            same_day: super::time::same_day,
+        };
+        let new = rows::build(&messages, &build, |sent| {
+            let day = super::time::local(sent);
+            (day.year, day.day_of_year)
         });
         if let Some((range, count)) = rows::changed(&self.items, &new) {
             self.list.splice(range, count);

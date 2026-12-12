@@ -392,11 +392,12 @@ impl Shell {
     /// A rail click: the place opens in the sidebar. In a window too narrow to keep the
     /// sidebar in the row, it floats over the conversation.
     pub(super) fn visit(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        let right = self.layout_state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| self.layout_state.right_width);
         let state = &mut self.layout_state;
         let width = f32::from(window.viewport_size().width);
         // A rail click always brings a hidden sidebar back.
         state.sidebar_hidden = false;
-        if super::layout::plan(width, state.sidebar_width, false, None).sidebar.is_none() {
+        if super::layout::plan(width, state.sidebar_width, false, right).sidebar.is_none() {
             state.floating = !super::phone::active() && !(state.floating && self.sidebar_state.mode == mode);
         }
         self.go(mode, cx);
@@ -436,7 +437,12 @@ impl Shell {
         };
         let people = self.rail_button("rail-people", people, cx);
 
-        let mut places = div().flex().flex_col().items_center().gap(px(8.)).child(rule());
+        // On a short screen reclaim the gaps before sacrificing a network slot.
+        // The icons keep their full hit areas and the list can still scroll.
+        let phone = super::phone::active();
+        let short = phone && f32::from(window.viewport_size().height) - tokens::safe_top() - tokens::safe_bottom() < 500.;
+        let spacing = if short { 2. } else { 8. };
+        let mut places = div().flex().flex_col().items_center().gap(px(spacing)).child(rule());
         for network in snapshot.signed_in() {
             let link = snapshot.link(network);
             let workspaces = snapshot.accounts_of(network);
@@ -505,7 +511,6 @@ impl Shell {
         let mine = mine.build().children(
             presence::Shape::of(self.own_presence()).and_then(|shape| presence::dot(shape, 32., &presence::Ring::on(theme::rail()))),
         );
-        let phone = super::phone::active();
         let chrome = |id: &'static str, menu: Menu, words: &'static str| {
             let lit = matches!((&self.layout_state.menu, &menu), (Some(Menu::Add), Menu::Add) | (Some(Menu::Own), Menu::Own));
             div()
@@ -549,14 +554,14 @@ impl Shell {
             // On a phone the status bar takes the strip's place, and the Inbox button sits level with
             // the sidebar's title: 4 above a 44 button in a 52 strip.
             .child(drags_window(div().h(px(if phone { tokens::safe_top() + 4. } else { TOP_BAR })).w_full().flex_none()))
-            .child(div().flex().flex_col().items_center().gap(px(8.)).child(inbox).child(people))
+            .child(div().flex().flex_col().items_center().gap(px(spacing)).child(inbox).child(people))
             // The networks and pins scroll together; what is above and below never moves.
-            .child(div().mt(px(8.)).flex_1().min_h_0().w_full().child(crate::gui::components::scroll::scroll_page("rail-scroll-frame", div().id("rail-places").size_full().overflow_y_scroll().child(places)).keyboard(false)))
+            .child(div().mt(px(spacing)).flex_1().min_h_0().w_full().child(crate::gui::components::scroll::scroll_page("rail-scroll-frame", div().id("rail-places").size_full().overflow_y_scroll().child(places)).keyboard(false)))
             .child(
                 div()
                     .flex_none()
-                    .pt(px(8.))
-                    .pb(px(8. + if phone { tokens::safe_bottom() } else { 0. }))
+                    .pt(px(spacing))
+                    .pb(px(4.))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -584,41 +589,38 @@ impl Shell {
                                         .bg(theme::accent()),
                                 )
                             })
-                            .child(self.settings_cog(cx))
                     }),
             )
+            .child(self.settings_cog(cx))
     }
 
-    /// Settings sits on the avatar so it is reachable without the macOS menu bar.
+    /// Keep settings and the account menu separate, with a full touch target for each.
     fn settings_cog(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let phone = super::phone::active();
         div()
             .id("rail-settings")
             .role(gpui::Role::Button)
             .aria_label("Settings")
             .tab_index(0)
             .focus_visible(|style| style.shadow(theme::focus_ring()))
-            .absolute()
-            .bottom(px(1.))
-            .left(px(1.))
-            .size(px(20.))
-            .rounded(px(10.))
+            .flex_none()
+            .size(px(if phone { 44. } else { 36. }))
+            .mb(px(8. + if phone { tokens::safe_bottom() } else { 0. }))
+            .rounded(px(theme::R_FLOAT))
             .flex()
             .items_center()
             .justify_center()
             .occlude()
             .cursor_pointer()
-            .bg(theme::overlay())
-            .border_2()
-            .border_color(theme::rail())
-            .hover(|style| style.bg(theme::over(theme::hover(), theme::overlay())))
-            .tooltip(tip("Settings", Some("⌘,")))
+            .when(!phone, |button| button.hover(|style| style.bg(theme::hover())).tooltip(tip("Settings", Some("⌘,"))))
+            .active(|style| style.bg(theme::pressed()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.close_menu(cx);
-                super::settings::open(super::settings::Section::last(), cx);
+                super::settings::open_list(cx);
             }))
-            .child(glyph("icons/settings.svg", 12., theme::text()))
+            .child(glyph("icons/settings.svg", 20., theme::text_soft()))
     }
 }
 

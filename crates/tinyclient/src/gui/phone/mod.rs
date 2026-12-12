@@ -315,8 +315,7 @@ impl Shell {
             .children(self.phone_menu(snapshot, window, cx))
     }
 
-    /// The home: the desktop's rail and its sidebar beside it, filling the screen. Tiny's page
-    /// takes the sidebar's place, as it does in a narrow desktop window.
+    /// The network rail shares the screen with the list, or Tiny's Channels and Home tabs.
     fn phone_home(&self, snapshot: &Snapshot, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let rest = width - crate::gui::layout::rail_width();
         let tiny = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) && self.tiny_open();
@@ -435,8 +434,8 @@ impl Shell {
                 return true;
             }
         }
-        if self.layout_state.menu.is_some() {
-            self.close_menu(cx);
+        if self.menu_back() {
+            cx.notify();
             return true;
         }
         if self.close_slack_menu(cx) {
@@ -473,6 +472,11 @@ impl Shell {
             }
             self.phone_state.press_cancel();
             cx.notify();
+            return true;
+        }
+        if matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny))
+            && self.tiny_open() && self.tiny_phone_server_back(cx)
+        {
             return true;
         }
         if self.sidebar_state.drill.is_some() || matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Space(_)) {

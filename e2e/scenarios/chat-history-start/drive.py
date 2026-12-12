@@ -121,22 +121,26 @@ def main():
             passed = True
             for channel, identifier in (("general", "410000000000001000"), ("welcome", "400000000000000003")):
                 (Path(profile) / "shell.prefs").write_text(
-                    f"frame\t40\t40\t{WIDTH}\t{HEIGHT}\n"
+                    f"frame\t40\t40\t{WIDTH}\t{HEIGHT}\nmode\tnetwork\tdiscord\n"
                     f"open\tdiscord\t210000000000000000\t{identifier}\t{channel}\n", encoding="utf-8")
                 shot = out / f"{channel}.png"
                 with running([client], cwd=profile, env=env, stdout=log, stderr=log) as window:
                     if not step(out, f"Open #{channel}", native.wait_window(window.pid)):
                         return 1
-                    time.sleep(5)  # Let the history, composer and empty-state delay settle on film.
-                    if WINDOWS:
-                        # Capture just the owned window, even on a busy desktop.
-                        subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                                        "-File", str(ROOT / "scripts/e2e/win-window.ps1"),
-                                        "-ProcessId", str(window.pid), "-Action", "shot", "-Path", str(shot)],
-                                       check=True, timeout=20, creationflags=0x08000000)
-                    else:
-                        native.shot(window.pid, str(shot))
-                    ok, words = observe(shot, channel == "welcome")
+                    # The first painted window can still be restoring its saved chat.
+                    # Observe the real history instead of assuming a fixed startup time.
+                    deadline = time.monotonic() + 25
+                    while True:
+                        if WINDOWS:
+                            subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                            "-File", str(ROOT / "scripts/e2e/win-window.ps1"),
+                                            "-ProcessId", str(window.pid), "-Action", "shot", "-Path", str(shot)],
+                                           check=True, timeout=20, creationflags=0x08000000)
+                        else:
+                            native.shot(window.pid, str(shot))
+                        ok, words = observe(shot, channel == "welcome")
+                        if ok or time.monotonic() >= deadline:
+                            break
                     passed &= step(out, words, ok, shot)
             return 0 if passed else 1
 

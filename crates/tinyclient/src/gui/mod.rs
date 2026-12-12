@@ -1710,6 +1710,8 @@ pub(crate) fn links_through_gpui() -> bool {
 /// new insets, and the shell calls this on every frame, so each change reaches the next draw. All
 /// zero means the platform has not reported yet, and the tokens keep their stand-ins.
 pub(crate) fn feed_platform_insets(window: &gpui::Window) {
+    #[cfg(all(target_os = "android", feature = "mobile"))]
+    crate::mobile::android::system_bars(theme::is_light());
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let insets = window.insets();
@@ -1876,6 +1878,23 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                 }
             };
             cx.default_global::<MainWindowHost>().window = Some(window);
+            #[cfg(all(target_os = "android", feature = "mobile"))]
+            {
+                use futures_lite::StreamExt;
+                let mut events = crate::mobile::android::back_events();
+                cx.spawn(async move |cx| {
+                    while events.next().await.is_some() {
+                        let handled = window.update(cx, |shell, window, cx| {
+                            !lock::held() && shell.close_top(window, cx)
+                        });
+                        match handled {
+                            Ok(true) => {}
+                            Ok(false) => crate::mobile::android::leave_task(),
+                            Err(_) => break,
+                        }
+                    }
+                }).detach();
+            }
             // The HWND can die while GPUI's loop keeps spinning on "Invalid window handle"
             // and never drains timers. Watch from a plain OS thread so a hung UI still exits.
             watch_for_vanished_window();

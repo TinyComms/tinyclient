@@ -406,7 +406,9 @@ fn build() -> Fixture {
     }
     let moss = "moss-lichen";
     let harbor = "harbor-labs";
-    let premier = "premier";
+    // Tiny uses the same space id for every account (chatd's tiny::messages::SPACE).
+    // Match the directory lookup so channel unread counts and topics reach the demo.
+    let premier = "server";
 
     let mut carpool_row = row(&d, "g-carpool", ConversationKind::Group, "Foray carpool 🍄", ago(4));
     carpool_row.avatar = Some(picture("group-carpool", MediaKind::Avatar, "group-foray-carpool.webp", 192, 192));

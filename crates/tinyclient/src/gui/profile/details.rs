@@ -68,48 +68,19 @@ fn sound_row(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>) ->
     use protocol::settings::{self, GLOBAL};
     let values = crate::gui::app::prefs::values();
     let scope = settings::conversation_scope(&row.key);
-    let own = values.stored(&scope, settings::SOUND).map(str::to_owned);
-    let inherited = values.stored(&settings::account_scope(&row.key.account()), settings::SOUND).unwrap_or_else(|| values.word(GLOBAL, settings::MESSAGE_SOUND)).to_owned();
-    let names = [("pebble", "Pebble"), ("drop", "Drop"), ("tap", "Tap"), ("chime", "Chime"), ("glass", "Glass"), ("none", "None")];
-    let inherited_name = names.iter().find(|(word, _)| *word == inherited).map_or("None", |(_, name)| *name);
-    let choice = |ix: usize, words: String, word: Option<&'static str>, cx: &mut Context<InfoPane>| {
-        let scope = scope.clone();
-        let heard = word.map_or_else(|| inherited.clone(), str::to_owned);
-        segment(("details-sound", ix), words, own.as_deref() == word)
-            .px(px(8.))
-            .on_click(cx.listener(move |_, _, _, cx| {
-                let mut values = crate::gui::app::prefs::values();
-                values.set(&scope, settings::SOUND, word.map(str::to_owned));
-                crate::gui::app::prefs::set_values(values);
-                cx.notify();
-                let set = Request::Set { scope: scope.clone(), key: settings::SOUND.to_owned(), value: word.map(str::to_owned) };
-                let heard = heard.clone();
-                crate::gui::people::ask_later(cx, set, move |_, cx| {
-                    if heard != "none" {
-                        crate::gui::people::ask_later(cx, Request::PlaySound { sound: heard }, |_, _| {});
-                    }
-                });
-            }))
-    };
-    let mut chips = div()
-        .p(px(2.))
-        .rounded(px(theme::R_CONTROL))
-        .bg(theme::hover())
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(2.))
-        .child(choice(0, format!("Default ({inherited_name})"), None, cx));
-    for (ix, (word, name)) in names.iter().enumerate() {
-        chips = chips.child(choice(ix + 1, (*name).to_owned(), Some(*word), cx));
-    }
-    let muted = (row.muted).then(|| div().type_small().text_color(theme::text_faint()).child("Muted conversations make no sound."));
+    let own = values.stored(&scope, settings::SOUND);
+    let inherited = values.stored(&settings::account_scope(&row.key.account()), settings::SOUND).unwrap_or_else(|| values.word(GLOBAL, settings::MESSAGE_SOUND));
+    let shown = sound_words(&values, own, inherited);
+    let muted = row.muted.then(|| div().type_small().text_color(theme::text_faint()).child("Muted conversations make no sound."));
     let open = pane.sound_open(&row.key);
     let key = row.key.clone();
-    let shown = sound_words(own.as_deref(), inherited_name, &names);
     let toggle = div()
         .id("details-sound-toggle")
-        .h(px(theme::CONTROL))
+        .role(gpui::Role::Button)
+        .aria_label(format!("Sound: {shown}"))
+        .aria_expanded(open)
+        .min_h(px(if crate::gui::phone::active() { 48. } else { theme::CONTROL }))
+        .max_w_full()
         .px(px(8.))
         .mr(px(-8.))
         .rounded(px(theme::R_CONTROL))
@@ -120,18 +91,56 @@ fn sound_row(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>) ->
         .text_color(theme::text_soft())
         .hover(|toggle| toggle.bg(theme::hover()).text_color(theme::text()))
         .active(|toggle| toggle.bg(theme::pressed()))
-        .child(shown)
+        .child(div().min_w_0().truncate().child(shown))
         .child(glyph(if open { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }, 14., theme::text_faint()))
         .on_click(cx.listener(move |pane, _, _, cx| pane.toggle_sound(&key, cx)));
-    div().flex().flex_col().gap(px(6.)).child(draw::setting_row("Sound", toggle)).when(open, |column| column.child(chips)).children(muted)
+    let column = div().flex().flex_col().gap(px(6.)).child(draw::setting_row("Sound", toggle));
+    if !open {
+        return column.children(muted);
+    }
+
+    let choice = |ix: usize, words: String, word: Option<String>, cx: &mut Context<InfoPane>| {
+        let scope = scope.clone();
+        let heard = word.as_deref().unwrap_or(inherited).to_owned();
+        segment(("details-sound", ix), words, own == word.as_deref())
+            .when(crate::gui::phone::active(), |button| button.min_h(px(44.)))
+            .max_w_full()
+            .truncate()
+            .px(px(8.))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let mut values = crate::gui::app::prefs::values();
+                values.set(&scope, settings::SOUND, word.clone());
+                crate::gui::app::prefs::set_values(values);
+                cx.notify();
+                let set = Request::Set { scope: scope.clone(), key: settings::SOUND.to_owned(), value: word.clone() };
+                crate::gui::people::ask_later(cx, set, |_, _| {});
+                crate::gui::settings::preview_conversation(heard.clone(), cx);
+            }))
+    };
+    let mut chips = div()
+        .p(px(2.))
+        .rounded(px(theme::R_CONTROL))
+        .bg(theme::hover())
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.))
+        .child(choice(0, sound_words(&values, None, inherited), None, cx));
+    let bundled = settings::SOUND_CHOICES.iter().filter(|word| **word != "none")
+        .filter_map(|word| Some((word.to_string(), values.sound_name(word)?)));
+    let custom = values.custom_sounds().into_iter().map(|sound| (sound.word(), sound.name));
+    let choices = bundled.chain(custom).chain(std::iter::once(("none".into(), "None".into())));
+    for (ix, (word, name)) in choices.enumerate() {
+        chips = chips.child(choice(ix + 1, name, Some(word), cx));
+    }
+    column.child(chips).children(muted)
 }
 
 /// What the folded Sound row says: the conversation's own sound, else "Default (Pebble)".
-fn sound_words(own: Option<&str>, inherited: &str, names: &[(&str, &str)]) -> String {
-    match own {
-        None => format!("Default ({inherited})"),
-        Some(word) => names.iter().find(|(known, _)| *known == word).map_or_else(|| "None".to_owned(), |(_, name)| (*name).to_owned()),
-    }
+fn sound_words(values: &protocol::settings::Values, own: Option<&str>, inherited: &str) -> String {
+    let word = own.unwrap_or(inherited);
+    let name = values.sound_name(word).unwrap_or_else(|| if word == "none" { "None" } else { "Missing sound" }.into());
+    if own.is_some() { name } else { format!("Default ({name})") }
 }
 
 /// Disappearing-messages timer control in the info pane (separate from local `keep_days`).
@@ -257,7 +266,7 @@ fn notify_segments(pane: &InfoPane, row: &Conversation, local: bool, cx: &mut Co
 
 fn head_picture(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>) -> Div {
     let (hub, ..) = pane.parts();
-    let size = draw::AVATAR;
+    let size = if crate::gui::phone::active() { 44. } else { 36. };
     let account = row.key.account();
     let picture = hub.avatar(&account, row.avatar.as_ref(), cx);
     match row.kind {
@@ -281,14 +290,14 @@ fn head_picture(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>)
             };
             div()
                 .size(px(size))
-                .rounded(px(16.))
+                .rounded(px(10.))
                 .bg(theme::raised())
                 .border_1()
                 .border_color(theme::hairline())
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(glyph(icon, 28., theme::text_soft()))
+                .child(glyph(icon, 20., theme::text_soft()))
         }
     }
 }
@@ -312,30 +321,103 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         }
     }
     let info = info.as_ref();
-    let online = pane.online_of(network);
     let link = facts::conversation_link(row, info);
     let (waiting, failed, late) = pane.waiting();
 
+    // Keep section builders in separate frames. GPUI's chained controls have large
+    // temporaries in debug builds, even for actions the active network doesn't offer.
+    let top = conversation_head(pane, row, info, link.clone(), window, cx);
+    let top = manage_conversation(top, pane, row, info, cx);
+    let top = manage_prompts(top, pane, row, window, cx);
+    let mut body = div().flex().flex_col().pb(px(theme::PANE_PAD)).child(top);
+    let (sections, any) = conversation_about(pane, row, info, link.as_deref(), cx);
+    let (sections, any) = conversation_members(sections, any, pane, row, info, cx);
+    if any {
+        body = body.child(draw::rule().mt(px(16.))).child(sections.pt(px(4.)));
+    } else if failed {
+        body = body.child(draw::rule().mt(px(16.))).child(pane.failed_of(cx));
+    } else if waiting && late {
+        body = body.child(draw::rule().mt(px(16.))).child(div().px(px(theme::PANE_PAD)).pt(px(16.)).child(draw::skeleton()));
+    }
+    body = conversation_extras(body, row, info, link.as_deref(), cx);
+    if !waiting || late {
+        body = body.child(draw::rule().mt(px(16.))).child(pane.shared_of(network, window, cx).mt(px(8.)));
+    }
+    let created = info.map(facts::created_line).unwrap_or_default();
+    let export_key = row.key.clone();
+    let export_row = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            draw::foot_action("details-export", "icons/download.svg", "Export cached messages…")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let dest = protocol::support_dir().join("exports").join(format!("conv-{now}"));
+                    let req = Request::Export {
+                        scope: protocol::ExportScope::Conversation { conversation: export_key.clone() },
+                        destination: dest.to_string_lossy().into_owned(),
+                        since: None,
+                        until: None,
+                        include_files: true,
+                    };
+                    crate::gui::people::ask_later(cx, req, |answer, cx| {
+                        if let Ok(protocol::Response::Exported { path, .. }) = answer {
+                            cx.open_with_system(std::path::Path::new(&path));
+                        }
+                    });
+                })),
+        )
+        .child(
+            div()
+                .type_small()
+                .text_color(theme::text_faint())
+                .child("Writes unencrypted JSON, HTML and cached files, including messages that were end-to-end encrypted in transit. Only cached messages; no member lists."),
+        );
+    body.child(
+        div()
+            .px(px(theme::PANE_PAD))
+            .pt(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(draw::foot_line(created))
+            .children(link.filter(|_| facts::foot_opens(network)).map(|url| draw::open_in("details-open", network).on_click(move |_, _, cx| cx.open_url(&url))))
+            .child(export_row),
+    )
+}
+
+fn conversation_head(
+    pane: &InfoPane,
+    row: &Conversation,
+    info: Option<&protocol::ConversationInfo>,
+    link: Option<String>,
+    window: &Window,
+    cx: &mut Context<InfoPane>,
+) -> Div {
+    let online = pane.online_of(row.key.network);
+
     let mark = facts::conversation_tag(row, info).map(|words| draw::tag(words, false));
     let verified = (row.mark == Some(protocol::Mark::Verified)).then(|| glyph("icons/check.svg", 14., theme::text_soft()));
-    let name = draw::name_line(row.title.clone(), None).mt(px(12.)).children(verified).children(mark);
-    let (call, more) = actions(pane, row, link.clone(), online, window, cx);
+    let name = draw::name_line(row.title.clone(), None).children(verified).children(mark);
+    let (call, more) = actions(pane, row, link, online, window, cx);
     // "…" alone sits at the head's right; with Call it closes the action row.
     let (more_in_head, more) = if call.is_none() { (more, None) } else { (None, more) };
-    let picture = div()
-        .relative()
-        .pt(px(16.))
-        .child(head_picture(pane, row, cx))
-        .children(more_in_head.map(|more| div().absolute().top(px(16. + draw::AVATAR - 28.)).right_0().child(more)));
+    let context = facts::conversation_line(row, info);
+    let identity = div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+        .child(name)
+        .children((!context.is_empty()).then(|| div().type_small().text_color(theme::text_soft()).line_clamp(2).child(context)));
+    let head = div().pt(px(16.)).pb(px(4.)).flex().items_center().gap(px(10.))
+        .child(div().flex_none().child(head_picture(pane, row, cx)))
+        .child(identity)
+        .children(more_in_head);
     let mut top = div()
         .px(px(theme::PANE_PAD))
         .flex()
         .flex_col()
-        .child(picture)
-        .child(name)
-        .children((!facts::conversation_line(row, info).is_empty()).then(|| {
-            div().type_ui().text_color(theme::text_soft()).line_clamp(2).child(facts::conversation_line(row, info))
-        }));
+        .child(head);
     if online && crate::gui::sidebar::discord_voice_editor(row) {
         let target = row.key.clone();
         top = top.child(
@@ -384,6 +466,11 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
     if let Some(timer_row) = disappearing_row(pane, row, info, cx) {
         top = top.child(timer_row.mt(px(8.)));
     }
+    top
+}
+
+fn manage_conversation(mut top: Div, pane: &InfoPane, row: &Conversation, info: Option<&protocol::ConversationInfo>, cx: &mut Context<InfoPane>) -> Div {
+    let network = row.key.network;
     let show_manage = facts::can_rename(row)
         || facts::can_edit_topic(row)
         || facts::can_add_members(row)
@@ -670,6 +757,11 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
             ),
         );
     }
+    top
+}
+
+fn manage_prompts(mut top: Div, pane: &InfoPane, row: &Conversation, window: &Window, cx: &mut Context<InfoPane>) -> Div {
+    let network = row.key.network;
     if let Some((mkey, mkind, input)) = pane.managing() {
         if mkey == &row.key {
             let discord_friends_hint = *mkind == ManageKind::AddMembers && row.key.network == Network::Discord;
@@ -806,12 +898,21 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                 ),
         );
     }
-    if !online {
+    if !pane.online_of(network) {
         let words = facts::heads_up_words(&facts::HeadsUp::Offline, &row.title, network, crate::view::now());
         top = top.child(draw::heads_up_banner(&words, None).mt(px(12.)));
     }
+    top
+}
 
-    let mut body = div().flex().flex_col().pb(px(theme::PANE_PAD)).child(top);
+fn conversation_about(
+    pane: &InfoPane,
+    row: &Conversation,
+    info: Option<&protocol::ConversationInfo>,
+    link: Option<&str>,
+    cx: &mut Context<InfoPane>,
+) -> (Div, bool) {
+    let network = row.key.network;
     let mut sections = div().px(px(theme::PANE_PAD)).flex().flex_col();
     let mut any = false;
     let about = info.map(|info| info.description.trim().to_owned()).filter(|about| !about.is_empty()).unwrap_or_else(|| row.topic.trim().to_owned());
@@ -823,7 +924,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         // The chat's own link and the ones this account made: each to copy, and to revoke where
         // this account may (its own made links always, the chat's own as an admin), with a way
         // to make one.
-        let own = link.as_deref().unwrap_or_default();
+        let own = link.unwrap_or_default();
         let made = facts::invite_links(own, pane.invites_for(&row.key).unwrap_or_default());
         let (can_invite, admin) = (facts::can_create_invite(&row), facts::can_revoke_chat_link(&row));
         if !made.is_empty() || can_invite {
@@ -891,6 +992,18 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
             }
         }
     }
+    (sections, any)
+}
+
+fn conversation_members(
+    mut sections: Div,
+    mut any: bool,
+    pane: &InfoPane,
+    row: &Conversation,
+    info: Option<&protocol::ConversationInfo>,
+    cx: &mut Context<InfoPane>,
+) -> (Div, bool) {
+    let network = row.key.network;
     match facts::members_shown(row, info) {
         MembersShown::Inline => {
             let (hub, scene, _, _, _, members) = pane.parts();
@@ -927,17 +1040,20 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                     sections = sections.child(
                         div()
                             .id(("details-member", ix))
-                            .h(px(theme::ROW_MID))
+                            .min_h(px(theme::ROW_MID))
+                            .py(px(4.))
                             .mx(px(-8.))
                             .px(px(8.))
                             .rounded(px(theme::R_CONTROL))
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.))
+                            .gap_x(px(8.))
+                            .gap_y(px(4.))
                             .cursor_pointer()
                             .hover(|row| row.bg(theme::hover()))
                             .child(face)
-                            .child(div().flex_1().min_w_0().truncate().type_ui().child(person.name.clone()))
+                            .child(div().flex_1().min_w(px(90.)).truncate().type_ui().child(person.name.clone()))
                             .children((person.title == "Owner").then(|| div().flex_none().type_small().text_color(theme::text_faint()).child("Owner")))
                             .children((!word.is_empty()).then(|| div().flex_none().type_small().text_color(theme::text_faint()).child(format!("· {word}"))))
                             .when(can_transfer, |item| {
@@ -1080,13 +1196,10 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         }
         MembersShown::None => {}
     }
-    if any {
-        body = body.child(draw::rule().mt(px(16.))).child(sections.pt(px(4.)));
-    } else if failed {
-        body = body.child(draw::rule().mt(px(16.))).child(pane.failed_of(cx));
-    } else if waiting && late {
-        body = body.child(draw::rule().mt(px(16.))).child(div().px(px(theme::PANE_PAD)).pt(px(16.)).child(draw::skeleton()));
-    }
+    (sections, any)
+}
+
+fn conversation_extras(mut body: Div, row: &Conversation, info: Option<&protocol::ConversationInfo>, link: Option<&str>, cx: &mut Context<InfoPane>) -> Div {
     if let Some(bookmarks) = info.map(|i| i.bookmarks.as_slice()).filter(|b| !b.is_empty()) {
         let mut chips = div().flex().flex_wrap().gap(px(6.));
         for (ix, bm) in bookmarks.iter().enumerate() {
@@ -1177,7 +1290,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         );
     }
     if let Some(tabs) = info.map(|i| i.tabs.as_slice()).filter(|t| !t.is_empty()) {
-        let fallback_link = link.clone().unwrap_or_default();
+        let fallback_link = link.unwrap_or_default().to_owned();
         let mut rows = div().flex().flex_col().gap(px(2.));
         for (ix, tab) in tabs.iter().enumerate() {
             let open_url = [&tab.web_url, &tab.content_url, &fallback_link]
@@ -1204,7 +1317,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                 .child(glyph(icon, 15., theme::text_soft()))
                 .child(div().flex_1().min_w_0().truncate().text_color(theme::text()).child(tab.name.clone()));
             if show_app {
-                row = row.child(div().flex_none().type_micro().text_color(theme::text_faint()).child(tab.app.clone()));
+                row = row.child(div().max_w(gpui::relative(0.4)).truncate().type_micro().text_color(theme::text_faint()).child(tab.app.clone()));
             }
             if let Some(url) = open_url {
                 row = row
@@ -1226,53 +1339,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                 .child(rows),
         );
     }
-    if !waiting || late {
-        body = body.child(draw::rule().mt(px(16.))).child(pane.shared_of(network, window, cx).mt(px(8.)));
-    }
-    let created = info.map(facts::created_line).unwrap_or_default();
-    let export_key = row.key.clone();
-    let export_row = div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(
-            draw::foot_action("details-export", "icons/download.svg", "Export cached messages…")
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs() as i64);
-                    let dest = protocol::support_dir().join("exports").join(format!("conv-{now}"));
-                    let req = Request::Export {
-                        scope: protocol::ExportScope::Conversation { conversation: export_key.clone() },
-                        destination: dest.to_string_lossy().into_owned(),
-                        since: None,
-                        until: None,
-                        include_files: true,
-                    };
-                    crate::gui::people::ask_later(cx, req, |answer, cx| {
-                        if let Ok(protocol::Response::Exported { path, .. }) = answer {
-                            cx.open_with_system(std::path::Path::new(&path));
-                        }
-                    });
-                })),
-        )
-        .child(
-            div()
-                .type_small()
-                .text_color(theme::text_faint())
-                .child("Writes unencrypted JSON, HTML and cached files, including messages that were end-to-end encrypted in transit. Only cached messages; no member lists."),
-        );
-    body.child(
-        div()
-            .px(px(theme::PANE_PAD))
-            .pt(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .children(draw::foot_line(created))
-            .children(link.filter(|_| facts::foot_opens(network)).map(|url| draw::open_in("details-open", network).on_click(move |_, _, cx| cx.open_url(&url))))
-            .child(export_row),
-    )
+    body
 }
 
 /// One invite link of a Telegram group or channel: the link to read, Copy, and Revoke where
@@ -1908,9 +1975,13 @@ mod tests {
 
     #[test]
     fn the_folded_sound_row_names_the_sound_in_use() {
-        let names = [("pebble", "Pebble"), ("none", "None")];
-        assert_eq!(sound_words(None, "Pebble", &names), "Default (Pebble)");
-        assert_eq!(sound_words(Some("pebble"), "Drop", &names), "Pebble");
-        assert_eq!(sound_words(Some("gone"), "Drop", &names), "None");
+        use protocol::settings::{self, Values};
+        let mut values = Values::default();
+        assert_eq!(sound_words(&values, None, "pebble"), "Default (Pebble)");
+        assert_eq!(sound_words(&values, Some("bell"), "drop"), "Bell");
+        assert_eq!(sound_words(&values, Some("none"), "drop"), "None");
+        assert_eq!(sound_words(&values, Some("custom:0123456789abcdef"), "drop"), "Missing sound");
+        values.set(&settings::sound_of("0123456789abcdef"), settings::CUSTOM_SOUND, Some("Rain".into()));
+        assert_eq!(sound_words(&values, None, "custom:0123456789abcdef"), "Default (Rain)");
     }
 }

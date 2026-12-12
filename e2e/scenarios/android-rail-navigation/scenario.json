@@ -1,0 +1,14 @@
+{
+  "id": "android-rail-navigation",
+  "title": "Android opens Sounds and a Tiny text channel from the rail, then backs out one layer at a time",
+  "platforms": ["android"],
+  "not_applicable": {
+    "windows": "Uses Android's system Back event and native status and navigation insets.",
+    "macos": "Uses Android's system Back event and native status and navigation insets.",
+    "linux": "Uses Android's system Back event and native status and navigation insets.",
+    "ios": "There is no Android system Back event on iOS."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

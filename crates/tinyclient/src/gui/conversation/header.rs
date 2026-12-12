@@ -3,7 +3,7 @@
 
 use crate::gui::pane::Layer;
 use crate::gui::components::place::{placed, Layer as OverlayLayer, Place};
-use crate::gui::components::{glyph, icon_button, menu, menu_item, network_icon, tip, Avatar, Shape};
+use crate::gui::components::{glyph, icon_button, menu, menu_item, menu_separator, network_icon, tip, Avatar, Shape};
 use crate::gui::chrome::{self, End};
 use crate::gui::layout::{drags_window, TOP_BAR};
 use crate::gui::state::Shell;
@@ -36,7 +36,7 @@ fn header_action(
     if inline {
         icon_button(id, icon, lit).aria_label(label).tooltip(tip(label, shortcut))
     } else {
-        menu_item(id, Some(icon), label, shortcut)
+        menu_item(id, Some(icon), label, shortcut).when(lit, |row| row.bg(theme::selected()))
     }
 }
 
@@ -403,7 +403,12 @@ impl Shell {
     ) -> Option<AnyElement> {
         let anchor = self.conversation_state.header_overflow_anchor.get()?;
         let max_w = (f32::from(window.viewport_size().width) - 16.).max(180.);
-        let mut items = menu().w(px(240.0_f32.min(max_w))).children(secondary);
+        let mut items = menu()
+            .id("conversation-actions")
+            .role(gpui::Role::Menu)
+            .aria_label("Conversation actions")
+            .w(px(240.0_f32.min(max_w)))
+            .children(secondary);
         // Details (Profile beside a person) and the pinned messages over it.
         items = items.child(
             menu_item("header-ov-details", Some("icons/info.svg"), if direct { "Profile" } else { "Details" }, Some("⌘.")).on_click(
@@ -429,6 +434,12 @@ impl Shell {
                 }),
             ));
         }
+        let can_follow = open.kind == ConversationKind::Announcement
+            && self.snapshot.as_ref().and_then(|s| s.account(&open.key.account())).is_some_and(|a| a.can.announcement_follow);
+        let discord_thread = open.key.network == Network::Discord && open.kind == ConversationKind::Thread;
+        if can_add || can_follow || discord_thread || can_thread_settings || can_setup {
+            items = items.child(menu_separator());
+        }
         if can_add {
             let conversation = open.clone();
             items = items.child(menu_item("header-ov-add", Some("icons/user-plus.svg"), "Add people", None).on_click(
@@ -438,8 +449,6 @@ impl Shell {
                 }),
             ));
         }
-        let can_follow = open.kind == ConversationKind::Announcement
-            && self.snapshot.as_ref().and_then(|s| s.account(&open.key.account())).is_some_and(|a| a.can.announcement_follow);
         if can_follow {
             let conversation = open.clone();
             items = items.child(menu_item("header-ov-follow", Some("icons/megaphone.svg"), "Follow channel", None).on_click(
@@ -449,7 +458,7 @@ impl Shell {
                 }),
             ));
         }
-        if open.key.network == Network::Discord && open.kind == ConversationKind::Thread {
+        if discord_thread {
             let key = open.key.clone();
             let joined = open.followed;
             let (icon, label) = if joined { ("icons/log-out.svg", "Leave thread") } else { ("icons/log-in.svg", "Join thread") };
@@ -475,6 +484,7 @@ impl Shell {
                 }),
             ));
         }
+        items = items.child(menu_separator());
         // The official app, for a network whose call lives there. Teams' primary button is "Meet".
         if open.key.network == Network::Teams && open.call == protocol::CallSupport::Handoff {
             let key = open.key.clone();

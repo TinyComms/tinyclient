@@ -790,6 +790,7 @@ impl Shell {
 
     /// Goes to a mode, remembering where the user was.
     pub(super) fn go(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        let tiny_phone = matches!(mode, Mode::Network(Network::Tiny)) && super::phone::active();
         // Opening a Tiny server always opens its right drawer by default.
         if matches!(mode, Mode::Network(Network::Tiny)) {
             self.tiny_state.set_members_open(true);
@@ -812,6 +813,9 @@ impl Shell {
                 self.remember();
                 self.clear_open(cx);
             }
+            if tiny_phone {
+                self.tiny_phone_channels(cx);
+            }
             let state = &mut self.sidebar_state;
             // Clicking the lit place leaves a drill and scrolls its list to the top.
             if state.leave_drill() {
@@ -829,6 +833,9 @@ impl Shell {
         self.remember();
         if should_clear || (self.call_state.view.is_some() && !matches!(mode, Mode::Inbox | Mode::People)) {
             self.clear_open(cx);
+        }
+        if tiny_phone {
+            self.tiny_phone_channels(cx);
         }
         self.set_mode(mode, cx);
     }
@@ -2199,7 +2206,10 @@ impl Shell {
                 let add_btn = can_create.then(|| {
                     div()
                         .id((gpui::ElementId::from("group-add"), id.clone()))
-                        .size(px(if phone { 24. } else { 18. }))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("Create channel in {name}"))
+                        .size(px(if phone { super::phone::tokens::TOUCH - 2. } else { 18. }))
+                        .flex_none()
                         .rounded(px(theme::R_CONTROL))
                         .flex()
                         .items_center()
@@ -2218,8 +2228,8 @@ impl Shell {
                 let content = div()
                     .children(indent(*depth, 4.))
                     .gap(px(4.))
-                    .when(discord, |row| row.items_end().pb(px(3.)))
-                    .child(div().flex_none().when(discord, |el| el.pb(px(1.))).child(glyph(chevron, 12., theme::text_faint())))
+                    .when(discord && !phone, |row| row.items_end().pb(px(3.)))
+                    .child(div().flex_none().when(discord && !phone, |el| el.pb(px(1.))).child(glyph(chevron, 12., theme::text_faint())))
                     .child(
                         div()
                             .min_w_0()
@@ -2232,12 +2242,17 @@ impl Shell {
                     .child(div().flex_1())
                     .children(add_btn)
                     .children(dot);
-                list_row((gpui::ElementId::from("group"), id.clone()), height, false, focused, content)
+                let menu_open = matches!(&self.layout_state.menu, Some(Menu::Group { space: target, id: group, .. }) if target == space && group == id);
+                list_row((gpui::ElementId::from("group"), id.clone()), height, menu_open, focused, content)
+                    .role(gpui::Role::Button)
+                    .aria_label(name.clone())
+                    .aria_expanded(!*collapsed)
                     .map(|row| self.tap(row, super::phone::token(&["tree", &ix.to_string()]), None, move |this, _, cx| this.activate(ix, cx), cx))
                     .when(discord, |row| {
                         row.on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
                                 this.open_menu(
                                     Menu::Group {
                                         space: menu_space.clone(),
@@ -2282,6 +2297,8 @@ impl Shell {
         let phone = super::phone::active();
         let pill = div()
             .id(row_id("join", &key))
+            .role(gpui::Role::Button)
+            .aria_label(format!("Join {title}"))
             .flex_none()
             .h(px(if phone { 30. } else { 22. }))
             .px(px(if phone { 12. } else { 8. }))
@@ -2304,7 +2321,7 @@ impl Shell {
             // The press belongs to the pill: the row's open must not fire with it.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| this.call_start(key.clone(), cx)))
-            .child(glyph(icon, 12., theme::text()))
+            .when(!phone, |pill| pill.child(glyph(icon, 12., theme::text())))
             .child("Join");
         if phone {
             div().flex_none().child(pill)
@@ -2378,7 +2395,7 @@ impl Shell {
         let voice_join = joins_from_list(c) && !ours;
         let group_join = c.kind == ConversationKind::Group && c.call == CallSupport::Native && inside.is_some() && !ours;
         let show_join = voice_join || group_join;
-        let count_icon = if c.kind == ConversationKind::Group { "icons/phone.svg" } else { "icons/volume-2.svg" };
+        let count_icon = if c.kind == ConversationKind::Group { "icons/phone.svg" } else { "icons/users.svg" };
         let voice_status = discord_voice_status(c);
         let activity = c.occupants.as_ref().and_then(|row| row.activity.as_ref()).map(|activity| super::call::discord_ux::activity_line(&activity.name));
         let stage_topic = c.occupants.as_ref().and_then(|row| (!row.stage_topic.is_empty()).then(|| row.stage_topic.clone()));
@@ -2420,7 +2437,11 @@ impl Shell {
             _ => theme::ROW_TWO,
         };
         let drop = c.clone();
-        let row = list_row(row_id("tree", &c.key), theme::row_height(height), selected, focused, content);
+        let menu_open = matches!(&self.layout_state.menu, Some(Menu::Row(row, _)) if row.key == c.key);
+        let row = list_row(row_id("tree", &c.key), theme::row_height(height), selected || menu_open, focused, content)
+            .role(gpui::Role::ListItem)
+            .aria_label(c.title.clone())
+            .aria_selected(selected);
         let row = match hovers {
             Some(words) => row.tooltip(tip(words, None)),
             None => row,
@@ -2479,6 +2500,7 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
                     this.open_menu(Menu::Row(menu_row.clone(), event.position), cx);
                 }),
             )
@@ -2594,8 +2616,10 @@ impl Shell {
         pick: impl Fn(&mut Shell, usize, &mut Context<Shell>) + Clone + 'static,
     ) -> Div {
         let phone = super::phone::active();
+        let target = if phone { super::phone::tokens::TOUCH } else { 24. };
         let mut out = super::components::segmented_compact()
-            .when(inbox_widths.is_some(), |bar| bar.h_auto().flex_wrap());
+            .h_auto()
+            .when(inbox_widths.is_some(), |bar| bar.flex_wrap());
         for (ix, (id, label, count, on)) in choices.iter().copied().enumerate() {
             let pick = pick.clone();
             let counted = (count > 0 && show_counts).then(|| {
@@ -2613,19 +2637,13 @@ impl Shell {
             });
             out = out.child(
                 super::components::segment_compact(id, label, on)
-                    .when_some(inbox_widths, |segment, widths| {
-                        let target = if phone { super::phone::tokens::TOUCH } else { 24. };
-                        let words = if count > 0 { format!("{label}, {count}") } else { label.to_owned() };
-                        segment
-                            .flex_basis(px(widths[ix]))
-                            .min_w(px(widths[ix]))
-                            .h(px(target).max(theme::line(16.) + px(8.)))
-                            .role(gpui::Role::Button)
-                            .aria_label(words)
-                            .when(on, |button| button.aria_description("Selected"))
-                            .tab_index(0)
-                            .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
-                    })
+                    .when_some(inbox_widths, |segment, widths| segment.flex_basis(px(widths[ix])).min_w(px(widths[ix])))
+                    .h(px(target).max(theme::line(16.) + px(8.)))
+                    .role(gpui::Role::Button)
+                    .aria_label(if count > 0 { format!("{label}, {count}") } else { label.to_owned() })
+                    .when(on, |button| button.aria_description("Selected"))
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                     .children(counted)
                     .when_some(mention_tip, |segment, words| segment.tooltip(tip(words, None)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2638,10 +2656,13 @@ impl Shell {
     fn title_strip(&self, mode: &Mode, window: &Window, cx: &mut Context<Self>) -> Div {
         let end_pad = chrome::end_pad(End::List, 12.);
         let effective_width = (self.sidebar_state.width.get() - end_pad + 12.).max(0.);
-        let strip = drags_window(div()).h(px(theme::STRIP)).flex_none().overflow_hidden().pl(px(theme::PANE_PAD)).pr(px(end_pad)).flex().items_center().gap(px(8.));
+        let strip = drags_window(div()).h(px(theme::STRIP).max(theme::line(22.) + px(8.))).flex_none().overflow_hidden()
+            .pl(px(theme::PANE_PAD)).pr(px(end_pad)).flex().items_center().gap(px(8.));
         let quiet = |button: Stateful<Div>| button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let back = |id: &'static str, words: String, cx: &mut Context<Self>| {
             quiet(icon_button(id, "icons/chevron-left.svg", false))
+                .aria_label(words.clone())
+                .when(super::phone::active(), |button| button.size(px(super::phone::tokens::TOUCH)))
                 .tooltip(tip(words, Some("⌘↑")))
                 .on_click(cx.listener(|this, _, _, cx| this.up_level(cx)))
         };
@@ -2754,7 +2775,6 @@ impl Shell {
                 let (widths, show_counts) = inbox_filter_widths((track - 4.).floor().max(0.), names, numbers);
                 let segments = self.segments_compact(&choices, fit.counts && show_counts, Some(widths), cx, pick);
                 // Fixed label: never use pane_title (flex_1 + truncate) for "Inbox".
-                let strip = strip.min_h(theme::line(22.) + px(8.));
                 let title = div().flex_none().type_title().text_color(theme::text()).child("Inbox");
                 let mark = fit.mark_all.then(|| {
                     quiet(icon_button("mark-all", "icons/check-check.svg", false))
@@ -2791,9 +2811,14 @@ impl Shell {
                         strip.child(
                             div()
                                 .id("network-name")
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("Switch account, {name}"))
+                                .aria_expanded(matches!(&self.layout_state.menu, Some(Menu::Network(n)) if *n == network))
+                                .tab_index(0)
+                                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                                 .flex_1()
                                 .min_w_0()
-                                .h(px(28.))
+                                .h(sidebar_menu_height())
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
@@ -2810,9 +2835,14 @@ impl Shell {
                         let top = strip.child(
                             div()
                                 .id("network-name")
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("{} menu", network.label()))
+                                .aria_expanded(matches!(&self.layout_state.menu, Some(Menu::Network(n)) if *n == network))
+                                .tab_index(0)
+                                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                                 .flex_1()
                                 .min_w_0()
-                                .h(px(28.))
+                                .h(sidebar_menu_height())
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
@@ -2822,7 +2852,7 @@ impl Shell {
                                 .child(div().min_w_0().truncate().type_title().text_color(theme::text()).child(network.label()))
                                 .child(glyph("icons/chevron-down.svg", 12., theme::text_faint())),
                         );
-                        if effective_width < 320. {
+                        if stack_network_filters(effective_width, super::phone::active(), f32::from(theme::sized(13.))) {
                             let tabs = self.segments_compact(&choices, effective_width >= 240., None, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
                             div()
                                 .flex_none()
@@ -2836,6 +2866,8 @@ impl Shell {
                     }
                     _ => strip.child(pane_title(network.label())).child(
                         quiet(icon_button("network-menu", "icons/ellipsis.svg", false))
+                            .aria_label("Accounts")
+                            .when(super::phone::active(), |button| button.size(px(super::phone::tokens::TOUCH)))
                             .tooltip(tip("Accounts", None))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_menu(Menu::Network(network), cx))),
                     ),
@@ -2853,9 +2885,14 @@ impl Shell {
                     .child(
                         div()
                             .id("space-menu")
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("{name} menu"))
+                            .aria_expanded(matches!(&self.layout_state.menu, Some(Menu::Space(open)) if open == key))
+                            .tab_index(0)
+                            .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                             .flex_1()
                             .min_w_0()
-                            .h(px(28.))
+                            .h(sidebar_menu_height())
                             .flex()
                             .items_center()
                             .gap(px(4.))
@@ -2894,10 +2931,15 @@ impl Shell {
         let top = strip.child(
             div()
                 .id("slack-workspace")
+                .role(gpui::Role::Button)
+                .aria_label(format!("Switch workspace, {name}"))
+                .aria_expanded(self.sidebar_state.slack_menu)
+                .tab_index(0)
+                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                 .relative()
                 .flex_1()
                 .min_w_0()
-                .h(px(28.))
+                .h(sidebar_menu_height())
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -2922,7 +2964,7 @@ impl Shell {
                     .inset_0(),
                 ),
         );
-        if effective_width < 320. {
+        if stack_network_filters(effective_width, super::phone::active(), f32::from(theme::sized(13.))) {
             let tabs = self.segments_compact(&choices, effective_width >= 240., None, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
             div()
                 .flex_none()
@@ -3130,10 +3172,15 @@ impl Shell {
         let top = strip.child(
             div()
                 .id("mattermost-server")
+                .role(gpui::Role::Button)
+                .aria_label(format!("Switch server, {name}"))
+                .aria_expanded(self.sidebar_state.mattermost_menu)
+                .tab_index(0)
+                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                 .relative()
                 .flex_1()
                 .min_w_0()
-                .h(px(28.))
+                .h(sidebar_menu_height())
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -3158,7 +3205,7 @@ impl Shell {
                     .inset_0(),
                 ),
         );
-        if effective_width < 320. {
+        if stack_network_filters(effective_width, super::phone::active(), f32::from(theme::sized(13.))) {
             let tabs = self.segments_compact(&choices, effective_width >= 240., None, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
             div()
                 .flex_none()
@@ -3382,9 +3429,9 @@ impl Shell {
     /// The jump strip: a field that opens the switcher, and the compose button. People draws
     /// its own search here instead.
     fn jump_strip(&self, cx: &mut Context<Self>) -> Div {
-        // A thumb's field on a phone: 36 at least, and it grows with the text run.
+        // A thumb's field on a phone, growing with the text run.
         let phone = super::phone::active();
-        let field = if phone { f32::from(theme::line(18.)).max(20.) + 16. } else { theme::CONTROL };
+        let field = if phone { (f32::from(theme::line(18.)) + 12.).max(super::phone::tokens::TOUCH) } else { theme::CONTROL };
         div()
             .h(px(if phone { field + 12. } else { 44. }))
             .flex_none()
@@ -3401,6 +3448,7 @@ impl Shell {
                     .tab_index(0)
                     .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                     .flex_1()
+                    .min_w_0()
                     .h(px(field))
                     .px(px(8.))
                     .rounded(px(theme::R_CONTROL))
@@ -3414,7 +3462,7 @@ impl Shell {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| this.open_switcher("", window, cx)))
                     .child(glyph("icons/search.svg", 14., theme::text_faint()))
-                    .child(div().flex_1().type_ui().text_color(theme::text_faint()).child("Jump to…"))
+                    .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text_faint()).child("Jump to…"))
                     .when(!super::phone::active(), |field| field.child(keycap("⌘K"))),
             )
             .child(
@@ -7281,7 +7329,7 @@ impl Shell {
         div().w(px(width)).h_full().flex_none().overflow_hidden().bg(theme::sidebar()).border_r_1().border_color(theme::hairline()).child(
             div().id("discord-overview").size_full().flex().flex_col()
                 .child(self.title_strip(&Mode::Network(Network::Discord), window, cx))
-                .child(self.jump_strip(cx))
+                // The adjacent channel column owns the single Jump to / New message row.
                 .child(div().flex_1().min_h_0().child(self.home_list(snapshot, window, cx)))
         )
     }
@@ -7294,16 +7342,34 @@ impl Shell {
         let keys = &event.keystroke;
         let other = keys.modifiers.control || keys.modifiers.alt || keys.modifiers.platform;
         if !other && (keys.key == "contextmenu" || (keys.key == "f10" && keys.modifiers.shift)) {
-            let at = gpui::point(px(super::layout::RAIL_WIDTH + 24.), window.viewport_size().height * 0.3);
             let state = &self.sidebar_state;
-            let folder = match state.cursor.and_then(|ix| state.home_items.get(ix)).filter(|_| state.listed() && state.mode != Mode::Inbox) {
-                Some(home::Item::Folder { key, .. }) => Some(key.clone()),
-                _ => None,
+            let Some(ix) = state.cursor else { return };
+            let bounds = match state.mode {
+                Mode::Inbox => state.inbox_list.bounds_for_item(ix),
+                _ if state.listed() => state.home_list.bounds_for_item(ix),
+                _ => {
+                    let scroll = state.tree_scroll.0.borrow();
+                    let mut bounds = scroll.base_handle.bounds();
+                    scroll.last_item_size.as_ref().map(|size| {
+                        bounds.origin.y += scroll.base_handle.offset().y + size.item.height * ix as f32;
+                        bounds.size.height = size.item.height;
+                        bounds
+                    })
+                }
             };
-            let menu = match (folder, state.cursor.and_then(|ix| self.listed_at(ix))) {
-                (Some(key), _) => Menu::Folder(key, at),
-                (None, Some(row)) => Menu::Row(row, at),
-                (None, None) => return,
+            let at = bounds.map(row_menu_anchor)
+                .unwrap_or_else(|| gpui::point(px(super::layout::RAIL_WIDTH + 24.), window.viewport_size().height * 0.3));
+            let menu = if let Some(row) = self.listed_at(ix) {
+                Menu::Row(row, at)
+            } else if state.mode == Mode::Inbox {
+                return;
+            } else if state.listed() {
+                let Some(home::Item::Folder { key, .. }) = state.home_items.get(ix) else { return };
+                Menu::Folder(key.clone(), at)
+            } else {
+                let Some(Row::Group { space, id, name, muted, .. }) = state.rows.get(ix) else { return };
+                if space.network != Network::Discord { return; }
+                Menu::Group { space: space.clone(), id: id.clone(), name: name.clone(), muted: *muted, at }
             };
             self.open_menu(menu, cx);
             cx.stop_propagation();
@@ -7518,6 +7584,19 @@ fn refused(answer: &std::io::Result<Response>) -> Option<String> {
         Err(err) => Some(crate::client::trouble_words("inbox", err)),
         _ => Some(crate::client::OTHER_ANSWER.to_owned()),
     }
+}
+
+fn row_menu_anchor(bounds: Bounds<Pixels>) -> gpui::Point<Pixels> {
+    gpui::point(bounds.right() - px(12.), bounds.top() + bounds.size.height * 0.5)
+}
+
+fn sidebar_menu_height() -> Pixels {
+    let target = if super::phone::active() { super::phone::tokens::TOUCH } else { theme::CONTROL };
+    px(target).max(theme::line(22.))
+}
+
+fn stack_network_filters(width: f32, phone: bool, ui_size: f32) -> bool {
+    phone || width < 320. * (ui_size / 13.).max(1.)
 }
 
 /// How the Inbox title strip fits at this sidebar width
@@ -7902,6 +7981,20 @@ pub(crate) mod tests {
         assert_eq!(occupied_count(true, false, Some(&two), 12), None, "a stage trails its live words instead");
         // The mark stands for who is in it: the row says so when hovered.
         assert_eq!(super::super::call::named_in(&two, "huddle"), "Ana and Ben are in this huddle");
+    }
+
+    #[test]
+    fn network_filters_get_a_touch_row_and_scaled_desktop_titles_keep_space() {
+        assert!(stack_network_filters(326., true, 13.));
+        assert!(stack_network_filters(316., false, 13.));
+        assert!(stack_network_filters(340., false, 15.));
+        assert!(!stack_network_filters(390., false, 13.));
+    }
+
+    #[test]
+    fn keyboard_menu_follows_the_visible_row_in_the_second_sidebar() {
+        let bounds = Bounds::from_corners(gpui::point(px(352.), px(180.)), gpui::point(px(667.), px(208.)));
+        assert_eq!(row_menu_anchor(bounds), gpui::point(px(655.), px(194.)));
     }
 
     #[test]
