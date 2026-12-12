@@ -15,6 +15,7 @@
 //! `silent` makes the phone stop answering sends, history, files and an unpair. `answer` clears
 //! that and tells the adapter the phone is back.
 //! `hold` pauses a file upload until `go`, so a cancel can land while it is still unsent.
+//! `hold-previews` occupies the link worker until `go-previews`, before any HTTP timeout starts.
 //! WHO is `grace` or `alan`. `status` reports that code on the last text this computer sent.
 
 use super::{Drive, Event, Saved, STILL_LISTED};
@@ -80,7 +81,7 @@ pub struct Fake {
 }
 
 impl Fake {
-    pub fn open(saved: &Saved) -> Fake {
+    pub fn open(saved: &Saved, unfurl_queue: Arc<crate::unfurl::Queue>) -> Fake {
         let revoked = protocol::support_dir().join("messages.revoked");
         if revoked.is_file() {
             let _ = std::fs::remove_file(&revoked);
@@ -198,6 +199,7 @@ impl Fake {
         let _ = std::thread::Builder::new()
             .name("messages-fake".into())
             .spawn(move || {
+                let mut resume_previews = None;
                 script::follow(&control, |line| {
                     if closed.load(Ordering::Relaxed) {
                         return false;
@@ -254,6 +256,20 @@ impl Fake {
                             record(&format!("clock {t}"));
                             let _ = events.send(Event::PhoneBack);
                         }
+                        return true;
+                    }
+                    if line == "hold-previews" {
+                        let (resume, wait) = channel::<()>();
+                        resume_previews = Some(resume);
+                        unfurl_queue.add("hold-previews", Box::new(move || {
+                            record("previews-held");
+                            // Closing the scripted phone also releases the worker.
+                            let _ = wait.recv();
+                        }));
+                        return true;
+                    }
+                    if line == "go-previews" {
+                        drop(resume_previews.take());
                         return true;
                     }
                     if line == "hold" {
