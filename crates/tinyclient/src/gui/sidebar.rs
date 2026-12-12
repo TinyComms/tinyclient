@@ -961,16 +961,17 @@ impl Shell {
     }
 
     /// Makes the trees held match what the mode shows: one Space, Slack's workspace, or the
-    /// teams of the Teams home that are open or need me. The rest are dropped; chatd holds them.
+    /// spaces of the Teams and Discord homes that are open or need me. The rest are dropped;
+    /// chatd holds them.
     pub(super) fn show_mode(&mut self, cx: &mut Context<Self>) {
         let wanted: Vec<Key> = match &self.sidebar_state.mode {
             Mode::Space(space) => vec![space.clone()],
             Mode::Network(Network::Slack) => self.slack_space().into_iter().collect(),
             Mode::Network(Network::Mattermost) => self.workspace_space(Network::Mattermost).into_iter().collect(),
-            Mode::Network(Network::Teams) => self
+            Mode::Network(net) if matches!(net, Network::Teams | Network::Discord) => self
                 .spaces
                 .iter()
-                .filter(|s| s.key.network == Network::Teams)
+                .filter(|s| s.key.network == *net)
                 .filter(|s| s.attention > 0 || s.unread || self.sidebar_state.home.opened.contains(&s.key.id) || self.open.as_ref().is_some_and(|open| open.account() == s.key.account() && self.trees.get(&s.key).is_some_and(|t| t.conversations.iter().any(|c| &c.key == open))))
                 .map(|s| s.key.clone())
                 .collect(),

@@ -1,0 +1,16 @@
+{
+  "id": "network-home-personalized",
+  "title": "A network's home opens on Personalized and leaves the muted channels out of its timeline",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "Phone layouts have no home filter chips; the desktop home carries the proof.",
+    "ios": "Phone layouts have no home filter chips; the desktop home carries the proof."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}
