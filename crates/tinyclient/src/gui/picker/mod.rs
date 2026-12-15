@@ -207,6 +207,21 @@ impl Catalog {
     }
 }
 
+/// One page of the Emoji catalog into the customs shown: the first page replaces what was
+/// there, later pages append past anything already shown. Catalogs page a few hundred at a
+/// time and search reads everything loaded, so the remaining pages are asked for at once.
+fn emoji_page(customs: &mut Vec<Custom>, page: Vec<Custom>, more: bool) {
+    if !more {
+        *customs = page;
+        return;
+    }
+    for custom in page {
+        if !customs.iter().any(|held| held.id == custom.id && held.name == custom.name) {
+            customs.push(custom);
+        }
+    }
+}
+
 pub struct Picker {
     setup: Setup,
     tab: Tab,
@@ -554,8 +569,8 @@ impl Picker {
 
     fn answered(&mut self, tab: Tab, revision: u64, more: bool, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
         if tab == Tab::Emoji {
-            if let Ok(Response::Catalog { items, .. }) = answer {
-                let customs = items.into_iter().map(|item| {
+            if let Ok(Response::Catalog { items, cursor }) = answer {
+                let page = items.into_iter().map(|item| {
                     // A Unicode favourite has no file. Wrapping it as `:glyph:` would draw a blank tile.
                     let glyph = item.file.is_none() && !item.name.starts_with(':') && !item.id.starts_with("emoji:");
                     Custom {
@@ -566,10 +581,13 @@ impl Picker {
                         animated: item.animated,
                     }
                 });
-                self.customs = customs.collect();
+                emoji_page(&mut self.customs, page.collect(), more);
                 // The virtual list requests just the pictures it needs as rows become visible.
                 if self.tab == Tab::Emoji {
                     self.requery(cx);
+                }
+                if let Some(cursor) = cursor {
+                    self.ask(Tab::Emoji, String::new(), Some(cursor), cx);
                 }
             }
             return;
@@ -2126,6 +2144,18 @@ mod tests {
         catalog.begin();
         assert!(catalog.failed.is_none());
         assert_eq!(catalog.items.len(), 1);
+    }
+
+    #[test]
+    fn emoji_pages_append_past_duplicates_and_the_first_page_replaces() {
+        let custom = |name: &str| Custom { name: name.into(), id: name.into(), file: None, pack: String::new(), animated: false };
+        let mut customs = vec![custom(":a:")];
+        emoji_page(&mut customs, vec![custom(":a:"), custom(":b:")], true);
+        assert_eq!(customs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), [":a:", ":b:"]);
+        emoji_page(&mut customs, vec![custom(":c:")], true);
+        assert_eq!(customs.len(), 3);
+        emoji_page(&mut customs, vec![custom(":only:")], false);
+        assert_eq!((customs.len(), customs[0].name.as_str()), (1, ":only:"));
     }
 
     #[test]
