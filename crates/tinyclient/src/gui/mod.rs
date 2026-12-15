@@ -224,6 +224,12 @@ pub(crate) fn prove_command_palette() -> Result<(), &'static str> {
     keymap::prove()
 }
 
+/// The lab's emoji-custom-search driver. A custom emoji is found by its tokens, its pack and
+/// by subsequence, and an exact custom name beats a Unicode keyword hit.
+pub(crate) fn prove_emoji_custom_search() -> Result<(), &'static str> {
+    composer::picker::emoji::prove_custom_search()
+}
+
 /// The lab's shortcut-no-key driver. A shortcut can be left with no key and stays that way
 /// after a restart.
 pub(crate) fn prove_shortcut_no_key() -> Result<(), &'static str> {
