@@ -2216,8 +2216,8 @@ impl Slack {
             }
             // Workspace custom emoji and GIF picker (`CatalogKind::Emoji` / `CatalogKind::Gifs`).
             // Slack has no stickers catalog.
-            Command::Catalog { kind: protocol::CatalogKind::Emoji, query, cursor, reply, .. } => {
-                answer(reply, self.emoji_catalog(&query, cursor.as_deref()))
+            Command::Catalog { kind: protocol::CatalogKind::Emoji, query, cursor, refresh, reply, .. } => {
+                answer(reply, self.emoji_catalog(&query, cursor.as_deref(), refresh))
             }
             Command::Catalog { kind: protocol::CatalogKind::Gifs, query, cursor, reply, .. } => {
                 answer(reply, self.gif_catalog(&query, cursor.as_deref()))

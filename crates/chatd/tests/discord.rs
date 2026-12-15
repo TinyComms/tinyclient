@@ -5381,7 +5381,7 @@ fn files_go_up_from_their_paths_with_the_senders_options_and_a_cancel_stops_them
     *world.discord.stall.lock().unwrap() = None;
 
     // A GIF from the picker is its address; a sticker goes by id; the ping stays on by default.
-    let catalog = |kind, query: &str, space: Option<&str>| match world.ask(Request::Catalog {
+    let catalog = |kind, query: &str, space: Option<&str>| match world.ask(Request::Catalog { refresh: false,
         account: world.account(),
         kind,
         space: space.map(|space| world.key(space)),
@@ -12958,7 +12958,7 @@ fn polished_premium(premium: u8) -> World {
 }
 
 fn catalog_of(world: &World, kind: protocol::CatalogKind, query: &str, space: Option<&str>) -> Vec<protocol::CatalogItem> {
-    match world.ask(Request::Catalog {
+    match world.ask(Request::Catalog { refresh: false,
         account: world.account(),
         kind,
         space: space.map(|space| world.key(space)),
@@ -13029,7 +13029,7 @@ fn account_favourites_lead_the_picker_and_a_locked_emoji_is_a_public_link() {
     let again = wait("the gateway frecency update to lead the picker", || {
         let cursor = "x".repeat(burst.get());
         burst.set(burst.get() + 1);
-        let items = match world.ask(Request::Catalog {
+        let items = match world.ask(Request::Catalog { refresh: false,
             account: world.account(),
             kind: protocol::CatalogKind::Emoji,
             space: Some(world.key("4000")),
@@ -13112,7 +13112,7 @@ fn gif_frecency() -> String {
 }
 
 fn gif_page(world: &World, query: &str, cursor: Option<&str>) -> (Vec<protocol::CatalogItem>, Option<String>) {
-    match world.ask(Request::Catalog {
+    match world.ask(Request::Catalog { refresh: false,
         account: world.account(),
         kind: protocol::CatalogKind::Gifs,
         space: None,

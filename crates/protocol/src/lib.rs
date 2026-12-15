@@ -3193,7 +3193,8 @@ pub enum Request {
 
     /// Custom emoji, stickers or GIFs for the picker, asked when its tab opens and never before,
     /// kept five minutes. `space` narrows custom emoji to one Space's; `query` searches;
-    /// `cursor` continues a page. At most [`CATALOG_LIMIT`] items.
+    /// `cursor` continues a page. At most [`CATALOG_LIMIT`] items. `refresh` skips the cache and
+    /// asks the network again (Slack refetches its daily emoji list).
     Catalog {
         account: AccountKey,
         kind: CatalogKind,
@@ -3203,6 +3204,8 @@ pub enum Request {
         query: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        refresh: bool,
     },
 
     /// Saves a GIF to the account's saved GIFs, or removes it when `unsave` is true (Telegram).

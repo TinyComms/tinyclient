@@ -7605,7 +7605,7 @@ mod tests {
         let saved = saved(&base);
         let (_adapter, ctx) = open_ctx();
         let (page_tx, page_rx) = std::sync::mpsc::channel();
-        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog {
+        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { refresh: false,
             kind: CatalogKind::Gifs,
             space_id: None,
             query: String::new(),
@@ -7971,13 +7971,13 @@ mod tests {
 
         // Catalog returns custom emoji and stickers filtered by query, and downloads images up front.
         let (tx, rx) = std::sync::mpsc::channel();
-        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { kind: CatalogKind::Emoji, space_id: None, query: "par".into(), cursor: None, reply: tx });
+        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { refresh: false, kind: CatalogKind::Emoji, space_id: None, query: "par".into(), cursor: None, reply: tx });
         let page = rx.recv().unwrap().unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].name, ":party:");
 
         let (tx, rx) = std::sync::mpsc::channel();
-        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { kind: CatalogKind::Stickers, space_id: None, query: "".into(), cursor: None, reply: tx });
+        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { refresh: false, kind: CatalogKind::Stickers, space_id: None, query: "".into(), cursor: None, reply: tx });
         let page = rx.recv().unwrap().unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].id, "s-1");

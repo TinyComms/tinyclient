@@ -1586,7 +1586,7 @@ fn serve(account: &Arc<Account>, command: Command) {
         Command::SharePhone { conversation_id, reply } => {
             let _ = reply.send(info::share_phone(account, &conversation_id).map_err(refused));
         }
-        Command::Catalog { kind, space_id, query, cursor, reply } => {
+        Command::Catalog { kind, space_id, query, cursor, reply, .. } => {
             let _ = reply.send(catalog::catalog(account, kind, space_id.as_deref(), &query, cursor.as_deref()).map_err(refused));
         }
         Command::OpenLink { url, reply } => {

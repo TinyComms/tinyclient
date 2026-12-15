@@ -126,6 +126,9 @@ pub enum PickerEvent {
     Kept(Box<PickerEvent>),
     /// Open an external HTTPS link (e.g. Slack custom emoji management).
     OpenUrl(String),
+    /// The custom emoji were refetched from the network: a list the host kept (`:` autocomplete)
+    /// is stale, and the picker stays open.
+    Refreshed,
     Closed,
 }
 
@@ -240,6 +243,8 @@ pub struct Picker {
     /// The keyboard's cell, by (row, column).
     selected: Option<(usize, usize)>,
     custom_asked: bool,
+    /// A refresh (the footer's button) is paging the catalog in again.
+    custom_refreshing: bool,
     gifs: Catalog,
     stickers: Catalog,
     lines: Vec<Line>,
@@ -316,7 +321,7 @@ impl Picker {
         self.setup.rules = Some(rules);
         if self.setup.custom && !self.custom_asked {
             self.custom_asked = true;
-            self.ask(Tab::Emoji, String::new(), None, cx);
+            self.ask(Tab::Emoji, String::new(), None, false, cx);
         }
         self.requery(cx);
     }
@@ -383,6 +388,7 @@ impl Picker {
             hovered: None,
             selected: None,
             custom_asked: false,
+            custom_refreshing: false,
             gifs: Catalog::new(),
             stickers: Catalog::new(),
             lines: Vec::new(),
@@ -467,10 +473,10 @@ impl Picker {
         match tab {
             Tab::Emoji if self.setup.custom && !self.custom_asked => {
                 self.custom_asked = true;
-                self.ask(Tab::Emoji, String::new(), None, cx);
+                self.ask(Tab::Emoji, String::new(), None, false, cx);
             }
-            Tab::Gifs if self.gifs.query.is_empty() && self.gifs.items.is_empty() && !self.gifs.asking => self.ask(Tab::Gifs, String::new(), None, cx),
-            Tab::Stickers if self.stickers.items.is_empty() && !self.stickers.asking => self.ask(Tab::Stickers, String::new(), None, cx),
+            Tab::Gifs if self.gifs.query.is_empty() && self.gifs.items.is_empty() && !self.gifs.asking => self.ask(Tab::Gifs, String::new(), None, false, cx),
+            Tab::Stickers if self.stickers.items.is_empty() && !self.stickers.asking => self.ask(Tab::Stickers, String::new(), None, false, cx),
             _ => {}
         }
         self.requery(cx);
@@ -507,7 +513,7 @@ impl Picker {
                 let wanted = gif_query(&query);
                 if self.gifs.change_query(wanted) {
                     if wanted.is_empty() {
-                        self.ask(Tab::Gifs, String::new(), None, cx);
+                        self.ask(Tab::Gifs, String::new(), None, false, cx);
                     } else {
                         let wanted = wanted.to_owned();
                         let revision = self.gifs.revision;
@@ -515,7 +521,7 @@ impl Picker {
                             cx.background_executor().timer(QUIET).await;
                             let _ = this.update(cx, |this, cx| {
                                 if this.gifs.revision == revision {
-                                    this.ask(Tab::Gifs, wanted, None, cx);
+                                    this.ask(Tab::Gifs, wanted, None, false, cx);
                                 }
                             });
                         }));
@@ -546,17 +552,18 @@ impl Picker {
         }
     }
 
-    /// One `Catalog` request. A GIF answer for a query no longer typed is dropped.
-    fn ask(&mut self, tab: Tab, query: String, cursor: Option<String>, cx: &mut Context<Self>) {
+    /// One `Catalog` request. A GIF answer for a query no longer typed is dropped. `refresh`
+    /// asks the network again instead of the kept list (the Emoji tab's button, first page).
+    fn ask(&mut self, tab: Tab, query: String, cursor: Option<String>, refresh: bool, cx: &mut Context<Self>) {
         let Some(account) = self.setup.account.clone() else {
             return;
         };
         let space = if tab == Tab::Emoji { self.setup.space.clone() } else { None };
-        let request = Request::Catalog { account, kind: tab.kind(), space, query: query.clone(), cursor: cursor.clone() };
+        let request = Request::Catalog { account, kind: tab.kind(), space, query: query.clone(), cursor: cursor.clone(), refresh };
         let revision = if tab == Tab::Emoji { 0 } else { self.catalog(tab).begin() };
         let this = cx.weak_entity();
         ask_later(cx, request, move |answer, cx| {
-            let _ = this.update(cx, |this, cx| this.answered(tab, revision, cursor.is_some(), answer, cx));
+            let _ = this.update(cx, |this, cx| this.answered(tab, revision, cursor.is_some(), refresh, answer, cx));
         });
     }
 
@@ -567,7 +574,7 @@ impl Picker {
         }
     }
 
-    fn answered(&mut self, tab: Tab, revision: u64, more: bool, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
+    fn answered(&mut self, tab: Tab, revision: u64, more: bool, refresh: bool, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
         if tab == Tab::Emoji {
             if let Ok(Response::Catalog { items, cursor }) = answer {
                 let page = items.into_iter().map(|item| {
@@ -587,8 +594,14 @@ impl Picker {
                     self.requery(cx);
                 }
                 if let Some(cursor) = cursor {
-                    self.ask(Tab::Emoji, String::new(), Some(cursor), cx);
+                    self.ask(Tab::Emoji, String::new(), Some(cursor), refresh, cx);
+                } else if refresh {
+                    // The refetch landed whole: lists a host kept from the old catalog are stale.
+                    self.custom_refreshing = false;
+                    cx.emit(PickerEvent::Refreshed);
                 }
+            } else if refresh {
+                self.custom_refreshing = false;
             }
             return;
         }
@@ -921,7 +934,7 @@ impl Picker {
             ask_later(cx, request, move |answer, cx| {
                 if matches!(answer, Ok(Response::Ok)) {
                     let _ = this.update(cx, |this, cx| {
-                        this.ask(Tab::Gifs, this.gifs.query.clone(), None, cx);
+                        this.ask(Tab::Gifs, this.gifs.query.clone(), None, false, cx);
                     });
                 }
             });
@@ -982,7 +995,7 @@ impl Picker {
         ask_later(cx, request, move |answer, cx| {
             if matches!(answer, Ok(Response::Ok)) {
                 let _ = this.update(cx, |this, cx| {
-                    this.ask(Tab::Stickers, String::new(), None, cx);
+                    this.ask(Tab::Stickers, String::new(), None, false, cx);
                 });
             }
         });
@@ -1022,10 +1035,10 @@ impl Picker {
                 let _ = this.update(cx, |this, cx| match refresh {
                     Tab::Emoji => {
                         this.custom_asked = true;
-                        this.ask(Tab::Emoji, String::new(), None, cx);
+                        this.ask(Tab::Emoji, String::new(), None, false, cx);
                     }
-                    Tab::Stickers => this.ask(Tab::Stickers, String::new(), None, cx),
-                    Tab::Gifs => this.ask(Tab::Gifs, this.gifs.query.clone(), None, cx),
+                    Tab::Stickers => this.ask(Tab::Stickers, String::new(), None, false, cx),
+                    Tab::Gifs => this.ask(Tab::Gifs, this.gifs.query.clone(), None, false, cx),
                 });
             }
         });
@@ -1280,7 +1293,7 @@ impl Picker {
                     let tab = this.tab;
                     let catalog = this.catalog(tab);
                     let (query, cursor) = (catalog.query.clone(), catalog.cursor.clone());
-                    this.ask(tab, query, cursor, cx);
+                    this.ask(tab, query, cursor, false, cx);
                     cx.notify();
                 }));
             return footer.child(div().flex_1().min_w_0().truncate().child(words)).child(retry).into_any_element();
@@ -1375,6 +1388,35 @@ impl Picker {
                     false => div().flex_1(),
                 };
                 let tones = self.tones();
+                // A workspace's emoji added elsewhere while this client was away land on the next
+                // daily fetch; the button asks again now (and tells the composer its list is stale).
+                let refresh_customs = self.setup.custom.then(|| {
+                    let refreshing = self.custom_refreshing;
+                    div()
+                        .id("picker-refresh-emoji")
+                        .role(gpui::Role::Button)
+                        .aria_label("Refresh custom emoji")
+                        .flex_none()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded(px(theme::R_CONTROL))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .cursor_pointer()
+                        .type_small()
+                        .text_color(theme::text_soft())
+                        .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.custom_refreshing {
+                                this.custom_refreshing = true;
+                                this.ask(Tab::Emoji, String::new(), None, true, cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(glyph("icons/refresh-cw.svg", 12., theme::text_soft()))
+                        .child(if refreshing { "Refreshing…" } else { "Refresh" })
+                });
                 let add_emoji = (self.setup.network == Some(Network::Slack))
                     .then(|| self.setup.account.as_ref().map(|a| a.account.clone()))
                     .flatten()
@@ -1401,6 +1443,7 @@ impl Picker {
                     });
                 footer
                     .child(preview.unwrap_or_else(idle))
+                    .children(refresh_customs)
                     .children(add_emoji)
                     .when(tones, |footer| footer.child(tone))
                     .into_any_element()
@@ -1577,7 +1620,7 @@ impl Picker {
             let catalog = self.catalog(tab);
             if let Some(cursor) = catalog.next_page() {
                 let query = catalog.query.clone();
-                self.ask(tab, query, Some(cursor), cx);
+                self.ask(tab, query, Some(cursor), false, cx);
             }
         }
         let Some(line) = self.lines.get(ix).cloned() else {

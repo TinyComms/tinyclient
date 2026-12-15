@@ -3361,8 +3361,11 @@ impl Pane {
                 (PickerEvent::OpenUrl(url), _) => this.open_external_link(url, window, cx),
                 _ => {}
             }
-            this.close_picker(cx);
-            window.focus(&this.focus, cx);
+            // A refresh refetches in place; the picker stays open for it.
+            if !matches!(event, PickerEvent::Refreshed) {
+                this.close_picker(cx);
+                window.focus(&this.focus, cx);
+            }
         });
         self.hover = Some(message_id.to_owned());
         self.picker = Some(Picking { message: message_id.to_owned(), at, picker, burst: false, _listening: listening });

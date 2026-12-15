@@ -3814,7 +3814,7 @@ fn info_mute_pins_files_emoji_threads_and_a_scheduled_send_ask_slack_once_each()
     assert_eq!(world.fake.calls(ALPHA, "files.list").len(), 1);
 
     // The workspace's emoji, from the list kept a day: asked once, then read from the store.
-    let emoji = |query: &str| match world.ask(Request::Catalog { account: alpha("x").account(), kind: protocol::CatalogKind::Emoji, space: None, query: query.into(), cursor: None }) {
+    let emoji = |query: &str| match world.ask(Request::Catalog { refresh: false, account: alpha("x").account(), kind: protocol::CatalogKind::Emoji, space: None, query: query.into(), cursor: None }) {
         Response::Catalog { items, .. } => items.into_iter().map(|item| item.name).collect::<Vec<_>>(),
         other => panic!("{other:?}"),
     };
@@ -4073,6 +4073,30 @@ fn a_custom_emoji_is_a_picture_without_opening_the_picker() {
         world.message(&general, "1760000501.000501").and_then(|message| emoji_span(&message, "party-parrot").map(|file| file.id.clone()))
     });
     assert!(renamed.starts_with("emoji:party-parrot:") && world.fake.calls(ALPHA, "emoji.list").len() == 1, "{renamed}");
+}
+
+#[test]
+fn a_catalog_refresh_refetches_the_emoji_list_the_daily_cache_would_keep() {
+    let world = World::start();
+    world.ready();
+    let catalog = |refresh: bool| match world.ask(Request::Catalog { account: alpha("x").account(), kind: protocol::CatalogKind::Emoji, space: None, query: String::new(), cursor: None, refresh }) {
+        Response::Catalog { items, .. } => items.into_iter().map(|item| item.name).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert!(catalog(false).contains(&":partyparrot:".to_owned()));
+    let listed = world.fake.calls(ALPHA, "emoji.list").len();
+    // An emoji added on the web while the kept list is a day fresh.
+    world
+        .fake
+        .added_emoji
+        .lock()
+        .unwrap()
+        .insert("freshparrot".into(), "https://emoji.slack-edge.com/T01ALPHA/freshparrot/f00d.gif".into());
+    assert!(!catalog(false).contains(&":freshparrot:".to_owned()), "the kept list is still served");
+    assert_eq!(world.fake.calls(ALPHA, "emoji.list").len(), listed);
+    assert!(catalog(true).contains(&":freshparrot:".to_owned()), "refresh asks Slack again");
+    assert_eq!(world.fake.calls(ALPHA, "emoji.list").len(), listed + 1);
+    assert!(catalog(false).contains(&":freshparrot:".to_owned()), "the refreshed list is kept now");
 }
 
 #[test]
@@ -6069,7 +6093,7 @@ fn slack_gif_picker_catalog_and_send() {
     assert!(can.gifs && !can.stickers);
 
     // 1. Trending GIFs catalog (`query: ""`).
-    let Response::Catalog { items: trending, cursor } = world.ask(Request::Catalog {
+    let Response::Catalog { items: trending, cursor } = world.ask(Request::Catalog { refresh: false,
         account: account.clone(),
         kind: protocol::CatalogKind::Gifs,
         space: None,
@@ -6086,7 +6110,7 @@ fn slack_gif_picker_catalog_and_send() {
     assert_eq!(cursor.as_deref(), Some("gif-page-2"));
 
     // 2. Search GIFs (`query: "celebrate"`).
-    let Response::Catalog { items: hits, cursor: next } = world.ask(Request::Catalog {
+    let Response::Catalog { items: hits, cursor: next } = world.ask(Request::Catalog { refresh: false,
         account: account.clone(),
         kind: protocol::CatalogKind::Gifs,
         space: None,
@@ -6865,7 +6889,7 @@ fn slack_workspace_info_invites_custom_emoji_and_user_groups() {
     assert_eq!(add_call.params["name"], "shipit_tiny");
     assert_eq!(add_call.params["image:filename"], "shipit_tiny.png");
 
-    let Response::Catalog { items, .. } = world.ask(Request::Catalog {
+    let Response::Catalog { items, .. } = world.ask(Request::Catalog { refresh: false,
         account: acct.clone(),
         kind: protocol::CatalogKind::Emoji,
         space: None,

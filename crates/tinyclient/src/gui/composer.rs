@@ -4191,6 +4191,8 @@ impl Composer {
             // Shift-Return: chosen, and the picker stays open with its search focused.
             let (event, keep) = match event {
                 PickerEvent::Kept(inner) => (inner.as_ref(), true),
+                // A refetch lands in place; the picker stays open for it.
+                PickerEvent::Refreshed => (event, true),
                 event => (event, false),
             };
             match event {
@@ -4200,6 +4202,11 @@ impl Composer {
                 PickerEvent::OpenUrl(url) => {
                     let url = url.clone();
                     let _ = this.shell.update(cx, |shell, cx| shell.open_external_link(&url, window, cx));
+                }
+                // The picker's list was refetched: ours is stale, to be asked again on next use.
+                PickerEvent::Refreshed => {
+                    this.customs_for = None;
+                    this.customs.clear();
                 }
                 PickerEvent::Kept(_) | PickerEvent::Closed => {}
             }
@@ -4897,7 +4904,7 @@ impl Composer {
             let mut customs: Vec<Custom> = Vec::new();
             let mut cursor = None;
             for _ in 0..128 {
-                let request = Request::Catalog { account: account.clone(), kind: CatalogKind::Emoji, space: space.clone(), query: String::new(), cursor: cursor.clone() };
+                let request = Request::Catalog { account: account.clone(), kind: CatalogKind::Emoji, space: space.clone(), query: String::new(), cursor: cursor.clone(), refresh: false };
                 let Ok(Response::Catalog { items, cursor: next }) = ask_async(request).await else {
                     break;
                 };
