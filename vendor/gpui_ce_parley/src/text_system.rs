@@ -1457,6 +1457,25 @@ impl ParleyTextSystem {
         Self::new_with_system_font(SystemFonts::Skip, "IBM Plex Sans")
     }
 
+    /// tinyclient patch: makes `.SystemUIFont` the first of `families` that is installed, in
+    /// place of Fontique's default for the platform. Names that are not installed are skipped;
+    /// when none is, Fontique's default stays.
+    pub fn with_system_ui_families<'a>(self, families: impl IntoIterator<Item = &'a str>) -> Self {
+        {
+            let mut state = self.parley.lock();
+            let collection = &mut state.font_context.collection;
+            let ids = families
+                .into_iter()
+                .filter_map(|name| collection.family_id(name))
+                .collect::<Vec<_>>();
+            if !ids.is_empty() {
+                collection.set_generic_families(GenericFamily::SystemUi, ids.into_iter());
+            }
+        }
+
+        self
+    }
+
     /// Adds fallback families after those supplied by each text style.
     pub fn with_fallback_families(
         mut self,
@@ -1507,6 +1526,7 @@ impl ParleyTextSystem {
             resolved.blob,
             resolved.index,
             resolved.synthesis,
+            descriptor.weight.0,
         )
     }
 
@@ -2103,11 +2123,17 @@ impl ParleyTextSystem {
                 let shaping_variations = self
                     .automatic_optical_sizing
                     .then(|| [crate::FontVariation::new(*b"opsz", run.font_size())]);
+                // tinyclient patch: the weight this run's text asked for, which decides whether
+                // Fontique's synthetic bold is kept (`FontSynthesis::selected`).
+                let requested_weight = runs
+                    .get(run_ranges.partition_point(|range| range.end <= run.text_range().start))
+                    .map_or(gpui::FontWeight::NORMAL.0, |source| source.font.weight.0);
                 let font_id = self.font_instances.write().intern(
                     run.font().data.clone(),
                     run.font().index,
                     &normalized_coords,
                     run.synthesis(),
+                    requested_weight,
                     shaping_variations.as_ref().map_or(&[], |settings| settings),
                 )?;
 

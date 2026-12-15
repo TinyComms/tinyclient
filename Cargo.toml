@@ -81,13 +81,19 @@ debug-assertions = false
 # mediad played a pitch loop instead, which is the "underwater" voice. libopus 1.3.1's
 # silk/PLC.c:374 and silk/CNG.c:176 are the reference. Drop this when a release fixes it.
 unsafe-libopus = { path = "vendor/unsafe-libopus" }
-# gpui_ce_parley 0.3.0 with one fix (vendor/gpui_ce_parley, `parley_layout`, marked "tinyclient
-# patch"): it never set parley's `OverflowWrap`, which defaults to breaking only at a space, so a
+# gpui_ce_parley 0.3.0 with three fixes, each marked "tinyclient patch". In `parley_layout`: it
+# never set parley's `OverflowWrap`, which defaults to breaking only at a space, so a
 # word wider than its line (a URL, a token, a run of emoji or digits in a display name) had no
 # break opportunity and ran out past the right edge of its column, drawn over the pane beside it
 # and out of reach of a selection. `BreakWord` is CSS's `overflow-wrap: break-word`: break inside
 # a word only when it would overrun. Every desktop and phone text backend shapes through this
-# crate, so it is the one place to say it. Drop this when a gpui_ce_parley release sets it.
+# crate, so it is the one place to say it. In `FontSynthesis::selected`: Fontique 0.11 fakes a
+# bold for any weight above the face's, so Medium (500) on a family with no 500, such as Segoe UI,
+# drew Regular with thickened outlines and Regular's advances and the letters ran together. A
+# synthetic bold is kept only past 200 above the face, Fontique 0.12's rule
+# (linebender/parley#724). `with_system_ui_families` lets a backend name the system interface
+# face (gpui_ce_windows below). Drop this when a gpui_ce_parley release sets `OverflowWrap` and
+# is on Fontique 0.12 or later, and gpui_ce_windows no longer needs `with_system_ui_families`.
 gpui_ce_parley = { path = "vendor/gpui_ce_parley" }
 # gpui_ce_wgpu 0.3.0 with one fix (vendor/gpui_ce_wgpu, `WgpuRenderer::destroy`, marked "tinyclient
 # patch"): it dropped the GPU resources but left the surface marked configured, so the next frame
@@ -106,12 +112,19 @@ gpui_ce_ios = { path = "vendor/gpui_ce_ios" }
 # opened on macOS. The gpui-ce repository's main branch already lets go of the lock first; 0.3.0
 # was published from a commit that does not. Drop this when a gpui_ce_macos release does.
 gpui_ce_macos = { path = "vendor/gpui_ce_macos" }
-# gpui_ce_windows 0.3.0 with one fix (vendor/gpui_ce_windows, `DirectWriteTextSystem::new_inner`,
-# marked "tinyclient patch"): the shaping fallback list ends at Lilex, IBM Plex Sans and Arial,
+# gpui_ce_windows 0.3.0 with three fixes, each marked "tinyclient patch". In `DirectXAtlas`, the
+# subpixel (ClearType) atlas was R8G8B8A8 while the rasterizer fills it with BGRA bytes, so the
+# shader swapped red and blue coverage: on an ordinary RGB panel text had blue fringes on the
+# left of each stem and orange on the right, and every glyph's subpixel position was mirrored,
+# which made the gaps between letters uneven. The atlas is B8G8R8A8 now, like the color one; the
+# gpui-ce main branch already has it, 0.3.0 was published from a commit that does not. In
+# `DirectWriteTextSystem::new_inner`: the shaping fallback list ends at Lilex, IBM Plex Sans and Arial,
 # so a run with glyphs none of them carries (Telegram's mathematical-bold-script sender name
 # U+1D4D0 and friends, the kind any user display name may hold) painted tofu boxes where
 # Telegram's own app draws them, through "Segoe UI Symbol", the one Windows face that covers the
-# plane. It is first in the list. Drop this when a gpui_ce_windows release takes the plane fonts
-# there or exposes the list for the app to fill.
+# plane. It is first in the list. Also in `new_inner`: the interface face is Segoe UI Variable
+# Text where Windows has it (11; 10 keeps Segoe UI), with a real Medium, and its optical size
+# follows the logical font size. Drop this when a gpui_ce_windows release makes the subpixel
+# atlas BGRA, takes the plane fonts and Segoe UI Variable, and turns on optical sizing.
 gpui_ce_windows = { path = "vendor/gpui_ce_windows" }
 curve25519-dalek = { git = "https://github.com/signalapp/curve25519-dalek", tag = "signal-curve25519-4.1.3" }
