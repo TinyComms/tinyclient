@@ -965,13 +965,22 @@ pub(crate) fn import_file(host: &dyn Host, path: &Path, passphrase: &str, policy
         sounds.push((sound.meta, sound.data));
     }
     let (starred, collapsed) = checked_curation(&bundle.starred, &bundle.collapsed);
+    // Files have no separate offer. Recover the name from the selected account
+    // so two workspaces on the same network remain distinguishable in the checklist.
+    let sessions: Vec<_> = bundle.other_sessions.into_iter().take(64).filter(|session| checked_session(session).is_some()).collect();
+    let names = sessions.iter().filter_map(|session| {
+        let network = checked_session(session)?;
+        let account = crate::adapters::accounts(network, session.session.expose()).ok()?.into_iter().find(|a| a.account == session.account)?;
+        let label = account.name.chars().filter(|c| !c.is_control()).take(120).collect();
+        Some((network, account.account, label))
+    }).collect();
     let incoming = Incoming {
         tiny: Vec::new(),
         telegram: Vec::new(),
         telegram_missing: Vec::new(),
-        sessions: bundle.other_sessions.into_iter().take(64).filter(|session| checked_session(session).is_some()).collect(),
+        sessions,
         not_moved: Vec::new(),
-        names: Vec::new(),
+        names,
         settings: checked_settings(host, bundle.settings),
         sounds,
         shell_prefs: checked_prefs(bundle.shell_prefs, to_desktop),

@@ -25,7 +25,7 @@ pub mod lan;
 pub mod prove;
 pub mod relay;
 
-pub use prove::{prove_device_transfer, prove_device_transfer_accounts};
+pub use prove::prove_device_transfer;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
