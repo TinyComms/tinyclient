@@ -3,10 +3,9 @@
 //! the contract. It proves nothing about Google's relay, which needs a real phone.
 
 use protocol::{
-    read_frame, write_frame, AccountKey, CallSupport, Change, ChatStream, ConversationKind,
-    Encryption, ErrorCode, Key, Link, MediaKind, Message, MessageKind, Network, Notify, Outgoing,
-    OutgoingFile, Page, ReactionSet, RelateAction, Request, Response, SendState, SharedKind, Shelf,
-    SignInInput, SignInStep, Special,
+    read_frame, write_frame, AccountKey, CallSupport, Change, ChatStream, ConversationKind, Encryption, ErrorCode, GroupTransport, Key,
+    Link, MediaKind, Message, MessageKind, Network, Notify, Outgoing, OutgoingFile, Page, ReactionSet, RelateAction, Request, Response,
+    SendState, SharedKind, Shelf, SignInInput, SignInStep, Special,
 };
 use std::io::Write;
 use std::path::PathBuf;
@@ -2105,6 +2104,135 @@ fn create_group_starts_a_named_group_conversation_with_multiple_numbers() {
         Response::Error { detail, .. } => assert!(detail.contains("two"), "{detail}"),
         other => panic!("expected too-few-members refusal, got {other:?}"),
     }
+}
+
+#[test]
+fn a_group_started_from_the_sheet_arrives_on_the_update_stream_with_its_name_and_members() {
+    let world = World::linked();
+    world.connected();
+
+    // The window draws "New group" and "+ Group" only where the account says it may.
+    let can = world.status().0.into_iter().find(|status| status.key == account()).map(|status| status.can).expect("the Messages account");
+    assert!(can.groups > 0, "a Messages account could not start a group: {can:?}");
+
+    // One person is not a group, and a hundred is past what one may name. The phone hears of neither.
+    let hundred: Vec<Key> = (0..100).map(|n| key(&format!("+1555010{n:04}"))).collect();
+    for people in [vec![key("participant-grace")], hundred] {
+        match world.ask(Request::StartGroup { account: account(), people, title: None }) {
+            Response::Error { detail, .. } => assert!(detail.contains("group"), "{detail}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    assert!(world.calls().iter().all(|call| !call.starts_with("create ")), "the phone was asked for a group that was refused: {:?}", world.calls());
+
+    // The sheet's request, the one every other network's sheet sends: the people picked, and the
+    // name typed under them.
+    let seq = world.status().1;
+    let id = match world.ask(Request::StartGroup {
+        account: account(),
+        people: vec![key("participant-grace"), key("participant-linnea")],
+        title: Some("Weekend trip".into()),
+    }) {
+        Response::Conversation { conversation } => {
+            assert_eq!(conversation.kind, ConversationKind::Group);
+            assert_eq!(conversation.title, "Weekend trip");
+            conversation.key.id
+        }
+        other => panic!("expected group Conversation, got {other:?}"),
+    };
+    world.heard("create +15550100002,+15550100004 Weekend trip");
+
+    // The new row arrives through the update stream, which is how the window's lists hear of it.
+    let arrived = world.changed(seq, "the new group on the update stream", |change| match change {
+        Change::Conversation { conversation } if conversation.id == id => Some(conversation.clone()),
+        _ => None,
+    });
+    assert_eq!((arrived.network, arrived.account.as_str()), (Network::Messages, ME));
+
+    // The store holds it under that name with those people, and the network's own list shows it.
+    let stored = world.conversation(&id).expect("the group row is stored");
+    assert_eq!((stored.title.as_str(), stored.kind), ("Weekend trip", ConversationKind::Group));
+    match world.ask(Request::Members { conversation: key(&id), offset: 0, limit: 20 }) {
+        Response::Members { members, .. } => {
+            let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
+            assert_eq!(names, ["Ada Quill", "Grace Ombra", "Linnea Sol"]);
+        }
+        other => panic!("expected Members, got {other:?}"),
+    }
+    assert!(world.home(Shelf::Main).iter().any(|row| row.key.id == id), "the Messages home does not list the new group");
+}
+
+#[test]
+fn a_new_groups_transport_comes_from_the_chats_already_read() {
+    let world = World::linked();
+    world.connected();
+    let transport = |members: &[&str]| {
+        match world.ask(Request::GroupTransport {
+            account: account(),
+            members: members.iter().map(|member| (*member).to_owned()).collect(),
+        }) {
+            Response::GroupTransport { transport } => Ok(transport),
+            Response::Error { detail, .. } => Err(detail),
+            other => panic!("expected GroupTransport, got {other:?}"),
+        }
+    };
+
+    // Nothing has said how Grace or Alan are reached, so chatd cannot say yet.
+    assert_eq!(transport(&["participant-grace", "participant-alan"]), Ok(GroupTransport::Unknown));
+
+    // Grace's chat is RCS, but no chat with Alan was read: still unsaid.
+    world.steer("rcs grace");
+    world.until("Grace's chat to say RCS", || world.conversation(GRACE).filter(|chat| chat.topic.contains("RCS message")).map(drop));
+    assert_eq!(transport(&["participant-grace", "participant-alan"]), Ok(GroupTransport::Unknown));
+
+    // A chat with Alan is read, RCS as well: the group will be an RCS chat.
+    match world.ask(Request::StartDirect { person: key("participant-alan") }) {
+        Response::Conversation { conversation } => assert_eq!(conversation.key.id, "phone-new-15550100003"),
+        other => panic!("expected Alan's chat, got {other:?}"),
+    }
+    assert_eq!(transport(&["participant-grace", "participant-alan"]), Ok(GroupTransport::Rcs));
+    assert_eq!(transport(&["+1 (555) 010-0002", "participant-alan"]), Ok(GroupTransport::Rcs), "a typed number is a member too");
+
+    // The phone says Grace gets texts: one such chat makes the group MMS.
+    world.steer("sms grace");
+    world.until("Grace's chat to say Text", || world.conversation(GRACE).filter(|chat| chat.topic.contains("Text message")).map(drop));
+    assert_eq!(transport(&["participant-grace", "participant-alan"]), Ok(GroupTransport::Mms));
+
+    // What cannot be a group is refused in the words of a group that cannot be made, and the
+    // phone is asked for nothing. (Its background read of a new chat's history is not that.)
+    let asked = |calls: Vec<String>| calls.into_iter().filter(|call| call.starts_with("create ") || call == "contacts").collect::<Vec<_>>();
+    let before = asked(world.calls());
+    assert!(transport(&["participant-grace"]).unwrap_err().contains("two"), "one person is not a group");
+    assert!(transport(&["participant-grace", "911"]).unwrap_err().contains("Emergency"), "an emergency number is never texted");
+    assert_eq!(asked(world.calls()), before, "asking what a group would be reached the phone");
+}
+
+#[test]
+fn a_finished_contacts_search_is_announced_so_the_lists_read_what_the_phone_found() {
+    let world = World::linked();
+    world.connected();
+    let people = || Request::People {
+        network: Some(Network::Messages),
+        relation: None,
+        query: Some("Linnea".into()),
+        offset: 0,
+        limit: 20,
+    };
+    // The store answers at once; the phone's address book is asked once the typing has paused.
+    let seq = world.status().1;
+    let _ = world.ask(people());
+    world.heard("contacts");
+    // Until the search says it ended, "Asking Messages…" stays up in the People page and in the
+    // quick switcher, and neither reads the contact the phone just gave.
+    world.changed(seq, "the finished search on the update stream", |change| match change {
+        Change::Searched { account: who, query } if *who == account() && query == "Linnea" => Some(()),
+        _ => None,
+    });
+    let found = world.until("Linnea Sol among the people", || match world.ask(people()) {
+        Response::People { people, .. } => people.into_iter().find(|person| person.name == "Linnea Sol"),
+        _ => None,
+    });
+    assert_eq!(found.key.id, "participant-linnea");
 }
 
 /// A page the loopback page server shows that has no title and no description.

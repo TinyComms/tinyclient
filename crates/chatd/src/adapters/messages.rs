@@ -22,7 +22,7 @@ use crate::session;
 use crate::store::{ConversationRow, Filing, PersonRow};
 use bugle::Chat;
 use protocol::{
-    Attachment, CallOffer, Capabilities, Change, ConversationKind, MediaFile, MediaKind, Message, MessageKind,
+    Attachment, CallOffer, Capabilities, Change, ConversationKind, GroupTransport, MediaFile, MediaKind, Message, MessageKind,
     Reaction, ReactionSet, RelateAction, Relation, ReplyTo, SendState, SharedKind, Special,
 };
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,10 @@ pub const GAVE_UP: &str = "Not sent. Your phone did not answer in time.";
 /// Between extra pages of the inbox or of one chat. The command thread already waits this long
 /// after a conversation is first opened.
 const PACE: std::time::Duration = std::time::Duration::from_millis(200);
+/// Most other people one new group names. Google's Messages help community says an RCS
+/// conversation holds 100 in all, and an MMS group fewer, by carrier. The phone refuses past its
+/// own limit, in its own words; this only keeps one request bounded.
+const GROUP_MAX: u32 = 99;
 
 /// True when a request ended because the phone did not answer, not because it refused.
 pub fn phone_quiet(why: &str) -> bool {
@@ -1144,6 +1148,8 @@ pub(crate) fn capability_ceiling() -> Capabilities {
         reactions: true,
         // An RCS chat carries the quote. The shell offers Reply there only.
         reply: true,
+        // The window draws "New group" and "+ Group" only where this is set.
+        groups: GROUP_MAX,
         ..Capabilities::default()
     }
 }
@@ -2818,6 +2824,13 @@ fn serve(account: &Arc<Account>, command: Command) {
         } => {
             let _ = reply.send(create_group(account, &members, name.as_deref()));
         }
+        // The window's own sheet sends this one, as it does for every other network.
+        Command::StartGroup { people, title, reply } => {
+            let _ = reply.send(create_group(account, &people, title.as_deref()));
+        }
+        Command::GroupTransport { members, reply } => {
+            let _ = reply.send(group_transport(account, &members));
+        }
         Command::SearchPeople(query) => search_people(account, &query),
         Command::ConversationInfo {
             conversation_id,
@@ -4300,6 +4313,9 @@ fn search_people(account: &Account, query: &str) {
     if !matched.is_empty() {
         let _ = account.ctx.people(&matched);
     }
+    // The People page and the quick switcher keep "Asking Messages…" up, and do not read what
+    // the phone's address book held, until the search says it ended.
+    account.ctx.searched(query);
 }
 
 fn profile(account: &Account, person_id: &str) -> Result<super::About, Refusal> {
@@ -4399,7 +4415,10 @@ fn resolve_number(account: &Account, person_id: &str) -> Option<String> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for chat in chats.values() {
             for p in &chat.participants {
-                if p.id == person_id && !p.number.is_empty() {
+                // A one-to-one chat whose other side has no participant id is named by the
+                // chat's own id, as its row's `peer` is.
+                let named = p.id == person_id || (!chat.group && chat.id == person_id && !p.is_me);
+                if named && !p.number.is_empty() {
                     return Some(p.number.clone());
                 }
             }
@@ -4481,11 +4500,9 @@ fn start_direct(account: &Account, person_id: &str) -> Result<String, Refusal> {
     Ok(record_started_chat(account, chat))
 }
 
-fn create_group(
-    account: &Account,
-    members: &[String],
-    name: Option<&str>,
-) -> Result<String, Refusal> {
+/// The phone numbers of a new group's members, each once, as E.164. A member is named by a
+/// participant id, a contact id or a number, the way the window knows them.
+fn group_numbers(account: &Account, members: &[String]) -> Result<Vec<String>, Refusal> {
     let cc = default_country_code(account);
     let mut numbers = Vec::new();
     for member in members {
@@ -4510,11 +4527,68 @@ fn create_group(
             "A group conversation needs at least two people.".into(),
         ));
     }
+    if numbers.len() > GROUP_MAX as usize {
+        return Err(Refusal::Refused(format!(
+            "A group conversation can have at most {GROUP_MAX} other people."
+        )));
+    }
+    Ok(numbers)
+}
+
+fn create_group(
+    account: &Account,
+    members: &[String],
+    name: Option<&str>,
+) -> Result<String, Refusal> {
+    let numbers = group_numbers(account, members)?;
     let chat = account
         .drive
         .get_or_create_conversation(&numbers, name)
         .map_err(Refusal::Refused)?;
     Ok(record_started_chat(account, chat))
+}
+
+/// What a new group will be sent over, from the chats this computer has read with its members.
+/// The phone makes a group RCS only when everyone in it has RCS (Google's Messages help: a
+/// contact without the RCS tag makes it an MMS chat), so one chat seen as SMS says MMS. A member
+/// whose chat was not read, or whose chat the phone has not typed, leaves it unsaid.
+fn group_transport(account: &Account, members: &[String]) -> Result<GroupTransport, Refusal> {
+    let numbers = group_numbers(account, members)?;
+    let chats = account
+        .chats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Ok(transport_of(numbers.iter().map(|number| chat_carrier(&chats, number))))
+}
+
+/// `Conversation.type` of the one-to-one chat this number is in, as the phone last said it
+/// ([`bugle::Chat::carrier`]): 0 when there is none. A group chat says nothing of one person.
+fn chat_carrier(chats: &HashMap<String, Chat>, number: &str) -> u64 {
+    let digits = digits_only(number);
+    chats
+        .values()
+        .filter(|chat| !chat.group)
+        .find(|chat| chat.participants.iter().any(|p| !p.is_me && digits_only(&p.number) == digits))
+        .map_or(0, |chat| chat.carrier)
+}
+
+/// One answer from what was seen of each member's chat: 2 RCS, 1 SMS, anything else unsaid.
+fn transport_of(carriers: impl IntoIterator<Item = u64>) -> GroupTransport {
+    let (mut texted, mut unsaid, mut rcs) = (false, false, false);
+    for carrier in carriers {
+        match carrier {
+            2 => rcs = true,
+            1 => texted = true,
+            _ => unsaid = true,
+        }
+    }
+    if texted {
+        GroupTransport::Mms
+    } else if unsaid || !rcs {
+        GroupTransport::Unknown
+    } else {
+        GroupTransport::Rcs
+    }
 }
 
 fn conversation_info(
@@ -4944,5 +5018,101 @@ mod tests {
             ctx.stored_message(conv, "phone-msg-1").unwrap().is_none(),
             "echo must reconcile onto optimistic client_id instead of creating a duplicate row"
         );
+    }
+
+    #[test]
+    fn a_groups_transport_is_read_from_each_members_own_chat() {
+        assert_eq!(transport_of([2, 2]), GroupTransport::Rcs);
+        assert_eq!(transport_of([2, 1]), GroupTransport::Mms);
+        assert_eq!(transport_of([1, 0]), GroupTransport::Mms, "one chat seen as SMS is enough");
+        // A chat the phone has not typed, a business chat, or nobody's at all: nothing is said.
+        assert_eq!(transport_of([2, 0]), GroupTransport::Unknown);
+        assert_eq!(transport_of([2, 3]), GroupTransport::Unknown);
+        assert_eq!(transport_of([0, 0]), GroupTransport::Unknown);
+        assert_eq!(transport_of(std::iter::empty()), GroupTransport::Unknown);
+
+        let hub = Arc::new(crate::hub::Hub::new(
+            crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store"),
+        ));
+        let account_key = protocol::AccountKey { network: protocol::Network::Messages, account: "phone-group".into() };
+        let (_adapter, ctx, _inbox) = crate::adapters::local(account_key, hub);
+        let account = stub_account(&ctx);
+        let person = |id: &str, number: &str, is_me: bool| bugle::Participant {
+            id: id.into(),
+            number: number.into(),
+            is_me,
+            ..bugle::Participant::default()
+        };
+        let me = person("me-1", "+15550100001", true);
+        let direct = |id: &str, other: &str, number: &str, carrier: u64| Chat {
+            id: id.into(),
+            peer: other.to_owned(),
+            carrier,
+            participants: vec![me.clone(), person(other, number, false)],
+            ..Chat::default()
+        };
+        let crew = Chat {
+            id: "crew".into(),
+            group: true,
+            participants: vec![me.clone(), person("p-lin", "+15550100004", false)],
+            ..Chat::default()
+        };
+        {
+            let mut chats = account.chats.lock().unwrap();
+            chats.insert("grace".into(), direct("grace", "p-grace", "+1 555 010 0002", 2));
+            chats.insert("crew".into(), crew);
+            chats.insert("alan".into(), direct("alan", "p-alan", "+15550100003", 1));
+        }
+        let chats = account.chats.lock().unwrap();
+        // Numbers are compared as digits, however the phone wrote them.
+        assert_eq!(chat_carrier(&chats, "+15550100002"), 2);
+        assert_eq!(chat_carrier(&chats, "+1 (555) 010-0002"), 2);
+        assert_eq!(chat_carrier(&chats, "+15550100003"), 1);
+        assert_eq!(chat_carrier(&chats, "+15550100004"), 0, "a group chat says nothing of one person");
+        assert_eq!(chat_carrier(&chats, "+15550109999"), 0, "no chat was read with this number");
+        drop(chats);
+
+        let transport = |members: &[&str]| group_transport(&account, &members.iter().map(|member| (*member).to_owned()).collect::<Vec<_>>());
+        assert_eq!(transport(&["p-grace", "p-lin"]), Ok(GroupTransport::Unknown), "nothing was read with Lin");
+        assert_eq!(transport(&["p-grace", "p-alan"]), Ok(GroupTransport::Mms), "Alan's chat is SMS");
+        assert_eq!(transport(&["p-grace", "+1 (555) 010-0003"]), Ok(GroupTransport::Mms), "a typed number is a member too");
+        assert!(matches!(transport(&["p-grace", "no-such-person"]), Err(Refusal::Refused(why)) if why.starts_with("Enter valid phone numbers")));
+    }
+
+    #[test]
+    fn a_group_is_bounded_by_the_other_people_it_may_name() {
+        let hub = Arc::new(crate::hub::Hub::new(
+            crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store"),
+        ));
+        let account_key = protocol::AccountKey { network: protocol::Network::Messages, account: "phone-many".into() };
+        let (_adapter, ctx, _inbox) = crate::adapters::local(account_key, hub);
+        let account = stub_account(&ctx);
+        let members = |count: usize| (0..count).map(|n| format!("+1555010{n:04}")).collect::<Vec<_>>();
+        assert_eq!(group_numbers(&account, &members(2)).unwrap().len(), 2);
+        let refused = group_numbers(&account, &members(GROUP_MAX as usize + 1)).unwrap_err();
+        assert!(matches!(&refused, Refusal::Refused(why) if why.contains("at most 99 other people")), "{refused:?}");
+    }
+
+    #[test]
+    fn a_one_to_one_chat_whose_other_side_has_no_id_is_resolved_by_its_own_id() {
+        let hub = Arc::new(crate::hub::Hub::new(
+            crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store"),
+        ));
+        let account_key = protocol::AccountKey { network: protocol::Network::Messages, account: "phone-plain".into() };
+        let (_adapter, ctx, _inbox) = crate::adapters::local(account_key, hub);
+        let account = stub_account(&ctx);
+        let chat = Chat {
+            id: "phone-new-15550100005".into(),
+            participants: vec![
+                bugle::Participant { id: "me-1".into(), number: "+15550100001".into(), is_me: true, ..bugle::Participant::default() },
+                bugle::Participant { number: "+15550100005".into(), ..bugle::Participant::default() },
+            ],
+            ..Chat::default()
+        };
+        account.chats.lock().unwrap().insert(chat.id.clone(), chat);
+        // Its row's `peer` is the chat's id, so that is what the window names when it picks them.
+        assert_eq!(resolve_number(&account, "phone-new-15550100005").as_deref(), Some("+15550100005"));
+        // A chat nobody read still comes back as typed, for the refusal that follows.
+        assert_eq!(resolve_number(&account, "phone-new-15550100006").as_deref(), Some("phone-new-15550100006"));
     }
 }

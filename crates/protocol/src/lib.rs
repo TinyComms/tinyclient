@@ -1639,6 +1639,20 @@ impl DeleteScope {
     }
 }
 
+/// What a new Google Messages group will be sent over, as far as chatd has seen
+/// (`Request::GroupTransport`). The phone decides when it makes the group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupTransport {
+    /// Someone in the group has no chat this computer has read, so chatd cannot say yet.
+    #[default]
+    Unknown,
+    /// Every chat read with these people was RCS.
+    Rcs,
+    /// A chat read with someone in the group was SMS, so the group goes as MMS.
+    Mms,
+}
+
 fn default_starred_limit() -> u32 {
     50
 }
@@ -2226,6 +2240,14 @@ pub enum Request {
         members: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+    },
+    /// What a new Google Messages group of these members (by person id or phone number) will be
+    /// sent over, from the chats chatd has already read with each of them. Answers
+    /// `Response::GroupTransport`. Nothing is created and the phone is not asked.
+    GroupTransport {
+        account: AccountKey,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        members: Vec<String>,
     },
     /// Start a Discord thread — attached to `message` when `Some`, or standalone from the channel
     /// when `None` (public, announcement, or private). Answers with the created thread conversation.
@@ -5015,6 +5037,10 @@ pub enum Response {
     Conversation {
         conversation: Conversation,
     },
+    /// Answers `GroupTransport`.
+    GroupTransport {
+        transport: GroupTransport,
+    },
     Group {
         group: Group,
     },
@@ -6453,6 +6479,24 @@ mod tests {
         let wire = serde_json::to_string(&Response::TranslatedMessages { items: vec![said.clone()] }).unwrap();
         assert!(!wire.contains("spans"), "{wire}");
         assert_eq!(serde_json::from_str::<Response>(&wire).unwrap(), Response::TranslatedMessages { items: vec![said] });
+    }
+
+    #[test]
+    fn a_groups_transport_round_trips_and_an_empty_member_list_stays_off_the_wire() {
+        let account = AccountKey { network: Network::Messages, account: "phone-ada".into() };
+        let asked = Request::GroupTransport { account: account.clone(), members: vec!["participant-grace".into()] };
+        let json = serde_json::to_string(&asked).unwrap();
+        assert!(json.contains(r#""members":["participant-grace"]"#), "{json}");
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), asked);
+        let none = Request::GroupTransport { account, members: Vec::new() };
+        let bare = serde_json::to_string(&none).unwrap();
+        assert!(!bare.contains("members"), "{bare}");
+        assert_eq!(serde_json::from_str::<Request>(&bare).unwrap(), none);
+
+        for (word, transport) in [("unknown", GroupTransport::Unknown), ("rcs", GroupTransport::Rcs), ("mms", GroupTransport::Mms)] {
+            let wire = format!(r#"{{"op":"group_transport","transport":"{word}"}}"#);
+            assert_eq!(serde_json::from_str::<Response>(&wire).unwrap(), Response::GroupTransport { transport });
+        }
     }
 }
 
