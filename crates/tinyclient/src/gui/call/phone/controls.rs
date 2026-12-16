@@ -17,9 +17,9 @@ use protocol::{Call, CallState, Content, ConversationKind, MediaRequest, Request
 const SIZE: f32 = super::BUTTON;
 
 impl Shell {
-    /// How many rows of buttons the bar has: two when the call carries pictures.
-    pub(super) fn call_phone_control_rows(&self, call: &Call, _subject: &Subject) -> usize {
-        if pictures_network(call) && in_call(call) {
+    /// In landscape keep all eight controls in one row, leaving the stage room for video.
+    pub(super) fn call_phone_control_rows(&self, call: &Call, width: f32) -> usize {
+        if pictures_network(call) && in_call(call) && width < 8. * (SIZE + 10.) + 24. {
             2
         } else {
             1
@@ -33,7 +33,7 @@ impl Shell {
         hooks::route(fallback)
     }
 
-    pub(super) fn call_phone_controls(&self, call: &Call, subject: &Subject, cx: &mut Context<Self>) -> Div {
+    pub(super) fn call_phone_controls(&self, call: &Call, subject: &Subject, rows: usize, cx: &mut Context<Self>) -> Div {
         let up = in_call(call);
         // Reconnecting keeps the controls, dead; only the way out works.
         let live = call.state != CallState::Reconnecting;
@@ -134,37 +134,43 @@ impl Shell {
                     cx.notify();
                 }))
             });
+            let presenter = super::super::tiny_presenter(call).map(|p| p.id.clone());
+            let showing = presenter.as_ref().is_some_and(|id|
+                matches!(&self.call_state.focus, Some(super::super::stage::Focus::Stream(source)) if source == id));
+            let watching = presenter.is_some() && presenter == self.call_state.tiny_watched_share;
             let share = round(
                 "call-phone-share",
                 if share_on { "icons/monitor-off.svg" } else { "icons/monitor-up.svg" },
-                if share_on { "Stop share" } else { "Share" },
+                if share_on { "Stop share" } else if watching { "Show screen" } else if presenter.is_some() { "Watch" } else { "Share" },
                 if !live { Look::Unavailable } else if share_on { Look::On } else { Look::Rest },
                 SIZE,
             )
             .when(live, |button| {
-                button.on_click(cx.listener(move |this, _, _, cx| {
-                    let values = crate::gui::app::prefs::values();
-                    let (quality, resolution, fps) = if !share_on {
-                        (Some(values.share_quality()), Some(values.share_resolution()), Some(values.share_fps()))
+                button.on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(id) = &presenter {
+                        this.call_watch_user(id.clone(), cx);
+                    } else if share_on {
+                        this.tiny_stop_share(cx);
                     } else {
-                        (None, None, None)
-                    };
-                    this.call_ask(
-                        Request::Media(MediaRequest::ShareSend {
-                            on: !share_on,
-                            screen: None,
-                            quality,
-                            show_cursor: None,
-                            sound: None,
-                            preview: None,
-                            resolution,
-                            fps,
-                        }),
-                        cx,
-                    );
+                        this.tiny_share(window, cx);
+                    }
                 }))
             });
-            vec![self.call_phone_row(vec![camera, flip, share, speaker], false), self.call_phone_row(vec![mute, deafen, more, end], false)]
+            // The focused screen already has its own Grid and Stop controls.
+            let mut video = vec![camera];
+            if crate::gui::phone::HANDHELD {
+                video.push(flip);
+            }
+            if !showing {
+                video.push(share);
+            }
+            video.push(speaker);
+            if rows == 1 {
+                video.extend([mute, deafen, more, end]);
+                vec![self.call_phone_row(video, false)]
+            } else {
+                vec![self.call_phone_row(video, false), self.call_phone_row(vec![mute, deafen, more, end], false)]
+            }
         } else {
             vec![self.call_phone_row(vec![mute, speaker, deafen, more, end], false)]
         };

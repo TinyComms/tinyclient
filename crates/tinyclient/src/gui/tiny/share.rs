@@ -11,26 +11,40 @@ use crate::gui::theme::{self, Type};
 use gpui::{div, img, prelude::*, px, Context, Div, ObjectFit, SharedString, Window};
 use protocol::settings::{GLOBAL, SHARE_FPS, SHARE_QUALITY, SHARE_RESOLUTION};
 use protocol::{Content, MediaRequest, Request, ScreenSource, ShareQuality, ShareResolution, SCREENS_LIMIT};
-use std::sync::Mutex;
+use protocol::Network;
 
 /// A picture in the picker, 16:9.
 const THUMB_W: f32 = 184.;
 const THUMB_H: f32 = 104.;
 
-/// A desktop can loop back a screen or a window. A phone shares through the system picker and
-/// has no mix of its own to send.
-pub(in crate::gui) fn share_sound_offered() -> bool {
-    cfg!(any(windows, target_os = "macos", target_os = "linux")) && !crate::gui::phone::active()
+/// Tiny has no screen-audio track. Never offer a control that can't affect the call.
+fn share_sound_offered(network: Option<Network>) -> bool {
+    matches!(network, Some(Network::Discord | Network::Telegram))
+        && cfg!(any(windows, target_os = "macos", target_os = "linux"))
+        && !crate::gui::phone::HANDHELD
 }
 
-/// `Some` only where the switch is shown, so a phone's share stays the frame an older build sent.
-pub(in crate::gui) fn share_sound_flag(on: bool) -> Option<bool> {
-    share_sound_offered().then_some(on)
+/// A missing window must never silently turn into a full desktop share. Keep the selected
+/// tab if possible and require a fresh selection when changing a source that disappeared.
+fn initial_source(screens: &[ScreenSource], previous: Option<&str>, was_window: bool) -> (bool, Option<String>) {
+    let windows = screens.iter().any(|s| s.window)
+        && (was_window || screens.iter().all(|s| s.window));
+    let visible = screens.iter().filter(|s| s.window == windows);
+    let pick = match previous {
+        Some(id) => visible.into_iter().find(|s| s.id == id && s.window == was_window),
+        None if !windows && !was_window => visible.clone().find(|s| s.primary).or_else(|| visible.into_iter().next()),
+        None => None,
+    };
+    (windows, pick.map(|s| s.id.clone()))
+}
+
+fn selected_source<'a>(screens: &'a [ScreenSource], id: Option<&str>, window: bool) -> Option<&'a ScreenSource> {
+    screens.iter().find(|s| Some(s.id.as_str()) == id && s.window == window)
 }
 
 /// The picker is where a preview can be switched off. A phone shares at once and sends none.
 pub(in crate::gui) fn share_preview_offered() -> bool {
-    !crate::gui::phone::active()
+    !crate::gui::phone::HANDHELD
 }
 
 /// `Some` only where the picker is shown. Off is `Some(false)`, so Discord is not posted a preview.
@@ -38,17 +52,12 @@ pub(in crate::gui) fn share_preview_flag(on: bool) -> Option<bool> {
     share_preview_offered().then_some(on)
 }
 
-/// Draft resolution and FPS while the share picker modal is open (kept local here to avoid
-/// coupling `tiny::State` across branches; synced from/to persisted `prefs::values()`).
-static DRAFT: Mutex<(ShareResolution, u32)> = Mutex::new((ShareResolution::P1440, 60));
-
-fn draft_get() -> (ShareResolution, u32) {
-    *DRAFT.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-fn draft_set(resolution: ShareResolution, fps: u32) {
-    *DRAFT.lock().unwrap_or_else(|p| p.into_inner()) = (resolution, fps);
-}
+/// The labels describe what people are showing. Advanced controls can override any one value.
+const PRESETS: [(&str, ShareQuality, ShareResolution, u32); 3] = [
+    ("Slides & code", ShareQuality::Balanced, ShareResolution::P1440, 15),
+    ("Everyday", ShareQuality::Balanced, ShareResolution::P1080, 30),
+    ("Motion", ShareQuality::Best, ShareResolution::P1440, 60),
+];
 
 /// The picker's bitrate tiers, with what each costs in words.
 const QUALITIES: [(ShareQuality, &str, &str); 3] = [
@@ -71,6 +80,16 @@ const FPS_CHOICES: [(u32, &str, &str); 3] = [
 ];
 
 impl Shell {
+    pub(in crate::gui) fn reset_share_picker(&mut self, cx: &mut Context<Self>) {
+        self.tiny_state.screen_request = self.tiny_state.screen_request.wrapping_add(1);
+        self.tiny_state.shared = None;
+        self.tiny_state.screen_pick = None;
+        self.tiny_state.screens = None;
+        if matches!(self.tiny_state.modal, Some(Modal::Share)) {
+            self.close_modal(cx);
+        }
+    }
+
     fn sharing_now(&self) -> bool {
         self.snapshot
             .as_ref()
@@ -84,7 +103,9 @@ impl Shell {
         let quality = values.share_quality();
         let resolution = values.share_resolution();
         let fps = values.share_fps();
-        if crate::gui::phone::active() {
+        // A narrow desktop uses the phone layout too. Only a native handheld will
+        // show an OS picker when no source is specified. Desktop would share everything.
+        if crate::gui::phone::HANDHELD {
             self.call_ask(
                 Request::Media(MediaRequest::ShareSend {
                     on: true,
@@ -101,16 +122,36 @@ impl Shell {
             return;
         }
         self.tiny_state.share_quality = quality;
-        draft_set(resolution, fps);
-        let current_pick = self.tiny_state.shared.as_ref().map(|s| s.id.clone());
-        let current_window = self.tiny_state.shared.as_ref().is_some_and(|s| s.window);
+        self.tiny_state.share_resolution = resolution;
+        self.tiny_state.share_fps = fps;
+        self.tiny_state.share_advanced = false;
+        let current = self.tiny_state.shared.as_ref().filter(|_| self.sharing_now());
+        let current_pick = current.map(|s| s.id.clone());
+        let current_window = current.is_some_and(|s| s.window);
         self.tiny_state.screens = None;
-        self.tiny_state.screen_pick = current_pick.clone();
+        self.tiny_state.screen_pick = current_pick;
         self.tiny_state.screen_windows = current_window;
         self.tiny_open_modal(Modal::Share, window, cx);
+        self.refresh_share_sources(cx);
+    }
+
+    /// Re-scan after a display change or opening a new app, keeping the quality draft.
+    fn refresh_share_sources(&mut self, cx: &mut Context<Self>) {
+        self.tiny_state.screen_request = self.tiny_state.screen_request.wrapping_add(1);
+        let request = self.tiny_state.screen_request;
+        let current_pick = self.tiny_state.screen_pick.clone();
+        let current_window = self.tiny_state.screen_windows;
+        let refreshing = self.tiny_state.screens.take().is_some();
+        cx.notify();
         self.off_thread(cx, read_screens, move |this, screens, cx| {
-            let kept = current_pick.filter(|id| screens.iter().any(|s| &s.id == id));
-            this.tiny_state.screen_pick = kept.or_else(|| screens.iter().find(|screen| screen.primary).or(screens.first()).map(|screen| screen.id.clone()));
+            if this.tiny_state.screen_request != request || !matches!(this.tiny_state.modal, Some(Modal::Share)) {
+                return;
+            }
+            let (windows, pick) = initial_source(&screens, current_pick.as_deref(), current_window);
+            this.tiny_state.screen_windows = windows;
+            // If a prior scan lost the requested window, re-scanning must not select
+            // the primary display on the user's behalf.
+            this.tiny_state.screen_pick = if refreshing && current_pick.is_none() { None } else { pick };
             this.tiny_state.screens = Some(screens);
             cx.notify();
         });
@@ -118,19 +159,21 @@ impl Shell {
 
     /// Shares the selected source from the visible tab (or updates the active share live).
     fn tiny_share_picked(&mut self, cx: &mut Context<Self>) {
-        let Some(picked) = self.tiny_state.screen_pick.as_ref().and_then(|id| {
-            self.tiny_state.screens.iter().flatten().find(|screen| screen.id == *id && screen.window == self.tiny_state.screen_windows)
-        }).cloned() else {
+        let state = &self.tiny_state;
+        let Some(picked) = selected_source(state.screens.as_deref().unwrap_or_default(),
+            state.screen_pick.as_deref(), state.screen_windows).cloned() else {
             return;
         };
         let screen = Some(picked.id.clone());
         self.tiny_state.shared = Some(picked);
         self.close_modal(cx);
         let quality = self.tiny_state.share_quality;
-        let (resolution, fps) = draft_get();
+        let resolution = self.tiny_state.share_resolution;
+        let fps = self.tiny_state.share_fps;
         let show_cursor = Some(self.tiny_state.share_cursor);
-        let sound = share_sound_flag(self.tiny_state.share_sound);
-        let preview = share_preview_flag(self.tiny_state.share_preview);
+        let network = self.snapshot.as_ref().and_then(|s| s.call.as_ref()).map(|c| c.conversation.network);
+        let sound = share_sound_offered(network).then_some(self.tiny_state.share_sound);
+        let preview = (network == Some(Network::Discord)).then(|| share_preview_flag(self.tiny_state.share_preview)).flatten();
         let mut values = prefs::values();
         values.set(GLOBAL, SHARE_QUALITY, Some(quality.as_str().to_owned()));
         values.set(GLOBAL, SHARE_RESOLUTION, Some(resolution.as_str().to_owned()));
@@ -160,7 +203,7 @@ impl Shell {
     }
 
     pub(in crate::gui) fn tiny_stop_share(&mut self, cx: &mut Context<Self>) {
-        self.tiny_state.shared = None;
+        self.reset_share_picker(cx);
         self.call_ask(
             Request::Media(MediaRequest::ShareSend {
                 on: false,
@@ -181,9 +224,9 @@ impl Shell {
         let state = &self.tiny_state;
         let has_windows = state.screens.iter().flatten().any(|screen| screen.window);
         let windows = state.screen_windows && has_windows;
-        let tabs = has_windows.then(|| {
+        let has_displays = state.screens.iter().flatten().any(|screen| !screen.window);
+        let tabs = (has_windows && has_displays).then(|| {
             segmented()
-                .mt(px(14.))
                 .child(segment("tiny-share-screens", "Screens", !windows).on_click(cx.listener(|this, _, _, cx| {
                     if this.tiny_state.screen_windows {
                         this.tiny_state.screen_windows = false;
@@ -208,7 +251,7 @@ impl Shell {
             Some(screens) => div()
                 .id("tiny-share-list")
                 .mt(px(12.))
-                .max_h(px(2. * (THUMB_H + 48.) + 12.))
+                .max_h(px(if state.share_advanced { THUMB_H + 54. } else { 2. * (THUMB_H + 48.) + 12. }))
                 .overflow_y_scroll()
                 .flex()
                 .flex_wrap()
@@ -217,40 +260,60 @@ impl Shell {
                 .into_any_element(),
         };
         // Resolution, frame rate, bitrate/quality, and pointer controls.
-        let (draft_res, draft_fps) = draft_get();
+        let (draft_res, draft_fps) = (state.share_resolution, state.share_fps);
+        let resolution = RESOLUTIONS.iter().find(|(r, _, _)| *r == draft_res).map_or("Source", |r| r.1);
+        let summary = format!("{resolution} · {draft_fps} fps · {:.1} Mb/s", state.share_quality.bps() as f32 / 1_000_000.);
+        let presets = div().mt(px(14.)).flex().flex_wrap().items_center().gap(px(8.))
+            .child(segmented().children(PRESETS.iter().map(|&(label, quality, res, fps)| {
+                let active = (state.share_quality, draft_res, draft_fps) == (quality, res, fps);
+                segment(SharedString::from(format!("tiny-share-preset-{label}")), label, active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tiny_state.share_quality = quality;
+                        this.tiny_state.share_resolution = res;
+                        this.tiny_state.share_fps = fps;
+                        cx.notify();
+                    }))
+            })))
+            .child(div().flex_1().min_w_0().truncate().type_small().text_color(theme::text_soft()).child(summary))
+            .child(button("tiny-share-advanced", ButtonKind::Ghost, if state.share_advanced { "Less" } else { "Advanced" })
+                .h(px(28.)).on_click(cx.listener(|this, _, _, cx| {
+                    this.tiny_state.share_advanced = !this.tiny_state.share_advanced;
+                    cx.notify();
+                })));
         let resolution_row = div()
             .mt(px(14.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(10.))
             .child(div().w(px(76.)).flex_none().type_ui().text_color(theme::text_soft()).child("Resolution"))
             .child(segmented().children(RESOLUTIONS.iter().map(|&(res, label, hint)| {
                 segment(SharedString::from(format!("tiny-share-res-{label}")), label, draft_res == res)
                     .tooltip(crate::gui::components::tip(hint, None))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let (_, fps) = draft_get();
-                        draft_set(res, fps);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tiny_state.share_resolution = res;
                         cx.notify();
                     }))
             })));
         let fps_row = div()
             .mt(px(8.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(10.))
             .child(div().w(px(76.)).flex_none().type_ui().text_color(theme::text_soft()).child("Frame rate"))
             .child(segmented().children(FPS_CHOICES.iter().map(|&(fps, label, hint)| {
                 segment(SharedString::from(format!("tiny-share-fps-{fps}")), label, draft_fps == fps)
                     .tooltip(crate::gui::components::tip(hint, None))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let (res, _) = draft_get();
-                        draft_set(res, fps);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tiny_state.share_fps = fps;
                         cx.notify();
                     }))
             })));
         let quality_row = div()
             .mt(px(8.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(10.))
             .child(div().w(px(76.)).flex_none().type_ui().text_color(theme::text_soft()).child("Bitrate"))
@@ -259,7 +322,6 @@ impl Shell {
                     .tooltip(crate::gui::components::tip(hint, None))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tiny_state.share_quality = quality;
-                        draft_set(quality.default_resolution(), quality.default_fps());
                         cx.notify();
                     }))
             })));
@@ -281,7 +343,8 @@ impl Shell {
                     cx.notify();
                 }))));
         // The screen's own sound. Hidden where there is no loopback. The call is left out of it.
-        let sound = share_sound_offered().then(|| {
+        let network = self.snapshot.as_ref().and_then(|s| s.call.as_ref()).map(|c| c.conversation.network);
+        let sound = share_sound_offered(network).then(|| {
             div()
                 .mt(px(10.))
                 .flex()
@@ -299,12 +362,7 @@ impl Shell {
                     }))))
         });
         // A small picture of the share, posted to Discord outside the encrypted stream.
-        let is_discord_call = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.call.as_ref())
-            .is_some_and(|call| call.conversation.network == protocol::Network::Discord);
-        let preview = (share_preview_offered() && is_discord_call).then(|| {
+        let preview = (share_preview_offered() && network == Some(Network::Discord)).then(|| {
             div()
                 .mt(px(10.))
                 .flex()
@@ -327,8 +385,15 @@ impl Shell {
                 .child(div().whitespace_normal().type_small().text_color(theme::text_faint()).child("A small picture of this share, sent to Discord outside the encrypted stream."))
         });
         let updating = self.sharing_now();
-        let verb = if updating { "Apply" } else { "Share" };
-        let ready = state.screen_pick.is_some();
+        let selected = selected_source(state.screens.as_deref().unwrap_or_default(), state.screen_pick.as_deref(), windows);
+        let verb = if updating { "Apply changes" } else if windows { "Share window" } else { "Share screen" };
+        let ready = selected.is_some();
+        let notice = match selected {
+            Some(source) if source.window => format!("Only this window will be visible · {}", source.name),
+            Some(source) => format!("Everything on {} will be visible, including notifications.", source.name),
+            None if windows => "Choose a window to share.".into(),
+            None => "Choose a display to share.".into(),
+        };
         let go = if ready && !self.tiny_state.busy {
             button("tiny-share-go", ButtonKind::Primary, verb).h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.tiny_share_picked(cx))).into_any_element()
         } else {
@@ -337,16 +402,23 @@ impl Shell {
         modal(if updating { "Screen share settings" } else { "Share your screen" })
             // Three cards a row, with room for the list's scroll bar.
             .w(px(3. * (THUMB_W + 16.) + 2. * 12. + 40. + 16.))
-            .child(div().mt(px(6.)).whitespace_normal().type_ui().text_color(theme::text_soft()).child(if updating {
-                "Change what you're sharing, resolution, frame rate, bitrate, or pointer live."
-            } else {
-                "Pick what everyone in the call can watch, and choose resolution, frame rate, and bitrate."
-            }))
-            .children(tabs)
+            .child(div().mt(px(6.)).whitespace_normal().type_ui().text_color(theme::text_soft())
+                .child(if updating { "Your current share stays live until you apply changes." }
+                    else { "Choose a window for privacy, or a whole screen to switch between apps." }))
+            .when(state.screens.is_some(), |panel| panel.child(
+                div().mt(px(12.)).flex().flex_wrap().items_center().justify_between().gap(px(6.))
+                    .children(tabs)
+                    .child(button("tiny-share-refresh", ButtonKind::Ghost, "Refresh")
+                        .h(px(28.)).on_click(cx.listener(|this, _, _, cx| this.refresh_share_sources(cx)))),
+            ))
             .child(body)
-            .child(resolution_row)
-            .child(fps_row)
-            .child(quality_row)
+            .when(state.screens.as_ref().is_some_and(|s| !s.is_empty()), |picker| {
+                picker.child(div().mt(px(10.)).min_w_0().flex().items_center().gap(px(6.))
+                    .child(glyph(if windows { "icons/square.svg" } else { "icons/monitor-up.svg" }, 14., theme::text_soft()))
+                    .child(div().min_w_0().whitespace_normal().type_small().text_color(theme::text_soft()).child(notice)))
+            })
+            .child(presets)
+            .when(state.share_advanced, |picker| picker.child(resolution_row).child(fps_row).child(quality_row))
             .child(pointer)
             .children(sound)
             .children(preview)
@@ -371,6 +443,9 @@ impl Shell {
         };
         div()
             .id(SharedString::from(format!("tiny-share-{}", screen.id)))
+            .role(gpui::Role::Button)
+            .aria_label(format!("{}{}", screen.name, if picked { ", selected" } else { "" }))
+            .tooltip(crate::gui::components::tip(screen.name.clone(), None))
             .w(px(THUMB_W + 16.))
             .p(px(6.))
             .rounded(px(10.))
@@ -403,20 +478,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn share_sound_is_sent_only_where_the_switch_is_shown() {
-        let offered = cfg!(any(windows, target_os = "macos", target_os = "linux")) && !crate::gui::phone::active();
-        assert_eq!(share_sound_offered(), offered);
-        if offered {
-            assert_eq!(share_sound_flag(true), Some(true));
-            assert_eq!(share_sound_flag(false), Some(false));
-        } else {
-            assert_eq!(share_sound_flag(true), None);
-        }
+    fn sound_requires_a_supported_network_and_desktop_capture() {
+        assert!(!share_sound_offered(Some(Network::Tiny)));
+        assert!(!share_sound_offered(None));
+        let desktop = cfg!(any(windows, target_os = "macos", target_os = "linux"));
+        assert_eq!(share_sound_offered(Some(Network::Discord)), desktop);
+        assert_eq!(share_sound_offered(Some(Network::Telegram)), desktop);
+    }
+
+    #[test]
+    fn a_missing_window_never_falls_back_to_the_desktop() {
+        let screen = ScreenSource { id: "display:1".into(), primary: true, ..Default::default() };
+        let window = ScreenSource { id: "window:7".into(), window: true, ..Default::default() };
+        let all = [screen, window];
+        assert_eq!(initial_source(&all, None, false), (false, Some("display:1".into())));
+        assert_eq!(initial_source(&all, Some("window:7"), true), (true, Some("window:7".into())));
+        assert_eq!(initial_source(&all, Some("window:3"), true), (true, None));
+        assert_eq!(initial_source(&all[..1], Some("window:7"), true), (false, None));
+        assert_eq!(initial_source(&all[..1], None, true), (false, None));
+        assert_eq!(initial_source(&all[1..], None, false), (true, None));
+        assert!(selected_source(&all, Some("display:1"), true).is_none());
     }
 
     #[test]
     fn share_preview_is_sent_only_where_the_picker_is_shown() {
-        let offered = !crate::gui::phone::active();
+        let offered = !crate::gui::phone::HANDHELD;
         assert_eq!(share_preview_offered(), offered);
         if offered {
             assert_eq!(share_preview_flag(true), Some(true));

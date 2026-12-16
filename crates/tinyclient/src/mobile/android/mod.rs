@@ -23,6 +23,7 @@ mod location;
 #[cfg(feature = "demo")]
 mod loopback;
 mod natives;
+pub(crate) use natives::back_events;
 mod qr;
 mod selfie;
 mod selftest;
@@ -40,6 +41,7 @@ use std::sync::Arc;
 
 /// Registers the Android platform and web sign-in, and routes the call screen's hooks.
 pub fn register() {
+    BAR_THEME.store(0, Ordering::Relaxed);
     let phone = Arc::new(Android);
     mediad::platform::register(phone.clone());
     protocol::web_sign_in::register(phone);
@@ -76,6 +78,23 @@ fn route_number(route: hooks::Route) -> i32 {
         hooks::Route::Bluetooth => BLUETOOTH,
         hooks::Route::Wired => WIRED,
     }
+}
+
+static BAR_THEME: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn system_bars(light: bool) {
+    let next = if light { 1 } else { 2 };
+    if BAR_THEME.load(Ordering::Relaxed) != next {
+        BAR_THEME.store(next, Ordering::Relaxed);
+        let _ = jvm::call("system bars", |env| {
+            jvm::call_static(env, PLATFORM, "systemBars", "(Z)V", &[JValue::Bool(light.into())]).map(|_| ())
+        });
+    }
+}
+
+pub(crate) fn leave_task() {
+    // Java posts to the UI thread and never waits on it.
+    let _ = jvm::call("leave task", |env| jvm::call_static(env, PLATFORM, "leaveTask", "()V", &[]).map(|_| ()));
 }
 
 fn open_settings() {

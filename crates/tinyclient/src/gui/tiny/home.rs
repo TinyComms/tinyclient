@@ -18,6 +18,7 @@ use super::settings::{self, audit_collapse, audit_icon, audit_sentence, Page as 
 use super::Page;
 use crate::gui::components::{button, button_disabled, button_with_icon, glyph, icon_button, tip, Avatar, ButtonKind, Shape};
 use crate::gui::state::Shell;
+use crate::gui::phone;
 use crate::gui::theme::{self, Type};
 use crate::gui::time;
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, MouseButton, MouseDownEvent, SharedString, Window};
@@ -434,7 +435,12 @@ impl Shell {
         let filter = clamp_filter(self.tiny_state.home_filter, &offered);
         let at = now();
 
-        let mut column = div().w_full().max_w(px(READABLE)).px(px(32.)).pt(px(24.)).pb(px(40.)).flex().flex_col().gap(px(24.)).child(self.tiny_home_header(page, tier, cx));
+        let compact = phone::active();
+        let mut column = div().w_full().max_w(px(READABLE))
+            .px(px(if compact { 16. } else { 32. }))
+            .pt(px(if compact { 16. } else { 24. }))
+            .pb(px(24.)).flex().flex_col().gap(px(if compact { 20. } else { 24. }))
+            .child(self.tiny_home_header(page, tier, cx));
         // A device of the person that this one did not add: said here too, where it is seen.
         if let Some(notice) = super::settings::linking::added_notice("tiny-home-added", &page.community.new_devices, cx) {
             column = column.child(notice);
@@ -469,7 +475,7 @@ impl Shell {
         let server = page.community.server.as_ref();
         let description = server.map(|server| server.description.trim().to_owned()).filter(|words| !words.is_empty());
         let welcome = server.map(|server| server.welcome.trim().to_owned()).filter(|words| !words.is_empty());
-        let avatar = Avatar::named(&page.name, 48.).shape(Shape::Place).image_at(page.icon()).build();
+        let compact = phone::active();
 
         // The role this account holds here, its dot in the role's colour, leading the counts.
         let held = page.community.member(page.me).and_then(|me| model::header_role(page.community, me));
@@ -485,15 +491,17 @@ impl Shell {
             .type_small()
             .text_color(theme::text_faint())
             .when_some(role_color, |line, color| line.child(div().size(px(8.)).flex_none().rounded_full().bg(color)))
-            .child(div().flex_none().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(role_name))
-            .child(div().min_w_0().truncate().child(format!("· {}", counts(page))));
+            .when(compact, |line| line.flex_wrap())
+            .child(div().max_w_full().truncate().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(role_name))
+            .child(div().min_w_0().when(!compact, |label| label.truncate()).child(format!("· {}", counts(page))));
 
-        let mut actions = div().flex_none().flex().items_center().gap(px(6.));
+        let mut actions = div().flex_none().flex().flex_wrap().items_center().gap(px(6.)).max_w_full();
         if let Some(default) = server.and_then(|server| server.default_room_id.as_ref()).and_then(|id| page.community.rooms.iter().find(|room| room.id == *id)) {
             if page.mine != Some(default.id.as_str()) && page.community.allowed("community.calls.join") {
                 let room_id = default.id.clone();
                 actions = actions.child(
                     button_with_icon("tiny-home-default", ButtonKind::Secondary, "icons/volume-2.svg", format!("Join {}", default.name))
+                        .when(compact, |button| button.min_h(px(44.)).max_w_full().truncate())
                         .on_click(cx.listener(move |this, _, _, cx| this.tiny_join(room_id.clone(), cx))),
                 );
             }
@@ -501,38 +509,32 @@ impl Shell {
         if page.may.invite {
             actions = actions.child(
                 button_with_icon("tiny-home-invite", ButtonKind::Secondary, "icons/user-plus.svg", "Invite")
+                    .when(compact, |button| button.min_h(px(44.)))
                     .on_click(cx.listener(|this, _, window, cx| this.tiny_open_modal(super::Modal::Invite, window, cx))),
             );
         }
         actions = actions.child(
             icon_button("tiny-home-settings", "icons/settings.svg", false)
+                .aria_label("Server settings")
+                .when(compact, |button| button.size(px(44.)))
                 .tooltip(tip("Server settings", None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.tiny_open_settings(SettingsPage::Overview, None, window, cx))),
         );
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(avatar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(div().min_w_0().truncate().type_headline().text_color(theme::text()).child(page.name.clone()))
-                            .child(facts),
-                    )
-                    .child(actions),
-            )
-            .children(description.map(|words| div().id("tiny-home-description").line_clamp(2).type_ui().text_color(theme::text_soft()).tooltip(tip(words.clone(), None)).child(words)))
+        // On phones the server switcher above the tabs already names this server.
+        let identity = if compact {
+            div().flex().flex_col().gap(px(10.)).child(facts).child(actions)
+        } else {
+            div().flex().items_center().gap(px(12.))
+                .child(Avatar::named(&page.name, 48.).shape(Shape::Place).image_at(page.icon()).build())
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+                    .child(div().min_w_0().truncate().type_headline().text_color(theme::text()).child(page.name.clone()))
+                    .child(facts))
+                .child(actions)
+        };
+        div().flex().flex_col().gap(px(12.))
+            .child(identity)
+            .children(description.map(|words| div().id("tiny-home-description").when(!compact, |label| label.line_clamp(2).tooltip(tip(words.clone(), None))).type_ui().text_color(theme::text_soft()).child(words)))
             .children(welcome.map(home_welcome))
     }
 
@@ -579,6 +581,7 @@ impl Shell {
         } else {
             let room_id = room.id.clone();
             button(SharedString::from(format!("tiny-home-join-{}", room.id)), ButtonKind::Secondary, "Join")
+                .when(phone::active(), |button| button.min_h(px(44.)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -691,7 +694,8 @@ impl Shell {
                 .id(SharedString::from(format!("tiny-home-filter-{}", chip.label())))
                 .role(gpui::Role::Button)
                 .aria_label(chip.label())
-                .h(px(24.))
+                .min_h(px(if phone::active() { 44. } else { 24. }))
+                .when(phone::active(), |button| button.min_w(px(76.)).justify_center())
                 .px(px(10.))
                 .rounded_full()
                 .flex()
@@ -709,7 +713,7 @@ impl Shell {
         }));
         let items = build_timeline(page.community, chats, &page.may, tier, filter);
         log_shown(filter, &items);
-        let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Activity", None)).when(offered.len() > 1, |section| section.child(chips));
+        let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Recent activity", None)).when(offered.len() > 1, |section| section.child(chips));
         if items.is_empty() {
             return section.child(settings::card().px(px(16.)).py(px(16.)).type_ui().text_color(theme::text_soft()).child(if filter == Filter::All {
                 "Nothing here yet. Messages, joins and calls will show up as they happen."
@@ -728,7 +732,7 @@ impl Shell {
                 div()
                     .id("tiny-home-audit-log")
                     .role(gpui::Role::Button)
-                    .h(px(28.))
+                    .h(px(if phone::active() { 44. } else { 28. }))
                     .px(px(8.))
                     .ml(px(-8.))
                     .rounded(px(theme::R_CONTROL))
@@ -797,7 +801,8 @@ impl Shell {
                     .flex_col()
                     .gap(px(1.))
                     .child(line)
-                    .children(detail.map(|words| div().min_w_0().truncate().type_small().text_color(theme::text_soft()).child(words))),
+                    .children(detail.map(|words| div().min_w_0().when(!phone::active(), |label| label.truncate()).when(phone::active(), |label| label.line_clamp(2)).type_small().text_color(theme::text_soft()).child(words)))
+                    .when(phone::active(), |row| row.child(div().type_micro().text_color(theme::text_faint()).child(time::clock(item.at)))),
             )
             .children(pill.map(|count| {
                 div()
@@ -815,7 +820,7 @@ impl Shell {
                     .text_color(theme::accent_text())
                     .child(count.to_string())
             }))
-            .child(
+            .when(!phone::active(), |row| row.child(
                 div()
                     .id(SharedString::from(format!("tiny-home-time-{}", item.id)))
                     .flex_none()
@@ -823,7 +828,7 @@ impl Shell {
                     .text_color(theme::text_faint())
                     .tooltip(tip(time::tooltip(item.at), None))
                     .child(time::clock(item.at)),
-            )
+            ))
             .into_any_element()
     }
 }
@@ -832,7 +837,7 @@ impl Shell {
 fn call_row(id: SharedString, first: bool) -> gpui::Stateful<Div> {
     div()
         .id(id)
-        .h(px(40.))
+        .min_h(px(if phone::active() { 52. } else { 40. }))
         .px(px(12.))
         .when(!first, |row| row.border_t_1().border_color(theme::hairline()))
         .flex()

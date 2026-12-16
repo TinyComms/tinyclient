@@ -791,6 +791,7 @@ fn lan_add() -> Result<(), String> {
     let Response::TransferApplied { shell_prefs, outcomes } = applied else {
         return Err(format!("device-transfer: apply answered {applied:?}"));
     };
+    check(!new.dir.join("transfer-staging").read_dir().map(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())))).unwrap_or(false), "the staging folder is gone")?;
     let done = wait_for(&a, "the old device's done", at(DeviceTransferPhase::Done))?;
     check(!done.outcomes.is_empty(), "the old device lists the outcomes")?;
 
@@ -824,7 +825,6 @@ fn lan_add() -> Result<(), String> {
     check(lock(&new.curated).0.iter().any(|key| key.id == "c1") && lock(&new.curated).1.iter().any(|(_, group)| group == "voice"), "stars and collapsed groups came")?;
     check(lock(&old.retired).is_empty() && old.revoked.load(Ordering::SeqCst) == 0, "Add mode signs nothing out")?;
     check(old.siblings.load(Ordering::SeqCst) == 1, "the old device checked its new sibling")?;
-    check(!new.dir.join("transfer-staging").read_dir().map(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())))).unwrap_or(false), "the staging folder is gone")?;
     Ok(())
 }
 

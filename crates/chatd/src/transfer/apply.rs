@@ -147,6 +147,11 @@ pub(crate) fn run_new(session: &Arc<Session>, link: &mut dyn Link, channel: &mut
         let policy = session.wait_for(PERSON, |inner| inner.apply.take())?;
         session.show(|view| view.phase = DeviceTransferPhase::Applying);
         let (shell_prefs, outcomes, results) = commit(host.as_ref(), incoming, policy, channel.session_id());
+        // TransferApply can return as soon as applied is set. Finish staging cleanup first.
+        // A cleanup error cannot undo accounts that have already been committed.
+        if let Err(err) = std::fs::remove_dir_all(&dir) {
+            tracing::warn!("chatd: transfer: could not remove the staging folder: {err}");
+        }
         // Written in already: the old device not hearing it does not undo that here. It keeps
         // everything it has (a Move it cannot confirm signs nothing out).
         session.inner().applied = Some(Ok((shell_prefs, outcomes.clone())));
@@ -161,12 +166,12 @@ pub(crate) fn run_new(session: &Arc<Session>, link: &mut dyn Link, channel: &mut
         Ok(())
     })();
     if let Err(why) = &result {
+        let _ = std::fs::remove_dir_all(&dir);
         let mut inner = session.inner();
         if inner.apply.is_some() || inner.view.phase == DeviceTransferPhase::Applying {
             inner.applied = Some(Err(why.clone()));
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     result
 }
 

@@ -30,11 +30,23 @@ const BLOCKED_NOTICE: &str = "The server turned this call's encryption off. Noth
 struct Video {
     share_encode: bool,
     camera_encode: bool,
-    share_decodes: Vec<String>,
+    decodes: Vec<VideoStream>,
     speaker_decode: Option<String>,
 }
 
 impl Video {
+    /// A presenter can be watched twice, once for their screen and once for their camera.
+    fn watch(&mut self, accepted: &[protocol::WatchSource], tiny: bool) {
+        self.decodes = accepted.iter().filter_map(|source| {
+            let content = match source.kind {
+                protocol::PictureKind::Share => Content::Share,
+                protocol::PictureKind::Camera if tiny => Content::Camera,
+                protocol::PictureKind::Camera => return None,
+            };
+            Some(VideoStream { direction: Direction::Decode, content, source: source.user_id.clone() })
+        }).collect();
+    }
+
     fn streams(&self) -> Vec<VideoStream> {
         let decode = |content: Content, source: &Option<String>| {
             source.clone().map(|source| VideoStream {
@@ -49,11 +61,7 @@ impl Video {
         encode(self.share_encode, Content::Share)
             .into_iter()
             .chain(encode(self.camera_encode, Content::Camera))
-            .chain(self.share_decodes.iter().cloned().map(|source| VideoStream {
-                direction: Direction::Decode,
-                content: Content::Share,
-                source,
-            }))
+            .chain(self.decodes.iter().cloned())
             .chain(decode(Content::Speaker, &self.speaker_decode))
             .collect()
     }
@@ -177,33 +185,28 @@ impl Call {
                     Some(user_id) => tracing::info!(user_id = %user_id, "watch on"),
                     None => tracing::info!("watch off"),
                 }
-                self.video.share_decodes = source.clone().into_iter().collect();
+                let mut sources: Vec<_> = source.into_iter().map(|user_id| protocol::WatchSource {
+                    user_id,
+                    kind: protocol::PictureKind::Share,
+                    size: protocol::WatchSize::Large,
+                }).collect();
+                self.video.watch(&sources, self.tiny.is_some());
                 if self.voice.is_some() || self.tiny.is_some() {
-                    self.controls.set_watch(source.is_some());
-                    self.controls.set_watch_sources(
-                        source
-                            .map(|user_id| protocol::WatchSource {
-                                user_id,
-                                kind: protocol::PictureKind::Share,
-                                size: protocol::WatchSize::Large,
-                            })
-                            .into_iter()
-                            .collect(),
-                    );
+                    let on = !sources.is_empty();
+                    // Before explicit Watch, a Tiny peer's sole slot follows the SFU.
+                    if self.tiny.is_some() {
+                        sources.clear();
+                    }
+                    self.controls.set_watch_sources(on, sources);
                 }
             }
             MediaRequest::Watch { sources } => {
                 let (max_large, max_small) = crate::video::default_budget();
                 let (accepted, refused) = crate::video::apply_watch_budget(&sources, max_large, max_small);
                 tracing::info!(accepted = accepted.len(), refused = refused.len(), "watch list");
-                self.video.share_decodes = accepted
-                    .iter()
-                    .filter(|s| s.kind == protocol::PictureKind::Share)
-                    .map(|s| s.user_id.clone())
-                    .collect();
+                self.video.watch(&accepted, self.tiny.is_some());
                 if self.voice.is_some() || self.tiny.is_some() {
-                    self.controls.set_watch(!accepted.is_empty());
-                    self.controls.set_watch_sources(accepted);
+                    self.controls.set_watch_sources(!accepted.is_empty(), accepted);
                     out::send(&MediaResponse::WatchRefused { refused });
                 }
             }
@@ -369,7 +372,11 @@ impl Call {
                 return MediaResponse::Done;
             }
             MediaRequest::TinyRenegotiation { sdp } => {
-                self.controls.picture_answer(sdp);
+                self.controls.picture_answer(Ok(sdp));
+                return MediaResponse::Done;
+            }
+            MediaRequest::TinyRenegotiationFailed { detail } => {
+                self.controls.picture_answer(Err(detail));
                 return MediaResponse::Done;
             }
             MediaRequest::TinyPicture { picture } => {
@@ -791,7 +798,63 @@ impl Call {
                 return MediaResponse::Done;
             }
         }
+        // Tiny's capture loop can also stop a track, e.g. when the server refused a start.
+        // A subsequent Watch or Streams must not advertise that track again.
+        if self.tiny.is_some() {
+            self.video.share_encode = self.controls.share();
+            self.video.camera_encode = self.controls.camera();
+        }
         MediaResponse::Streams { video: self.video.streams() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiny_reports_the_accepted_camera_and_screen_separately_until_watch_changes() {
+        use protocol::{PictureKind, WatchSize, WatchSource};
+        let mut call = Call { tiny: Some("ada".into()), ..Default::default() };
+        let source = |kind, size| WatchSource { user_id: "bea".into(), kind, size };
+        let camera = source(PictureKind::Camera, WatchSize::Small);
+        let share = source(PictureKind::Share, WatchSize::Large);
+        let decode = |content| VideoStream { direction: Direction::Decode, content, source: "bea".into() };
+        call.video.watch(&[share, camera.clone()], true);
+        assert_eq!(call.video.streams(), [decode(Content::Share), decode(Content::Camera)]);
+        call.video.watch(&[camera], true);
+        assert_eq!(call.video.streams(), [decode(Content::Camera)]);
+        call.apply(MediaRequest::ShareWatch { source: Some("bea".into()) });
+        assert_eq!(call.video.streams(), [decode(Content::Share)]);
+        call.video.watch(&[], true);
+        assert!(call.video.streams().is_empty());
+    }
+
+    #[test]
+    fn a_legacy_share_watch_keeps_the_tiny_servers_auto_selection() {
+        let mut call = Call { tiny: Some("ada".into()), ..Default::default() };
+        call.apply(MediaRequest::ShareWatch { source: Some("bea".into()) });
+        assert!(call.controls.tiny_watch().is_some_and(|sources| sources.is_empty()));
+        call.apply(MediaRequest::ShareWatch { source: None });
+        assert!(call.controls.tiny_watch().is_none());
+    }
+
+    #[test]
+    fn a_tiny_share_stop_preserves_the_camera_and_never_revives_a_failed_track() {
+        let mut call = Call { tiny: Some("ada".to_owned()), ..Default::default() };
+        call.controls.set_share(true);
+        call.controls.set_camera(true);
+        let stopped = call.apply(MediaRequest::ShareSend {
+            on: false, screen: None, quality: None, show_cursor: None, sound: None,
+            preview: None, resolution: None, fps: None,
+        });
+        let MediaResponse::Streams { video } = stopped else { panic!("expected a stream list") };
+        assert!(!call.controls.share() && call.controls.camera());
+        assert_eq!(video.len(), 1);
+        assert_eq!(video[0].content, Content::Camera);
+        // The capture thread can turn off an encoder after the original request returned.
+        call.controls.set_camera(false);
+        assert!(matches!(call.apply(MediaRequest::Streams), MediaResponse::Streams { video } if video.is_empty()));
     }
 }
 

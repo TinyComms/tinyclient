@@ -818,7 +818,7 @@ pub enum Event {
     PhoneRingStopped(Key),
     Activated(Activation),
     Test(Sender<(bool, String)>),
-    /// S11: a sound, played once whatever S1 says.
+    /// S11: a sound, played once whatever S1 says. "none" stops any current preview.
     Play(String),
     /// Tactile call lifecycle feedback (e.g., accept / decline), played when sounds are on.
     CallFeedback(&'static str),
@@ -931,6 +931,9 @@ fn moment(hub: &Hub, conversation: &Key, notes: &Notes, values: &Values, at: Ins
 
 /// One sound through mediad. A ring is kept so it can be stopped.
 fn play(word: &str, volume: u32, repeat: Option<u64>, limit: u64) -> Option<MediaChild> {
+    if volume == 0 {
+        return None;
+    }
     let mediad = crate::media::mediad_path().ok()?;
     let mut command = Command::new(mediad);
     command.arg("--sound").arg(word).arg(volume.min(100).to_string()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -992,6 +995,14 @@ fn stop(child: &mut Option<MediaChild>) {
     }
 }
 
+/// S11 has its own player. Stop it before starting another sample and leave real alerts alone.
+fn replace_preview(preview: &mut Option<MediaChild>, word: &str, start: impl FnOnce() -> Option<MediaChild>) {
+    stop(preview);
+    if word != "none" {
+        *preview = start();
+    }
+}
+
 /// Stops the ring back, if one is playing.
 fn stop_back(back: &mut Option<(String, MediaChild)>) {
     if let Some((_, mut child)) = back.take() {
@@ -1007,6 +1018,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
     let mut back: Option<(String, MediaChild)> = None;
     let mut was_ringing_out = false;
     let mut playing: Vec<MediaChild> = Vec::new();
+    let mut preview: Option<MediaChild> = None;
     loop {
         let event = match reminder_wait(hub) {
             Some(wait) => match told.recv_timeout(wait) {
@@ -1021,6 +1033,9 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
             },
         };
         playing.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        if preview.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None))) {
+            preview = None;
+        }
         // Rows change many times a second; most need no settings at all.
         let busy = match &event {
             Event::Row(conversation) => !notes.has(conversation),
@@ -1222,7 +1237,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
                 }
                 let _ = answer.send((posted, detail));
             }
-            Event::Play(word) => playing.extend(play(&word, volume, None, 0)),
+            Event::Play(word) => replace_preview(&mut preview, &word, || play(&word, volume, None, 0)),
             Event::CallFeedback(word) => {
                 if values.on(settings::SOUNDS) {
                     playing.extend(play(word, volume, None, 0));
@@ -1244,6 +1259,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
             }
         }
     }
+    stop(&mut preview);
 }
 
 /// How long the notification thread sleeps before a reminder needs it: until the earliest one

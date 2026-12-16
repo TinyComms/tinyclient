@@ -969,6 +969,13 @@ pub struct Painted {
     pub generation: u64,
 }
 
+/// The GUI follows a user and media kind across receive slots. Assign the number before
+/// handing the frame to a JPEG worker so a slow older job can never outrank a newer frame.
+fn received_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Maximum painted dimensions for small multi-stream camera tiles.
 pub const SMALL_TILE: (u32, u32) = (320, 180);
 

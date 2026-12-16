@@ -180,8 +180,6 @@ pub(super) struct Open {
     kind: ConversationKind,
     /// My own id on this account.
     me: String,
-    /// The conversation's picture: a direct one's is the other person's.
-    picture: Option<MediaFile>,
     /// Where the user had read to on opening. The "New" line stays there until they leave.
     last_read: Option<String>,
     marker_known: bool,
@@ -620,17 +618,10 @@ pub struct Pane {
     transcribing: HashSet<(String, usize)>,
     /// That press was a round video message, so it plays in the circle when the file lands.
     round_after: bool,
-    /// The round note muted autoplay started, stopped once it leaves the screen.
-    round_auto: Option<String>,
-    /// The round tile under the pointer, for hover autoplay.
-    round_hover: Option<String>,
+    /// Per-message playback controls and the bounds actually painted in the list.
+    inline: video::Inline,
     /// The JPEG currently drawn in a round note, so the one before it can be dropped.
     round_frame: Option<(String, String)>,
-    /// Bumped at each draw. A round tile sets [`Self::round_mark`] to it while it is laid out.
-    round_stamp: u64,
-    round_mark: u64,
-    /// Draws in a row that did not lay the round tile out. A few of them and muted autoplay stops.
-    round_miss: u8,
     /// Clip attachment file ids whose full transcript panel is expanded.
     transcript_open: HashSet<String>,
     /// Lazily parsed WebVTT lines keyed by VTT `MediaFile::id`.
@@ -796,12 +787,8 @@ impl Pane {
             transcript_collapsed: HashSet::new(),
             transcribing: HashSet::new(),
             round_after: false,
-            round_auto: None,
-            round_hover: None,
+            inline: video::Inline::default(),
             round_frame: None,
-            round_stamp: 0,
-            round_mark: 0,
-            round_miss: 0,
             transcript_open: HashSet::new(),
             transcripts: HashMap::new(),
             captions_on: HashSet::new(),
@@ -1050,7 +1037,7 @@ impl Pane {
         .detach();
     }
 
-    /// Shows this conversation. The same one again only takes its new title, picture and the
+    /// Shows this conversation. The same one again only takes its new title and the
     /// mark on my newest message.
     /// `typing`: it has a composer, which takes the focus; otherwise the messages do.
     fn show(
@@ -1058,7 +1045,6 @@ impl Pane {
         conversation: &Conversation,
         me: &str,
         can: protocol::Capabilities,
-        picture: Option<MediaFile>,
         typing: bool,
         gated: bool,
         cx: &mut Context<Self>,
@@ -1068,7 +1054,6 @@ impl Pane {
         if let Some(open) = self.open.as_mut().filter(|open| open.key == conversation.key) {
             let unlocked = open.gated && !gated;
             if open.title != conversation.title
-                || open.picture != picture
                 || open.receipt != receipt
                 || open.can != can
                 || open.rights != conversation.rights
@@ -1083,7 +1068,6 @@ impl Pane {
                 || open.encrypted != encrypted
             {
                 open.title.clone_from(&conversation.title);
-                open.picture = picture;
                 open.receipt = receipt;
                 open.can = can;
                 open.rights = conversation.rights;
@@ -1125,7 +1109,6 @@ impl Pane {
         );
         self.wants_focus = !typing;
         if let Some(open) = self.open.as_mut() {
-            open.picture = picture;
             open.receipt = receipt;
             open.rights = conversation.rights;
             open.moderate = conversation.moderate;
@@ -1170,6 +1153,7 @@ impl Pane {
         unread: u32,
         cx: &mut Context<Self>,
     ) {
+        self.reset_inline(cx);
         let landing = self.landing.take();
         let around = self.around.take();
         self.revisions = None;
@@ -1207,7 +1191,6 @@ impl Pane {
             title: title.to_owned(),
             kind,
             me: me.to_owned(),
-            picture: None,
             last_read: None,
             marker_known: false,
             root,
@@ -1750,11 +1733,14 @@ impl Pane {
             return;
         };
         let messages = held_in_place(&self.window.messages, &mut self.pending_at);
-        let new = rows::build(&messages, &rows::Build {
+        let build = rows::Build {
             last_read: open.last_read.as_deref(),
             older: self.window.older,
             root: open.root.clone(),
-            same_day: super::time::same_day,
+        };
+        let new = rows::build(&messages, &build, |sent| {
+            let day = super::time::local(sent);
+            (day.year, day.day_of_year)
         });
         if let Some((range, count)) = rows::changed(&self.items, &new) {
             self.list.splice(range, count);
@@ -2032,7 +2018,19 @@ impl Pane {
             return;
         }
         if file.failed.is_none() {
-            self.want.push((file.id.clone(), size));
+            // Keep asking for a sharper copy, but a usable file on disk is already
+            // displayable. A size upgrade must not put the whole chat into loading.
+            if let Some(path) = file.path.as_ref().filter(|path| !path.is_empty()) {
+                if !file.id.is_empty() && !self.known.contains_key(&file.id) {
+                    self.fetching.remove(&file.id);
+                    self.known.insert(file.id.clone(), path.clone());
+                }
+            }
+            // When image loading is disabled, a cached path can be displayed without
+            // requesting a larger CDN variant behind the user's back.
+            if !file.id.is_empty() && (crate::gui::app::prefs::choices().images || !self.known.contains_key(&file.id) || self.shown.contains(&file.id)) {
+                self.want.push((file.id.clone(), size));
+            }
         }
     }
 
@@ -2084,12 +2082,7 @@ impl Pane {
                 if (!shape.is_visual() && shape != media::Shape::Sticker) || attachment.spoiler {
                     continue;
                 }
-                let still = if media::is_video(attachment) {
-                    attachment.thumb.as_ref()
-                } else {
-                    Some(attachment.thumb.as_ref().unwrap_or(&attachment.file))
-                };
-                let Some(still) = still else { continue };
+                let Some(still) = media::poster(attachment) else { continue };
                 if still.path.is_some() || still.failed.is_some() || self.known.contains_key(&still.id) || self.held_back(still) {
                     continue;
                 }
@@ -2097,7 +2090,7 @@ impl Pane {
                     media::square_size(128., scale)
                 } else {
                     let natural = draw::natural(attachment);
-                    let alone = media::single(natural.0, natural.1, 400.);
+                    let alone = media::attachment_box(attachment, natural, 400.);
                     media::fetch_size(natural, alone.width, alone.height, alone.fit, scale)
                 };
                 self.want(still, size);
@@ -2154,13 +2147,16 @@ impl Pane {
         let Some(account) = self.key().map(Key::account) else {
             return;
         };
-        self.fetching.extend(ids.iter().cloned());
+        self.fetching.extend(ids.iter().filter(|id| !self.known.contains_key(*id)).cloned());
         let asked = ids.clone();
         let request = Request::Fetch { retry, size, span: None, account: account.clone(), ids };
         cx.spawn(async move |this, cx| {
             let answer = ask_async(request).await;
             let Ok(Response::Media { files }) = answer else {
                 let _ = this.update(cx, |this, cx| {
+                    if this.key().map(Key::account) != Some(account) {
+                        return;
+                    }
                     for id in &asked {
                         this.fetching.remove(id);
                     }
@@ -2304,37 +2300,8 @@ impl Pane {
         }
     }
 
-    /// Muted autoplay stops once the round note has not been laid out for a few draws.
-    /// Sound keeps going: the now-playing bar is the circle that stays.
-    fn settle_round(&mut self, cx: &mut Context<Self>) {
-        let Some(file) = self.round_auto.clone() else {
-            return;
-        };
-        if self.round_mark == self.round_stamp {
-            self.round_miss = 0;
-            return;
-        }
-        self.round_miss = self.round_miss.saturating_add(1);
-        if self.round_miss < 8 {
-            return;
-        }
-        let account = self.key().map(protocol::Key::account);
-        let muted = account.as_ref().is_some_and(|account| {
-            self.shell.upgrade().is_some_and(|shell| {
-                shell.read(cx).playing_state.of(account, &file).is_some_and(|playback| {
-                    playback.muted && matches!(playback.state, protocol::PlayState::Playing | protocol::PlayState::Loading)
-                })
-            })
-        });
-        if muted {
-            let _ = self.shell.update(cx, |shell, cx| shell.play_stop(cx));
-        }
-        self.round_auto = None;
-        self.round_miss = 0;
-    }
-
     fn after_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settle_round(cx);
+        self.settle_inline(window, cx);
         self.images.sweep(window, cx);
         let scale = window.scale_factor();
         if scale != self.scale {
@@ -4150,7 +4117,7 @@ impl Render for Pane {
         if self.is_gated() {
             return self.age_gate_view(cx);
         }
-        self.round_stamp = self.round_stamp.wrapping_add(1);
+        self.inline.begin_frame();
         self.seen.borrow_mut().clear();
         let this = cx.entity();
         let rows = gpui::list(self.list.clone(), cx.processor(|this: &mut Pane, ix: usize, window, cx| this.row(ix, window, cx)))
@@ -4172,13 +4139,19 @@ impl Render for Pane {
         .absolute()
         .size_0();
         let showing_app_tab = self.is_slack_app() && self.app_tab != AppTab::Messages;
-        // chatd answers a page from what it has stored and fetches the rest from the network
-        // behind that answer, so a conversation opened for the first time is answered at once,
-        // empty, with no request left in flight. Blank is the one sign the pane has that its
-        // first messages are on their way.
-        let awaiting_first = !showing_app_tab && !self.is_thread() && self.window.messages.is_empty() && self.older_failed.is_none();
-        let waiting = self.loading_older || self.loading_newer || self.refreshing > 0 || !self.fetching.is_empty() || awaiting_first;
-        let verdict = self.busy.observe(waiting, Instant::now());
+        // Older pages and failed opens already have an inline loading or Retry row.
+        let surface = if showing_app_tab || self.open.is_none() || self.older_failed.is_some() || self.history_miss.is_some() {
+            busy::Surface::Hidden
+        } else if self.items.is_empty() && !self.is_thread() {
+            busy::Surface::Blank
+        } else if self.loading_older || self.window.messages.is_empty() {
+            busy::Surface::Hidden
+        } else {
+            busy::Surface::History
+        };
+        let waiting = self.loading_older || self.loading_newer || self.refreshing > 0
+            || (surface == busy::Surface::History && !self.fetching.is_empty());
+        let verdict = self.busy.present(surface, waiting, Instant::now());
         if let Some(wake) = verdict.wake {
             let deadline = Instant::now() + wake;
             if self.busy_timer.is_none_or(|pending| deadline < pending) {
@@ -4195,7 +4168,7 @@ impl Render for Pane {
                 .detach();
             }
         }
-        let busy_mark = verdict.visible.then(busy::mark);
+        let busy_mark = verdict.status.map(busy::mark);
         let app_bar = self.app_tabs_bar(cx);
         let pin_bar = self.pin_bar(cx);
         let ephemeral_strip = (!self.ephemeral.is_empty() && !showing_app_tab).then(|| {
@@ -4520,6 +4493,15 @@ impl Shell {
         thread.into_iter().chain(main).any(|pane| pane.update(cx, |pane, cx| pane.phone_back(cx)))
     }
 
+    #[cfg(all(target_os = "android", feature = "mobile"))]
+    pub(super) fn phone_viewer_open(&self, cx: &gpui::App) -> bool {
+        let state = &self.conversation_state;
+        if self.layout_state.right.is_some() && !self.pane_tucked() {
+            return state.thread.borrow().as_ref().is_some_and(|pane| pane.read(cx).viewer.is_some());
+        }
+        self.open.is_some() && state.pane.get().is_some_and(|pane| pane.read(cx).viewer.is_some())
+    }
+
     /// The main pane, its thread, and any conversation window. Not the phone's back stack.
     fn message_panes(&self) -> Vec<Entity<Pane>> {
         let state = &self.conversation_state;
@@ -4614,11 +4596,10 @@ impl Shell {
             return div().size_full().flex().items_center().justify_center().type_ui().text_color(theme::text_soft()).child("Opening chat…");
         };
         let me = self.me(&open.key);
-        let picture = self.conversation_picture(&open, cx);
         let gated = self.age_gated(&open);
         let typing = open.special != Special::Service && !gated;
         let pane = self.pane(cx);
-        pane.update(cx, |pane, cx| pane.show(&open, &me, can, picture, typing, gated, cx));
+        pane.update(cx, |pane, cx| pane.show(&open, &me, can, typing, gated, cx));
         div()
             .size_full()
             .flex()
@@ -4667,12 +4648,11 @@ impl Shell {
         let board = forum_board.then(|| self.forum_board(cx));
         let me = self.me(&open.key);
         let can = snapshot.account(&open.key.account()).map(|status| status.can).unwrap_or_default();
-        let picture = self.conversation_picture(open, cx);
         let gated = self.age_gated(open);
         // With no composer to type in, the messages take the keys after an open.
         let typing = open.special != Special::Service && !gated;
         if let Some(pane) = &pane {
-            pane.update(cx, |pane, cx| pane.show(open, &me, can, picture, typing, gated, cx));
+            pane.update(cx, |pane, cx| pane.show(open, &me, can, typing, gated, cx));
         }
         if let Some(board) = &board {
             board.update(cx, |board, cx| board.show(open, cx));
@@ -4700,6 +4680,10 @@ impl Shell {
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.phone_release_edge()));
         }
         let body_bounds = self.conversation_state.body_bounds.clone();
+        // With navigation deliberately hidden, align reading and writing in one
+        // column. Window controls and full-screen overlays keep the full width.
+        let focused = !phone && !forum_board && self.layout_state.sidebar_hidden;
+        let reading_column = |column: Div| column.w_full().max_w(px(880.)).self_center();
         view.child(if phone {
             self.phone_strip(open, link, window, cx)
         } else {
@@ -4711,6 +4695,7 @@ impl Shell {
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .when(focused, reading_column)
                 .child(match (board, pane) {
                     (Some(board), _) => div().size_full().child(board),
                     (_, Some(pane)) => div().size_full().child(pane),
@@ -4724,9 +4709,12 @@ impl Shell {
                         .size_full(),
                 ),
         )
-        .children((!gated).then(|| match open.special {
-            Special::Service => self.no_composer(open, cx),
-            _ => self.composer(open, link, cx),
+        .children((!gated).then(|| {
+            let composer = match open.special {
+                Special::Service => self.no_composer(open, cx),
+                _ => self.composer(open, link, cx),
+            };
+            composer.when(focused, reading_column)
         }))
         .children(phone.then(|| self.phone_edge(cx)))
     }
@@ -4940,7 +4928,7 @@ pub(crate) fn prove_stale_page() -> Result<(), &'static str> {
 pub(crate) fn prove_return_to_bottom() -> Result<(), &'static str> {
     let key = Key { network: Network::Discord, account: "1".into(), id: "c1".into() };
     let items = vec![
-        Item::Start,
+        Item::Day(10),
         Item::Message { message: Rc::new(Message::plain("m1", "Mara", "one", 10, false)), head: true },
         Item::Message { message: Rc::new(Message::plain("m2", "Mara", "two", 20, false)), head: false },
         Item::Message { message: Rc::new(Message::plain("m3", "Mara", "three", 30, false)), head: false },
@@ -5180,7 +5168,7 @@ mod tests {
 
         // Verify across every chat network and verify `is_away` transitions.
         let items = vec![
-            Item::Start,
+            Item::Day(10),
             Item::Message { message: Rc::new(Message::plain("m1", "Ada", "first", 10, false)), head: true },
             Item::Message { message: Rc::new(Message::plain("m2", "Ada", "last", 20, false)), head: false },
         ];

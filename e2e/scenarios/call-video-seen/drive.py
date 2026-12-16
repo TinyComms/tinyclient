@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from pixels import read_card
+from pixels import card_anywhere, read_card
 
 HERE = Path(__file__).resolve().parent
 
@@ -93,8 +93,13 @@ def sender(desktop):
                 desktop.click("share")
                 time.sleep(.5)
                 desktop.click("first_screen")
+                if "share_go" in desktop.plan["clicks"]:
+                    desktop.click("share_go")
                 time.sleep(.5)
                 card = launch([sys.executable, str(HERE / "test-card.py")])
+            elif action == "still_sharing":
+                if card is None or card.poll() is not None:
+                    raise RuntimeError("sender's card closed while B stopped watching")
             elif action == "stop":
                 if card is None or card.poll() is not None:
                     raise RuntimeError("sender's test card did not stay open")
@@ -152,13 +157,15 @@ def viewer(desktop, plan):
                 if not ok:
                     raise RuntimeError(name)
 
-            def sample_until(path, rect, seconds, matches, stable=0):
+            def sample_until(path, rect, seconds, matches, stable=0, whole_window=False):
                 deadline = time.monotonic() + seconds
                 matched_since = None
                 while time.monotonic() < deadline:
                     at = time.time() - start
                     desktop.shot(path)
                     visible, number = read_card(desktop.ffmpeg, path, rect)
+                    if whole_window and not visible:
+                        visible = card_anywhere(desktop.ffmpeg, path)
                     now = time.monotonic()
                     if matches(visible, number):
                         if matched_since is None:
@@ -167,8 +174,19 @@ def viewer(desktop, plan):
                             return True, number, at
                     else:
                         matched_since = None
-                    time.sleep(.1)
                 return False, None, None
+
+            def click_in_call(action, mode):
+                specific = f"{mode}_{action}"
+                desktop.click(specific if specific in plan["clicks"] else action)
+
+            def clear_card(path, rect, started):
+                remaining = max(0, 5 - (time.monotonic() - started))
+                return sample_until(path, rect, remaining, lambda visible, _: not visible,
+                                    stable=1, whole_window=True)
+
+            def changed(before):
+                return lambda visible, number: visible and number is not None and number != before
 
             try:
                 expect("ready")
@@ -176,7 +194,7 @@ def viewer(desktop, plan):
                 tell("call")
                 desktop.click("accept")
                 time.sleep(2)
-                shots = (5, 8)
+                shots = (5, 11)
                 for mode, count in zip(("direct", "room"), shots):
                     rect = rects[mode]
                     if mode == "room":
@@ -186,24 +204,45 @@ def viewer(desktop, plan):
                         desktop.click("join")
                         time.sleep(2)
                     tell("start")
-                    if mode == "room":
-                        desktop.click("watch")
                     path = out / f"{count:02}-seen.png"
-                    ok, number, at = sample_until(path, rect, 10, lambda visible, number: visible and number is not None)
+                    # Auto-watch can already have focused the screen. A blind second
+                    # click would put it back in the grid on those profiles.
+                    ok, number, at = sample_until(path, rect, 4, changed(None))
+                    if not ok:
+                        click_in_call("watch", mode)
+                        ok, number, at = sample_until(path, rect, 10, changed(None))
                     step("B sees A's screen" if mode == "direct" else "B sees A's room share",
                          ok, path, video_card=dict(at=at, rect=rect, number=number))
-                    time.sleep(2)
                     path = out / f"{count + 1:02}-moving.png"
-                    ok, later, at = sample_until(path, rect, 3,
-                                                 lambda visible, later: visible and later is not None and later != number)
+                    ok, later, at = sample_until(path, rect, 4, changed(number))
                     step(f"{mode} share number changes", ok, path,
-                         video_card=dict(at=at, rect=rect, number=later))
+                         viewer_card=dict(at=at, rect=rect, number=later))
+
+                    # The publisher stays live and never touches the share controls
+                    # between viewer stop and resume. Check for a stray grid tile too.
+                    stopped = time.monotonic()
+                    click_in_call("stop_watching", mode)
+                    path = out / f"{count + 2:02}-viewer-stopped.png"
+                    ok, _, at = clear_card(path, rect, stopped)
+                    step(f"{mode} Stop watching clears every copy while A keeps sharing", ok, path,
+                         viewer_card=dict(at=at, whole_window=True, number=None))
+                    tell("still_sharing")
+                    click_in_call("watch", mode)
+                    path = out / f"{count + 3:02}-resumed.png"
+                    ok, resumed, at = sample_until(path, rect, 10, changed(later))
+                    step(f"{mode} Watch restores a fresh frame from A", ok, path,
+                         viewer_card=dict(at=at, rect=rect, number=resumed))
+                    path = out / f"{count + 4:02}-resumed-moving.png"
+                    ok, moving, at = sample_until(path, rect, 4, changed(resumed))
+                    # The lab independently validates exactly three video_card samples
+                    # per call in the recording. Keep those on either side of the resume.
+                    step(f"{mode} share is moving again after Watch", ok and moving != number, path,
+                         video_card=dict(at=at, rect=rect, number=moving))
                     stop_started = time.monotonic()
                     tell("stop")
-                    path = out / f"{count + 2:02}-stopped.png"
-                    remaining = max(0, 5 - (time.monotonic() - stop_started))
-                    ok, _, at = sample_until(path, rect, remaining, lambda visible, _: not visible, stable=1)
-                    step(f"{mode} share clears", ok, path,
+                    path = out / f"{count + 5:02}-stopped.png"
+                    ok, _, at = clear_card(path, rect, stop_started)
+                    step(f"{mode} share clears after A stops publishing", ok, path,
                          video_card=dict(at=at, rect=rect, number=None))
                     tell("close_card")
                     desktop.click("leave")
