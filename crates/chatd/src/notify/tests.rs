@@ -62,6 +62,12 @@ fn moment() -> Moment {
     Moment { now: NOW, minute: 12 * 60, ..Moment::default() }
 }
 
+/// `Notes` on a fake that asks no lock file: a test's result must not depend on whether a
+/// person's installed tinyclient is locked while the tests run.
+fn unlocked(fake: &Fake) -> Notes {
+    Notes::asking(Box::new(fake.clone()), || false)
+}
+
 fn set(values: &mut Values, scope: &str, key: &str, value: &str) {
     assert!(settings::valid(scope, key, value), "{scope} {key} {value}");
     values.set(scope, key, Some(value.to_owned()));
@@ -308,7 +314,7 @@ fn a_sound_is_not_repeated_within_ten_seconds_here_or_three_anywhere() {
     assert_eq!(decide(&values, &dm(), &hi, &Moment { sounded_any: true, ..moment() }).map(|v| v.sound), Some(None));
 
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let verdict = decide(&values, &dm(), &hi, &moment()).unwrap();
     let start = Instant::now();
     assert_eq!(notes.message(&dm(), &hi, &verdict, start).as_deref(), ours("pebble"));
@@ -349,7 +355,7 @@ fn post(notes: &mut Notes, conversation: &Conversation, message: &Message, previ
 #[test]
 fn one_notification_per_conversation_with_its_newest_three_lines() {
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let id = note_id(&dm().key);
     post(&mut notes, &dm(), &message("Ines Varga", "are we on"), Preview::Full);
     {
@@ -376,7 +382,7 @@ fn one_notification_per_conversation_with_its_newest_three_lines() {
 #[test]
 fn a_read_only_group_is_posted_without_a_reply() {
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let mut group = row(Network::Telegram, "c9", ConversationKind::Group, "/g/'s Tech Memes Chat");
     group.read_only = true;
     post(&mut notes, &group, &message("Graw", "emacs"), Preview::Full);
@@ -389,7 +395,7 @@ fn a_read_only_group_is_posted_without_a_reply() {
 #[test]
 fn sender_only_and_nothing_keep_the_text_off_the_screen() {
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     post(&mut notes, &channel(), &mention("Tom Brandt", "the password is hunter2"), Preview::Sender);
     let shown = fake.log().shown[&note_id(&channel().key)].clone();
     assert_eq!((shown.title.as_str(), shown.body.as_str()), ("Tom Brandt", "New mention"));
@@ -402,7 +408,7 @@ fn sender_only_and_nothing_keep_the_text_off_the_screen() {
 #[test]
 fn reading_the_conversation_anywhere_withdraws_it_and_starts_its_lines_over() {
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     post(&mut notes, &dm(), &message("Ines Varga", "one"), Preview::Full);
     assert!(notes.has(&dm().key));
     notes.read(&dm().key);
@@ -417,7 +423,7 @@ fn reading_the_conversation_anywhere_withdraws_it_and_starts_its_lines_over() {
 fn a_refused_notification_plays_no_sound() {
     let fake = Fake::default();
     fake.log().refuse = Some("turned off".into());
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let verdict = Verdict { banner: true, sound: Some("pebble".into()), preview: Preview::Full, mention: false };
     assert_eq!(notes.message(&dm(), &message("Ines", "hi"), &verdict, Instant::now()), None);
     assert!(!notes.test(&Values::default(), false).0);
@@ -426,7 +432,7 @@ fn a_refused_notification_plays_no_sound() {
 #[test]
 fn otp_notification_offers_copy_only_when_previews_are_shown() {
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let otp = message("Bank", "Your verification code is 482910.");
     let full = Verdict { banner: true, sound: None, preview: Preview::Full, mention: false };
     notes.message(&dm(), &otp, &full, Instant::now());
@@ -530,7 +536,7 @@ fn tiny_channel_local_notify_levels_and_muted_direct_ring() {
 #[test]
 fn a_waiting_ring_notification_opens_the_ui_for_confirmation() {
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let room = key(Network::Tiny, "direct");
     let call = ringing(&room, "Bea");
     let verdict = || decide_ring_in(&Values::default(), &room, &moment(), true);
@@ -550,7 +556,7 @@ fn a_waiting_ring_notification_opens_the_ui_for_confirmation() {
 #[test]
 fn a_ring_is_posted_once_with_accept_and_decline_and_withdrawn_when_it_stops() {
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let room = key(Network::Discord, "D7");
     let call = ringing(&room, "Ines Varga");
     let verdict = || decide_ring(&Values::default(), &room, &moment());
@@ -570,7 +576,7 @@ fn a_ring_is_posted_once_with_accept_and_decline_and_withdrawn_when_it_stops() {
 #[test]
 fn a_call_answered_on_the_phone_posts_one_action_and_a_newer_ring_takes_the_slot() {
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let room = key(Network::Signal, "b2b2");
     let verdict = |room| decide_ring(&Values::default(), room, &moment());
     assert_eq!(notes.phone_ring(&room, "Grace Ombra", verdict(&room), "", "Signal").as_deref(), ours("soft_ring"));
@@ -600,7 +606,7 @@ fn a_call_answered_on_the_phone_posts_one_action_and_a_newer_ring_takes_the_slot
 #[test]
 fn the_test_notification_uses_the_preview_and_the_message_sound() {
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let (posted, detail, sound) = notes.test(&Values::default(), false);
     assert!(posted && detail.is_empty());
     assert_eq!(sound.as_deref(), if notifier::SYSTEM_PLAYS_SOUND { None } else { Some("pebble") });
@@ -667,7 +673,7 @@ fn a_ring_with_the_window_in_focus_is_still_heard() {
     // Its own card shows it, so no banner is posted. On macOS that would also mean no sound,
     // and an incoming call in front of me would be silent.
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let call = ringing(&key(Network::Slack, "D1"), "Ines Varga");
     let values = Values::default();
     let mut focused = moment();
@@ -688,6 +694,40 @@ fn an_app_lock_names_the_message_and_refuses_the_reply() {
 }
 
 #[test]
+fn a_message_under_the_app_lock_says_new_message_offers_no_reply_and_no_code() {
+    let bank = row(Network::Slack, "D9", ConversationKind::Direct, "Bank");
+    let otp = message("Bank", "Your verification code is 482910.");
+    let full = Verdict { banner: true, sound: None, preview: Preview::Full, mention: false };
+    let id = note_id(&bank.key);
+
+    // The window's lock is held, and the settings would show the whole text.
+    let fake = Fake::default();
+    let mut notes = Notes::asking(Box::new(fake.clone()), || true);
+    notes.message(&bank, &otp, &full, Instant::now());
+    {
+        let log = fake.log();
+        let shown = &log.shown[&id];
+        assert_eq!((shown.title.as_str(), shown.subtitle.as_str(), shown.body.as_str()), ("New message", "", ""), "a message under the lock names the message");
+        assert_eq!((shown.kind, shown.reply_hint.as_str()), (Kind::ReadOnly, ""), "a message under the lock offers no reply");
+        assert_eq!(shown.copy_code.as_deref(), None, "the one-time code is not offered under the lock");
+        assert_eq!(shown.locked_body.as_str(), "New message");
+    }
+    assert_eq!(notes.code(&id), None);
+
+    // The same message with no lock held: what the settings allow.
+    let fake = Fake::default();
+    let mut notes = unlocked(&fake);
+    notes.message(&bank, &otp, &full, Instant::now());
+    {
+        let log = fake.log();
+        let shown = &log.shown[&id];
+        assert_eq!((shown.title.as_str(), shown.body.as_str()), ("Bank", "Your verification code is 482910."));
+        assert_eq!((shown.kind, shown.copy_code.as_deref()), (Kind::Message, Some("482910")));
+    }
+    assert_eq!(notes.code(&id), Some("482910"));
+}
+
+#[test]
 fn a_due_reminder_posts_silent_and_is_taken_out_but_waits_out_a_hush() {
     let hub = std::sync::Arc::new(crate::hub::Hub::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap()));
     let account = protocol::AccountKey { network: Network::Slack, account: "T1".into() };
@@ -700,7 +740,7 @@ fn a_due_reminder_posts_silent_and_is_taken_out_but_waits_out_a_hush() {
     hub.store().ingest(&conversation, &saved, false).unwrap();
     hub.store().remind(&conversation, "m1", Some(now())).unwrap();
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     // A pause holds the reminder back: nothing posts, nothing is lost.
     let mut paused = Values::default();
     set(&mut paused, GLOBAL, settings::PAUSED_UNTIL, "resume");
@@ -743,7 +783,7 @@ fn reactions_to_my_messages_notify_according_to_scope_and_withdraw_when_read() {
     // Posting formats "Ines reacted 👍 to: <snippet>" and reading withdraws it.
     set(&mut values, GLOBAL, settings::PREVIEW, "full");
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let verdict = decide_reaction(&values, &dm(), true, &now).expect("reaction verdict");
     notes.reaction(&dm(), Some("Ines"), "👍", "looks good", &verdict, Instant::now());
     assert_eq!(fake.log().posted.len(), 1);
@@ -793,7 +833,7 @@ fn urgent_messages_bypass_conversation_mute_and_prefix_notifications() {
     // Notification body surfaces importance/urgent prefix.
     set(&mut values, GLOBAL, settings::PREVIEW, "full");
     let fake = Fake::default();
-    let mut notes = Notes::new(Box::new(fake.clone()));
+    let mut notes = unlocked(&fake);
     let verdict = decide(&values, &muted_dm, &urgent, &now).expect("urgent verdict");
     notes.message(&muted_dm, &urgent, &verdict, Instant::now());
     assert_eq!(fake.log().posted.last().unwrap().body, "URGENT: prod outage");
