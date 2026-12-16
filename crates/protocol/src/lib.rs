@@ -1807,6 +1807,9 @@ pub enum Request {
     /// counts. From the cache alone: what a network itself finds lands as it answers, and is a
     /// later step.
     SearchMessages {
+        /// Limit local results to this account's direct and group conversations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home: Option<AccountKey>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<Key>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5981,11 +5984,12 @@ mod tests {
     #[test]
     fn a_message_search_and_its_hits_read_off_the_wire() {
         let ask: Request = serde_json::from_str(r#"{"op":"search_messages","query":"lichen","limit":20}"#).unwrap();
-        let Request::SearchMessages { conversation, network, space, query, limit } = &ask else {
+        let Request::SearchMessages { home, conversation, network, space, query, limit } = &ask else {
             panic!("not a search")
         };
-        assert!(conversation.is_none() && network.is_none() && space.is_none() && query == "lichen" && *limit == 20);
+        assert!(home.is_none() && conversation.is_none() && network.is_none() && space.is_none() && query == "lichen" && *limit == 20);
         let with_filters = Request::SearchMessages {
+            home: None,
             conversation: Some(Key { network: Network::Slack, account: "T1".into(), id: "C1".into() }),
             network: Some(Network::Slack),
             space: Some(Key { network: Network::Slack, account: "T1".into(), id: "S1".into() }),

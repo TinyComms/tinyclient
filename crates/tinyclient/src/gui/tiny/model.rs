@@ -892,6 +892,7 @@ pub(super) fn blank_community() -> TinyCommunity {
         bans: vec![],
         provider: String::new(),
         new_devices: vec![],
+        unavailable: vec![],
     }
 }
 
@@ -962,6 +963,7 @@ mod tests {
             bans: vec![],
             provider: String::new(),
             new_devices: Vec::new(),
+            unavailable: Vec::new(),
         }
     }
 

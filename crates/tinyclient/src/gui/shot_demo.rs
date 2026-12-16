@@ -1055,6 +1055,7 @@ fn premier() -> protocol::TinyCommunity {
         bans: Vec::new(),
         provider: String::new(),
         new_devices: Vec::new(),
+        unavailable: Vec::new(),
     }
 }
 

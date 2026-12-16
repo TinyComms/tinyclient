@@ -91,7 +91,7 @@ impl Shell {
                 let name = if account.name.is_empty() { protocol::join_host(&account.key.account) } else { account.name.clone() };
                 items = items.child(self.plain(menu_item_check(("tiny-menu-server", ix), on, name, None), cx).on_click(cx.listener(move |this, _, _, cx| {
                     this.tiny_close_float(cx);
-                    this.prefer_tiny(key.clone(), cx);
+                    this.switch_tiny_server(key.clone(), cx);
                 })));
             }
         }

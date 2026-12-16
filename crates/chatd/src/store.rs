@@ -3261,6 +3261,18 @@ impl Store {
         query: &str,
         limit: u32,
     ) -> rusqlite::Result<Vec<MessageHit>> {
+        self.search_scoped(conversation, network, space, None, query, limit)
+    }
+
+    pub fn search_scoped(
+        &self,
+        conversation: Option<&Key>,
+        network: Option<Network>,
+        space: Option<&Key>,
+        home: Option<&AccountKey>,
+        query: &str,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<MessageHit>> {
         let known = known_networks_sql();
         let pattern = format!("%{}%", like_prefix(query));
         self.db
@@ -3276,6 +3288,7 @@ impl Store {
                      AND (?2 IS NULL OR (m.network = ?2 AND m.account = ?3 AND m.conversation = ?4))
                      AND (?5 IS NULL OR (c.network = ?5 AND c.account = ?6 AND c.space = ?7))
                      AND (m.expires IS NULL OR m.expires > ?10)
+                     AND (?11 IS NULL OR (c.network = ?11 AND c.account = ?12 AND c.kind IN ('direct', 'group')))
                      AND IFNULL(json_extract(m.body, '$.ephemeral'), 0) != 1
                      AND NOT c.hidden AND c.special != 'request'
                    ORDER BY m.sent DESC, length(m.id) DESC, m.id DESC LIMIT ?9",
@@ -3292,6 +3305,8 @@ impl Store {
                     pattern,
                     limit,
                     crate::hub::now(),
+                    home.map(|key| word(&key.network)),
+                    home.map(|key| key.account.as_str()),
                 ],
                 |row| {
                     let text: String = row.get(5)?;
@@ -5523,6 +5538,58 @@ impl Store {
         tx.commit()
     }
 
+    /// The watched chat is a hint. A detached player or delayed batch may need documents
+    /// from several chats. Search the rest of the account once for unresolved documents,
+    /// avoiding account-wide scans for ordinary avatar and thumbnail requests.
+    pub(crate) fn media_owners(
+        &self,
+        account: &AccountKey,
+        watch: Option<&str>,
+        ids: &[String],
+    ) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+        let mut wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut owners: HashMap<String, Vec<String>> = HashMap::new();
+        for local in [true, false] {
+            if local && watch.is_none() {
+                continue;
+            }
+            if !local {
+                wanted.retain(|id| id.strip_prefix('d').is_some_and(|number| number.parse::<i64>().is_ok()));
+            }
+            if wanted.is_empty() {
+                break;
+            }
+            let scope = if local { "conversation = ?4" } else { "(?4 IS NULL OR conversation != ?4)" };
+            let mut query = self.db.prepare(&format!(
+                "SELECT id, text, body, conversation FROM message
+                 WHERE network = ?1 AND account = ?2 AND pending = 0
+                   AND (expires IS NULL OR expires > ?3) AND {scope}
+                   AND instr(body, '\"attachments\"') > 0"
+            ))?;
+            let mut rows = query.query(params![word(&account.network), account.account, crate::hub::now(), watch])?;
+            while let Some(row) = rows.next()? {
+                let message = message_from(row)?;
+                let before = wanted.len();
+                for attachment in &message.attachments {
+                    for file in std::iter::once(&attachment.file)
+                        .chain(&attachment.thumb)
+                        .chain(&attachment.preview)
+                        .chain(&attachment.variants)
+                    {
+                        wanted.remove(file.id.as_str());
+                    }
+                }
+                if wanted.len() < before {
+                    owners.entry(row.get(3)?).or_default().push(message.id);
+                }
+                if wanted.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(owners)
+    }
+
     /// What is known about these files, and where each is fetched from. Unknown ids are left out.
     pub fn media(&self, account: &AccountKey, ids: &[String]) -> rusqlite::Result<Vec<(MediaFile, String)>> {
         let mut query = self.db.prepare(
@@ -5600,7 +5667,12 @@ impl Store {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut forgiven = 0;
-        for (network, account, id, why, _) in failed.iter().filter(|(.., why, url)| passing(why, url)) {
+        // Older builds refused generic Tiny responses before inspecting the
+        // image bytes. The new signature check has a different failure reason.
+        let tiny = word(&Network::Tiny);
+        for (network, account, id, why, _) in failed.iter().filter(|(network, _, _, why, url)| {
+            passing(why, url) || (network == &tiny && why == "The server sent \"application/octet-stream\", not the file.")
+        }) {
             forgiven += tx.execute(
                 "UPDATE media SET failed = NULL WHERE network = ?1 AND account = ?2 AND id = ?3 AND failed = ?4",
                 params![network, account, id, why],
@@ -6405,6 +6477,21 @@ mod tests {
         assert_eq!(far.len(), 1);
         assert!(far[0].snippet.starts_with("...") && far[0].snippet.ends_with("..."), "{}", far[0].snippet);
         assert!(far[0].snippet.contains("needle turns up"), "{}", far[0].snippet);
+    }
+
+    #[test]
+    fn home_search_scopes_before_limiting_results() {
+        let (mut store, key) = store();
+        let account = key.account();
+        let mut channel = ConversationRow::new("guilded", ConversationKind::Channel, "guild");
+        channel.space = Some("guild".to_owned());
+        store.upsert_conversation(&account, &channel).unwrap();
+        store.upsert_conversation(&account, &ConversationRow::new("private", ConversationKind::Direct, "dm")).unwrap();
+        store.ingest(&Key::new(&account, "guilded"), &said("2", "needle", 20), false).unwrap();
+        store.ingest(&Key::new(&account, "private"), &said("1", "needle", 10), false).unwrap();
+        let hits = store.search_scoped(None, None, None, Some(&account), "needle", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].conversation.id, "private");
     }
 
     #[test]
@@ -7630,6 +7717,32 @@ mod tests {
     }
 
     #[test]
+    fn media_owners_include_video_variants_and_stay_in_the_account() {
+        let (mut store, key) = store();
+        let mut message = said("71", "movie", 10);
+        let mut video = protocol::Attachment::new("clip", MediaFile::new("d1", protocol::MediaKind::Video));
+        video.variants.push(MediaFile::new("d2", protocol::MediaKind::Video));
+        message.attachments.push(video);
+        store.ingest(&key, &message, false).unwrap();
+        let account = key.account();
+        let second = Key::new(&account, "second");
+        store.upsert_conversation(&account, &ConversationRow::new("second", ConversationKind::Channel, "Other")).unwrap();
+        let mut other = said("72", "clip", 20);
+        other.attachments.push(protocol::Attachment::new("movie", MediaFile::new("d3", protocol::MediaKind::Video)));
+        store.ingest(&second, &other, false).unwrap();
+        let ids = ["d1".to_owned(), "d2".to_owned(), "d3".to_owned(), "d4".to_owned()];
+        for watch in [Some(key.id.as_str()), Some("not-watching-this-chat"), None] {
+            let owners = store.media_owners(&account, watch, &ids).unwrap();
+            assert_eq!(owners.len(), 2);
+            assert_eq!(owners[&key.id], ["71"]);
+            assert_eq!(owners[&second.id], ["72"]);
+        }
+        let mut unrelated = account;
+        unrelated.account.push('x');
+        assert!(store.media_owners(&unrelated, None, &ids).unwrap().is_empty());
+    }
+
+    #[test]
     fn reactions_are_counted_per_emoji_and_a_file_gains_its_path_when_it_lands() {
         let (mut store, key) = store();
         let account = key.account();
@@ -7695,6 +7808,19 @@ mod tests {
         assert!(store.react(&key, "1", &by("u-cy"), false).unwrap());
         let shown = store.message(&key, "1").unwrap().unwrap();
         assert!(shown.reactions.is_empty());
+    }
+
+    #[test]
+    fn retry_old_tiny_binary_images_once_without_resetting_other_networks() {
+        let (mut store, key) = store();
+        for network in [Network::Slack, Network::Tiny] {
+            let account = AccountKey { network, ..key.account() };
+            let file = MediaFile::new("picture", protocol::MediaKind::Image);
+            store.register_media(&account, &[(file, "https://cdn.example/image".to_owned())]).unwrap();
+            store.media_failed(&account, "picture", "The server sent \"application/octet-stream\", not the file.").unwrap();
+        }
+        assert_eq!(store.media_forgive(|_, _| false).unwrap(), 1);
+        assert_eq!(store.media_forgive(|_, _| false).unwrap(), 0);
     }
 
     #[test]

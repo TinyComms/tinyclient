@@ -1,8 +1,7 @@
-//! The phone form: the desktop app at a phone's size. Its home is the desktop's own rail and
+//! The mobile layout. Its home is the desktop's own rail and
 //! sidebar side by side (the rail at `layout::rail_width`), and whatever the sidebar opens is
 //! pushed over it full-screen: a conversation, then the right pane's page (Details, members, a
-//! thread, a profile). Menus open as bottom sheets, the switcher full-screen. Every screen here
-//! is drawn only below `layout::PHONE`; at 600 and wider the window is the desktop it always was.
+//! thread, a profile). Menus open as bottom sheets, the switcher full-screen.
 
 pub mod conversation;
 pub mod tokens;
@@ -39,13 +38,19 @@ pub fn active() -> bool {
 ///
 /// A phone turned on its side is still a phone: what decides is the device, not the window's
 /// width. On Android and iOS that is the screen's shorter side (a phone's is under 600 pt, a
-/// tablet's is not, so a tablet in either orientation may be the desktop). Anywhere, a window
-/// wider than tall and shorter than a desktop window may ever be (`layout::WINDOW_MIN`) is a
-/// phone in landscape, which is also how the screenshot harness draws one.
+/// tablet's is not, so a tablet in either orientation may use the desktop layout).
+/// Only the screenshot harness can simulate a phone on a desktop.
 pub fn form(was_phone: bool, width: f32, height: f32) -> bool {
+    if HANDHELD {
+        return mobile_form(was_phone, width, height);
+    }
+    cfg!(feature = "gui-shot") && mobile_form(was_phone, width,
+        if height < crate::gui::layout::WINDOW_MIN.1 { height } else { f32::INFINITY })
+}
+
+fn mobile_form(was_phone: bool, width: f32, height: f32) -> bool {
     let edge = crate::gui::layout::PHONE;
-    let landscape_phone = width > height && height < crate::gui::layout::WINDOW_MIN.1;
-    let side = if HANDHELD || landscape_phone { width.min(height) } else { width };
+    let side = width.min(height);
     if was_phone {
         side < edge + 40.
     } else {
@@ -596,6 +601,16 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::mobile_form as form;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", feature = "gui-shot")))]
+    #[test]
+    fn resizing_a_desktop_window_never_selects_the_mobile_shell() {
+        for (w,h) in [(400.,800.), (599.,720.), (844.,390.), (600.,480.)] {
+            assert!(!super::form(false, w, h));
+            assert!(!super::form(true, w, h));
+        }
+    }
 
     #[test]
     fn a_form_flips_below_the_phone_width_and_back_only_past_the_band() {

@@ -1694,6 +1694,7 @@ fn an_older_line_is_found_without_opening_the_chat() {
     let world = World::many();
     world.connected();
     let hit = |query: &str, conversation: Option<Key>| match world.ask(Request::SearchMessages {
+        home: None,
         conversation,
         network: Some(Network::Messages),
         space: None,

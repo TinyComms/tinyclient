@@ -165,6 +165,7 @@ impl Shell {
             return;
         };
         let screen = Some(picked.id.clone());
+        let window = picked.window;
         self.tiny_state.shared = Some(picked);
         self.close_modal(cx);
         let quality = self.tiny_state.share_quality;
@@ -172,7 +173,7 @@ impl Shell {
         let fps = self.tiny_state.share_fps;
         let show_cursor = Some(self.tiny_state.share_cursor);
         let network = self.snapshot.as_ref().and_then(|s| s.call.as_ref()).map(|c| c.conversation.network);
-        let sound = share_sound_offered(network).then_some(self.tiny_state.share_sound);
+        let sound = share_sound_offered(network).then_some(self.tiny_state.share_sound && !(window && cfg!(target_os = "linux")));
         let preview = (network == Some(Network::Discord)).then(|| share_preview_flag(self.tiny_state.share_preview)).flatten();
         let mut values = prefs::values();
         values.set(GLOBAL, SHARE_QUALITY, Some(quality.as_str().to_owned()));
@@ -345,14 +346,22 @@ impl Shell {
         // The screen's own sound. Hidden where there is no loopback. The call is left out of it.
         let network = self.snapshot.as_ref().and_then(|s| s.call.as_ref()).map(|c| c.conversation.network);
         let sound = share_sound_offered(network).then(|| {
+            if windows && cfg!(target_os = "linux") {
+                return div().mt(px(10.)).type_ui().text_color(theme::text_soft()).child("Window sharing is silent on Linux.");
+            }
+            let (label, hint) = if windows {
+                ("Share app sound", "Includes other windows from the same app.")
+            } else {
+                ("Share system sound", "Includes audio from other apps, even if you choose a window in the system picker.")
+            };
             div()
                 .mt(px(10.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(div().type_ui().text_color(theme::text_soft()).child("Share sound"))
+                .child(div().type_ui().text_color(theme::text_soft()).child(label))
                 .child(segmented()
-                    .child(segment("tiny-share-sound-on", "On", state.share_sound).tooltip(crate::gui::components::tip("The sound of this screen or window. Your call is left out.", None)).on_click(cx.listener(|this, _, _, cx| {
+                    .child(segment("tiny-share-sound-on", "On", state.share_sound).tooltip(crate::gui::components::tip(hint, None)).on_click(cx.listener(|this, _, _, cx| {
                         this.tiny_state.share_sound = true;
                         cx.notify();
                     })))

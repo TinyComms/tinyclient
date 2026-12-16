@@ -123,9 +123,40 @@ struct Clock {
     from: u32,
     /// 48 kHz frames read since then.
     read: u64,
+    /// Number of input frames the picture needs after a seek, including any silent tail.
+    picture_frames: u64,
+    audio_ended: bool,
 }
 
 impl Clock {
+    fn start(sound: &mut Sound, at: u32, picture_ms: u32) -> Result<Self, String> {
+        // Seeking past the audio track can fail even though the picture continues.
+        let audio_ended = sound.duration() != 0 && at >= sound.duration() && at < picture_ms;
+        let from = if audio_ended { at } else { sound.seek(at)? };
+        Ok(Self::new(from, picture_ms, audio_ended))
+    }
+
+    fn new(from: u32, picture_ms: u32, audio_ended: bool) -> Self {
+        let picture_frames = u64::from(picture_ms.saturating_sub(from)) * u64::from(RATE) / 1000;
+        Self { from, read: 0, picture_frames, audio_ended }
+    }
+
+    fn read_piece(&mut self, sound: &mut Sound, out: &mut Vec<f32>) -> Result<bool, String> {
+        if !self.audio_ended {
+            let before = out.len();
+            if sound.read(out)? {
+                self.read += ((out.len() - before) / CHANNELS) as u64;
+                return Ok(true);
+            }
+            self.audio_ended = true;
+        }
+        // Keep the same speaker clock (and rate) until the picture also finishes.
+        let frames = self.picture_frames.saturating_sub(self.read).min(u64::from(SILENT_MS * RATE / 1000));
+        self.read += frames;
+        out.resize(out.len() + frames as usize * CHANNELS, 0.);
+        Ok(frames > 0)
+    }
+
     fn heard(&self, stretch: &Stretch, speaker: &Speaker) -> u32 {
         // What the speaker holds was made at `rate`, so it stands for that much more input.
         let queued = speaker.queued() as u64 * u64::from(stretch.rate()) / 100;
@@ -169,16 +200,17 @@ pub fn run() -> io::Result<()> {
         },
         Err(detail) => fail(detail),
     };
-    let duration = sound.duration().max(screen.as_ref().map_or(0, VideoThread::duration));
+    let picture_ms = screen.as_ref().map_or(0, VideoThread::duration);
+    let duration = sound.duration().max(picture_ms);
     let mut speaker = Speaker::open(output.as_deref()).unwrap_or_else(|err| {
         tracing::warn!("mediad: speaker: {err:?}");
         fail("The speaker could not be opened.")
     });
     let mut current_rate = rate_of(rate);
     let mut stretch = Stretch::new(current_rate);
-    let mut clock = Clock { from: 0, read: 0 };
+    let mut clock = Clock::new(0, picture_ms, false);
     if at > 0 && (duration == 0 || at < duration) {
-        clock.from = sound.seek(at).unwrap_or_else(|detail| fail(detail));
+        clock = Clock::start(&mut sound, at, picture_ms).unwrap_or_else(|detail| fail(detail));
     }
     master.set_rate(current_rate);
     master.set(clock.from);
@@ -199,7 +231,7 @@ pub fn run() -> io::Result<()> {
             Ok(Some(PlayerRequest::Seek { at })) => {
                 speaker.clear();
                 stretch.reset(current_rate);
-                clock = Clock { from: sound.seek(at).unwrap_or_else(|detail| fail(detail)), read: 0 };
+                clock = Clock::start(&mut sound, at, picture_ms).unwrap_or_else(|detail| fail(detail));
                 // The clock first: the picture reads it the moment it is told to jump.
                 master.set(clock.from);
                 if let Some(screen) = &screen {
@@ -216,7 +248,7 @@ pub fn run() -> io::Result<()> {
                 // speaker dropped is read again from `at`.
                 current_rate = rate_of(rate);
                 stretch.reset(current_rate);
-                clock = Clock { from: sound.seek(at).unwrap_or_else(|detail| fail(detail)), read: 0 };
+                clock = Clock::start(&mut sound, at, picture_ms).unwrap_or_else(|detail| fail(detail));
                 // Only the sound is read again. The picture keeps going: it follows the clock,
                 // which now runs at the new speed.
                 master.set_rate(current_rate);
@@ -249,7 +281,7 @@ pub fn run() -> io::Result<()> {
                 if looped {
                     speaker.clear();
                     stretch.reset(current_rate);
-                    clock = Clock { from: sound.seek(0).unwrap_or_else(|detail| fail(detail)), read: 0 };
+                    clock = Clock::start(&mut sound, 0, picture_ms).unwrap_or_else(|detail| fail(detail));
                     master.set(0);
                     if let Some(screen) = &screen {
                         screen.seek(0);
@@ -267,8 +299,7 @@ pub fn run() -> io::Result<()> {
             continue;
         }
         piece.clear();
-        let more = sound.read(&mut piece).unwrap_or_else(|detail| fail(detail));
-        clock.read += (piece.len() / CHANNELS) as u64;
+        let more = clock.read_piece(&mut sound, &mut piece).unwrap_or_else(|detail| fail(detail));
         made.clear();
         stretch.push(&piece, &mut made);
         if muted || gain == 0.0 {
@@ -301,6 +332,20 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_outlasts_sound_and_seeks_in_either_direction() {
+        let mut sound = Sound::Silent { duration: 45, cursor: 0 };
+        let mut piece = Vec::new();
+        for (at, picture, expected) in [(0, 120, 120), (93, 120, 27), (15, 20, 30)] {
+            piece.clear();
+            let mut clock = Clock::start(&mut sound, at, picture).unwrap();
+            while clock.read_piece(&mut sound, &mut piece).unwrap() {
+                assert!(piece.len() <= RATE as usize * CHANNELS);
+            }
+            assert_eq!(piece.len(), expected * RATE as usize / 1000 * CHANNELS);
+        }
+    }
 
     #[test]
     fn silence_lasts_as_long_as_the_picture_and_then_ends() {

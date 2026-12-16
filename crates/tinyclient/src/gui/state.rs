@@ -135,6 +135,9 @@ pub struct SpaceTree {
     pub conversations: Vec<Rc<Conversation>>,
     /// False until the first answer: the rows are placeholders.
     pub loaded: bool,
+    /// The current Tiny visit already requested live space data. Background
+    /// reads of the local directory must not open a remote space.
+    pub(super) opened: bool,
     epoch: u64,
 }
 
@@ -949,14 +952,18 @@ impl Shell {
 
     /// Reads one Space's tree whole. Asking is also what makes chatd bring it up to date.
     pub(super) fn load_tree(&mut self, space: Key, cx: &mut Context<Self>) {
+        let visible = matches!(self.sidebar_state.mode, super::sidebar::Mode::Network(Network::Tiny))
+            || matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(key) if key == &space);
         let tree = self.trees.entry(space.clone()).or_default();
+        let peek = space.network == Network::Tiny && (!visible || tree.opened);
+        tree.opened = visible;
         tree.epoch += 1;
         let epoch = tree.epoch;
         let wanted = space.clone();
         let read = move || -> io::Result<(Vec<Group>, Vec<Conversation>)> {
             let mut all = Vec::new();
             loop {
-                let request = Request::Tree { space: wanted.clone(), offset: all.len() as u32, limit: TREE_PAGE, peek: false };
+                let request = Request::Tree { space: wanted.clone(), offset: all.len() as u32, limit: TREE_PAGE, peek };
                 match ask(&request)? {
                     Response::Tree { groups, conversations, total, .. } => {
                         let last = conversations.is_empty();
@@ -970,12 +977,14 @@ impl Shell {
             }
         };
         self.off_thread(cx, read, move |this, answer, cx| {
-            let (Ok((groups, conversations)), Some(tree)) = (answer, this.trees.get_mut(&space)) else {
-                return;
-            };
+            let Some(tree) = this.trees.get_mut(&space) else { return; };
             if tree.epoch != epoch {
                 return;
             }
+            let Ok((groups, conversations)) = answer else {
+                tree.opened = false;
+                return;
+            };
             tree.groups = groups;
             tree.conversations = conversations.into_iter().map(Rc::new).collect();
             tree.loaded = true;

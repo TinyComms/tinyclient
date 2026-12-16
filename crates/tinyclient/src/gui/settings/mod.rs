@@ -71,6 +71,19 @@ const TEST_LIMIT: Duration = Duration::from_secs(30);
 /// Keys move a slider at once; the value is stored this long after the last one.
 const KEY_SETTLE: Duration = Duration::from_millis(300);
 
+fn ready_sliders(pending: &HashMap<&'static str, u32>, drag: Option<&str>) -> Vec<&'static str> {
+    pending.keys().copied().filter(|id| Some(*id) != drag).collect()
+}
+
+#[test]
+fn settling_keyboard_sliders_commits_all_changes_but_leaves_an_active_drag() {
+    let pending = HashMap::from([("A2", 1), ("SV", 25), ("dragged", 8)]);
+    let mut ready = ready_sliders(&pending, Some("dragged"));
+    ready.sort_unstable();
+    assert_eq!(ready, ["A2", "SV"]);
+    assert_eq!(ready_sliders(&pending, None).len(), 3);
+}
+
 gpui::actions!(settings, [Find, Dismiss, NextControl, PreviousControl]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,6 +385,7 @@ fn open_now(section: Section, cx: &mut App) {
         window.on_window_should_close(cx, |_, cx| {
             if let Some(window) = cx.default_global::<Host>().window {
                 let _ = window.update(cx, |settings, _, cx| {
+                    settings.commit_sliders(None, cx);
                     settings.stop_test(cx);
                     settings.stop_recording(cx);
                 });
@@ -895,6 +909,12 @@ impl SettingsWindow {
         pages::store_slider(self, id, value, cx);
     }
 
+    fn commit_sliders(&mut self, drag: Option<&str>, cx: &mut Context<Self>) {
+        for id in ready_sliders(&self.pending, drag) {
+            self.commit(id, cx);
+        }
+    }
+
     /// Arrow keys on a focused slider: one step, ten with ⌥, Home and End to the ends.
     pub(super) fn slider_key(&mut self, id: &'static str, key: &str, alt: bool, cx: &mut Context<Self>) -> bool {
         if self.waits_on_chatd(id, cx) {
@@ -918,7 +938,7 @@ impl SettingsWindow {
         }
         self.settle = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(KEY_SETTLE).await;
-            let _ = this.update(cx, |this, cx| this.commit(id, cx));
+            let _ = this.update(cx, |this, cx| this.commit_sliders(this.drag, cx));
         }));
         cx.notify();
         true
@@ -1565,6 +1585,7 @@ impl Render for SettingsWindow {
                 window.focus_prev(cx);
             }))
             .on_action(cx.listener(|this, _: &super::CloseWindow, window, cx| {
+                this.commit_sliders(None, cx);
                 this.stop_test(cx);
                 this.stop_recording(cx);
                 window.remove_window();

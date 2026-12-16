@@ -84,6 +84,23 @@ fn clipboard_format(head: &[u8]) -> Option<ImageFormat> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ResumeVideo {
+    at: u32,
+    paused: bool,
+    volume: u8,
+}
+
+impl ResumeVideo {
+    fn from_playback(state: &PlayState, at: u32, muted: bool, volume: u8) -> Self {
+        Self {
+            at: if matches!(state, PlayState::Ended) { 0 } else { at },
+            paused: matches!(state, PlayState::Paused | PlayState::Ended),
+            volume: if muted { 0 } else { volume },
+        }
+    }
+}
+
 pub struct Viewer {
     message: String,
     attachment: usize,
@@ -105,6 +122,10 @@ pub struct Viewer {
     decoded: Vec<(String, u32)>,
     /// File id of the video already requested for full download.
     fetched_video: Option<String>,
+    /// Cancels the previous stall timer on retry, step, quality change or close.
+    download_watch: Option<gpui::Task<()>>,
+    /// Position and intent while the newly chosen rendition is still downloading.
+    resume: Option<ResumeVideo>,
     /// File id of the video already started in `mediad --play`.
     started_video: Option<String>,
     /// Volume percent (`0..=100`) remembered for the viewed video.
@@ -247,6 +268,8 @@ impl Pane {
             saved: None,
             decoded: Vec::new(),
             fetched_video: None,
+            download_watch: None,
+            resume: None,
             started_video: None,
             volume: 100,
             quality: None,
@@ -284,6 +307,28 @@ impl Pane {
                 }
             });
         });
+    }
+
+    fn change_video_quality(&mut self, quality: Option<String>, cx: &mut Context<Self>) {
+        let Some(viewer) = &self.viewer else { return };
+        if viewer.quality == quality {
+            return;
+        }
+        let resume = viewer.started_video.as_ref()
+            .and_then(|id| self.playback_of(id, cx).0)
+            .map(|p| ResumeVideo::from_playback(&p.state, p.position(playing::now_ms()), p.muted, p.volume))
+            .or(viewer.resume);
+        self.stop_viewed_video(cx);
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.resume = resume;
+            if let Some(saved) = resume {
+                viewer.volume = saved.volume;
+            }
+            viewer.quality = quality;
+            viewer.fetched_video = None;
+            viewer.download_watch = None;
+        }
+        cx.notify();
     }
 
     /// Active media file for the viewed attachment, honoring the selected quality variant.
@@ -334,6 +379,43 @@ impl Pane {
         })
     }
 
+    fn fetch_viewed_video(&mut self, file: &MediaFile, retry: bool, cx: &mut Context<Self>) {
+        if retry {
+            let mut cleared = file.clone();
+            cleared.failed = None;
+            self.landed(&cleared, false, cx);
+            self.stream_progress.remove(&file.id);
+        }
+        let Some(viewer) = self.viewer.as_mut() else { return };
+        let id = file.id.clone();
+        viewer.fetched_video = Some(id.clone());
+        viewer.started_video = None;
+        // The daemon acknowledges a queued download before it finishes. An interrupted
+        // adapter may never send the final change. Allow slow transfers while bytes advance.
+        viewer.download_watch = Some(cx.spawn(async move |this, cx| {
+            let mut seen = 0;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(90)).await;
+                let progressing = this.update(cx, |this, cx| {
+                    if !this.fetching.contains(&id) || this.known.contains_key(&id) {
+                        return false;
+                    }
+                    let loaded = this.stream_progress.get(&id).map_or(0, |progress| progress.1);
+                    if loaded > seen {
+                        seen = loaded;
+                        return true;
+                    }
+                    this.download_failed(&id, "The download stopped responding. Try again.", cx);
+                    false
+                });
+                if !matches!(progressing, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+        self.fetch(vec![file.id.clone()], None, retry, cx);
+    }
+
     /// Starts or toggles playback for the video currently open in the viewer.
     fn toggle_viewed_video(&mut self, cx: &mut Context<Self>) {
         let Some((_, attachment)) = self.viewed() else {
@@ -353,20 +435,20 @@ impl Pane {
         }
         let at = match playback.as_ref().map(|p| &p.state) {
             Some(PlayState::Paused) => None,
-            _ => Some(0),
+            _ => Some(self.viewer.as_ref().and_then(|v| v.resume).map_or(0, |saved| saved.at)),
         };
         let vol = self.viewer.as_ref().map_or(100, |v| v.volume);
         if let Some(play) = self.viewed_video_play(at, vol) {
             if let Some(viewer) = self.viewer.as_mut() {
+                viewer.resume = None;
                 viewer.started_video = Some(play.file.clone());
             }
             let _ = self.shell.update(cx, |shell, cx| shell.play(play, cx));
         } else {
-            if let Some(viewer) = self.viewer.as_mut() {
-                viewer.fetched_video = Some(active.id.clone());
-                viewer.started_video = None;
+            if let Some(saved) = self.viewer.as_mut().and_then(|v| v.resume.as_mut()) {
+                saved.paused = false;
             }
-            self.fetch(vec![active.id], None, active.failed.is_some(), cx);
+            self.fetch_viewed_video(&active, active.failed.is_some(), cx);
             cx.notify();
         }
     }
@@ -389,8 +471,16 @@ impl Pane {
             return;
         }
         let vol = self.viewer.as_ref().map_or(100, |v| v.volume);
+        if let Some(saved) = self.viewer.as_mut().and_then(|v| v.resume.as_mut()) {
+            saved.at = at_ms;
+            if saved.paused {
+                cx.notify();
+                return;
+            }
+        }
         if let Some(play) = self.viewed_video_play(Some(at_ms), vol) {
             if let Some(viewer) = self.viewer.as_mut() {
+                viewer.resume = None;
                 viewer.started_video = Some(play.file.clone());
             }
             let _ = self.shell.update(cx, |shell, cx| shell.play(play, cx));
@@ -410,7 +500,13 @@ impl Pane {
             0
         };
         viewer.volume = next;
-        let _ = self.shell.update(cx, |shell, cx| shell.play_volume(next, cx));
+        if let Some(saved) = viewer.resume.as_mut() {
+            saved.volume = next;
+        }
+        let started = viewer.started_video.clone();
+        if started.is_some_and(|id| self.playback_of(&id, cx).0.is_some()) {
+            let _ = self.shell.update(cx, |shell, cx| shell.play_volume(next, cx));
+        }
         cx.notify();
     }
 
@@ -455,6 +551,8 @@ impl Pane {
         viewer.saved = None;
         viewer.fetched_video = None;
         viewer.started_video = None;
+        viewer.download_watch = None;
+        viewer.resume = None;
         viewer.volume = 100;
         viewer.quality = None;
         cx.notify();
@@ -722,7 +820,7 @@ impl Pane {
         let at_ms = match playback.as_ref() {
             Some(p) if p.state == PlayState::Ended => duration_ms,
             Some(p) => p.position(now).min(if duration_ms > 0 { duration_ms } else { u32::MAX }),
-            None => 0,
+            None => self.viewer.as_ref().and_then(|v| v.resume).map_or(0, |saved| saved.at),
         };
         let at_label = playing::clock(at_ms);
         let length_label = playing::clock(duration_ms.saturating_add(500));
@@ -823,13 +921,7 @@ impl Pane {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        this.stop_viewed_video(cx);
-                        if let Some(viewer) = this.viewer.as_mut() {
-                            viewer.quality = None;
-                            viewer.fetched_video = None;
-                            viewer.started_video = None;
-                        }
-                        cx.notify();
+                        this.change_video_quality(None, cx);
                     }))
                     .child(orig_label),
             );
@@ -855,13 +947,7 @@ impl Pane {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.stop_viewed_video(cx);
-                            if let Some(viewer) = this.viewer.as_mut() {
-                                viewer.quality = Some(vid.clone());
-                                viewer.fetched_video = None;
-                                viewer.started_video = None;
-                            }
-                            cx.notify();
+                            this.change_video_quality(Some(vid.clone()), cx);
                         }))
                         .child(label),
                 );
@@ -899,7 +985,7 @@ impl Pane {
                     .into_any_element(),
             )
         } else if let Some(reason) = active.failed.clone() {
-            let retry_id = active.id.clone();
+            let retry_file = active.clone();
             Some(
                 div()
                     .flex()
@@ -922,11 +1008,7 @@ impl Pane {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(viewer) = this.viewer.as_mut() {
-                                    viewer.fetched_video = Some(retry_id.clone());
-                                    viewer.started_video = None;
-                                }
-                                this.fetch(vec![retry_id.clone()], None, true, cx);
+                                this.fetch_viewed_video(&retry_file, true, cx);
                                 cx.notify();
                             }))
                             .child("Retry"),
@@ -1051,24 +1133,25 @@ impl Pane {
                     .as_ref()
                     .is_some_and(|v| v.fetched_video.as_deref() != Some(active.id.as_str()));
                 if need_fetch {
-                    if let Some(viewer) = self.viewer.as_mut() {
-                        viewer.fetched_video = Some(active.id.clone());
-                    }
-                    self.fetch(vec![active.id.clone()], None, false, cx);
+                    self.fetch_viewed_video(active, false, cx);
                 }
             } else if on_disk.is_some() {
+                let viewer = self.viewer.as_mut()?;
+                viewer.download_watch = None;
+                let resume = viewer.resume;
                 let need_start = self
                     .viewer
                     .as_ref()
                     .is_some_and(|v| v.started_video.as_deref() != Some(active.id.as_str()));
                 let should_auto = !gif || anim::autoplay() != anim::Autoplay::Never;
-                if need_start && should_auto {
-                    let initial_vol = if gif { 0 } else { 100 };
+                if need_start && should_auto && !resume.is_some_and(|saved| saved.paused) {
+                    let initial_vol = if gif { 0 } else { self.viewer.as_ref()?.volume };
                     if let Some(viewer) = self.viewer.as_mut() {
                         viewer.started_video = Some(active.id.clone());
                         viewer.volume = initial_vol;
+                        viewer.resume = None;
                     }
-                    if let Some(play) = self.viewed_video_play(Some(0), initial_vol) {
+                    if let Some(play) = self.viewed_video_play(Some(resume.map_or(0, |saved| saved.at)), initial_vol) {
                         let shell = self.shell.clone();
                         cx.defer(move |cx| drop(shell.update(cx, |shell, cx| shell.play(play, cx))));
                     }
@@ -1842,6 +1925,14 @@ fn meeting_transcript_opens_a_text_viewer_with_its_own_identity() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_quality_preserves_pause_position_and_mute() {
+        let state = ResumeVideo::from_playback(&PlayState::Paused, 12_345, true, 100);
+        assert_eq!((state.at, state.paused, state.volume), (12_345, true, 0));
+        let playing = ResumeVideo::from_playback(&PlayState::Playing, 777, false, 50);
+        assert_eq!((playing.at, playing.paused, playing.volume), (777, false, 50));
+    }
 
     #[test]
     fn zoom_moves_a_stop_at_a_time_and_stays_between_a_tenth_and_eight() {
