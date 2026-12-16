@@ -632,6 +632,40 @@ pub fn accounts(session: &str) -> Result<Vec<Signed>, String> {
     Ok(found)
 }
 
+/// Workspaces of the same Slack sign-in (one `d` cookie) joined into one stored session, as a
+/// device transfer brings them one by one. A different sign-in is refused: one item has one cookie.
+/// The same workspace or org replaces its own entry.
+pub fn combine(existing: &str, fresh: &str) -> Result<String, String> {
+    let mut base: Value = serde_json::from_str(existing).map_err(|err| err.to_string())?;
+    let incoming: Value = serde_json::from_str(fresh).map_err(|err| err.to_string())?;
+    if text_of(&base, &["cookie"]) != text_of(&incoming, &["cookie"]) || text_of(&base, &["cookie"]).is_empty() {
+        return Err("These Slack workspaces come from different sign-ins.".to_owned());
+    }
+    let mut joined: Vec<Value> = teams(&base).into_iter().cloned().collect();
+    for team in teams(&incoming) {
+        joined.retain(|have| team_id(have) != team_id(team));
+        joined.push(team.clone());
+    }
+    let mut orgs: Vec<Value> = base["enterprises"].as_array().cloned().unwrap_or_default();
+    for org in incoming["enterprises"].as_array().into_iter().flatten() {
+        orgs.retain(|have| team_id(have) != team_id(org));
+        orgs.push(org.clone());
+    }
+    let object = base.as_object_mut().ok_or("the Slack session is not an object")?;
+    if !object.contains_key("teams") {
+        // A session from before `teams`: its one workspace was the session itself.
+        object.retain(|key, _| matches!(key.as_str(), "cookie" | "user_agent" | "enterprises"));
+    }
+    object.insert("teams".to_owned(), Value::Array(joined));
+    if !orgs.is_empty() {
+        object.insert("enterprises".to_owned(), Value::Array(orgs));
+    }
+    if let Some(agent) = incoming["user_agent"].as_str().filter(|agent| !agent.is_empty()) {
+        object.insert("user_agent".to_owned(), json!(agent));
+    }
+    Ok(base.to_string())
+}
+
 /// The lab's slack-custom-emoji driver. A custom emoji is a picture, and a rename keeps the
 /// picture under the new name. A build without this stays up, so the driver fails there.
 pub(crate) fn prove_custom_emoji() -> Result<(), String> {
@@ -4338,6 +4372,21 @@ pub(crate) fn prove_fast_send_non_blocking() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspaces_of_one_sign_in_fold_and_another_sign_in_does_not() {
+        let one = |id: &str, cookie: &str| json!({"cookie": cookie, "user_agent": "UA", "teams": [{"id": id, "name": id, "token": "xoxc", "url": format!("https://{id}.slack.com/")}]}).to_string();
+        let folded = super::combine(&one("T1", "d1"), &one("T2", "d1")).unwrap();
+        let ids: Vec<String> = super::accounts(&folded).unwrap().into_iter().map(|signed| signed.account).collect();
+        assert_eq!(ids, ["T1", "T2"]);
+        // The same workspace again replaces its own entry.
+        assert_eq!(super::accounts(&super::combine(&folded, &one("T2", "d1")).unwrap()).unwrap().len(), 2);
+        assert!(super::combine(&one("T1", "d1"), &one("T2", "d2")).is_err(), "one item has one cookie");
+        // A session from before `teams` (an adapter's split) folds as its one workspace.
+        let old = json!({"token": "xoxc", "cookie": "d1", "url": "https://T3.slack.com/", "team_id": "T3", "user_agent": "UA"}).to_string();
+        let ids: Vec<String> = super::accounts(&super::combine(&old, &one("T1", "d1")).unwrap()).unwrap().into_iter().map(|signed| signed.account).collect();
+        assert_eq!(ids, ["T3", "T1"]);
+    }
+
     #[test]
     fn a_form_of_text_fields_is_shown_and_any_other_is_not() {
         use super::{modal_form, modal_state};

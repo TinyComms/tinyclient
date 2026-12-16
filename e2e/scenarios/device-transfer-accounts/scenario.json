@@ -1,0 +1,16 @@
+{
+  "id": "device-transfer-accounts",
+  "title": "Transfer a file between two profiles and distinguish a kept Slack workspace from one needing sign-in",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "This scenario drives two desktop chatd processes over their local IPC endpoints.",
+    "ios": "This scenario drives two desktop chatd processes over their local IPC endpoints."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

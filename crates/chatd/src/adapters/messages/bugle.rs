@@ -4737,9 +4737,16 @@ mod tests {
         let asked = std::thread::spawn(move || relay(listener));
         let deadline = Instant::now() + Duration::from_secs(10);
         let echoed = loop {
-            let waiting = paired.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(waiter) = waiting.first() {
-                break waiter.request.clone();
+            // The lock is let go before the sleep. Held over it, it kept the thread that asks
+            // from entering its waiter, and the sign-out then looked like it was never sent.
+            let waiting = paired
+                .waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .first()
+                .map(|waiter| waiter.request.clone());
+            if let Some(request) = waiting {
+                break request;
             }
             assert!(Instant::now() < deadline, "the unpair was never sent");
             std::thread::sleep(Duration::from_millis(10));
