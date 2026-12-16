@@ -55,6 +55,30 @@ pub(crate) fn stage_tile_size(avail_w: f32, seat_count: usize, has_streams: bool
     (w, (w * 0.75).round().clamp(min_h, max_h))
 }
 
+/// Maximize the area of equal video tiles while keeping the last row centered. At a narrow
+/// width prefer a scrollable column to clipping a second camera off the side of the stage.
+fn gallery_size(width: f32, height: f32, count: usize) -> (f32, f32) {
+    let w = (width - 2. * STAGE_PAD).max(1.);
+    let h = (height - 2. * STAGE_PAD).max(1.);
+    let count = count.max(1);
+    let mut best = (0., 0.);
+    for cols in 1..=count.min(5) {
+        let rows = count.div_ceil(cols) as f32;
+        let cols = cols as f32;
+        let cell = ((w + TILE_GAP) / cols - TILE_GAP).floor();
+        if cell < 164. && cols > 1. {
+            break;
+        }
+        let tall = ((h + TILE_GAP) / rows - TILE_GAP).floor().max(112.);
+        let tile_w = cell.min(tall * 16. / 9.).floor().max(1.);
+        let tile_h = tall.min((tile_w * 0.75).round()).max(1.);
+        if tile_w * tile_h > best.0 * best.1 {
+            best = (tile_w, tile_h);
+        }
+    }
+    best
+}
+
 /// Center a stage that fits and let a taller stage grow from the scroll viewport's top.
 fn centered_stage() -> Div {
     div()
@@ -96,6 +120,9 @@ impl Size {
     /// A stream's tile: as tall as a person's, 16:9.
     pub(in crate::gui) fn stream(self) -> (f32, f32) {
         let (_, h, _) = self.person();
+        if let Self::Grid(w, h) = self {
+            return (w, h);
+        }
         (h * 16. / 9., h)
     }
 
@@ -416,7 +443,7 @@ impl Shell {
     }
 
     /// My account's id and display name for `call`.
-    fn call_me(&self, snapshot: &Snapshot, call: &Call) -> (String, String) {
+    pub(super) fn call_me(&self, snapshot: &Snapshot, call: &Call) -> (String, String) {
         let account = call.conversation.account();
         let found = snapshot.accounts.iter().find(|a| a.key == account);
         let page = self.tiny_page_facts().filter(|page| page.account == &account);
@@ -570,15 +597,21 @@ impl Shell {
         let has_peer_video = self.call_peer_video(&stage, &streams, Some(&call)).is_some();
         let focused = stage::still(self.call_state.focus.as_ref(), &stage, &streams).is_some()
             || (auto_peer_video && has_peer_video);
-        let layout_key = call.conversation.clone();
         let layout_toggle = (focused || stage.seats.len() > 1).then(|| {
-            let target = streams.iter().find(|stream| !stream.mine && stream.watchable)
+            let target = streams.iter().find(|stream| !stream.mine && stream.share)
+                .or_else(|| streams.iter().find(|stream| !stream.mine && stream.watchable))
                 .or_else(|| streams.iter().find(|stream| stream.mine))
                 .cloned();
             let person = stage.seats.iter().find(|seat| !seat.me && !seat.ringing)
                 .or_else(|| stage.seats.iter().find(|seat| !seat.me))
                 .map(|seat| seat.id.clone());
-            let (icon, label) = if focused { ("icons/users.svg", "Grid") } else { ("icons/maximize.svg", "Focus") };
+            let (icon, label) = if focused {
+                ("icons/users.svg", "Grid")
+            } else if target.as_ref().is_some_and(|s| s.share) {
+                ("icons/monitor-up.svg", "View screen")
+            } else {
+                ("icons/pin.svg", "Pin")
+            };
             let button = if roomy {
                 button_with_icon("call-view-layout", ButtonKind::Ghost, icon, label).h(px(28.))
             } else {
@@ -590,16 +623,8 @@ impl Shell {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if focused {
-                        this.call_state.grid_choice_for = Some(layout_key.clone());
                         this.call_keep_keys(window, cx);
-                        this.call_state.focus = None;
-                        this.call_sync_watch_now(cx);
-                        cx.notify();
-                    } else if has_peer_video {
-                        this.call_state.grid_choice_for = None;
-                        this.call_state.focus = None;
-                        this.call_keep_keys(window, cx);
-                        cx.notify();
+                        this.call_show_grid(cx);
                     } else if let Some(stream) = &target {
                         this.call_open_stream(&stream.user_id, stream.mine, window, cx);
                     } else if let Some(id) = &person {
@@ -607,7 +632,7 @@ impl Shell {
                     }
                 }))
         });
-        let popout = (!phone && super::in_call(&call)).then(|| {
+        let popout = (!phone && super::in_call(&call) && call.conversation.network != Network::Tiny).then(|| {
             let open = self.call_popout_open();
             icon_button("call-view-popout", "icons/picture-in-picture-2.svg", open)
                 .tooltip(tip(if open { "Bring back to window" } else { "Pop out" }, Some("⇧⌘O")))
@@ -650,7 +675,8 @@ impl Shell {
             None
         };
         let banner = self.call_view_banner_inner(&subject.title, &call, false, cx);
-        let stage_el = self.call_stage_inner(&stage, &people, Some(&call), false, cx);
+        let height = f32::from(window.viewport_size().height) - TOP_BAR - 112.;
+        let stage_el = self.call_stage_inner(&stage, &people, Some(&call), false, height, cx);
         let controls = self.call_view_bar_in(
             Some(&call),
             &ViewBar {
@@ -862,11 +888,13 @@ impl Shell {
         room_context: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.call_stage_inner(stage, people, call, room_context, cx)
+        self.call_stage_inner(stage, people, call, room_context, 560., cx)
     }
 
     fn call_peer_video<'a>(&self, stage: &Stage, streams: &'a [Stream], call: Option<&Call>) -> Option<&'a Stream> {
-        if stage.kind != ConversationKind::Direct || stage.seats.len() > 2 {
+        if stage.kind != ConversationKind::Direct || stage.seats.len() > 2
+            || (stage.key.network == Network::Tiny && streams.iter().any(|s| s.share || s.mine))
+        {
             return None;
         }
         streams.iter().find(|stream| {
@@ -875,12 +903,14 @@ impl Shell {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_stage_inner(
         &self,
         stage: &Stage,
         people: &dyn People,
         call: Option<&Call>,
         room_context: bool,
+        avail_h: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let me = stage.me_id().unwrap_or("");
@@ -937,7 +967,13 @@ impl Shell {
                 }
                 let (grid_seats, roster_seats) =
                     stage::partition_stage(&stage.seats, &streams, me, stage::STAGE_GRID_CAP);
-                let size = Size::grid(avail_w, grid_seats.len(), has_share_tiles);
+                let size = if stage.key.network == Network::Tiny && !streams.is_empty() {
+                    let count = grid_seats.len() + streams.iter().filter(|s| s.share).count();
+                    let (w, h) = gallery_size(avail_w, avail_h, count);
+                    Size::Grid(w, h)
+                } else {
+                    Size::grid(avail_w, grid_seats.len(), has_share_tiles)
+                };
                 let grid_tiles = self.call_tiles_for(
                     stage,
                     people,
@@ -1061,7 +1097,8 @@ impl Shell {
                 )
                 .into_any_element()
             }
-            Some(Focus::Person(focus)) => {
+            Some(Focus::Person(focus)) if stage.key.network != Network::Tiny
+                || !stage.seats.iter().any(|seat| seat.id == *focus && seat.camera) => {
                 let big_size = Size::Big((avail_w - 2. * STAGE_PAD).clamp(160., FOCUS_W));
                 let big = stage
                     .seats
@@ -1094,16 +1131,19 @@ impl Shell {
                 )
                 .into_any_element()
             }
-            Some(Focus::Stream(user_id)) => {
-                let Some(stream) = streams.iter().find(|stream| stream.user_id == *user_id) else {
+            Some(selected) => {
+                let Some(stream) = stage::presentation(stage, &streams, selected) else {
                     return base.into_any_element();
                 };
                 let strip = self.call_state.strip;
-                let view = self.call_stream_view(stage, people, stream, call, false, false, cx);
+                let view = self.call_stream_view(stage, people, &stream, call, false, false, cx);
+                let side = stage.key.network == Network::Tiny && !strip.over && avail_w >= 920.;
                 let row = div()
                     .id("tiny-strip")
                     .max_w_full()
-                    .overflow_x_scroll()
+                    .when(side, |row| row.flex_col().items_center().min_h_0().h_full()
+                        .w(px(STRIP_H * 16. / 9. + 4.)).overflow_y_scroll())
+                    .when(!side, |row| row.overflow_x_scroll())
                     .py(px(4.))
                     .flex()
                     .gap(px(8.))
@@ -1112,12 +1152,12 @@ impl Shell {
                         people,
                         &streams,
                         call,
-                        Some(&Focus::Stream(user_id.clone())),
+                        Some(selected),
                         Size::Strip,
                         room_context,
                         cx,
                     ));
-                let base = base.p(px(16.)).flex().flex_col().gap(px(12.));
+                let base = base.p(px(16.)).flex().when(!side, |base| base.flex_col()).gap(px(12.));
                 if strip.hidden {
                     base.child(view).into_any_element()
                 } else if strip.over {
@@ -1141,6 +1181,8 @@ impl Shell {
                             ),
                     )
                     .into_any_element()
+                } else if side {
+                    base.child(view).child(row.flex_none()).into_any_element()
                 } else {
                     base.child(view)
                         .child(div().flex_none().flex().justify_center().child(row))
@@ -1218,7 +1260,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let kind = if stream.share { PictureKind::Share } else { PictureKind::Camera };
-        let asked = call.is_some_and(|call| watching(call, &stream.user_id));
+        let asked = call.is_some_and(|call| {
+            if call.conversation.network == Network::Tiny {
+                if stream.share {
+                    self.call_state.tiny_watched_share.as_ref() == Some(&stream.user_id)
+                } else {
+                    !stream.mine && matches!(size, Size::Big(_))
+                }
+            } else {
+                watching(call, &stream.user_id)
+            }
+        });
         let pausing = stream.share
             && !stream.mine
             && call.is_some_and(|call| call.stream_paused)
@@ -1246,7 +1298,8 @@ impl Shell {
                     )
                     .into_any_element();
             }
-            return super::video_frame(frame, ObjectFit::Contain);
+            let zoom = stream.share && !stream.mine && matches!(size, Size::Big(_)) && self.call_state.zoom_share;
+            return super::paint_video(frame, ObjectFit::Contain, zoom);
         }
         let small = size == Size::Strip;
         let large = matches!(size, Size::Big(_));
@@ -1442,11 +1495,11 @@ impl Shell {
             .call_state
             .watch_asked
             .as_ref()
-            .filter(|(id, _)| *id == stream.user_id)
+            .filter(|(id, _)| stream.share && *id == stream.user_id)
             .map(|(_, at)| at.elapsed())
             .unwrap_or_default();
         let trouble = (asked && !pausing)
-            .then(|| call.and_then(|c| stage::watch_trouble(c, &stream.user_id, |id| people.name(id), since)))
+            .then(|| call.and_then(|c| stage::watch_trouble(c, &stream.user_id, kind, |id| people.name(id), since)))
             .flatten();
         if let Some(trouble) = trouble {
             let words = match &trouble {
@@ -1514,7 +1567,7 @@ impl Shell {
                     .map(|words| if small { words.type_micro() } else { words.type_small() })
                     .font_weight(theme::SEMIBOLD)
                     .text_color(if asked || pausing { theme::text_soft() } else { theme::on_accent() })
-                    .child(stage::watch_words(asked, pausing)),
+                    .child(if !stream.share && asked { "Connecting to camera…" } else { stage::watch_words(asked, pausing) }),
             );
         let preview = (!asked && !pausing && stream.share).then(|| {
             call.and_then(|call| call.participants.iter().find(|person| person.id == stream.user_id && !person.preview.is_empty()).map(|person| person.preview.clone()))
@@ -1557,8 +1610,8 @@ impl Shell {
         let unwatch_id = stream.user_id.clone();
         let can_unwatch_tile = stream.share
             && !stream.mine
-            && live
-            && call.is_some_and(|c| c.conversation.network == Network::Discord);
+            && (live || self.call_state.tiny_watched_share.as_ref() == Some(&stream.user_id))
+            && call.is_some_and(|c| matches!(c.conversation.network, Network::Discord | Network::Tiny));
         let mine = stream.mine;
         div()
             .id(SharedString::from(format!("tiny-stream-{}", stream.user_id)))
@@ -1588,7 +1641,7 @@ impl Shell {
                         .right(px(6.))
                         .child(
                             stream_button(
-                                SharedString::from(format!("discord-stream-unwatch-{unwatch_id}")),
+                                SharedString::from(format!("stream-unwatch-{unwatch_id}")),
                                 "icons/x.svg",
                                 format!("Stop watching {name}'s screen"),
                             )
@@ -1612,7 +1665,7 @@ impl Shell {
     #[allow(clippy::too_many_arguments)]
     fn call_stream_view(
         &self,
-        _stage: &Stage,
+        stage: &Stage,
         people: &dyn People,
         stream: &Stream,
         call: Option<&Call>,
@@ -1626,7 +1679,11 @@ impl Shell {
         let what = if stream.share { "screen" } else { "camera" };
         let user_id = stream.user_id.clone();
         let mine = stream.mine;
-        let mut tools = div().absolute().top(px(10.)).right(px(10.)).flex().gap(px(6.));
+        // Tiny keeps the presenter and controls outside the picture so shared text at the
+        // top and bottom edges remains readable. Full screen keeps its floating controls.
+        let toolbar = stage.key.network == Network::Tiny && !full;
+        let mut tools = div().flex_none().flex().gap(px(6.))
+            .when(!toolbar, |tools| tools.absolute().top(px(10.)).right(px(10.)));
         if full {
             tools = tools.child(
                 stream_button("tiny-stream-unfull", "icons/minimize.svg", "Exit full screen (Esc)").on_click(
@@ -1655,7 +1712,7 @@ impl Shell {
                             stream_button(
                                 "tiny-stream-over",
                                 "icons/panel-bottom.svg",
-                                if strip.over { "Participants under the stream" } else { "Participants over the stream" },
+                                if strip.over { "Move participants beside the screen" } else { "Overlay participants" },
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -1665,7 +1722,7 @@ impl Shell {
                     });
             }
             tools = tools
-                .child(
+                .when(!toolbar, |tools| tools.child(
                     stream_button(
                         "tiny-stream-popout",
                         "icons/picture-in-picture-2.svg",
@@ -1675,7 +1732,7 @@ impl Shell {
                         cx.stop_propagation();
                         this.call_toggle_popout(cx);
                     })),
-                )
+                ))
                 .child(stream_button("tiny-stream-full", "icons/maximize.svg", "Full screen").on_click(
                     cx.listener(|this, _, window: &mut Window, cx| {
                         cx.stop_propagation();
@@ -1684,7 +1741,24 @@ impl Shell {
                 ));
         }
         let unwatch_id = user_id.clone();
-        if !mine {
+        let can_zoom = stage.key.network == Network::Tiny && stream.share && !mine
+            && !self.call_popout_open() && self.call_frame(call, &user_id, PictureKind::Share).is_some();
+        let zoomed = can_zoom && self.call_state.zoom_share;
+        if can_zoom {
+            tools = tools.child(
+                stream_button(
+                    "tiny-stream-zoom",
+                    if zoomed { "icons/minus.svg" } else { "icons/plus.svg" },
+                    if zoomed { "Fit whole screen" } else { "Zoom 2× · Move the pointer to pan" },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.call_state.zoom_share = !zoomed;
+                    cx.notify();
+                })),
+            );
+        }
+        if !mine && (stream.share || stage.key.network != Network::Tiny) {
             tools = tools.child(stream_button("tiny-stream-unwatch", "icons/x.svg", "Stop watching").on_click(
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -1730,10 +1804,29 @@ impl Shell {
             .filter(|_| stream.share && !mine)
             .and_then(|call| self.call_stream_volume(call, &user_id, cx))
             .map(|controls| controls.absolute().top(px(10.)).left(px(10.)));
-        let call_key = call.map(|c| c.conversation.clone());
-        div()
-            .id(if full { "tiny-stream-whole" } else { "tiny-stream-focused" })
+        let title = if mine { format!("Your {what}") } else { format!("{name}'s {what}") };
+        let mut view = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .flex_col();
+        if toolbar {
+            view = view.child(
+                div().flex_none().w_full().h(px(44.)).px(px(6.)).flex().items_center().gap(px(8.))
+                    .when(stream.share, |row| row.child(chip("LIVE", theme::on_accent(), theme::danger_fill())))
+                    .when(!stream.share && !direct_auto, |row| row.child(glyph("icons/pin.svg", 14., theme::accent_text())))
+                    .child(div().flex_1().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD)
+                        .text_color(theme::text()).child(title.clone()))
+                    .child(tools),
+            );
+            tools = div();
+        }
+        let picture = div()
+            .id("tiny-stream-picture")
             .relative()
+            .when(zoomed, |picture| picture.on_mouse_move(cx.listener(|_, _, _, cx| cx.notify())))
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1743,27 +1836,21 @@ impl Shell {
             .overflow_hidden()
             .when(!full, |view| {
                 view.cursor_pointer()
-                    .tooltip(tip("Click to see everyone again (Esc)", None))
+                    .tooltip(tip(if zoomed { "Move to pan · Click to fit" } else { "Click to see everyone again (Esc)" }, None))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if direct_auto {
-                            this.call_state.grid_choice_for = call_key.clone();
-                            this.call_state.focus = None;
-                            this.call_keep_keys(window, cx);
+                        this.call_keep_keys(window, cx);
+                        if zoomed {
+                            this.call_state.zoom_share = false;
                             cx.notify();
                         } else {
-                            this.call_open_stream(&user_id, mine, window, cx);
+                            this.call_show_grid(cx);
                         }
                     }))
             })
             .child(body)
             .children(volume)
-            .child(caption(
-                if mine { format!("Your {what}") } else { format!("{name}'s {what}") },
-                false,
-                stream.share,
-                lift_for_strip,
-            ))
-            .child(tools)
+            .when(!toolbar, |picture| picture.child(caption(title, false, stream.share, lift_for_strip)).child(tools));
+        view.id(if full { "tiny-stream-whole" } else { "tiny-stream-focused" }).child(picture)
     }
 
     /// Over the whole window while a focused stream has full screen — works for any call, with or
@@ -1774,20 +1861,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.call_state.full?;
-        // Prefer the loaded Tiny room page if it is showing the focused room, else use the active call.
-        if let Some(page) = self.tiny_page_facts() {
-            if let Some(room) = page
-                .community
-                .rooms
-                .iter()
-                .find(|room| Some(&room.id) == self.tiny_state.channel.as_ref())
-            {
-                let call = self.tiny_call().filter(|call| call.conversation.id == room.id);
-                let stage = Stage::of_room(&page, room, call.as_ref());
-                return Some(self.call_full_stage_inner(&stage, &page, call.as_ref(), cx));
+        let call = self.call_shown(snapshot)?;
+        // The server page can remain loaded behind a personal or group call. Only use
+        // its roster for the room that actually owns this call.
+        if let Some(page) = self.tiny_page_facts().filter(|_| self.tiny_account() == Some(&call.conversation.account())) {
+            if let Some(room) = page.community.rooms.iter().find(|room| room.id == call.conversation.id) {
+                let stage = Stage::of_room(&page, room, Some(&call));
+                return Some(self.call_full_stage_inner(&stage, &page, Some(&call), cx));
             }
         }
-        let call = self.call_shown(snapshot)?;
         let subject = Subject::of(self, snapshot, &call);
         let row = self.call_conversation_row(snapshot, &call);
         let peer = row.as_ref().and_then(|row| row.peer.as_deref());
@@ -1806,10 +1888,9 @@ impl Shell {
     ) -> AnyElement {
         let me = stage.me_id().unwrap_or("");
         let streams = stage::streams(stage, me, sending_now(call));
-        let stream = match stage::still(self.call_state.focus.as_ref(), stage, &streams) {
-            Some(Focus::Stream(user_id)) => streams.iter().find(|stream| stream.user_id == *user_id),
-            _ => self.call_peer_video(stage, &streams, call),
-        };
+        let selected = stage::still(self.call_state.focus.as_ref(), stage, &streams)
+            .and_then(|focus| stage::presentation(stage, &streams, focus));
+        let stream = selected.as_ref().or_else(|| self.call_peer_video(stage, &streams, call));
         let has_stream = stream.is_some();
         let inside: AnyElement = match stream {
             Some(stream) => self.call_stream_view(stage, people, stream, call, true, false, cx).into_any_element(),
@@ -2081,14 +2162,12 @@ impl Shell {
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(|style| style.shadow(theme::focus_ring()))
+            .role(gpui::Role::Button)
+            .aria_label(format!("{} {name}", if focused { "Unpin" } else { "Pin" }))
             .tooltip(tip(
-                if focused {
-                    "Click to stop focusing"
-                } else if room_context || !me {
-                    "Click to focus. Right-click for more"
-                } else {
-                    "Click to focus"
-                },
+                if focused { "Unpin and show grid" }
+                else if room_context || !me { "Pin to stage · Right-click for options" }
+                else { "Pin to stage" },
                 None,
             ))
             .on_click(cx.listener(move |this, _, window, cx| this.call_toggle_focus(&focus_id, window, cx)))
@@ -2109,10 +2188,11 @@ impl Shell {
                     }
                 }),
             );
+        let label_self = me && name != "You";
         let tile = if let Some(frame) = camera_frame {
             base_tile
                 .child(super::video_frame(frame, ObjectFit::Cover))
-                .child(caption(if me { format!("{name} (You)") } else { name }, small, false, false))
+                .child(caption(if label_self { format!("{name} (You)") } else { name }, small, false, false))
         } else {
             base_tile
                 .child(
@@ -2144,10 +2224,10 @@ impl Shell {
                                 .text_color(color)
                                 .child(name),
                         )
-                        .when(me && !small, |row| row.child(chip("You", theme::text_soft(), theme::hover()))),
+                        .when(label_self && !small, |row| row.child(chip("You", theme::text_soft(), theme::hover()))),
                 )
                 .when(camera_refused, |tile| {
-                    tile.child(chip("Too many videos", theme::text_soft(), theme::hover()))
+                    tile.child(chip("Pin to see video", theme::text_soft(), theme::hover()))
                 })
                 .when(ringing, |tile| {
                     tile.child(
@@ -2184,6 +2264,7 @@ impl Shell {
                     .right(px(8.))
                     .flex()
                     .gap(px(4.))
+                    .when(!glyphs.is_empty() && seat.camera, |row| row.rounded_full().bg(theme::overlay()).p(px(4.)))
                     .children(glyphs.into_iter().map(|(icon, color, _)| glyph(icon, 14., color))),
             )
             .when(!small && !ringing, |tile| tile.child(actions))
@@ -2543,11 +2624,36 @@ impl Shell {
         let share_on = call.is_some_and(|call| sending(call, Content::Share));
         let camera_on = call.is_some_and(|call| sending(call, Content::Camera));
         let share_limit = call.and_then(|c| c.video_limit_reason(share_on));
-        let share = pictures.then(|| {
-            if let Some(reason) = share_limit {
+        let focused_share = call.and_then(super::tiny_presenter).is_some_and(|p|
+            matches!(&self.call_state.focus, Some(Focus::Stream(id)) if *id == p.id));
+        let share = (pictures && !focused_share).then(|| {
+            if let Some(presenter) = call.and_then(super::tiny_presenter) {
+                let id = presenter.id.clone();
+                let watching = self.call_state.tiny_watched_share.as_ref() == Some(&id);
+                let label = if watching { "Show" } else { "Watch" };
+                let words = format!("{label} {}’s screen · One screen per call", presenter.name);
+                bar_button("tiny-bar-share", "icons/monitor-up.svg", if watching { BarLook::On } else { BarLook::Rest })
+                    .aria_label(words.clone()).tooltip(tip(words, None))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.call_watch_user(id.clone(), cx);
+                    }))
+            } else if let Some(reason) = share_limit {
                 bar_button("tiny-bar-share", "icons/monitor-up.svg", BarLook::Held)
                     .aria_label(reason.clone())
                     .tooltip(tip(reason, None))
+            } else if share_on && !crate::gui::phone::HANDHELD {
+                bar_split_button(
+                    "tiny-bar-share-pill", "tiny-bar-share", "tiny-bar-share-menu",
+                    "icons/monitor-off.svg", BarLook::On, false, "Stop sharing".into(),
+                    None, "Change screen or quality",
+                    Some(Box::new(cx.listener(|this, _, _, cx| this.tiny_stop_share(cx)))),
+                    Box::new(cx.listener(|this, _, window, cx| this.tiny_share(window, cx))),
+                    Box::new(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.tiny_share(window, cx);
+                    })),
+                )
             } else {
                 bar_button(
                     "tiny-bar-share",
@@ -3023,7 +3129,12 @@ impl Shell {
     /// A click on a tile: that person large, or everyone alike again.
     pub(in crate::gui) fn call_toggle_focus(&mut self, user_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.call_keep_keys(window, cx);
-        self.call_state.focus = stage::toggle(self.call_state.focus.as_ref(), Focus::Person(user_id.to_owned()));
+        if self.call_state.focus.as_ref() == Some(&Focus::Person(user_id.to_owned())) {
+            self.call_show_grid(cx);
+            return;
+        }
+        self.call_state.focus = Some(Focus::Person(user_id.to_owned()));
+        self.call_state.zoom_share = false;
         self.call_sync_watch_now(cx);
         cx.notify();
     }
@@ -3039,7 +3150,19 @@ impl Shell {
         self.call_keep_keys(window, cx);
         let focus = stage::toggle(self.call_state.focus.as_ref(), Focus::Stream(user_id.to_owned()));
         let active_call = self.snapshot.as_ref().and_then(|s| self.call_shown(s));
-        if focus.is_some() && !mine && !active_call.is_some_and(|call| watching(&call, user_id)) {
+        if let Some(call) = active_call.as_ref().filter(|c| c.conversation.network == Network::Tiny) {
+            let camera_only = if mine {
+                !stage::sending(call, Content::Share)
+            } else {
+                !call.participants.iter().any(|p| p.id == user_id && p.sharing)
+            };
+            if camera_only {
+                self.call_toggle_focus(user_id, window, cx);
+                return;
+            }
+        }
+        if focus.is_some() && !mine && (active_call.as_ref().is_some_and(|c| c.conversation.network == Network::Tiny)
+            || !active_call.is_some_and(|call| watching(&call, user_id))) {
             self.call_watch(user_id.to_owned(), cx);
         }
         self.call_state.focus = focus;
@@ -3059,6 +3182,7 @@ impl Shell {
         }
         self.call_unwatch(cx);
         self.call_sync_watch_now(cx);
+        cx.notify();
     }
 
     /// Stops watching one specific stream. On Discord this removes only `user_id` from the
@@ -3080,6 +3204,7 @@ impl Shell {
         }
         self.call_unwatch(cx);
         self.call_sync_watch_now(cx);
+        cx.notify();
     }
 
     /// The people under the focused stream, over it, or gone.
@@ -3130,12 +3255,8 @@ impl Shell {
             self.call_peer_video(&stage, &streams, Some(&call))
                 .map(|_| call.conversation.clone())
         });
-        if self.call_state.focus.take().is_some() {
-            if let Some(key) = auto_video_call {
-                self.call_state.grid_choice_for = Some(key);
-            }
-            self.call_sync_watch_now(cx);
-            cx.notify();
+        if self.call_state.focus.is_some() {
+            self.call_show_grid(cx);
             return true;
         }
         if let Some(key) = auto_video_call {
@@ -3162,7 +3283,21 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::stage_tile_size;
+    use super::{gallery_size, stage_tile_size};
+
+    #[test]
+    fn video_gallery_uses_the_available_stage_without_clipping_the_last_column() {
+        for width in [240., 360., 464., 900., 1400.] {
+            for count in 1..=13 {
+                let (w, h) = gallery_size(width, 580., count);
+                assert!(w > 0. && h > 0. && w + 48. <= width);
+            }
+        }
+        let (w, h) = gallery_size(900., 580., 4);
+        assert!(w >= 400. && h >= 240.);
+        assert!(2. * w + 12. + 48. <= 900.);
+        assert!(2. * h + 12. + 48. <= 580.);
+    }
 
     #[test]
     fn stage_tiles_scale_with_width_and_seat_count() {

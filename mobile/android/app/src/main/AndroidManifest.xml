@@ -57,6 +57,7 @@
              which calls the `android_main` in src/lib.rs. -->
         <activity
             android:name="dev.tinyclient.app.TinyActivity"
+            android:theme="@android:style/Theme.Material.NoActionBar"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
             android:exported="true"
             android:enableOnBackInvokedCallback="false"
