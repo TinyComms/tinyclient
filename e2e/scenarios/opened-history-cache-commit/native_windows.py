@@ -13,6 +13,8 @@ import sys
 import time
 from pathlib import Path
 
+from marker_pixels import conversation_marker
+
 
 HERE = Path(__file__).resolve().parent
 OWNED_INPUT = HERE / "owned_input.ps1"
@@ -124,17 +126,9 @@ def png_mentions_marker(path: str, marker: str) -> bool | None:
     return marker in "".join(text.split())
 
 
-def conversation_mentions_marker(path, marker):
+def conversation_mentions_marker(path, marker, peer):
     try:
-        words = windows_ocr(path)["words"]
-        anchors = [word for word in words if word.get("text", "").casefold() == "this"
-                   and word.get("x", 0) >= 300 and word.get("y", 0) >= 50]
-        if not anchors:
-            return None  # No fresh-conversation intro; a sidebar preview cannot certify the pane.
-        anchor = min(anchors, key=lambda word: word["x"])
-        text = "".join(word["text"] for word in words
-                       if word["x"] >= anchor["x"] and word["y"] > anchor["y"] + anchor["height"])
-        return marker in "".join(text.split())
+        return conversation_marker(windows_ocr(path)["words"], marker, peer)
     except Exception:
         return None
 

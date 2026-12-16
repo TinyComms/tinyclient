@@ -53,6 +53,30 @@ pub struct Tile {
     pub height: f32,
 }
 
+/// The thumbnail may be a tiny placeholder. Give video controls useful room, keep
+/// portrait clips intact, and reserve a square for a circular video message.
+pub fn attachment_box(attachment: &Attachment, natural: (u32, u32), max: f32) -> Single {
+    if attachment.round {
+        let edge = max.min(240.);
+        return Single { width: edge, height: edge, fit: Fit::Cover };
+    }
+    if !matches!(shape(attachment), Shape::Video | Shape::Gif) {
+        return single(natural.0, natural.1, max);
+    }
+    let (w, h) = match natural {
+        (0, _) | (_, 0) if shape(attachment) == Shape::Video => (320., 180.),
+        (0, _) | (_, 0) => (240., 180.),
+        (w, h) => (w as f32, h as f32),
+    };
+    let minimum = if shape(attachment) == Shape::Video { 192. } else { 112. };
+    let scale = (max / w).min(MAX_HEIGHT / h).min((minimum / w).max(1.));
+    Single {
+        width: (w * scale).round().max(104.).min(max),
+        height: (h * scale).round().max(88.),
+        fit: Fit::Contain,
+    }
+}
+
 /// The tiles of two or more pictures, and the height of the whole grid. At most four tiles: a
 /// fifth picture and beyond are counted on the fourth.
 pub fn grid(count: usize, max: f32) -> (Vec<Tile>, f32) {
@@ -153,11 +177,34 @@ pub const GIF_VIDEO_MOST: u64 = 10 << 20;
 /// The most a still is fetched whole for, to sharpen over its thumbnail.
 pub const STILL_MOST: u64 = 8 << 20;
 
-/// A GIF that is really an MP4 (Telegram animations, Discord's `gifv`): its file is fetched and
-/// played in the tile like a GIF, under a size no one minds downloading unasked. A spoiler waits
-/// to be revealed, which the caller checks.
+/// A source repeated in the thumbnail field (for example by Mattermost) is still an
+/// original. Prefetching it would bypass motion settings and the size check below.
+pub fn poster(attachment: &Attachment) -> Option<&protocol::MediaFile> {
+    let thumb = attachment.thumb.as_ref();
+    if is_video(attachment) || is_webm_sticker(attachment) || attachment.file.kind == MediaKind::Gif {
+        thumb.filter(|t| t.id != attachment.file.id)
+    } else {
+        Some(thumb.unwrap_or(&attachment.file))
+    }
+}
+
+/// Discord's gifv proxy URLs commonly have no size. A zero means unknown, not small.
+/// An explicit play may request one, but the decoder still checks the actual file size.
+pub fn animation_source_allowed(attachment: &Attachment, cached: bool, requested: bool) -> bool {
+    let bytes = attachment.file.bytes;
+    bytes <= GIF_VIDEO_MOST && (bytes != 0 || cached || requested)
+}
+
+/// Some adapters send a static poster even for a real animated GIF. Both real GIFs and
+/// video-backed GIFs need the original file to move.
 pub fn plays_in_tile(attachment: &Attachment) -> bool {
-    shape(attachment) == Shape::Gif && is_video(attachment) && attachment.file.bytes <= GIF_VIDEO_MOST
+    shape(attachment) == Shape::Gif && attachment.file.bytes <= GIF_VIDEO_MOST
+}
+
+/// Explicit muted previews use the same bounded decoder. Unknown or larger videos
+/// stay on the viewer's streaming path and are never requested whole for a preview.
+pub fn can_preview(attachment: &Attachment) -> bool {
+    shape(attachment) == Shape::Video && !attachment.round && (1..=GIF_VIDEO_MOST).contains(&attachment.file.bytes)
 }
 
 /// A WebM sticker: it animates in place from its file, its thumbnail standing in meanwhile.
@@ -433,19 +480,64 @@ mod tests {
         assert!(plays_in_tile(&gif(0)));
         assert!(plays_in_tile(&gif(GIF_VIDEO_MOST)));
         assert!(!plays_in_tile(&gif(GIF_VIDEO_MOST + 1)));
-        // A real GIF plays by itself; a video is not a GIF.
+        // A real GIF also needs its file when the adapter supplied a static poster.
         let mut real = gif(100);
         real.mime = "image/gif".into();
-        assert!(!plays_in_tile(&real));
+        real.thumb = Some(MediaFile::new("thumbnail", MediaKind::Image));
+        assert!(plays_in_tile(&real));
+        assert!(!can_preview(&real));
         let mut video = gif(100);
         video.file.kind = MediaKind::Video;
         assert!(!plays_in_tile(&video));
+        assert!(can_preview(&video));
+        video.file.bytes = 0;
+        assert!(!can_preview(&video));
+        video.file.bytes = GIF_VIDEO_MOST + 1;
+        assert!(!can_preview(&video));
+        video.file.bytes = 128;
+        video.round = true;
+        assert!(!can_preview(&video));
+        video.round = false;
+        video.view_once = true;
+        assert!(!can_preview(&video));
         let mut sticker = still(true, 10);
         sticker.sticker = true;
         sticker.mime = "video/webm".into();
         assert!(is_webm_sticker(&sticker));
         sticker.mime = "image/webp".into();
         assert!(!is_webm_sticker(&sticker));
+    }
+
+    #[test]
+    fn unknown_gifv_waits_for_a_click_and_a_source_alias_is_never_a_poster() {
+        let mut embed = Attachment::new("GIF", MediaFile::new("embed:12:0:video", MediaKind::Gif));
+        embed.mime = "video/mp4".into();
+        embed.thumb = Some(MediaFile::new("embed:12:0", MediaKind::Image));
+        assert_eq!(poster(&embed).unwrap().id, "embed:12:0");
+        assert!(!animation_source_allowed(&embed, false, false));
+        assert!(animation_source_allowed(&embed, false, true));
+        assert!(animation_source_allowed(&embed, true, false));
+        embed.thumb = Some(embed.file.clone());
+        assert!(poster(&embed).is_none());
+        embed.mime = "image/gif".into();
+        assert!(poster(&embed).is_none());
+        embed.file.bytes = GIF_VIDEO_MOST;
+        assert!(animation_source_allowed(&embed, false, false));
+        embed.file.bytes += 1;
+        assert!(!animation_source_allowed(&embed, false, true));
+        embed.file.kind = MediaKind::Video;
+        assert!(poster(&embed).is_none());
+    }
+
+    #[test]
+    fn video_boxes_hold_controls_and_keep_portrait_clips_whole() {
+        let mut video = Attachment::new("clip.mp4", MediaFile::new("f", MediaKind::Video));
+        let card = |natural| attachment_box(&video, natural, 310.);
+        assert_eq!(card((0, 0)), Single { width: 310., height: 174., fit: Fit::Contain });
+        assert_eq!(card((80, 45)), Single { width: 192., height: 108., fit: Fit::Contain });
+        assert_eq!(card((200, 1200)), Single { width: 104., height: 300., fit: Fit::Contain });
+        video.round = true;
+        assert_eq!(attachment_box(&video, (0, 0), 152.), Single { width: 152., height: 152., fit: Fit::Cover });
     }
 
     #[test]

@@ -114,8 +114,14 @@ impl World {
         read_frame(&mut stream).unwrap()
     }
 
-    fn until<T>(&self, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(20);
+    fn until<T>(&self, what: &str, look: impl FnMut() -> Option<T>) -> T {
+        self.within(Duration::from_secs(20), what, look)
+    }
+
+    /// Waits as `until` does, for as long as `time`: for a wait over many steps that come one
+    /// after the other, where how long it takes lies in how many they are.
+    fn within<T>(&self, time: Duration, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + time;
         loop {
             if let Some(found) = look() {
                 return found;
@@ -159,12 +165,6 @@ impl World {
 
     fn steer(&self, line: &str) {
         self.write_to("messages.ctl", line);
-    }
-
-    /// Several lines in one write. The fake takes them in this order, so what each one starts
-    /// happens in this order too.
-    fn steer_all(&self, lines: &[String]) {
-        self.write_to("messages.ctl", &lines.join("\n"));
     }
 
     fn steer_link(&self, line: &str) {
@@ -2397,57 +2397,52 @@ fn a_preview_is_not_put_on_a_message_edited_to_a_text_without_its_link() {
 /// The most links that wait for their preview (crates/chatd/src/unfurl.rs, `QUEUE_CAP`).
 const WAITING: usize = 64;
 
+/// How long one of the [`WAITING`] pages may take in the test below. They are looked up one
+/// after the other, and on a busy machine each takes a moment: a page a second is slow, a page
+/// that never comes is a fault.
+const A_PAGE: Duration = Duration::from_secs(1);
+
 #[test]
 fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_left_out() {
-    let (server, answer) = gated();
+    let server = pages(|| {});
     let hits = &server.hits;
     let world = World::linked();
     world.connected();
     // The scripted phone names a message after the length of its text, so every text here has
     // a length of its own.
-    let held = format!("{} http://{}/q/held", "h".repeat(80), server.addr);
     let waiting: Vec<String> = (0..WAITING)
         .map(|n| format!("{}{n} http://{}/queue/{n}", "#".repeat(n), server.addr))
         .collect();
     // Another message with a link that is already waiting.
     let again = format!("{} http://{}/queue/{}", "a".repeat(79), server.addr, WAITING - 1);
     let newest = format!("{} http://{}/q/newest", "z".repeat(81), server.addr);
-    let texts: Vec<&str> = std::iter::once(held.as_str())
-        .chain(waiting.iter().map(String::as_str))
+    let texts: Vec<&str> = waiting.iter().map(String::as_str)
         .chain([again.as_str(), newest.as_str()])
         .collect();
     let ids: std::collections::HashSet<String> = texts.iter().map(|text| format!("m-phone-grace-{}", text.len())).collect();
     assert_eq!(ids.len(), texts.len(), "two texts are as long as each other, so one message would replace the other");
 
-    // The first link's page is held, so the one thread is busy and every other link waits.
-    world.steer(&format!("incoming grace {held}"));
-    world.until("the held page is asked for", || (hits.load(Ordering::SeqCst) == 1).then_some(()));
-    // The rest comes in one write. Taken one by one, 66 lines take longer than a page is waited
-    // for (five seconds, `FETCH_TIMEOUT` in crates/chatd/src/unfurl.rs) on a slow machine, and a
-    // held page that timed out frees the thread before the newest link is there: the queue is
-    // not full then, and nothing is dropped.
-    let mut lines: Vec<String> = waiting
-        .iter()
-        .map(|link| format!("incoming grace {link}"))
-        .chain([format!("incoming grace {again}"), format!("incoming grace {newest}")])
-        .collect();
-    // A plain message after `newest`, in the same write: the adapter handles incoming messages in
-    // order, so once this line is stored, `newest` has already been enqueued before `answer()`.
-    lines.push("incoming grace queue-ready".to_owned());
-    world.steer_all(&lines);
+    // Holding an HTTP response here races the five-second fetch timeout on a busy runner.
+    // Wait for the worker itself to stop taking links, then send the whole burst together.
+    world.steer("hold-previews");
+    world.heard("previews-held");
+    let burst = texts.iter().map(|text| format!("incoming grace {text}")).collect::<Vec<_>>();
+    world.steer(&burst.join("\n"));
+    // The adapter processes messages in order. Wait until it has queued the last link.
+    world.steer("incoming grace queue-ready");
     world.arrived(GRACE, "queue-ready");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a page was fetched before the queue was full");
 
-    // Every page but the oldest waiting one is asked for, the newest first.
-    answer();
-    world.until("every page that is kept is asked for", || {
-        (server.asked().len() >= WAITING + 1).then_some(())
+    // Every page but the oldest waiting one is asked for, the newest first. They come one after
+    // the other, so the wait grows with their number.
+    world.steer("go-previews");
+    world.within(A_PAGE * WAITING as u32, "every page that is kept is asked for", || {
+        (server.asked().len() >= WAITING).then_some(())
     });
-    let asked = server.asked();
-    assert_eq!(asked.len(), WAITING + 1, "a page was asked for twice: {asked:?}");
-    assert_eq!(asked[..2].to_vec(), ["/q/held", "/q/newest"], "the newest link was not looked up first: {asked:?}");
-    assert!(!asked.iter().any(|path| path == "/queue/0"), "the oldest waiting link was not dropped: {asked:?}");
-    let shared = format!("/queue/{}", WAITING - 1);
-    assert_eq!(asked.iter().filter(|path| **path == shared).count(), 1, "a link that waits twice was asked for twice: {asked:?}");
+    let expected: Vec<_> = std::iter::once("/q/newest".to_owned())
+        .chain((1..WAITING).rev().map(|n| format!("/queue/{n}")))
+        .collect();
+    assert_eq!(server.asked(), expected, "newest first, each link once, oldest dropped");
 
     // The link that just arrived has its preview, and both messages of the link that waits twice.
     // A page that was just asked for is not answered yet, so each is waited for.
@@ -2461,7 +2456,7 @@ fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_
     world.steer(&format!("incoming grace {}", waiting[0]));
     let late = world.previewed(GRACE, &waiting[0]);
     assert_eq!(late.previews[0].title, "Bridge Schedule");
-    assert_eq!(hits.load(Ordering::SeqCst), WAITING + 2, "and the page server was asked for it once");
+    assert_eq!(hits.load(Ordering::SeqCst), WAITING + 1, "and the page server was asked for it once");
 }
 
 #[test]

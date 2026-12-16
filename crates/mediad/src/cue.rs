@@ -19,6 +19,9 @@ pub enum Sound {
     Glass,
     Marimba,
     Bell,
+    Felt,
+    Grove,
+    Mist,
     SoftRing,
     ClassicRing,
     Ripple,
@@ -31,7 +34,7 @@ pub enum Sound {
 }
 
 impl Sound {
-    pub const ALL: [Sound; 13] = [
+    pub const ALL: [Sound; 16] = [
         Sound::Pebble,
         Sound::Drop,
         Sound::Tap,
@@ -39,6 +42,9 @@ impl Sound {
         Sound::Glass,
         Sound::Marimba,
         Sound::Bell,
+        Sound::Felt,
+        Sound::Grove,
+        Sound::Mist,
         Sound::SoftRing,
         Sound::ClassicRing,
         Sound::Ripple,
@@ -72,6 +78,9 @@ impl Sound {
             Sound::ClassicRing => "tinyclient-classic-ring",
             Sound::Marimba
             | Sound::Bell
+            | Sound::Felt
+            | Sound::Grove
+            | Sound::Mist
             | Sound::Ripple
             | Sound::Ringback
             | Sound::CallAccept
@@ -89,6 +98,9 @@ impl Sound {
             "glass" => Sound::Glass,
             "marimba" => Sound::Marimba,
             "bell" => Sound::Bell,
+            "felt" => Sound::Felt,
+            "grove" => Sound::Grove,
+            "mist" => Sound::Mist,
             "soft_ring" => Sound::SoftRing,
             "classic_ring" => Sound::ClassicRing,
             "ripple" => Sound::Ripple,
@@ -117,6 +129,9 @@ impl Sound {
             Sound::Glass => (0.44, -14.5),
             Sound::Marimba => (0.38, -14.5),
             Sound::Bell => (0.48, -14.5),
+            Sound::Felt => (0.30, -14.5),
+            Sound::Grove => (0.37, -14.5),
+            Sound::Mist => (0.52, -14.5),
             Sound::SoftRing => (3.25, -10.5),
             Sound::ClassicRing => (3.20, -10.5),
             Sound::Ripple => (3.25, -10.5),
@@ -487,6 +502,9 @@ fn embedded_sound_bytes(sound: Sound) -> &'static [u8] {
         Sound::Glass => include_bytes!("../assets/sounds/glass.ogg"),
         Sound::Marimba => include_bytes!("../assets/sounds/marimba.ogg"),
         Sound::Bell => include_bytes!("../assets/sounds/bell.ogg"),
+        Sound::Felt => include_bytes!("../assets/sounds/felt.ogg"),
+        Sound::Grove => include_bytes!("../assets/sounds/grove.ogg"),
+        Sound::Mist => include_bytes!("../assets/sounds/mist.ogg"),
         Sound::SoftRing => include_bytes!("../assets/sounds/soft_ring.ogg"),
         Sound::ClassicRing => include_bytes!("../assets/sounds/classic_ring.ogg"),
         Sound::Ripple => include_bytes!("../assets/sounds/ripple.ogg"),
@@ -631,6 +649,28 @@ fn synth_sound(sound: Sound, r: f64, count: usize) -> Vec<f64> {
             add_note(&mut samples, r, 0.0, 880.0, 0.49, 0.92, Timbre::Bell, None);
             add_note(&mut samples, r, 0.012, 1_318.51, 0.40, 0.32, Timbre::Glass, None);
             room_reverb(&mut samples, r, 0.22, 0.60);
+        }
+        Sound::Felt => {
+            // One soft D5 with a damped attack and a little soundboard resonance.
+            add_note(&mut samples, r, 0.0, 587.33, 0.30, 0.90, Timbre::Rhodes, None);
+            for (i, sample) in samples.iter_mut().enumerate() {
+                *sample *= rise(i as f64 / r, 0.012);
+            }
+            room_reverb(&mut samples, r, 0.10, 0.40);
+        }
+        Sound::Grove => {
+            // Two hollow bamboo taps, A5 down to E5.
+            for (at, note) in [(0.0, 880.0), (0.120, 659.25)] {
+                add_note(&mut samples, r, at, note, 0.24, 0.85, Timbre::Marimba, None);
+                add_note(&mut samples, r, at, note, 0.09, 0.18, Timbre::WoodPop, None);
+            }
+            room_reverb(&mut samples, r, 0.08, 0.36);
+        }
+        Sound::Mist => {
+            // An E5 bell with a soft B5 shimmer.
+            add_note(&mut samples, r, 0.0, 659.25, 0.52, 0.64, Timbre::Bell, None);
+            add_note(&mut samples, r, 0.055, 987.77, 0.46, 0.55, Timbre::Glass, None);
+            room_reverb(&mut samples, r, 0.26, 0.60);
         }
         Sound::SoftRing => {
             // Rich, joyful Discord-inspired modern incoming ringtone (4.0s):
@@ -1147,6 +1187,20 @@ mod tests {
 
     fn peak(samples: &[f32]) -> f64 {
         samples.iter().fold(0f64, |peak, s| peak.max(f64::from(s.abs())))
+    }
+
+    #[test]
+    fn new_alerts_have_distinct_embedded_audio_and_a_short_offline_fallback() {
+        let mut seen = std::collections::HashSet::new();
+        for (word, which, length) in [("felt", Sound::Felt, 0.30_f64), ("grove", Sound::Grove, 0.37), ("mist", Sound::Mist, 0.52)] {
+            assert_eq!(Sound::from_word(word), Some(which));
+            assert!(Sound::ALL.contains(&which) && !which.ring() && which.file().is_none());
+            assert_eq!(which.shape(), (length, -14.5));
+            let bytes = embedded_sound_bytes(which);
+            assert!(bytes.starts_with(b"OggS") && seen.insert(bytes), "{word}");
+            let fallback = synth_sound(which, 48_000., (length * 48_000.).round() as usize);
+            assert!(fallback.iter().all(|x| x.is_finite()) && fallback.iter().any(|x| x.abs() > 0.01), "{word}");
+        }
     }
 
     #[test]

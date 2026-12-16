@@ -20,6 +20,14 @@ public class TinyActivity extends GpuiInputActivity {
         selfTest(getIntent());
     }
 
+    /** System Back arrives here after the keyboard has had first refusal. */
+    @Override
+    public void onBackPressed() {
+        if (!TinyPlatform.nativeBack()) {
+            super.onBackPressed();
+        }
+    }
+
     /** Hides the conversation in the app switcher while the screen lock is on. */
     private void applySecure() {
         try {

@@ -146,6 +146,7 @@ impl Item {
         match self {
             Item::Header { first: true, .. } => crate::gui::theme::SECTION_FIRST,
             Item::Header { first: false, .. } => crate::gui::theme::SECTION,
+            Item::Section { .. } if crate::gui::phone::active() => crate::gui::theme::row_height(crate::gui::theme::ROW_ONE),
             Item::Section { first: true, .. } => crate::gui::theme::SECTION_FIRST,
             Item::Section { first: false, .. } => crate::gui::theme::SECTION,
             Item::UnreadGroupHeader(_) => crate::gui::theme::row_height(32.),
@@ -410,11 +411,25 @@ pub fn servers(spaces: &[Space], folders: &[Folder], opened: &HashSet<String>, o
     let mut done: HashSet<&str> = HashSet::new();
     let news = |space: &Space| space.attention > 0 || space.unread;
     let wanted = |space: &Space| !unread || news(space) || open_space == Some(space.key.id.as_str());
-    for (index, space) in spaces.iter().enumerate() {
+    // Keep indices into the shell's mixed-network list. Look up each folder member
+    // by account and id without rescanning the list or cloning the servers.
+    let discord = spaces.iter().enumerate().filter(|(_, s)| s.key.network == Network::Discord);
+    let mut by_folder = HashMap::new();
+    let mut by_server = HashMap::new();
+    for folder in folders {
+        by_folder.entry((folder.key.account.as_str(), folder.key.id.as_str())).or_insert(folder);
+    }
+    if !folders.is_empty() {
+        for (index, space) in discord.clone() {
+            by_server.entry((space.key.account.as_str(), space.key.id.as_str())).or_insert((index, space));
+        }
+    }
+    for (index, space) in discord {
         if done.contains(space.key.id.as_str()) {
             continue;
         }
-        let folder = space.folder.as_ref().and_then(|id| folders.iter().find(|f| f.key.id == *id && f.key.account == space.key.account));
+        let account = space.key.account.as_str();
+        let folder = space.folder.as_deref().and_then(|id| by_folder.get(&(account, id)).copied());
         let Some(folder) = folder.filter(|folder| folder.spaces.len() > 1) else {
             done.insert(&space.key.id);
             if wanted(space) {
@@ -425,18 +440,14 @@ pub fn servers(spaces: &[Space], folders: &[Folder], opened: &HashSet<String>, o
         let members: Vec<(usize, &Space)> = folder
             .spaces
             .iter()
-            .filter_map(|id| spaces.iter().enumerate().find(|(_, s)| s.key.id == *id && s.key.account == space.key.account))
+            .filter_map(|id| by_server.get(&(account, id.as_str())).copied())
             .collect();
         for (_, member) in &members {
             done.insert(&member.key.id);
         }
         let open = opened.contains(&folder.key.id);
-        let children: Vec<(usize, &Space)> = members
-            .iter()
-            .copied()
-            .filter(|(_, s)| if open { wanted(s) } else { s.attention > 0 || open_space == Some(s.key.id.as_str()) })
-            .collect();
-        let hidden_news = members.iter().any(|(_, s)| news(s) && !children.iter().any(|(_, shown)| shown.key == s.key));
+        let shown = |s: &Space| if open { wanted(s) } else { s.attention > 0 || open_space == Some(s.key.id.as_str()) };
+        let hidden_news = members.iter().any(|(_, s)| news(s) && !shown(s));
         if unread && !members.iter().any(|(_, s)| news(s)) {
             continue;
         }
@@ -448,7 +459,7 @@ pub fn servers(spaces: &[Space], folders: &[Folder], opened: &HashSet<String>, o
         let mention = members.iter().any(|(_, s)| s.attention > 0) && hidden_news;
         out.push(Item::Folder { key: folder.key.clone(), name, color: folder.color, open, lit: hidden_news, mention });
         let color = folder.color.unwrap_or(0);
-        out.extend(children.into_iter().map(|(index, _)| Item::Space { index, child: Some(color), open: None }));
+        out.extend(members.into_iter().filter(|(_, s)| shown(s)).map(|(index, _)| Item::Space { index, child: Some(color), open: None }));
     }
     out
 }
@@ -684,6 +695,31 @@ mod tests {
         assert_eq!(more, 4);
         assert_eq!(shown_dms(&chats, true, false).0.len(), 14);
         assert_eq!(shown_dms(&chats, false, true).0.len(), 1);
+    }
+
+    #[test]
+    fn discord_rows_keep_global_indices_and_folder_order_across_mixed_networks() {
+        let mut other = space("first", None, 1, true);
+        other.key.network = Network::Slack;
+        let spaces = [
+            other,
+            space("last", Some("trail"), 0, false),
+            space("lobby", None, 1, true),
+            space("first", Some("trail"), 0, true),
+        ];
+        let mut wrong = folder("trail", &["lobby", "last"]);
+        wrong.key.account = "other".into();
+        let folders = [wrong, folder("trail", &["first", "missing", "last"])];
+        let open = HashSet::from(["trail".to_owned()]);
+        let rows = servers(&spaces, &folders, &open, None, false);
+        assert_eq!(shape(&rows, &spaces), ["vtrail", ".first", ".last", "lobby"]);
+        let indices: Vec<_> = rows.iter().filter_map(|row| match row {
+            Item::Space { index, .. } => Some(*index),
+            _ => None,
+        }).collect();
+        assert_eq!(indices, [3, 1, 2]);
+        let unread = servers(&spaces, &folders, &open, None, true);
+        assert_eq!(shape(&unread, &spaces), ["vtrail", ".first", "lobby"]);
     }
 
     #[test]

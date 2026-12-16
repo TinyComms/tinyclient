@@ -4,6 +4,29 @@ use protocol::settings::{account_scope, conversation_scope};
 
 const NOW: i64 = 1_800_000_000;
 
+#[test]
+fn a_new_preview_stops_the_previous_one_and_none_stops_without_starting_audio() {
+    use protocol::media_host::{spawn_with, Exit};
+    static ACTIVE: Mutex<Option<Arc<Exit>>> = Mutex::new(None);
+    let start = || {
+        let spawned = spawn_with(|launch| {
+            *ACTIVE.lock().unwrap() = Some(launch.exit);
+            Ok(())
+        }, &Command::new("mediad")).unwrap();
+        Some(spawned.child)
+    };
+    let mut preview = None;
+    replace_preview(&mut preview, "pebble", start);
+    let first = ACTIVE.lock().unwrap().take().unwrap();
+    replace_preview(&mut preview, "tap", start);
+    let second = ACTIVE.lock().unwrap().take().unwrap();
+    assert!(first.killed());
+    assert!(!second.killed());
+    replace_preview(&mut preview, "none", || panic!("silence must not open the speaker"));
+    assert!(second.killed());
+    assert!(preview.is_none());
+}
+
 fn key(network: Network, id: &str) -> Key {
     Key { network, account: "A1".into(), id: id.into() }
 }

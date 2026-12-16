@@ -1,22 +1,14 @@
-//! Moving pictures in a message: videos, and GIFs that are really MP4s (Discord's `gifv` from
-//! Tenor and Giphy, Telegram's animations). The one entry point is [`Pane::moving`]: given the
-//! tile that already draws the still (the network's poster), it adds what says the picture moves
-//! and what a click does with it.
-//!
-//! The shell links no video decoder. A GIF that is an MP4 or WebM and is small enough is
-//! fetched and decoded to frames by `mediad --frames`, and plays in its tile like a GIF: it
-//! never gets here (see `draw::tile`). What does is the poster while that file is on its way,
-//! and a GIF that is too large, held by the autoplay setting, or whose file will not decode: a
-//! click opens the viewer, which is the player: play, scrub, and volume move a [`Reel`], and one
-//! byte window is read through the media cache. Nothing is handed to the system's player.
+//! Inline GIFs and video previews use bounded frame packs. Ordinary video never downloads for
+//! a preview until requested. Opening the tile goes to the viewer for playback with sound.
+//! Muted round notes share a player, so only a visible note may start one.
 //!
 //! A round video message plays in the circle: mediad demuxes the MP4, decodes H.264 and hands
 //! each frame over as a JPEG. A click pauses, the ring is how far along it is, and the speed is
 //! the voice player's. Muted autoplay follows "Play GIFs and animated stickers".
 
-use super::draw::{badge, play_badge, play_disc};
+use super::draw::{badge, play_disc};
 use super::images::Picture;
-use super::media::{self, Shape};
+use super::media;
 use super::player;
 use super::{Pane, Then};
 use crate::gui::anim::{self, Autoplay};
@@ -25,12 +17,15 @@ use crate::gui::playing::{self, Play};
 use crate::gui::theme::{self, Type};
 use gpui::{
     canvas, div, fill, img, point, prelude::*, px, size, Bounds, Context, ImageSource, MouseButton, ObjectFit,
-    SharedString, Stateful, Div,
+    SharedString, Stateful, Div, Pixels, Window,
 };
 use protocol::{round_click, round_should_autoplay, Attachment, Message, PlayState, Playback, RoundClick, RoundPhase};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::rc::Rc;
 
-/// How large a round note's frame is decoded. The note itself is about 400 px.
+/// Keep the circular frame sharp on displays above 1×.
 const ROUND_EDGE: u32 = 400;
 
 fn phase(playback: Option<&Playback>, fetch_failed: bool) -> RoundPhase {
@@ -49,113 +44,248 @@ fn phase(playback: Option<&Playback>, fetch_failed: bool) -> RoundPhase {
     }
 }
 
+/// The post and slot distinguish repeats. A replacement file in an edited message must
+/// never inherit the previous file's explicit permission to download or play.
+pub(super) type Tile = (String, usize, String);
+
+struct Spot {
+    tile: Tile,
+    bounds: Bounds<Pixels>,
+    /// Only locally available round notes compete for the shared player.
+    round: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Inline {
+    drawn: Rc<RefCell<Vec<Spot>>>,
+    visible: HashSet<Tile>,
+    hovered: Option<Tile>,
+    choices: HashMap<Tile, anim::Play>,
+    round: Option<Tile>,
+}
+
+impl Inline {
+    pub(super) fn begin_frame(&mut self) {
+        self.drawn.borrow_mut().clear();
+    }
+
+    pub(super) fn choose(&mut self, tile: Tile, play: anim::Play) {
+        self.choices.insert(tile, play);
+    }
+
+    pub(super) fn visible(&self, tile: &Tile) -> bool {
+        self.visible.contains(tile)
+    }
+
+    pub(super) fn mode(&self, tile: &Tile, automatic: bool) -> anim::Play {
+        self.playback(tile, automatic, anim::autoplay(), crate::gui::app::reduce_motion())
+    }
+
+    fn playback(&self, tile: &Tile, automatic: bool, setting: Autoplay, reduce: bool) -> anim::Play {
+        if !self.visible.contains(tile) {
+            return anim::Play::Poster;
+        }
+        if let Some(&play) = self.choices.get(tile) {
+            return play;
+        }
+        let hover = self.hovered.as_ref() == Some(tile);
+        if automatic && setting != Autoplay::Never && ((setting == Autoplay::Always && !reduce) || hover) {
+            anim::Play::Inline
+        } else {
+            anim::Play::Poster
+        }
+    }
+
+    /// List overscan also lays out rows. Only tiles intersecting the actual viewport can
+    /// start a decode, and a round note stays current while its own circle is visible.
+    fn settle(&mut self, viewport: Bounds<Pixels>, active: bool, setting: Autoplay, reduce: bool) -> (bool, Option<Tile>) {
+        let mut visible = HashSet::new();
+        let mut round = None;
+        for spot in self.drawn.borrow_mut().drain(..) {
+            if !active || !spot.bounds.intersects(&viewport) {
+                continue;
+            }
+            if spot.round && (round.is_none() || self.round.as_ref() == Some(&spot.tile)) &&
+                round_should_autoplay(setting == Autoplay::Always, setting == Autoplay::Hover,
+                    self.hovered.as_ref() == Some(&spot.tile), reduce, active, RoundPhase::Idle) {
+                round = Some(spot.tile.clone());
+            }
+            visible.insert(spot.tile);
+        }
+        let changed = self.visible != visible;
+        if changed {
+            self.visible = visible;
+            if self.hovered.as_ref().is_some_and(|tile| !self.visible.contains(tile)) {
+                self.hovered = None;
+            }
+        }
+        (changed, round)
+    }
+}
+
 impl Pane {
-    /// A video or GIF tile: the play disc over its still, a badge ("GIF", or the length, or
-    /// "Loading…" while the file is fetched), a circle for a round video message, and a click
-    /// that plays it. A round note plays in the circle. Every other video opens in the system player.
-    ///
-    /// `playing`: the picture under it is an animated image that is decoded whole. It is moving unless
-    /// the setting holds it until hover (`anim::badged`). A moving GIF wears no badge, like one drawn
-    /// as a plain picture; a held one wears the GIF badge with a play mark. A GIF never gets the disc
-    /// over its middle.
-    pub(super) fn moving(&mut self, message: &Message, attachment: &Attachment, tile: Stateful<Div>, playing: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        if attachment.round {
-            // The dot stays on a round note that plays in its circle.
-            let unplayed_dot = message.media_unread.then(|| div().absolute().bottom(px(8.)).left(px(8.)).size(px(8.)).rounded_full().bg(theme::accent()));
-            return self.round_note(attachment, tile, cx).children(unplayed_dot);
+    pub(super) fn track_media(&self, tile: Stateful<Div>, key: Tile, round: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let drawn = self.inline.drawn.clone();
+        let mark = key.clone();
+        let tile = tile.child(canvas(move |bounds, _, _| {
+            drawn.borrow_mut().push(Spot { tile: mark.clone(), bounds, round });
+        }, |_, (), _, _| {}).absolute().inset_0());
+        if !anim::badged(anim::Play::Inline) || anim::autoplay() == Autoplay::Never {
+            return tile;
         }
-        let fetching = self.then.contains_key(&attachment.file.id);
-        let shape = media::shape(attachment);
-        let mut tile = match shape {
-            Shape::Gif => {
-                let held = !playing || anim::badged(anim::Play::Inline);
-                match (fetching, held) {
-                    (true, true) => tile.child(play_badge("Loading…".to_owned()).left(px(6.))),
-                    (true, false) => tile.child(badge("Loading…".to_owned()).left(px(6.))),
-                    (false, true) => tile.child(play_badge("GIF".to_owned()).left(px(6.))),
-                    (false, false) => tile,
+        tile.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                if this.inline.hovered.as_ref() == Some(&key) {
+                    return;
                 }
+                this.inline.hovered = Some(key.clone());
+            } else if this.inline.hovered.as_ref() == Some(&key) {
+                this.inline.hovered = None;
+            } else {
+                return;
             }
-            _ => {
-                let words = (attachment.duration > 0).then(|| media::duration_label(attachment.duration));
-                tile.child(play_disc()).children(words.map(|words| badge(words).right(px(6.))))
-            }
-        };
-        if shape == Shape::Video {
-            if let Some(tr) = attachment.transcript.as_ref().filter(|t| !t.is_empty()) {
-                let captions_active = self.captions_on.contains(&attachment.file.id);
-                let (cc_id, cc_vtt) = (attachment.file.id.clone(), tr.file.clone());
-                let cc = div()
-                    .id(SharedString::from(format!("cc-{}", attachment.file.id)))
-                    .absolute()
-                    .bottom(px(6.))
-                    .left(px(6.))
-                    .h(px(20.))
-                    .px(px(6.))
-                    .rounded(px(4.))
-                    .bg(if captions_active { theme::accent() } else { theme::media_dim() })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .type_micro()
-                    .font_weight(theme::SEMIBOLD)
-                    .text_color(if captions_active { theme::on_accent() } else { theme::on_media() })
-                    .tooltip(tip(if captions_active { "Hide captions" } else { "Show captions" }, None))
-                    .child("CC")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_captions(cc_id.clone(), cc_vtt.clone(), cx);
-                    }));
-                if captions_active {
-                    let lines = self.transcript_lines(tr);
-                    let caption = if !lines.is_empty() {
-                        let at = self
-                            .playback_of(&attachment.file.id, cx)
-                            .0
-                            .as_ref()
-                            .map(|p| p.position(crate::gui::playing::now_ms()));
-                        at.and_then(|ms| protocol::active_caption(lines, ms))
-                            .or_else(|| lines.first())
-                            .map(|l| l.text.clone())
-                    } else if !tr.preview.is_empty() {
-                        Some(tr.preview.clone())
-                    } else if tr.file.is_some() {
-                        Some("Loading captions…".to_owned())
-                    } else {
-                        None
-                    };
-                    if let Some(caption) = caption {
-                        tile = tile.child(
-                            div()
-                                .absolute()
-                                .bottom(px(30.))
-                                .left(px(8.))
-                                .right(px(8.))
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(px(4.))
-                                .bg(theme::media_dim())
-                                .type_small()
-                                .text_color(theme::on_media())
-                                .child(caption),
-                        );
-                    }
-                }
-                tile = tile.child(cc);
-            }
-        }
-        let file_id = attachment.file.id.clone();
-        tile.tooltip(tip("Play", None)).on_click(cx.listener(move |this, _, window, cx| {
-            if let Some((id, index)) = this.place_of(&file_id) {
-                this.open_viewer(&id, index, window, cx);
-            }
+            cx.notify();
         }))
     }
 
-    fn round_note(&mut self, attachment: &Attachment, mut tile: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Stopping a muted loop must never interrupt a user's audio or viewer playback.
+    fn stop_round(&mut self, cx: &mut Context<Self>) {
+        let (Some((message, _, file)), Some(key)) = (self.inline.round.take(), self.key().cloned()) else { return };
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.playing_state.playback.as_ref().is_some_and(|p| {
+                    p.conversation == key && p.message == message && p.file == file && p.muted && p.video && matches!(p.state, PlayState::Playing | PlayState::Loading)
+                }) {
+                    shell.play_stop(cx);
+                }
+            });
+        });
+    }
+
+    pub(super) fn reset_inline(&mut self, cx: &mut Context<Self>) {
+        self.stop_round(cx);
+        self.inline = Inline::default();
+    }
+
+    pub(super) fn settle_inline(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let active = (window.is_window_active() || anim::shot_frames()) && self.viewer.is_none() && self.text_viewer.is_none();
+        let (changed, candidate) = self.inline.settle(self.list.viewport_bounds(), active, anim::autoplay(), crate::gui::app::reduce_motion());
+        if changed {
+            cx.notify();
+        }
+        if self.inline.round == candidate {
+            return;
+        }
+        if self.inline.round.is_some() {
+            self.stop_round(cx);
+            cx.notify();
+            return;
+        }
+        let Some(tile) = candidate else { return };
+        let Some(shell) = self.shell.upgrade() else { return };
+        if self.play_after.is_some() || shell.read(cx).playing_state.playback.as_ref().is_some_and(|p| p.state != PlayState::Ended) {
+            return;
+        }
+        if let Some(play) = self.round_request(&tile, true, Some(0)) {
+            self.inline.round = Some(tile);
+            cx.defer(move |cx| {
+                shell.update(cx, |shell, cx| {
+                    if shell.playing_state.playback.as_ref().is_none_or(|p| p.state == PlayState::Ended) {
+                        shell.play(play, cx);
+                    }
+                });
+            });
+        }
+    }
+
+    /// Only ordinary videos carry a central play disc. A preview leaves the whole tile
+    /// clickable for the viewer, where sound, scrubbing and full playback are available.
+    pub(super) fn moving(&mut self, message: &Message, index: usize, tile: Stateful<Div>, preview: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let attachment = &message.attachments[index];
+        if attachment.round {
+            let unplayed_dot = message.media_unread.then(|| div().absolute().bottom(px(8.)).left(px(8.)).size(px(8.)).rounded_full().bg(theme::accent()));
+            return self.round_note((message.id.clone(), index, attachment.file.id.clone()), attachment, tile, cx).children(unplayed_dot);
+        }
+        let words = (attachment.duration > 0).then(|| media::duration_label(attachment.duration));
+        let mut tile = tile.when(!preview, |tile| tile.child(play_disc())).children(words.map(|words| badge(words).right(px(6.))));
+        if let Some(tr) = attachment.transcript.as_ref().filter(|t| !t.is_empty()) {
+            let captions_active = self.captions_on.contains(&attachment.file.id);
+            let (cc_id, cc_vtt) = (attachment.file.id.clone(), tr.file.clone());
+            let label = if captions_active { "Hide captions" } else { "Show captions" };
+            let hit = if crate::gui::phone::active() { crate::gui::phone::tokens::TOUCH } else { 28. };
+            let cc = div()
+                .id(SharedString::from(format!("cc-{}", attachment.file.id)))
+                .role(gpui::Role::Button)
+                .tab_index(0)
+                .aria_label(label)
+                .absolute()
+                .bottom(px(6.))
+                .left(px(6.))
+                .min_w(px(hit))
+                .h(px(hit))
+                .px(px(6.))
+                .rounded(px(4.))
+                .bg(if captions_active { theme::accent() } else { theme::media_dim() })
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .type_micro()
+                .font_weight(theme::SEMIBOLD)
+                .text_color(if captions_active { theme::on_accent() } else { theme::on_media() })
+                .tooltip(tip(label, None))
+                .child("CC")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_captions(cc_id.clone(), cc_vtt.clone(), cx);
+                }));
+            if captions_active {
+                let lines = self.transcript_lines(tr);
+                let caption = if !lines.is_empty() {
+                    let at = self
+                        .playback_of(&attachment.file.id, cx)
+                        .0
+                        .as_ref()
+                        .map(|p| p.position(crate::gui::playing::now_ms()));
+                    at.and_then(|ms| protocol::active_caption(lines, ms))
+                        .or_else(|| lines.first())
+                        .map(|l| l.text.clone())
+                } else if !tr.preview.is_empty() {
+                    Some(tr.preview.clone())
+                } else if tr.file.is_some() {
+                    Some("Loading captions…".to_owned())
+                } else {
+                    None
+                };
+                if let Some(caption) = caption {
+                    tile = tile.child(
+                        div()
+                            .absolute()
+                            .bottom(px(hit + 10.))
+                            .left(px(8.))
+                            .right(px(8.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .bg(theme::media_dim())
+                            .type_small()
+                            .text_color(theme::on_media())
+                            .child(caption),
+                    );
+                }
+            }
+            tile = tile.child(cc);
+        }
+        let id = message.id.clone();
+        tile.aria_label(if preview { "Open video with sound" } else { "Play video" }).on_click(cx.listener(move |this, _, window, cx| {
+            this.open_viewer(&id, index, window, cx);
+        }))
+    }
+
+    fn round_note(&mut self, key: Tile, attachment: &Attachment, mut tile: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         let file_id = attachment.file.id.clone();
-        self.round_mark = self.round_stamp;
         let account = self.key().map(protocol::Key::account);
         let (playback, rate, live_frame) = self.shell.upgrade().map_or((None, 100, None), |shell| {
             let state = &shell.read(cx).playing_state;
@@ -263,34 +393,16 @@ impl Pane {
             }
             tile = tile.child(pills);
         }
-        let setting = anim::autoplay();
-        let hovered = self.round_hover.as_deref() == Some(file_id.as_str());
-        if self.round_auto.as_deref() != Some(file_id.as_str())
-            && round_should_autoplay(setting == Autoplay::Always, setting == Autoplay::Hover, hovered, crate::gui::app::reduce_motion(), self.active, here)
-        {
-            if let Some(play) = self.round_request(&file_id, true, Some(0)) {
-                self.round_auto = Some(file_id.clone());
-                let shell = self.shell.clone();
-                cx.defer(move |cx| drop(shell.update(cx, |shell, cx| shell.play(play, cx))));
-            }
-        }
         let attached = attachment.clone();
         let tip_words = match here {
             RoundPhase::Failed => "Play in your video player",
-            RoundPhase::Sound | RoundPhase::Muted => "Pause",
+            RoundPhase::Muted => "Play with sound",
+            RoundPhase::Sound => "Pause",
             _ => "Play",
         };
-        let hover_id = file_id.clone();
         tile.rounded_full()
             .overflow_hidden()
             .tooltip(tip(tip_words, None))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let next = if *hovered { Some(hover_id.clone()) } else { None };
-                if this.round_hover != next {
-                    this.round_hover = next;
-                    cx.notify();
-                }
-            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 match round_click(here) {
@@ -299,33 +411,24 @@ impl Pane {
                         let _ = this.shell.update(cx, |shell, cx| shell.play_pause(cx));
                     }
                     RoundClick::Sound { at } => {
-                        if let Some(play) = this.round_request(&attached.file.id, false, at) {
+                        this.inline.round = None;
+                        if let Some(play) = this.round_request(&key, false, at) {
                             let _ = this.shell.update(cx, |shell, cx| shell.play(play, cx));
                             return;
                         }
-                        let Some(message) = this.message_for_file(&attached.file.id) else {
-                            return;
-                        };
-                        let index = message.attachments.iter().position(|item| item.file.id == attached.file.id).unwrap_or(0);
                         this.round_after = true;
-                        this.play_after = Some((attached.file.id.clone(), message.id.clone(), index, at));
+                        this.play_after = Some((attached.file.id.clone(), key.0.clone(), key.1, at));
                         this.fetch(vec![attached.file.id.clone()], None, attached.file.failed.is_some(), cx);
                     }
                 }
             }))
     }
 
-    fn message_for_file(&self, file: &str) -> Option<std::rc::Rc<protocol::Message>> {
-        self.items.iter().find_map(|item| {
-            let message = item.message()?;
-            message.attachments.iter().any(|attachment| attachment.file.id == file).then(|| std::rc::Rc::clone(message))
-        })
-    }
-
     /// What to ask chatd, once the round note is on disk.
-    fn round_request(&self, file: &str, muted: bool, at: Option<u32>) -> Option<Play> {
-        let message = self.message_for_file(file)?;
-        let attachment = message.attachments.iter().find(|attachment| attachment.file.id == file)?;
+    fn round_request(&self, tile: &Tile, muted: bool, at: Option<u32>) -> Option<Play> {
+        let message = self.find(&tile.0)?;
+        let attachment = message.attachments.get(tile.1).filter(|a| a.round && a.file.id == tile.2)?;
+        let file = &attachment.file.id;
         let key = self.key()?;
         let path = attachment.file.path.clone().or_else(|| self.known.get(file).cloned())?;
         let title = if message.sender.name.is_empty() { "Video message".to_owned() } else { message.sender.name.clone() };
@@ -344,12 +447,67 @@ impl Pane {
             looped: true,
         })
     }
+}
 
-    fn place_of(&self, file_id: &str) -> Option<(String, usize)> {
-        let root = self.open.as_ref().and_then(|open| open.root.as_ref()).map(|(message, _)| message);
-        root.into_iter().chain(self.window.messages.iter()).find_map(|message| {
-            message.attachments.iter().position(|held| held.file.id == file_id).map(|index| (message.id.clone(), index))
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anim::Play as Mode;
+
+    fn area(top: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(top)), size(px(180.), px(180.)))
+    }
+
+    #[test]
+    fn inline_choices_are_per_post_and_never_decode_in_overscan() {
+        let mut inline = Inline::default();
+        let one = ("post-a".to_owned(), 0, "shared".to_owned());
+        let two = ("post-b".to_owned(), 0, "shared".to_owned());
+        let clip = ("post-b".to_owned(), 1, "clip".to_owned());
+        let edited = ("post-b".to_owned(), 1, "replacement".to_owned());
+        inline.visible.extend([one.clone(), two.clone(), clip.clone(), edited.clone()]);
+        assert_eq!(inline.playback(&one, true, Autoplay::Always, true), Mode::Poster);
+        assert_eq!(inline.playback(&clip, false, Autoplay::Always, false), Mode::Poster);
+        inline.hovered = Some(one.clone());
+        assert_eq!(inline.playback(&one, true, Autoplay::Always, true), Mode::Inline);
+        assert_eq!(inline.playback(&one, true, Autoplay::Hover, false), Mode::Inline);
+        assert_eq!(inline.playback(&one, true, Autoplay::Never, false), Mode::Poster);
+        inline.choose(one.clone(), Mode::Paused(3));
+        inline.choose(clip.clone(), Mode::Asked);
+        assert_eq!(inline.playback(&one, true, Autoplay::Always, false), Mode::Paused(3));
+        assert_eq!(inline.playback(&two, true, Autoplay::Always, false), Mode::Inline);
+        assert_eq!(inline.playback(&clip, false, Autoplay::Never, true), Mode::Asked);
+        assert_eq!(inline.playback(&edited, false, Autoplay::Never, true), Mode::Poster);
+        inline.drawn.borrow_mut().push(Spot { tile: clip.clone(), bounds: area(240.), round: false });
+        assert_eq!(inline.settle(area(0.), true, Autoplay::Always, false), (true, None));
+        assert_eq!(inline.playback(&clip, false, Autoplay::Never, true), Mode::Poster);
+    }
+
+    #[test]
+    fn only_one_visible_round_note_can_autoplay_and_it_keeps_priority() {
+        let mut inline = Inline::default();
+        let first = ("a".to_owned(), 0, "file-a".to_owned());
+        let current = ("b".to_owned(), 0, "file-b".to_owned());
+        inline.round = Some(current.clone());
+        let draw = |inline: &Inline, top| {
+            inline.drawn.borrow_mut().extend([
+                Spot { tile: first.clone(), bounds: area(-90.), round: true },
+                Spot { tile: current.clone(), bounds: area(top), round: true },
+            ]);
+        };
+        draw(&inline, 90.);
+        assert_eq!(inline.settle(area(0.), true, Autoplay::Always, false).1, Some(current.clone()));
+        draw(&inline, 260.);
+        assert_eq!(inline.settle(area(0.), true, Autoplay::Always, false).1, Some(first.clone()));
+        for (active, setting, reduced) in [
+            (false, Autoplay::Always, false),
+            (true, Autoplay::Always, true),
+            (true, Autoplay::Never, false),
+            (true, Autoplay::Hover, false),
+        ] {
+            draw(&inline, 90.);
+            assert_eq!(inline.settle(area(0.), active, setting, reduced).1, None);
+        }
     }
 }
 
