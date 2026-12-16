@@ -1,6 +1,6 @@
 {
   "id": "tiny-phone-channels",
-  "title": "A Tiny server in a phone-sized window opens on its channel list, and its rows push Home or a voice channel over it",
+  "title": "Open More in a phone-sized Tiny conversation and dismiss it by tapping outside or going back",
   "platforms": [
     "windows",
     "linux",

@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
-"""A Tiny server in a phone-sized window opens on its channel list; a row pushes a page over it.
+"""Open a seeded Tiny channel in a phone-sized window and operate its More sheet.
 
-Starts the real chatd with the seeded demo (its Tiny server "Night Shift": text and voice channels
-with people seated in them) and the real window at 400x800 points, under `layout::PHONE`, so the
-window takes its phone layout. `shell.prefs` leaves it on the Tiny server, dark.
-
-1. **The server opens on its list, not its Home.** The Home page logs what its Activity shows
-   the first time it draws (`tiny home: ... activity shows`). Before the change a phone drew the
-   Home where the sidebar goes, so that line is in the log as the window opens; now it is not.
-2. **"Server home" is the list's first row, and tapping it pushes the Home.** A click on that row
-   makes the Home draw (the line appears) and the window's picture changes.
-3. **Back returns to the same list.** Escape is back on a phone: the picture is the list's again.
-4. **Tapping a voice channel pushes its page**, and back returns to the list again.
+The old header put Details in the last slot. Details replaces the page, whereas
+More covers only its lower portion and dismisses when the scrim is tapped.
 
 The window is read and driven in its own pixels: on Windows through `window.ps1` (PrintWindow of
 the client area, clicks and Escape posted as window messages, so nothing at the desk moves);
@@ -23,7 +14,6 @@ Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR, and on macOS E2E_HELPER.
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -40,20 +30,9 @@ WINDOW_PS1 = Path(__file__).resolve().parent / "window.ps1"
 
 # The window, in points: narrower than `layout::PHONE` (600), so it is a phone.
 WIDE, TALL = 400, 800
-# Logged by the Tiny server's Home the first time its Activity list draws.
-HOME_DRAWN = re.compile(rb"tiny home: \S+ activity shows")
-# Rows of the seeded list, in window points: "Server home" is the first row under the server's
-# header; "Music room" is the second voice channel (one person seated, a Join pill).
-SERVER_HOME_ROW = (150, 78)
-MUSIC_ROOM_ROW = (150, 454)
-# The sidebar's area right of the rail, above the account bar: what a pushed page replaces.
-LIST_BOX = (80, 60, 392, 740)
-# A sampled point counts as changed when a channel moves more than this.
-NOISE = 24
-# At most this share of the list may differ for "the same list" (a ring or a badge redrawn),
-# at least this share for "another page". The list back again measured 0%; a pushed Home or voice
-# page 16-19% (most of a dark window is the same near-black either way).
-SAME, OTHER = 0.03, 0.06
+LIST_BOX = (8, 56, WIDE - 8, TALL - 8)
+NOISE = 16
+SAME = 0.03
 
 
 def step(words, ok, shot=None):
@@ -201,6 +180,25 @@ class Frame:
         blue, green, red = self.data[begin:begin + 3]
         return red, green, blue
 
+    def caption(self):
+        # The client draws a 52 pt caption on Windows and client-decorated Linux.
+        # On Linux locate the selected Channels tab before aiming at the header.
+        if PLATFORM == "linux":
+            return 52 if sum(self.at(96, 126)) > sum(self.at(96, 74)) else 0
+        return 52 if PLATFORM == "windows" else 0
+
+    def has_grabber(self):
+        # The bottom sheet has a 36 x 4 pt handle centered above its title.
+        # Details on the old build replaces the whole page and has no handle.
+        mid = WIDE // 2
+        for y in range(TALL // 2, TALL - 90):
+            fill = self.at(mid, y)
+            if (all(self.at(mid + dx, y) == fill for dx in (-14, -7, 7, 14))
+                    and all(sum(fill) - sum(self.at(mid + dx, y)) > 45 for dx in (-21, 21))
+                    and sum(fill) - sum(self.at(mid, y - 6)) > 45):
+                return True
+        return False
+
     def changed(self, other, box=LIST_BOX):
         """The share of sampled points in `box` that differ between this picture and `other`."""
         left, top, right, bottom = box
@@ -218,9 +216,6 @@ class Frame:
 def run(data):
     env = {name: value for name, value in os.environ.items() if not name.startswith("TINYCLIENT_SESSION_")}
     env.update(TINYCLIENT_DIR=str(data), TINYCLIENT_LOG_LEVEL="info")
-
-    def home_drawn():
-        return any(HOME_DRAWN.search(path.read_bytes()) for path in (data / "logs").glob("tinyclient.log*"))
 
     def connected():
         answer = subprocess.run([str(program("tinyclient")), "--text"], cwd=data, env=env,
@@ -254,32 +249,28 @@ def run(data):
                 last[0] = None
                 return until(look, 30, 0.5)
 
-            # 1. The server opens on its channel list. Before the change the Home took the
-            #    sidebar's place, so it had drawn by now.
-            listed = settled("01-list")
-            step("A %dx%d window opens on the Tiny server and settles" % (WIDE, TALL), bool(listed), "01-list.bmp")
-            step("It shows the server's channel list, not its Home (the Home has not drawn)", not home_drawn(),
-                 "01-list.bmp")
-
-            # 2. "Server home" is the list's first row: tapping it pushes the Home.
-            click(pid, listed, SERVER_HOME_ROW)
-            step("Tapping the list's Server home row draws the server's Home", bool(until(home_drawn, 15)))
-            home = settled("02-home")
-            share = home.changed(listed) if home else 0
-            step("The Home is pushed over the list (%.0f%% of it changed)" % (share * 100), share > OTHER, "02-home.bmp")
-
-            # 3. Back returns to the same list.
+            listed = settled("00-list")
+            step("The server channel list settles", bool(listed), "00-list.bmp")
+            top = listed.caption()
+            more = (WIDE - 26, top + 24)
+            click(pid, listed, (136, top + 177))
+            channel = settled("01-channel")
+            step("The phone-sized channel settles", bool(channel) and channel.changed(listed) > 0.05, "01-channel.bmp")
+            click(pid, channel, more)
+            sheet = settled("02-more")
+            step("More opens a sheet over the channel", bool(sheet) and
+                 sheet.has_grabber() and not channel.has_grabber(), "02-more.bmp")
+            click(pid, sheet, (WIDE // 2, 112))
+            closed = settled("03-dismissed")
+            step("Tapping the scrim returns to the conversation", bool(closed) and
+                 closed.changed(channel) < SAME, "03-dismissed.bmp")
+            click(pid, closed, more)
+            reopened = settled("04-reopened")
+            step("The same sheet opens again", bool(reopened) and reopened.changed(sheet) < SAME, "04-reopened.bmp")
             back(pid)
-            again = until(lambda: (lambda f: f.changed(listed) < SAME and f)(grab("03-back", pid)), 15, 0.5)
-            step("Back returns to the channel list", bool(again), "03-back.bmp")
-
-            # 4. A voice channel pushes its page; back returns to the list again.
-            click(pid, listed, MUSIC_ROOM_ROW)
-            page = until(lambda: (lambda f: f.changed(listed) > OTHER and f)(grab("04-voice", pid)), 15, 0.5)
-            step("Tapping the Music room voice channel pushes its page over the list", bool(page), "04-voice.bmp")
-            back(pid)
-            again = until(lambda: (lambda f: f.changed(listed) < SAME and f)(grab("05-back", pid)), 15, 0.5)
-            step("Back from the voice channel returns to the channel list", bool(again), "05-back.bmp")
+            again = settled("05-back")
+            step("Back dismisses More without leaving the channel", bool(again) and
+                 again.changed(channel) < SAME, "05-back.bmp")
             step("The window stays open", window.poll() is None)
         finally:
             stop(window)
@@ -297,15 +288,7 @@ def main():
             raise RuntimeError(name + " is missing from E2E_APP_DIR")
     if PLATFORM == "macos" and not HELPER:
         raise RuntimeError("TinyLabHelper is needed to read the window on macOS (E2E_HELPER)")
-    if PLATFORM == "windows":
-        # A scratch profile under E2E_OUT; chatd's pipe is named, so the path's length is free.
-        data = OUT / "data"
-        shutil.rmtree(data, ignore_errors=True)
-        data.mkdir()
-        run(data)
-        return
-    # A short path: chatd's socket lives in the profile, and a socket path has a length limit.
-    with tempfile.TemporaryDirectory(prefix="tpc-") as directory:
+    with tempfile.TemporaryDirectory(prefix="tpc-", dir="/tmp" if PLATFORM == "macos" else None) as directory:
         run(Path(directory))
 
 
