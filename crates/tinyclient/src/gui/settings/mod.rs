@@ -1,5 +1,5 @@
 //! The Settings window (`docs/design/09-settings.md`, `docs/product/09-settings.md`): its own
-//! 720 × 560 window, opened by ⌘, on the section last used. Every control acts at once and
+//! resizable window, opened by ⌘, on the section last used. Every control acts at once and
 //! changes real behaviour; what is not built is not in it.
 //!
 //! It holds nothing of its own beyond what it is drawing: chatd's settings are the shell's copy
@@ -10,6 +10,7 @@ mod accounts;
 mod discord;
 pub(in crate::gui) mod controls;
 mod notify;
+pub(in crate::gui) use notify::preview_conversation;
 pub(in crate::gui) mod pages;
 mod phone_page;
 pub mod rows;
@@ -39,7 +40,32 @@ use std::time::{Duration, Instant};
 /// Default Settings window size and its resizable minimum.
 pub(in crate::gui) const SIZE: (f32, f32) = (820., 620.);
 pub(in crate::gui) const MIN_SIZE: (f32, f32) = (640., 460.);
-const LIST_WIDTH: f32 = 184.;
+
+#[derive(Clone, Copy)]
+struct SettingsLayout {
+    sidebar: f32,
+    column: f32,
+    inset: f32,
+}
+
+impl SettingsLayout {
+    fn new(width: f32) -> Self {
+        let sidebar = (width * 0.25).round().clamp(180., 224.);
+        let gutter = if width < 760. { 16. } else { 24. };
+        let column = (width - sidebar - 2. * gutter).clamp(0., controls::COLUMN);
+        Self { sidebar, column, inset: (width - sidebar - column) / 2. }
+    }
+}
+
+fn matching_sections(query: &str, phone: bool) -> Vec<Section> {
+    let query = query.trim().to_lowercase();
+    if query.chars().count() < 2 {
+        return Vec::new();
+    }
+    Section::ALL.into_iter().filter(|s| {
+        (!phone || on_phone(*s)) && s.name().to_lowercase().contains(&query)
+    }).collect()
+}
 /// A microphone test stops by itself after this.
 const TEST_LIMIT: Duration = Duration::from_secs(30);
 /// Keys move a slider at once; the value is stored this long after the last one.
@@ -386,8 +412,11 @@ pub struct SettingsWindow {
     pub(super) menu_focus: FocusHandle,
     /// The menu item the keys are on.
     pub(super) menu_cursor: usize,
+    menu_scroll: gpui::ScrollHandle,
     /// The section list: one Tab stop, ↑ and ↓ move through the sections.
     list_focus: FocusHandle,
+    list_scroll: gpui::ScrollHandle,
+    last_size: Option<gpui::Size<Pixels>>,
     /// Where controls were drawn, for the sliders and the menus below their buttons.
     pub(super) anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     search: Entity<TextInput>,
@@ -552,12 +581,15 @@ impl SettingsWindow {
         #[cfg(target_os = "linux")]
         let lock_phrase = cx.new(|cx| TextInput::secret("Passphrase", cx));
         let mut subscriptions = vec![
-            cx.subscribe_in(&search, window, |this, input, event: &InputEvent, _, cx| {
+            cx.subscribe_in(&search, window, |this, input, event: &InputEvent, window, cx| {
                 if let InputEvent::Changed = event {
                     this.query = input.read(cx).text().to_owned();
+                    this.reset_search_scroll();
                     this.picker = None;
                     this.choice = None;
                     cx.notify();
+                } else if let Some(section) = this.section_matches().first().copied() {
+                    this.show(section, window, cx);
                 }
             }),
             cx.subscribe_in(&search, window, |this, _, event: &InputKey, window, cx| {
@@ -591,7 +623,10 @@ impl SettingsWindow {
             picker_focus: [cx.focus_handle().tab_index(0).tab_stop(true), cx.focus_handle().tab_index(0).tab_stop(true), cx.focus_handle().tab_index(0).tab_stop(true)],
             menu_focus: cx.focus_handle(),
             menu_cursor: 0,
+            menu_scroll: gpui::ScrollHandle::new(),
             list_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            list_scroll: gpui::ScrollHandle::new(),
+            last_size: None,
             anchors: Rc::default(),
             search,
             query: String::new(),
@@ -673,6 +708,10 @@ impl SettingsWindow {
     /// Shows `section`: the test stops, what the section reads is read, and the window is named
     /// for it.
     pub(super) fn show(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.query.is_empty() {
+            self.clear_search(cx);
+            window.focus(&self.focus, cx);
+        }
         if self.section != section {
             self.stop_test(cx);
             self.stop_recording(cx);
@@ -687,6 +726,11 @@ impl SettingsWindow {
             self.listing = false;
         } else {
             window.set_window_title(section.name());
+            if section != Section::About {
+                if let Some(index) = Section::ALL.iter().position(|s| *s == section) {
+                    self.list_scroll.scroll_to_item(index);
+                }
+            }
         }
         self.entered(section, cx);
         let mut choices = prefs::choices();
@@ -742,8 +786,17 @@ impl SettingsWindow {
     /// window shows the new value at once; if it is not saved, the value from before comes back
     /// whether or not chatd answers again, and the row says so.
     pub(super) fn set(&mut self, row: &'static str, scope: String, key: &'static str, value: Option<String>, cx: &mut Context<Self>) {
+        self.set_with_preview(row, scope, key, value, None, cx);
+    }
+
+    fn set_with_preview(
+        &mut self, row: &'static str, scope: String, key: &'static str, value: Option<String>, import: Option<u64>, cx: &mut Context<Self>,
+    ) {
         if !self.reachable(cx) {
             return;
+        }
+        if key == protocol::settings::ALERT_VOLUME && value.as_deref() == Some("0") {
+            notify::stop_preview(None, cx);
         }
         let mut values = prefs::values();
         let before = values.stored(&scope, key).map(str::to_owned);
@@ -763,6 +816,8 @@ impl SettingsWindow {
                 this.failed = Some(row);
                 this.shown_everywhere(cx);
                 let _ = this.shell.update(cx, |shell, cx| shell.load_settings(cx));
+            } else if let Some(revision) = import {
+                this.preview_import(&scope, revision, cx);
             }
             cx.notify();
         });
@@ -825,6 +880,8 @@ impl SettingsWindow {
             if id == "A2" {
                 // Text size is seen as it moves.
                 self.set_text_step(value as i32 - 1, cx);
+            } else if id == "SV" && value == 0 {
+                notify::stop_preview(None, cx);
             }
             cx.notify();
         }
@@ -856,6 +913,8 @@ impl SettingsWindow {
         self.pending.insert(id, next);
         if id == "A2" {
             self.set_text_step(next as i32 - 1, cx);
+        } else if id == "SV" && next == 0 {
+            notify::stop_preview(None, cx);
         }
         self.settle = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(KEY_SETTLE).await;
@@ -989,6 +1048,8 @@ impl SettingsWindow {
     /// Opens a device menu with the keys on the item that is checked.
     pub(super) fn open_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_cursor = self.picker_checked(picker);
+        self.menu_scroll = gpui::ScrollHandle::new();
+        self.menu_scroll.scroll_to_item(self.menu_cursor + usize::from(self.menu_cursor > 0));
         self.picker = Some(picker);
         window.focus(&self.menu_focus, cx);
         // The list is read again as the menu opens: a device may have come or gone.
@@ -1027,6 +1088,8 @@ impl SettingsWindow {
     pub(super) fn open_choice(&mut self, id: &'static str, current: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
         self.menu_cursor = current;
+        self.menu_scroll = gpui::ScrollHandle::new();
+        self.menu_scroll.scroll_to_item(current);
         self.choice = Some(id);
         window.focus(&self.menu_focus, cx);
         cx.notify();
@@ -1079,6 +1142,8 @@ impl SettingsWindow {
             }
             _ => return false,
         }
+        // The first device is followed by a separator.
+        self.menu_scroll.scroll_to_item(self.menu_cursor + usize::from(self.menu_cursor > 0));
         cx.notify();
         true
     }
@@ -1094,13 +1159,50 @@ impl SettingsWindow {
             _ => return false,
         };
         if let Some(section) = next.and_then(|ix| Section::ALL.get(ix).copied()) {
-            if !self.query.is_empty() {
-                self.query.clear();
-                self.search.update(cx, |input, cx| input.set_text("", cx));
-            }
             self.show(section, window, cx);
+            window.focus(&self.list_focus, cx);
         }
         true
+    }
+
+    fn reset_search_scroll(&self) {
+        let scroll = if self.phone { &self.list_scroll } else { &self.pane_scroll };
+        scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.search.update(cx, |input, cx| input.set_text("", cx));
+        self.reset_search_scroll();
+        cx.notify();
+    }
+
+    pub(super) fn section_matches(&self) -> Vec<Section> {
+        matching_sections(&self.query, self.phone)
+    }
+
+    pub(super) fn section_result(&self, section: Section, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        div()
+            .id(SharedString::from(format!("open-section-{}", section.word())))
+            .role(gpui::Role::Button)
+            .aria_label(format!("Open {} settings", section.name()))
+            .tab_index(0)
+            .focus_visible(|s| s.shadow(theme::focus_ring_inset()))
+            .min_h(px(if self.phone { 52. } else { 40. }))
+            .px(px(12.))
+            .py(px(6.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .bg(theme::raised())
+            .rounded(px(theme::R_CARD))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::selected()))
+            .child(glyph(section.icon(), 16., theme::text_soft()))
+            .child(div().flex_1().min_w_0().type_ui().font_weight(theme::MEDIUM).child(section.name()))
+            .child(glyph("icons/chevron-right.svg", 16., theme::text_faint()))
+            .on_click(cx.listener(move |this, _, window, cx| this.show(section, window, cx)))
     }
 
     /// Esc: closes a menu or modal, then clears the search, then closes the window.
@@ -1114,9 +1216,7 @@ impl SettingsWindow {
         } else if self.recording.is_some() {
             self.stop_recording(cx);
         } else if !self.query.is_empty() {
-            self.query.clear();
-            self.search.update(cx, |input, cx| input.set_text("", cx));
-            cx.notify();
+            self.clear_search(cx);
         } else if self.phone {
             self.phone_up(cx);
         } else {
@@ -1128,8 +1228,6 @@ impl SettingsWindow {
 
     /// Opens a search result's section with its row lit for 1.5 s.
     pub(super) fn reveal(&mut self, row: &'static rows::Row, window: &mut Window, cx: &mut Context<Self>) {
-        self.query.clear();
-        self.search.update(cx, |input, cx| input.set_text("", cx));
         self.show(row.section, window, cx);
         self.highlight = Some(row.id);
         cx.spawn(async move |this, cx| {
@@ -1142,48 +1240,48 @@ impl SettingsWindow {
         .detach();
     }
 
-    fn list(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn list(&self, layout: SettingsLayout, window: &Window, cx: &mut Context<Self>) -> Div {
         let searching = !self.query.trim().is_empty();
+        let height = f32::from(window.viewport_size().height);
+        let compact = height < 604.;
+        let short = height < 500.;
         // The list is one Tab stop (§11): the ring is on the selected section while it has the
         // keys, and ↑ ↓ move the selection.
         let list_focused = self.list_focus.is_focused(window);
         let item = |section: Section, cx: &mut Context<Self>| {
-            let selected = self.section == section;
+            let selected = !searching && self.section == section;
             div()
                 .id(section.name())
-                .h(px(28.))
+                .h(theme::line(if compact { 28. } else { 32. }))
                 .flex_none()
-                .px(px(8.))
+                .px(px(10.))
                 .rounded(px(theme::R_CONTROL))
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(10.))
                 .cursor_pointer()
                 .role(gpui::Role::Tab)
                 .aria_label(section.name())
                 .aria_selected(selected)
                 .type_ui()
                 .text_color(if selected { theme::text() } else { theme::text_soft() })
-                .when(selected, |item| item.bg(theme::selected()))
+                .when(selected, |item| item.bg(theme::selected()).font_weight(theme::SEMIBOLD))
                 .when(selected && list_focused, |item| item.shadow(theme::focus_ring_inset()))
                 .when(!selected, |item| item.hover(|style| style.bg(theme::hover())))
-                .child(glyph(section.icon(), 16., if selected { theme::text() } else { theme::text_faint() }))
-                .child(section.name())
+                .child(glyph(section.icon(), 16., if selected { theme::accent_text() } else { theme::text_soft() }))
+                .child(div().min_w_0().truncate().child(section.name()))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if !this.query.is_empty() {
-                        this.query.clear();
-                        this.search.update(cx, |input, cx| input.set_text("", cx));
-                    }
                     this.show(section, window, cx);
+                    window.focus(&this.list_focus, cx);
                 }))
         };
         let focused = self.search.focus_handle(cx).is_focused(window);
         let field = super::components::search_field(focused)
-            .w(px(168.))
+            .w_full()
+            .flex_none()
+            .h(theme::line(32.))
             .child(div().flex_1().min_w_0().child(self.search.clone()))
-            // Past +1 the placeholder and the keycap do not both fit; the placeholder stays.
-            // ⌘F fits beside the placeholder. Ctrl+F does not, and the two were drawing on top of each other.
-            .when(!searching && !focused && theme::text_step() <= 1 && cfg!(target_os = "macos"), |field| field.child(keycap("⌘F")))
+            .when(!searching && !focused && theme::text_step() <= 0 && layout.sidebar >= 216., |field| field.child(keycap("⌘F")))
             .when(searching, |field| {
                 field.child(
                     div()
@@ -1200,36 +1298,56 @@ impl SettingsWindow {
                         .hover(|s| s.bg(theme::hover()))
                         .focus_visible(|s| s.shadow(theme::focus_ring()))
                         .child(glyph("icons/x.svg", 14., theme::text_faint()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.query.clear();
-                            this.search.update(cx, |input, cx| input.set_text("", cx));
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_search(cx);
+                            window.focus(&this.search.focus_handle(cx), cx);
                         })),
                 )
             });
-        let mut list = div()
-            .w(px(LIST_WIDTH))
+        let list = div()
+            .w(px(layout.sidebar))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
-            .px(px(8.))
-            .pt(px(theme::STRIP))
-            .pb(px(12.))
+            .px(px(10.))
+            .pb(px(8.))
             .bg(theme::sidebar())
             .border_r_1()
             .border_color(theme::hairline())
+            .child(
+                div().flex_none().h(px(theme::STRIP)).flex().items_center()
+                    .pl(px(if cfg!(target_os = "macos") { 72. } else { 8. }))
+                    .type_title().text_color(theme::text()).child("Settings"),
+            )
             .child(field)
             .child(div().h(px(8.)).flex_none());
-        let mut items = div().flex().flex_col().gap(px(2.));
+        let mut items = div().id("settings-navigation").size_full().track_scroll(&self.list_scroll)
+            .overflow_y_scroll().flex().flex_col().gap(px(if short { 0. } else { 2. }));
         for section in Section::ALL.into_iter().filter(|s| *s != Section::About) {
-            items = items.child(item(section, cx));
+            let group = match section {
+                Section::Notifications => Some("Preferences"),
+                Section::Audio => Some("Calls"),
+                Section::Storage => Some("Tools"),
+                _ => None,
+            };
+            items = items.child(div().flex_none().flex().flex_col()
+                .children(group.map(|label| {
+                    if compact {
+                        div().mx(px(10.)).my(px(if short { 1. } else { 4. })).h(px(1.)).bg(theme::hairline())
+                    } else {
+                        div().pt(px(10.)).pb(px(4.)).pl(px(10.)).type_micro()
+                            .font_weight(theme::MEDIUM).text_color(theme::text_faint()).child(label)
+                    }
+                }))
+                .child(item(section, cx)));
         }
         let sections = div()
             .id("sections")
             .track_focus(&self.list_focus)
             .role(gpui::Role::TabList)
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -1237,19 +1355,43 @@ impl SettingsWindow {
                     cx.stop_propagation();
                 }
             }))
-            .child(items)
-            .child(div().flex_1())
+            .child(div().flex_1().min_h_0().child(
+                super::components::scroll_frame("settings-navigation-frame", self.list_scroll.clone(), items).keyboard(false),
+            ))
+            .child(div().flex_none().h(px(1.)).my(px(6.)).mx(px(8.)).bg(theme::hairline()))
             .child(item(Section::About, cx));
-        list = list.child(sections);
-        list
+        list.child(sections)
     }
 
-    fn pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    // Menus use the last measured control bounds. Dismiss them when their page moves.
+    fn dismiss_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            self.close_picker(window, cx);
+        }
+        if self.choice.is_some() {
+            self.close_choice(window, cx);
+        }
+    }
+
+    fn anchored_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let viewport = window.viewport_size();
+        if self.last_size.replace(viewport).is_some_and(|old| old != viewport) {
+            self.dismiss_menu(window, cx);
+        }
+        if self.confirm.is_some() {
+            return None;
+        }
+        self.picker.and_then(|picker| self.device_menu(picker, window, cx))
+            .or_else(|| self.choice.and_then(|id| self.choice_menu(id, window, cx)))
+    }
+
+    fn pane(&mut self, layout: SettingsLayout, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let searching = !self.query.trim().is_empty();
-        let heading = if searching { "Results" } else { self.section.name() };
+        let heading = if searching { "Search results" } else { self.section.name() };
         let body = if searching { self.results(window, cx) } else { self.page(window, cx) };
         let scroller = div().id(SharedString::from(format!("pane-{}", self.section.name()))).flex_1().min_h_0().overflow_y_scroll();
-        let scroller = scroller.size_full().track_scroll(&self.pane_scroll);
+        let scroller = scroller.size_full().track_scroll(&self.pane_scroll)
+            .on_scroll_wheel(cx.listener(|this, _, window, cx| this.dismiss_menu(window, cx)));
         div()
             .flex_1()
             .min_w_0()
@@ -1261,15 +1403,15 @@ impl SettingsWindow {
                 div()
                     .h(px(theme::STRIP))
                     .flex_none()
-                    .pl(px(28.))
-                    .pr(px(super::chrome::corner_pad(window, 28.)))
+                    .pl(px(layout.inset))
+                    .pr(px(super::chrome::corner_pad(window, layout.inset)))
                     .flex()
                     .items_center()
                     .border_b_1()
                     .border_color(theme::hairline())
                     .type_title()
                     .text_color(theme::text())
-                    .child(heading),
+                    .child(div().min_w_0().truncate().child(heading)),
             )
             .child(
                 div().flex_1().min_h_0().child(crate::gui::components::scroll_frame(
@@ -1280,7 +1422,7 @@ impl SettingsWindow {
                             .w_full()
                             .flex()
                             .justify_center()
-                            .child(div().w_full().max_w(px(controls::COLUMN + 56.)).px(px(28.)).pb(px(28.)).child(body)),
+                            .child(div().w(px(layout.column)).pt(px(18.)).pb(px(28.)).child(body)),
                     ),
                 )),
             )
@@ -1369,12 +1511,11 @@ impl Render for SettingsWindow {
         if self.phone {
             return self.phone_render(window, cx);
         }
+        let viewport = window.viewport_size();
+        let layout = SettingsLayout::new(f32::from(viewport.width));
+        self.width = layout.column;
         let modal = self.confirm.clone().map(|confirm| self.modal(&confirm, window, cx));
-        let menu = if self.confirm.is_some() {
-            None
-        } else {
-            self.picker.and_then(|picker| self.device_menu(picker, window, cx)).or_else(|| self.choice.and_then(|id| self.choice_menu(id, window, cx)))
-        };
+        let menu = self.anchored_menu(window, cx);
         let toast_w = super::components::place::toast_width(f32::from(window.viewport_size().width));
         let toast = self.log_note.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(4)).map(|(_, note)| {
             div().absolute().bottom(px(16.)).left_0().right_0().flex().justify_center().child(
@@ -1407,6 +1548,7 @@ impl Render for SettingsWindow {
             .track_focus(&self.focus)
             .on_mouse_move(|_, _, _| super::lock::touch())
             .on_action(cx.listener(|this, _: &Find, window, cx| {
+                this.dismiss_menu(window, cx);
                 let handle = this.search.focus_handle(cx);
                 window.focus(&handle, cx);
                 cx.notify();
@@ -1465,13 +1607,50 @@ impl Render for SettingsWindow {
             }),
         );
         root.child(strip)
-            .child(self.list(window, cx))
-            .child(self.pane(window, cx))
+            .child(self.list(layout, window, cx))
+            .child(self.pane(layout, window, cx))
             .children(menu)
             .children(toast)
             .children(modal)
             .children(close)
             .children(super::chrome::edges(window))
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn the_pane_keeps_usable_space_and_centres_the_heading_with_the_controls() {
+        let minimum = SettingsLayout::new(MIN_SIZE.0);
+        assert_eq!(minimum.column, 428.);
+        for width in [640., 720., 820., 960., 1280., 1920.] {
+            let layout = SettingsLayout::new(width);
+            assert!((180. ..=224.).contains(&layout.sidebar));
+            assert!((428. ..=controls::COLUMN).contains(&layout.column));
+            assert!(layout.inset >= 16.);
+            assert_eq!(layout.sidebar + layout.column + layout.inset * 2., width);
+        }
+    }
+
+    #[test]
+    fn search_finds_pages_without_individual_rows_and_omits_desktop_only_sections() {
+        assert_eq!(matching_sections("  ACCou ", true), vec![Section::Accounts]);
+        assert_eq!(matching_sections("about", false), vec![Section::About]);
+        assert_eq!(matching_sections("video", false), vec![Section::Audio]);
+        assert!(matching_sections("video", true).is_empty());
+        assert!(matching_sections(" ", false).is_empty());
+    }
+
+    #[test]
+    fn every_phone_setting_has_one_destination_and_desktop_shortcuts_keep_their_order() {
+        let listed: Vec<_> = phone_page::GROUPS.iter().flat_map(|(_, sections)| sections.iter().copied()).collect();
+        for section in Section::ALL {
+            assert_eq!(listed.iter().filter(|&&s| s == section).count(), usize::from(on_phone(section)));
+        }
+        assert_eq!(Section::ALL[0], Section::Accounts);
+        assert_eq!(Section::ALL[8], Section::Voice);
     }
 }
 

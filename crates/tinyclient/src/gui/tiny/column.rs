@@ -7,11 +7,12 @@
 use super::model::{self, Line};
 use super::{Dragged, Float, Modal, Page};
 use crate::gui::components::{badge_for, badge_look, glyph, list_row, network_icon, tip, Avatar, Shape as AvatarShape};
+use crate::gui::phone::{self, tokens};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, MouseButton, MouseDownEvent, Render, SharedString, Stateful, Window};
-use protocol::{Conversation, ConversationKind, Key, Network, TinyChannel, TinyLayoutItem, TinyLayoutItemKind, TinyRoom, TinySeat, TINY_FEATURE_CHANNEL_LAYOUT};
-use std::collections::HashSet;
+use protocol::{Conversation, ConversationKind, Key, Network, TinyLayoutItem, TinyLayoutItemKind, TinyRoom, TinySeat, TINY_FEATURE_CHANNEL_LAYOUT};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Text channels and direct (or group) conversations of the server. The column lists the channels;
@@ -29,10 +30,20 @@ fn channels_in_server(chats: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
     chats.iter().filter(|chat| chat.kind == ConversationKind::Channel).cloned().collect()
 }
 
+fn category_height(first: bool, phone: bool) -> f32 {
+    if phone { tokens::TOUCH } else if first { theme::SECTION_FIRST } else { theme::SECTION + 6. }
+}
+
+fn directory_row_height() -> f32 {
+    let height = theme::row_height(theme::ROW_ONE);
+    // The list-row face has a point of padding above and below its controls.
+    if phone::active() { height.max(tokens::TOUCH + 2.) } else { height }
+}
+
 /// A text channel row. Picking it opens the conversation pane in place; right-clicking opens its
 /// menu. With `draggable`, it is a drag source and a drop target for mixed channel/room layout.
-fn text_row(chat: &Conversation, open: Option<&Key>, draggable: bool, cx: &mut Context<Shell>) -> Stateful<Div> {
-    let selected = open.is_some_and(|open| open == &chat.key);
+fn text_row(shell: &Shell, chat: &Rc<Conversation>, draggable: bool, cx: &mut Context<Shell>) -> Stateful<Div> {
+    let selected = shell.open.as_ref() == Some(&chat.key);
     let badge = badge_for(badge_look(chat));
     let unread = !chat.muted && (chat.unread > 0 || badge.is_some());
     let icon = if chat.kind == ConversationKind::Direct { "icons/user.svg" } else { "icons/hash.svg" };
@@ -62,21 +73,18 @@ fn text_row(chat: &Conversation, open: Option<&Key>, draggable: bool, cx: &mut C
         .children(badge);
     let key = chat.key.clone();
     let title = chat.title.clone();
+    let row = list_row(SharedString::from(format!("tiny-chat-{}", key.id)), directory_row_height(), selected, false, content);
+    if phone::active() {
+        let token = phone::token(&["tiny-text", &key.account, &key.id]);
+        return shell.tap(row.flex_none(), token, Some(chat.clone()), move |this, _, cx| this.select(key.clone(), &title, cx), cx);
+    }
     let menu_id = key.id.clone();
-    let held_id = key.id.clone();
-    let phone = crate::gui::phone::active();
-    let mut row = list_row(SharedString::from(format!("tiny-chat-{}", key.id)), theme::row_height(theme::ROW_ONE), selected, false, content)
+    let mut row = row
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select(key.clone(), &title, cx)))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
             this.tiny_open_float(Float::TextChannel { id: menu_id.clone(), at: event.position }, cx);
         }));
-    if phone {
-        row = row.relative().child(crate::gui::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
-            this.tiny_open_float(Float::TextChannel { id: held_id.clone(), at: event.start_position }, cx);
-        })));
-    }
-    // A finger's drag is a scroll, so a phone does not reorder.
-    if draggable && !phone {
+    if draggable {
         let drag_id = chat.key.id.clone();
         let drag_name = chat.title.clone();
         let drop_id = chat.key.id.clone();
@@ -86,18 +94,6 @@ fn text_row(chat: &Conversation, open: Option<&Key>, draggable: bool, cx: &mut C
             .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| this.tiny_dropped_on_channel(drop_id.clone(), dragged, cx)));
     }
     row
-}
-
-/// The Join pill's look, on a room row.
-fn join_face<E: Styled>(el: E) -> E {
-    el.rounded(px(theme::R_CONTROL))
-        .bg(theme::accent_soft())
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .type_micro()
-        .font_weight(theme::SEMIBOLD)
-        .text_color(theme::accent_text())
 }
 
 /// What is drawn under the pointer while something is dragged.
@@ -168,19 +164,23 @@ impl Shell {
     pub(in crate::gui) fn tiny_header(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let page = self.tiny_page_facts();
         let name = page.as_ref().map(|page| page.name.clone()).unwrap_or_else(|| "Tiny server".to_owned());
+        let phone = phone::active();
+        let size = if phone { 30. } else { 24. };
         // Before the server answers there is no icon to show: the network's mark stands in, as
         // the pane's splash wears it.
         let avatar = match page.as_ref() {
-            Some(page) => Avatar::named(&name, 24.).shape(AvatarShape::Place).image_at(page.icon()).build().into_any_element(),
-            None => div().size(px(24.)).flex_none().child(network_icon(Network::Tiny, 24.)).into_any_element(),
+            Some(page) => Avatar::named(&name, size).shape(AvatarShape::Place).image_at(page.icon()).build().into_any_element(),
+            None => div().size(px(size)).flex_none().child(network_icon(Network::Tiny, size)).into_any_element(),
         };
         let open = self.tiny_state.float == Some(Float::Header);
         div()
             .id("tiny-header")
+            .role(gpui::Role::Button)
+            .aria_label(format!("{name} server menu"))
             .relative()
             .flex_1()
             .min_w_0()
-            .h(px(if crate::gui::phone::active() { crate::gui::phone::tokens::TOUCH } else { 36. }))
+            .h(px(if phone { tokens::TOUCH } else { 36. }))
             .ml(px(-8.))
             .px(px(8.))
             .rounded(px(theme::R_CONTROL))
@@ -227,35 +227,21 @@ impl Shell {
             .filter(|chat| chat.unread > 0)
             .map(|chat| chat.key.id.clone())
             .collect();
-        let lines = model::lines_with_expanded(
+        let lines = model::directory_lines(
             page.community,
             &self.tiny_state.folded,
             &self.tiny_state.expanded_rooms,
             page.mine,
             &unread_ids,
+            phone::active(),
         );
         let mut list = div().id("tiny-channels").size_full().overflow_y_scroll().pt(px(4.)).pb(px(12.)).flex().flex_col();
-        // A phone shows the list instead of the Home beside it: Home is a row of its own.
-        if crate::gui::phone::active() {
-            let content = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(glyph("icons/server.svg", 16., theme::text_soft()))
-                .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text_soft()).child("Server home"));
-            list = list.child(list_row("tiny-home-row", theme::row_height(theme::ROW_ONE), false, false, content).on_click(cx.listener(|this, _, _, cx| {
-                this.tiny_state.channel = None;
-                this.tiny_state.home_asked = true;
-                cx.notify();
-            })));
-        }
         let channel_drag = page.may.layout && page.community.has(TINY_FEATURE_CHANNEL_LAYOUT);
         // Fallback for servers whose `TinyCommunity.channels` is empty while the store still has
         // text channels.
         if page.community.channels.is_empty() {
             for chat in &text_channels {
-                list = list.child(text_row(chat, self.open.as_ref(), false, cx));
+                list = list.child(text_row(self, chat, false, cx));
             }
         }
         if page.community.rooms.is_empty() && page.community.channels.is_empty() && text_channels.is_empty() {
@@ -274,23 +260,29 @@ impl Shell {
                     })),
             );
         }
+        // Look each row up by id, rather than scanning the entire server for
+        // every channel, voice room and participant while drawing the directory.
+        let by_id: HashMap<_, _> = text_channels.iter().map(|chat| (chat.key.id.as_str(), chat)).collect();
+        let rooms: HashMap<_, _> = page.community.rooms.iter().map(|room| (room.id.as_str(), room)).collect();
+        let names: HashMap<_, _> = page.community.channels.iter()
+            .filter(|channel| !by_id.contains_key(channel.id.as_str()))
+            .map(|channel| (channel.id.as_str(), channel.name.as_str())).collect();
         for (ix, line) in lines.iter().enumerate() {
             let row = match line {
                 Line::Category { id, name, folded, key, channels } => self.category_row(&page, id.as_deref(), name, *folded, key, *channels, ix == 0, cx),
                 Line::Channel { id } => {
-                    let chat = chats.iter().find(|c| &c.key.id == id).cloned().unwrap_or_else(|| {
-                        let ch: Option<&TinyChannel> = page.community.channels.iter().find(|c| &c.id == id);
-                        let title = ch.map(|c| c.name.as_str()).unwrap_or(id.as_str());
+                    let chat = by_id.get(id.as_str()).copied().cloned().unwrap_or_else(|| {
+                        let title = names.get(id.as_str()).copied().unwrap_or(id.as_str());
                         Rc::new(Conversation::new(Key::new(page.account, id), ConversationKind::Channel, title))
                     });
-                    text_row(&chat, self.open.as_ref(), channel_drag, cx).into_any_element()
+                    text_row(self, &chat, channel_drag, cx).into_any_element()
                 }
-                Line::Room { id } => match page.community.rooms.iter().find(|room| room.id == *id) {
+                Line::Room { id } => match rooms.get(id.as_str()) {
                     Some(room) => self.room_row(&page, room, cx),
                     None => continue,
                 },
                 Line::Seat { room, user } => {
-                    let found = page.community.rooms.iter().find(|r| r.id == *room).and_then(|r| r.participants.iter().find(|seat| seat.user_id == *user));
+                    let found = rooms.get(room.as_str()).and_then(|r| r.participants.iter().find(|seat| seat.user_id == *user));
                     match found {
                         Some(seat) => self.seat_row(&page, room, seat, cx),
                         None => continue,
@@ -303,7 +295,8 @@ impl Shell {
                         .pl(px(24.))
                         .gap(px(8.))
                         .child(div().type_small().text_color(theme::text_faint()).child(label));
-                    list_row(SharedString::from(format!("tiny-more-seats-{room}")), theme::row_height(theme::ROW_ONE), false, false, content)
+                    list_row(SharedString::from(format!("tiny-more-seats-{room}")), directory_row_height(), false, false, content)
+                        .when(phone::active(), |row| row.flex_none())
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.tiny_state.expanded_rooms.remove(&toggle_id) {
@@ -334,6 +327,7 @@ impl Shell {
     fn category_row(&self, page: &Page, id: Option<&str>, name: &str, folded: bool, key: &str, rooms: usize, first: bool, cx: &mut Context<Self>) -> AnyElement {
         let fold_key = key.to_owned();
         let menu_key = key.to_owned();
+        let phone = phone::active();
         let label = div()
             .flex_1()
             .min_w_0()
@@ -347,12 +341,13 @@ impl Shell {
             .group("tiny-cat")
             .flex_none()
             .w_full()
-            .h(px(if first { theme::SECTION_FIRST } else { theme::SECTION + 6. }))
+            .h(px(category_height(first, phone)))
             .pl(px(theme::INSET + 2.))
             .pr(px(theme::INSET + 4.))
             .pb(px(4.))
             .flex()
             .items_end()
+            .when(phone, |row| row.items_center().pb(px(0.)).pr(px(4.)))
             .gap(px(4.))
             .cursor_pointer()
             .text_color(theme::text_faint())
@@ -362,24 +357,19 @@ impl Shell {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Category { key: menu_key.clone(), at: event.position }, cx)),
             )
-            .when(crate::gui::phone::active(), |row| {
-                let held = key.to_owned();
-                row.relative().child(crate::gui::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
-                    this.tiny_open_float(Float::Category { key: held.clone(), at: event.start_position }, cx);
-                })))
-            })
             .child(div().pb(px(1.)).child(glyph(if folded { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" }, 12., theme::text_faint())))
             .child(label)
             .when(folded && rooms > 0, |row| row.child(div().type_micro().text_color(theme::text_faint()).child(rooms.to_string())));
         if page.may.make_room {
             let category = id.map(str::to_owned);
-            let phone = crate::gui::phone::active();
+            let voice = id.is_none() && key == model::PHONE_VOICE;
             row = row.child(
                 div()
                     .id(SharedString::from(format!("tiny-cat-add-{key}")))
                     .role(gpui::Role::Button)
                     .aria_label("Create channel")
-                    .size(px(if phone { 28. } else { 18. }))
+                    .size(px(if phone { tokens::TOUCH } else { 18. }))
+                    .flex_none()
                     .rounded(px(theme::R_CHIP))
                     .flex()
                     .items_center()
@@ -390,12 +380,21 @@ impl Shell {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.tiny_open_modal(super::Modal::NewChannel { category: category.clone(), kind: super::NewChannelKind::Text, e2ee: false }, window, cx);
+                        let kind = if voice { super::NewChannelKind::Voice } else { super::NewChannelKind::Text };
+                        this.tiny_open_modal(super::Modal::NewChannel { category: category.clone(), kind, e2ee: false }, window, cx);
                     }))
-                    .child(glyph("icons/plus.svg", 14., theme::text_soft())),
+                    .child(glyph("icons/plus.svg", if phone { 18. } else { 14. }, theme::text_soft())),
             );
         }
-        if let (Some(category_id), true) = (id, page.may.layout && !crate::gui::phone::active()) {
+        if phone {
+            let held = key.to_owned();
+            let row = row.relative().child(phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                this.phone_state.press_cancel();
+                this.tiny_open_float(Float::Category { key: held.clone(), at: event.start_position }, cx);
+            })));
+            return row.into_any_element();
+        }
+        if let (Some(category_id), true) = (id, page.may.layout) {
             let dragged = Dragged::Category { category_id: category_id.to_owned(), name: name.to_owned() };
             let target = category_id.to_owned();
             row = row
@@ -434,24 +433,33 @@ impl Shell {
         let phone = crate::gui::phone::active();
         let join_btn = joinable.then(|| {
             let join_id = room.id.clone();
-            let hit = div()
+            let pill = div()
                 .id(SharedString::from(format!("tiny-room-join-{}", room.id)))
                 .role(gpui::Role::Button)
                 .aria_label(format!("Join {}", room.name))
+                .h(px(if phone { tokens::TOUCH } else { 22. }))
+                .px(px(if phone { 10. } else { 8. }))
+                .rounded(px(theme::R_CONTROL))
+                .bg(theme::accent_soft())
+                .hover(|style| style.bg(theme::accent()).text_color(theme::on_accent()))
+                .flex()
+                .items_center()
+                .gap(px(4.))
                 .cursor_pointer()
+                .type_micro()
+                .font_weight(theme::SEMIBOLD)
+                .text_color(theme::accent_text())
                 .tooltip(tip(format!("Join {}", room.name), None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.tiny_join(join_id.clone(), cx);
-                }));
+                }))
+                .when(phone, |pill| pill.bg(gpui::transparent_black()).type_small())
+                .child("Join");
             if phone {
-                // A finger's target is 44 square around the 28 tall pill.
-                let touch = px(crate::gui::phone::tokens::TOUCH);
-                let pill = join_face(div().h(px(28.)).px(px(10.))).child("Join");
-                div().flex_none().child(hit.h(touch).min_w(touch).flex().items_center().justify_center().child(pill))
+                div().flex_none().child(pill)
             } else {
-                let pill = join_face(hit.h(px(22.)).px(px(8.))).hover(|style| style.bg(theme::accent()).text_color(theme::on_accent())).child("Join");
                 let row_bg = theme::over(if selected { theme::selected() } else { theme::hover() }, theme::sidebar());
                 div()
                     .absolute()
@@ -485,12 +493,21 @@ impl Shell {
             .children(trailing)
             .children(join_btn);
         let (pick, join, menu) = (room.id.clone(), room.id.clone(), room.id.clone());
-        let mut row = list_row(SharedString::from(format!("tiny-room-{}", room.id)), theme::row_height(theme::ROW_ONE), selected, false, content)
+        let row = list_row(SharedString::from(format!("tiny-room-{}", room.id)), directory_row_height(), selected, false, content);
+        if phone {
+            let token = phone::token(&["tiny-room", &page.account.account, &room.id]);
+            let held = room.id.clone();
+            let row = row.relative().child(phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                this.phone_state.press_cancel();
+                this.tiny_open_float(Float::Channel { room_id: held.clone(), at: event.start_position }, cx);
+            })));
+            return self.tap(row.flex_none(), token, None, move |this, _, cx| this.tiny_pick_channel(Some(pick.clone()), cx), cx).into_any_element();
+        }
+        let mut row = row
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    // A phone joins from the Join pill; a double tap is two taps.
-                    if event.click_count >= 2 && joinable && !phone {
+                    if event.click_count >= 2 && joinable {
                         this.tiny_join(join.clone(), cx);
                     } else {
                         this.tiny_pick_channel(Some(pick.clone()), cx);
@@ -501,12 +518,7 @@ impl Shell {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Channel { room_id: menu.clone(), at: event.position }, cx)),
             );
-        if phone {
-            let held = room.id.clone();
-            row = row.relative().child(crate::gui::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
-                this.tiny_open_float(Float::Channel { room_id: held.clone(), at: event.start_position }, cx);
-            })));
-        } else if page.may.layout {
+        if page.may.layout {
             row = row.on_drag(Dragged::Room { room_id: room.id.clone(), name: room.name.clone() }, |dragged, _, _, cx| cx.new(|_| Ghost(dragged.label())));
         }
         let target = room.id.clone();
@@ -523,7 +535,6 @@ impl Shell {
         let seat = &super::channel::as_heard(seat, me, call.as_ref());
         let avatar = super::super::call::ringed(Avatar::new(&page.key(&seat.user_id), &name, 20.).image_at(page.picture(&seat.user_id)).build(), 20., seat.speaking && !seat.server_muted);
         let glyphs = seat_glyphs(seat);
-        let phone = crate::gui::phone::active();
         let content = div()
             .pl(px(24.))
             .gap(px(8.))
@@ -555,7 +566,6 @@ impl Shell {
                         .id(id)
                         .px(px(2.))
                         .py(px(1.))
-                        .when(phone, |el| el.size(px(crate::gui::phone::tokens::TOUCH)).flex().items_center().justify_center())
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::accent_soft()))
@@ -577,16 +587,18 @@ impl Shell {
             })));
         let menu_id = seat.user_id.clone();
         let open_id = seat.user_id.clone();
-        let mut row = list_row(SharedString::from(format!("tiny-seat-{room_id}-{}", seat.user_id)), theme::row_height(theme::ROW_ONE), false, false, content)
+        let mut row = list_row(SharedString::from(format!("tiny-seat-{room_id}-{}", seat.user_id)), directory_row_height(), false, false, content)
+            .when(phone::active(), |row| row.flex_none())
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| this.tiny_open_modal(Modal::Profile(open_id.clone()), window, cx)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Person { user_id: menu_id.clone(), at: event.position }, cx)),
             );
-        if phone {
+        if phone::active() {
             let held = seat.user_id.clone();
-            row = row.relative().child(crate::gui::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+            row = row.relative().child(phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                this.phone_state.press_cancel();
                 this.tiny_open_float(Float::Person { user_id: held.clone(), at: event.start_position }, cx);
             })));
         } else if !model::person_menu(page.community, &seat.user_id).move_to.is_empty() {
@@ -678,6 +690,15 @@ mod tests {
     use super::*;
     use protocol::AccountKey;
     use protocol::Network;
+
+    #[test]
+    fn phone_category_and_create_targets_fit_even_in_the_first_section() {
+        for first in [true, false] {
+            assert!(category_height(first, true) >= tokens::TOUCH);
+        }
+        assert_eq!(category_height(true, false), theme::SECTION_FIRST);
+        assert_eq!(category_height(false, false), theme::SECTION + 6.);
+    }
 
     #[test]
     fn the_column_lists_text_channels_only() {

@@ -10,8 +10,6 @@ pub const GROUP_SECONDS: i64 = 5 * 60;
 
 #[derive(Clone, Debug)]
 pub enum Item {
-    /// History is exhausted: who or what this conversation is.
-    Start,
     /// Older messages exist and are being asked for.
     Older,
     /// The message a thread hangs off, at the top of the thread pane.
@@ -28,7 +26,7 @@ impl PartialEq for Item {
     fn eq(&self, other: &Item) -> bool {
         let same = |a: &Rc<Message>, b: &Rc<Message>| Rc::ptr_eq(a, b) || a == b;
         match (self, other) {
-            (Item::Start, Item::Start) | (Item::Older, Item::Older) | (Item::New, Item::New) => true,
+            (Item::Older, Item::Older) | (Item::New, Item::New) => true,
             (Item::Replies(a), Item::Replies(b)) => a == b,
             (Item::Day(a), Item::Day(b)) => a == b,
             (Item::Root(a), Item::Root(b)) | (Item::System(a), Item::System(b)) => same(a, b),
@@ -65,13 +63,12 @@ pub struct Build<'a> {
     /// Where the user had read to when the conversation was opened.
     pub last_read: Option<&'a str>,
     pub older: bool,
-    /// The thread pane: its root on top, and no start-of-conversation header.
+    /// The thread pane keeps its root and reply count above the messages.
     pub root: Option<(Rc<Message>, u32)>,
-    pub same_day: fn(i64, i64) -> bool,
 }
 
-/// Whether `message` carries on the group `before` is in.
-fn continues(before: &Message, message: &Message, same_day: fn(i64, i64) -> bool) -> bool {
+/// Whether two messages on the same calendar day belong to one group.
+fn continues(before: &Message, message: &Message) -> bool {
     before.kind == MessageKind::Normal
         && message.kind == MessageKind::Normal
         && message.reply_to.is_none()
@@ -89,10 +86,9 @@ fn continues(before: &Message, message: &Message, same_day: fn(i64, i64) -> bool
         && before.sender.id == message.sender.id
         && before.sender.name == message.sender.name
         && (0..=GROUP_SECONDS).contains(&(message.sent - before.sent))
-        && same_day(before.sent, message.sent)
 }
 
-pub fn build(messages: &[Rc<Message>], build: &Build) -> Vec<Item> {
+pub fn build<D: Eq>(messages: &[Rc<Message>], build: &Build, mut day: impl FnMut(i64) -> D) -> Vec<Item> {
     let mut items = Vec::with_capacity(messages.len() + 8);
     match &build.root {
         Some((root, replies)) => {
@@ -100,32 +96,36 @@ pub fn build(messages: &[Rc<Message>], build: &Build) -> Vec<Item> {
             items.push(Item::Replies(*replies));
         }
         None if build.older => items.push(Item::Older),
-        None => items.push(Item::Start),
+        // The strip already identifies the conversation. Let the first day head the list.
+        None => {}
     }
     // Slack's reply page includes the parent. It is already the root row, so it is not a reply.
     let root_id = build.root.as_ref().map(|(root, _)| root.id.as_str());
-    let replies: Vec<&Rc<Message>> = messages.iter().filter(|message| root_id != Some(message.id.as_str())).collect();
+    let is_reply = |message: &Message| root_id != Some(message.id.as_str());
     // The divider goes above the first message after the marker, and only if someone else
     // wrote something there. The marker may be the parent, which is not among the replies.
     let first_new = build
         .last_read
         .and_then(|read| messages.iter().position(|message| message.id == read))
         .and_then(|read| {
-            messages[read + 1..]
-                .iter()
-                .find(|message| root_id != Some(message.id.as_str()))
-                .and_then(|next| replies.iter().position(|message| message.id == next.id))
-        })
-        .filter(|first| replies[*first..].iter().any(|message| !message.outgoing));
+            let after = &messages[read + 1..];
+            let first = after.iter().position(|message| is_reply(message))?;
+            after[first..].iter().any(|message| !message.outgoing && is_reply(message)).then_some(read + 1 + first)
+        });
 
-    for (ix, message) in replies.iter().copied().enumerate() {
-        let before = ix.checked_sub(1).map(|prev| replies[prev]);
+    // Local calendar conversion calls the OS. Reuse each result for the following
+    // row and its grouping decision. A root carries the day but never starts a group.
+    let mut previous_day = build.root.as_ref().map(|(root, _)| day(root.sent));
+    let mut previous = None;
+    for (ix, message) in messages.iter().enumerate() {
+        if !is_reply(message) {
+            continue;
+        }
+        let before = previous.replace(message.as_ref());
         let new = first_new == Some(ix);
-        let new_day = match before {
-            Some(before) => !(build.same_day)(before.sent, message.sent),
-            // A thread's replies start under its root, which carries the day.
-            None => build.root.as_ref().is_none_or(|(root, _)| !(build.same_day)(root.sent, message.sent)),
-        };
+        let today = day(message.sent);
+        let new_day = previous_day.as_ref() != Some(&today);
+        previous_day = Some(today);
         if new_day {
             items.push(Item::Day(message.sent));
         }
@@ -136,7 +136,7 @@ pub fn build(messages: &[Rc<Message>], build: &Build) -> Vec<Item> {
             items.push(Item::System(message.clone()));
             continue;
         }
-        let head = new || new_day || before.is_none_or(|before| !continues(before, message, build.same_day));
+        let head = new || new_day || before.is_none_or(|before| !continues(before, message));
         items.push(Item::Message { message: message.clone(), head });
     }
     items
@@ -174,8 +174,8 @@ mod tests {
 
     const DAY: i64 = 86_400;
 
-    fn utc_day(a: i64, b: i64) -> bool {
-        a.div_euclid(DAY) == b.div_euclid(DAY)
+    fn utc_day(at: i64) -> i64 {
+        at.div_euclid(DAY)
     }
 
     fn said(id: &str, who: &str, at: i64) -> Rc<Message> {
@@ -191,15 +191,14 @@ mod tests {
     }
 
     fn lay(messages: &[Rc<Message>], last_read: Option<&str>) -> Vec<Item> {
-        build(messages, &Build { last_read, older: false, root: None, same_day: utc_day })
+        build(messages, &Build { last_read, older: false, root: None }, utc_day)
     }
 
-    /// One letter per row: `S`tart, `D`ay, `N`ew, `H`ead, `c`ontinuation, `s`ystem.
+    /// One letter per row: `D`ay, `N`ew, `H`ead, `c`ontinuation, `s`ystem.
     fn shape(items: &[Item]) -> String {
         items
             .iter()
             .map(|item| match item {
-                Item::Start => 'S',
                 Item::Older => 'O',
                 Item::Root(_) => 'R',
                 Item::Replies(_) => '#',
@@ -210,6 +209,41 @@ mod tests {
                 Item::System(_) => 's',
             })
             .collect()
+    }
+
+    #[test]
+    fn the_first_day_is_the_only_heading_above_fully_loaded_history() {
+        let messages = [said("1", "Ada", DAY)];
+        assert_eq!(shape(&lay(&messages, None)), "DH");
+        assert!(lay(&[], None).is_empty(), "an empty cache must not announce the start of history");
+        let pages = Build { last_read: None, older: true, root: None };
+        assert_eq!(shape(&build(&messages, &pages, utc_day)), "ODH");
+        assert_eq!(shape(&build(&[], &pages, utc_day)), "O", "keep the retry row on an empty first page");
+    }
+
+    #[test]
+    fn a_full_window_converts_each_timestamp_once_including_at_local_midnight() {
+        let count = super::super::pages::WINDOW;
+        let first = DAY - 3_600 - count as i64 / 2;
+        let messages: Vec<_> = (0..count).map(|i| said(&i.to_string(), "Mara", first + i as i64)).collect();
+        let mut conversions = 0;
+        let items = build(&messages, &Build { last_read: None, older: false, root: None }, |sent| {
+            conversions += 1;
+            utc_day(sent + 3_600)
+        });
+        assert_eq!(conversions, count);
+        assert_eq!(items.iter().filter(|item| matches!(item, Item::Day(_))).count(), 2);
+        assert!(matches!(items[count / 2 + 1], Item::Day(_)));
+        assert!(matches!(items[count / 2 + 2], Item::Message { head: true, .. }));
+    }
+
+    #[test]
+    fn the_unread_marker_skips_a_repeated_thread_parent_in_the_middle_of_a_page() {
+        let root = said("r", "Mara", DAY);
+        let replies = [said("1", "Dev", DAY + 1), root.clone(), said("2", "You", DAY + 2), said("3", "Dev", DAY + 3)];
+        let config = Build { last_read: Some("1"), older: false, root: Some((root, 3)) };
+        assert_eq!(shape(&build(&replies[..3], &config, utc_day)), "R#HH");
+        assert_eq!(shape(&build(&replies, &config, utc_day)), "R#HNHH");
     }
 
     #[test]
@@ -229,7 +263,7 @@ mod tests {
             said("9", "Dev", t + DAY),
             said("10", "Dev", t + DAY + 1),
         ];
-        assert_eq!(shape(&lay(&messages, None)), "SDHccHHHsHDHc");
+        assert_eq!(shape(&lay(&messages, None)), "DHccHHHsHDHc");
     }
 
     #[test]
@@ -237,7 +271,7 @@ mod tests {
         let t = 10 * DAY;
         let ci = with(said("1", "CI", t), |m| m.sender.id = "B1".into());
         let deploys = with(said("2", "Deploys", t + 1), |m| m.sender.id = "B1".into());
-        assert_eq!(shape(&lay(&[ci, deploys], None)), "SDHH");
+        assert_eq!(shape(&lay(&[ci, deploys], None)), "DHH");
     }
 
     #[test]
@@ -245,7 +279,7 @@ mod tests {
         let t = 10 * DAY;
         let first = with(said("1", "Saved message", t), |m| m.sender.id.clear());
         let second = with(said("2", "Saved message", t + 1), |m| m.sender.id.clear());
-        assert_eq!(shape(&lay(&[first, second], None)), "SDHH");
+        assert_eq!(shape(&lay(&[first, second], None)), "DHH");
     }
 
     #[test]
@@ -257,13 +291,13 @@ mod tests {
             said("3", "Mara", t + 2),
             said("4", "Mara", t + DAY),
         ];
-        assert_eq!(shape(&lay(&messages, Some("1"))), "SDHNHcDH");
-        assert_eq!(shape(&lay(&messages, Some("3"))), "SDHccDNH");
+        assert_eq!(shape(&lay(&messages, Some("1"))), "DHNHcDH");
+        assert_eq!(shape(&lay(&messages, Some("3"))), "DHccDNH");
         // Everything read, or only my own messages after the marker: no divider.
-        assert_eq!(shape(&lay(&messages, Some("4"))), "SDHccDH");
+        assert_eq!(shape(&lay(&messages, Some("4"))), "DHccDH");
         let mine = [said("1", "Mara", t), said("2", "You", t + 1)];
-        assert_eq!(shape(&lay(&mine, Some("1"))), "SDHH");
-        assert_eq!(shape(&lay(&messages, Some("gone"))), "SDHccDH");
+        assert_eq!(shape(&lay(&mine, Some("1"))), "DHH");
+        assert_eq!(shape(&lay(&messages, Some("gone"))), "DHccDH");
     }
 
     #[test]
@@ -275,7 +309,7 @@ mod tests {
             with(said("3", "Mara", t + 20), |m| m.starred = true),
             said("4", "Mara", t + 30),
         ];
-        assert_eq!(shape(&lay(&messages, None)), "SDHHHc");
+        assert_eq!(shape(&lay(&messages, None)), "DHHHc");
     }
 
     #[test]
@@ -284,9 +318,9 @@ mod tests {
         let read = [said("1", "Mara", t), said("2", "You", t + 400)];
         let arrived = [read[0].clone(), read[1].clone(), said("3", "Mara", t + 800)];
         // The marker frozen at the opening puts a line above a reply read as it came.
-        assert_eq!(shape(&lay(&arrived, Some("2"))), "SDHHNH");
+        assert_eq!(shape(&lay(&arrived, Some("2"))), "DHHNH");
         // Moved on to that reply, it draws none.
-        assert_eq!(shape(&lay(&arrived, Some("3"))), "SDHHH");
+        assert_eq!(shape(&lay(&arrived, Some("3"))), "DHHH");
     }
 
     #[test]
@@ -298,8 +332,7 @@ mod tests {
             last_read: None,
             older: false,
             root: Some((root, 2)),
-            same_day: utc_day,
-        });
+        }, utc_day);
         assert_eq!(shape(&items), "R#Hc");
     }
 
@@ -308,17 +341,17 @@ mod tests {
         let t = 10 * DAY;
         let root = said("r", "Mara", t);
         let replies = [root.clone(), said("1", "Dev", t + 5)];
-        let items = build(&replies, &Build { last_read: None, older: false, root: Some((root.clone(), 0)), same_day: utc_day });
+        let items = build(&replies, &Build { last_read: None, older: false, root: Some((root.clone(), 0)) }, utc_day);
         assert_eq!(shape(&items), "R#H");
 
         // The parent is not a reply, so the first reply stays a head even from the same person,
         // and the ones after it still group.
         let grouped = [root.clone(), said("1", "Mara", t + 5), said("2", "Mara", t + 6)];
-        let items = build(&grouped, &Build { last_read: None, older: false, root: Some((root.clone(), 2)), same_day: utc_day });
+        let items = build(&grouped, &Build { last_read: None, older: false, root: Some((root.clone(), 2)) }, utc_day);
         assert_eq!(shape(&items), "R#Hc");
 
         // Read up through the parent: the new line stays above the replies.
-        let items = build(&grouped, &Build { last_read: Some("r"), older: false, root: Some((root, 2)), same_day: utc_day });
+        let items = build(&grouped, &Build { last_read: Some("r"), older: false, root: Some((root, 2)) }, utc_day);
         assert_eq!(shape(&items), "R#NHc");
     }
 
@@ -332,24 +365,24 @@ mod tests {
         // A reaction on message 3: one row.
         let mut reacted = messages.clone();
         reacted[3] = with(reacted[3].clone(), |m| m.edited = true);
-        assert_eq!(changed(&old, &lay(&reacted, None)), Some((5..6, 1)));
+        assert_eq!(changed(&old, &lay(&reacted, None)), Some((4..5, 1)));
 
         // A new message at the end: nothing replaced, one row added.
         let mut longer = messages.clone();
         longer.push(said("6", "Mara", t + 6));
-        assert_eq!(changed(&old, &lay(&longer, None)), Some((8..8, 1)));
+        assert_eq!(changed(&old, &lay(&longer, None)), Some((7..7, 1)));
 
         // Message 2 deleted: its row goes and nothing else is touched.
         let mut shorter = messages.clone();
         shorter.remove(2);
-        assert_eq!(changed(&old, &lay(&shorter, None)), Some((4..5, 0)));
+        assert_eq!(changed(&old, &lay(&shorter, None)), Some((3..4, 0)));
 
         // Older history arriving: the day line now belongs to the first of the page.
         let mut earlier: Vec<_> = (0..3).map(|i| said(&format!("e{i}"), "Dev", t - 100 + i)).collect();
         earlier.extend(messages.iter().cloned());
         let new = lay(&earlier, None);
-        assert_eq!(shape(&new), "SDHccHccccc");
-        assert_eq!(changed(&old, &new), Some((1..2, 4)));
+        assert_eq!(shape(&new), "DHccHccccc");
+        assert_eq!(changed(&old, &new), Some((0..1, 4)));
     }
 
     #[test]
@@ -357,19 +390,19 @@ mod tests {
         let t = 10 * DAY + 3_600;
         let messages: Vec<_> = (0..6).map(|i| said(&i.to_string(), "Mara", t + i)).collect();
         let old = lay(&messages, None);
-        // Reading message 3 (row 5), 12 px into it.
+        // Reading message 3 (row 4), 12 px into it.
         let mut earlier: Vec<_> = (0..40).map(|i| said(&format!("e{i}"), "Dev", t - 100 + i)).collect();
         earlier.extend(messages.iter().cloned());
-        assert_eq!(anchor(&old, &lay(&earlier, None), 5, 12.), Some((45, 12.)));
+        assert_eq!(anchor(&old, &lay(&earlier, None), 4, 12.), Some((44, 12.)));
 
         // The row being read is deleted: the next one takes its place at its top.
         let mut shorter = messages.clone();
         shorter.remove(3);
-        assert_eq!(anchor(&old, &lay(&shorter, None), 5, 12.), Some((5, 0.)));
+        assert_eq!(anchor(&old, &lay(&shorter, None), 4, 12.), Some((4, 0.)));
 
         // An edit above changes nothing about where the viewport is.
         let mut edited = messages.clone();
         edited[1] = with(edited[1].clone(), |m| m.text = "longer\nnow".into());
-        assert_eq!(anchor(&old, &lay(&edited, None), 5, 12.), Some((5, 12.)));
+        assert_eq!(anchor(&old, &lay(&edited, None), 4, 12.), Some((4, 12.)));
     }
 }

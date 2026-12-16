@@ -27,8 +27,9 @@ use crate::gui::anim::{self, Play};
 use crate::gui::components::{glyph, menu, menu_item, placed, segment, segmented, Layer, Place};
 use crate::gui::input::{self, InputEvent, InputGrid, InputKey, TextInput};
 use crate::gui::people::ask_later;
+use crate::gui::phone::{self, tokens};
 use crate::gui::theme::{self, Type};
-use emoji::{Cell, Custom, Row, Sections, COLUMNS, TONES};
+use emoji::{Cell, Custom, Row, Sections, TONES};
 use gpui::{
     canvas, div, list, prelude::*, px, uniform_list, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
     ListAlignment, ListOffset, ListState, ObjectFit, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
@@ -36,7 +37,7 @@ use gpui::{
 use kept::List as Kept;
 use images::{Images, Loaded, Picture};
 use protocol::{AccountKey, CatalogItem, CatalogKind, EmojiScope, ErrorCode, Key, MediaFile, Network, Pick, ReactionRules, Request, Response};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use std::time::Duration;
 
@@ -53,12 +54,40 @@ const PAD: f32 = 10.;
 const GIF_ROW: f32 = 96.;
 const GIF_GAP: f32 = 4.;
 const STICKER: f32 = 80.;
-const STICKER_COLUMNS: usize = 4;
 const STICKER_GAP: f32 = 3.;
 /// A section label in the GIF and sticker grids.
 const LABEL: f32 = 24.;
 /// A GIF search waits for the keys to rest this long.
-const QUIET: Duration = Duration::from_millis(300);
+const QUIET: Duration = Duration::from_millis(220);
+
+struct Grid {
+    columns: usize,
+    cell: f32,
+    pad: f32,
+}
+
+impl Grid {
+    fn new(width: f32, phone: bool) -> Self {
+        let available = width - 2. * (PAD - 4.);
+        let minimum = if phone { tokens::TOUCH } else { CELL };
+        let columns = ((available / minimum).floor() as usize).max(1);
+        let cell = (available / columns as f32).floor();
+        let pad = ((width - columns as f32 * cell) / 2.).floor();
+        Self { columns, cell, pad }
+    }
+}
+
+fn sticker_columns(width: f32) -> usize {
+    (((width - 2. * PAD + STICKER_GAP) / (STICKER + STICKER_GAP)).floor() as usize).max(1)
+}
+
+fn gif_query(text: &str) -> &str {
+    if text.chars().nth(1).is_some() { text } else { "" }
+}
+
+fn band_height(desktop: f32) -> f32 {
+    if phone::active() { tokens::TOUCH + desktop - STRIP } else { desktop }
+}
 
 /// One tab of the picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,16 +160,50 @@ struct Line {
 struct Catalog {
     items: Vec<CatalogItem>,
     cursor: Option<String>,
-    /// The query the items answer, and the one being asked now.
-    answered: String,
-    asking: Option<String>,
+    query: String,
+    asking: bool,
+    revision: u64,
     failed: Option<String>,
     task: Option<Task<()>>,
 }
 
 impl Catalog {
     fn new() -> Catalog {
-        Catalog { items: Vec::new(), cursor: None, answered: String::new(), asking: None, failed: None, task: None }
+        Catalog { items: Vec::new(), cursor: None, query: String::new(), asking: false, revision: 0, failed: None, task: None }
+    }
+
+    /// Stop offering old results to click or Return as soon as the search changes.
+    fn change_query(&mut self, query: &str) -> bool {
+        if self.query == query {
+            return false;
+        }
+        self.task = None;
+        self.revision += 1;
+        self.query = query.to_owned();
+        self.items.clear();
+        self.cursor = None;
+        self.failed = None;
+        self.asking = true;
+        true
+    }
+
+    fn begin(&mut self) -> u64 {
+        self.revision += 1;
+        self.asking = true;
+        self.failed = None;
+        self.revision
+    }
+
+    fn finish(&mut self, revision: u64) -> bool {
+        if self.revision != revision {
+            return false;
+        }
+        self.asking = false;
+        true
+    }
+
+    fn next_page(&self) -> Option<String> {
+        if self.asking || self.failed.is_some() { None } else { self.cursor.clone() }
     }
 }
 
@@ -250,7 +313,15 @@ impl Picker {
     pub fn open(setup: Setup, window: &mut Window, cx: &mut Context<Self>) -> Picker {
         let input = cx.new(|cx| TextInput::new("", cx));
         let changed = cx.subscribe(&input, |this: &mut Picker, _, event: &InputEvent, cx| match event {
-            InputEvent::Changed => this.requery(cx),
+            InputEvent::Changed => {
+                this.section = None;
+                this.requery(cx);
+                if this.tab == Tab::Emoji {
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                } else if !this.lines.is_empty() {
+                    this.items_list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                }
+            }
             InputEvent::Submit => this.choose(false, cx),
         });
         let keys = cx.subscribe(&input, |this: &mut Picker, _, key: &InputKey, cx| match key {
@@ -339,10 +410,9 @@ impl Picker {
         }
     }
 
-    /// The width it is shown at: a phone's sheet spans the window, and the grid sits centred in
-    /// it. Never narrower than [`WIDTH`]'s grid.
+    /// A narrow popover or phone sheet must fit the width its host actually gave it.
     pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        let width = width.max(WIDTH);
+        let width = width.max(200.);
         if (self.width - width).abs() > 0.5 {
             self.width = width;
             self.requery(cx);
@@ -350,24 +420,8 @@ impl Picker {
         }
     }
 
-    /// The bands' side padding: the popover's [`PAD`], or, in a phone's wider sheet, the grid's
-    /// own edge, so the tabs, the search field, the section strip and the footer line up with
-    /// the emoji under them.
-    fn side(&self) -> f32 {
-        if self.width > WIDTH + 0.5 {
-            self.grid_pad()
-        } else {
-            PAD
-        }
-    }
-
-    /// The emoji grid's side padding: the popover's 6, or what centres its columns when wider.
-    fn grid_pad(&self) -> f32 {
-        if self.width > WIDTH + 0.5 {
-            ((self.width - COLUMNS as f32 * CELL) / 2.).floor().max(PAD - 4.)
-        } else {
-            PAD - 4.
-        }
+    fn grid(&self) -> Grid {
+        Grid::new(self.width, phone::active())
     }
 
     /// Shows another tab; its catalog is asked the first time it opens.
@@ -377,6 +431,9 @@ impl Picker {
         }
         self.tab = tab;
         self.menu = None;
+        self.pack = None;
+        self.section = None;
+        self.choosing_tone = false;
         self.select(None, cx);
         self.hovered = None;
         self.hovered_item = None;
@@ -397,8 +454,8 @@ impl Picker {
                 self.custom_asked = true;
                 self.ask(Tab::Emoji, String::new(), None, cx);
             }
-            Tab::Gifs if self.gifs.items.is_empty() && self.gifs.asking.is_none() => self.ask(Tab::Gifs, String::new(), None, cx),
-            Tab::Stickers if self.stickers.items.is_empty() && self.stickers.asking.is_none() => self.ask(Tab::Stickers, String::new(), None, cx),
+            Tab::Gifs if self.gifs.query.is_empty() && self.gifs.items.is_empty() && !self.gifs.asking => self.ask(Tab::Gifs, String::new(), None, cx),
+            Tab::Stickers if self.stickers.items.is_empty() && !self.stickers.asking => self.ask(Tab::Stickers, String::new(), None, cx),
             _ => {}
         }
         self.requery(cx);
@@ -420,31 +477,40 @@ impl Picker {
     fn requery(&mut self, cx: &mut Context<Self>) {
         let query = self.query(cx);
         self.select(None, cx);
+        self.hovered_item = None;
         match self.tab {
             Tab::Emoji => {
+                let columns = self.grid().columns;
                 (self.rows, self.sections) = match (&self.setup.rules, query.is_empty()) {
-                    (None, true) => emoji::browse(&self.recent, &self.customs),
-                    (None, false) => (emoji::search_rows(&query, &self.recent, &self.customs), Vec::new()),
-                    (Some(rules), true) => emoji::browse_for(rules, &self.recent, &self.customs, self.tone),
-                    (Some(rules), false) => (emoji::search_for(rules, &query, &self.recent, &self.customs, self.tone), Vec::new()),
+                    (None, true) => emoji::browse(columns, &self.recent, &self.customs),
+                    (None, false) => (emoji::search_rows(columns, &query, &self.recent, &self.customs), Vec::new()),
+                    (Some(rules), true) => emoji::browse_for(columns, rules, &self.recent, &self.customs, self.tone),
+                    (Some(rules), false) => (emoji::search_for(columns, rules, &query, &self.recent, &self.customs, self.tone), Vec::new()),
                 };
             }
             Tab::Gifs => {
-                let wanted = if query.chars().count() >= 2 { query.clone() } else { String::new() };
-                if wanted != self.gifs.answered && self.gifs.asking.as_ref() != Some(&wanted) {
-                    let this = cx.weak_entity();
-                    self.gifs.asking = Some(wanted.clone());
-                    // Replaces the one waiting: a new query cancels the old.
-                    self.gifs.task = Some(cx.spawn(async move |_, cx| {
-                        cx.background_executor().timer(QUIET).await;
-                        let _ = this.update(cx, |this, cx| this.ask(Tab::Gifs, wanted, None, cx));
-                    }));
+                let wanted = gif_query(&query);
+                if self.gifs.change_query(wanted) {
+                    if wanted.is_empty() {
+                        self.ask(Tab::Gifs, String::new(), None, cx);
+                    } else {
+                        let wanted = wanted.to_owned();
+                        let revision = self.gifs.revision;
+                        self.gifs.task = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(QUIET).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.gifs.revision == revision {
+                                    this.ask(Tab::Gifs, wanted, None, cx);
+                                }
+                            });
+                        }));
+                    }
                 }
-                let sectioned = self.gifs.answered.is_empty() || self.gifs.items.iter().any(|item| !item.pack.is_empty());
+                let sectioned = wanted.is_empty() || self.gifs.items.iter().any(|item| !item.pack.is_empty());
                 self.set_lines(gif_lines(&self.gifs.items, self.width - 2. * PAD, sectioned, &self.favorites));
             }
             Tab::Stickers => {
-                let lines = sticker_lines(&self.stickers.items, &query, self.pack.as_deref(), &self.favorites, &self.recent_stickers);
+                let lines = sticker_lines(sticker_columns(self.width), &self.stickers.items, &query, self.pack.as_deref(), &self.favorites, &self.recent_stickers);
                 self.set_lines(lines);
             }
         }
@@ -472,12 +538,10 @@ impl Picker {
         };
         let space = if tab == Tab::Emoji { self.setup.space.clone() } else { None };
         let request = Request::Catalog { account, kind: tab.kind(), space, query: query.clone(), cursor: cursor.clone() };
-        if tab != Tab::Emoji {
-            self.catalog(tab).asking = Some(query.clone());
-        }
+        let revision = if tab == Tab::Emoji { 0 } else { self.catalog(tab).begin() };
         let this = cx.weak_entity();
         ask_later(cx, request, move |answer, cx| {
-            let _ = this.update(cx, |this, cx| this.answered(tab, query, cursor.is_some(), answer, cx));
+            let _ = this.update(cx, |this, cx| this.answered(tab, revision, cursor.is_some(), answer, cx));
         });
     }
 
@@ -488,7 +552,7 @@ impl Picker {
         }
     }
 
-    fn answered(&mut self, tab: Tab, query: String, more: bool, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
+    fn answered(&mut self, tab: Tab, revision: u64, more: bool, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
         if tab == Tab::Emoji {
             if let Ok(Response::Catalog { items, .. }) = answer {
                 let customs = items.into_iter().map(|item| {
@@ -503,10 +567,10 @@ impl Picker {
                     }
                 });
                 self.customs = customs.collect();
-                // Every picture is asked for as the tab opens, so it shows as soon as it lands.
-                let want = self.customs.iter().filter_map(|custom| custom.file.as_ref()).filter(|file| file.path.is_none()).map(|file| file.id.clone()).collect();
-                self.fetch(want, 48, cx);
-                self.requery(cx);
+                // The virtual list requests just the pictures it needs as rows become visible.
+                if self.tab == Tab::Emoji {
+                    self.requery(cx);
+                }
             }
             return;
         }
@@ -514,21 +578,17 @@ impl Picker {
         let discord_gifs = tab == Tab::Gifs && self.setup.network == Some(Network::Discord);
         let account = self.setup.account.clone();
         let catalog = self.catalog(tab);
-        if catalog.asking.as_ref() != Some(&query) {
+        if !catalog.finish(revision) {
             return;
         }
-        catalog.asking = None;
-        let mut want = None;
         let mut account_favorites = None;
         match answer {
             Ok(Response::Catalog { items, cursor }) => {
                 if !more {
                     catalog.items.clear();
                 }
-                want = Some(items.iter().filter_map(|item| item.file.as_ref()).filter(|file| file.path.is_none()).map(|file| file.id.clone()).collect());
                 catalog.items.extend(items);
                 catalog.cursor = cursor;
-                catalog.answered = query;
                 catalog.failed = None;
                 if discord_stickers {
                     account_favorites = Some(
@@ -561,15 +621,17 @@ impl Picker {
                 self.favorites = favorites;
             }
         }
-        if let Some(want) = want {
-            let edge = if tab == Tab::Gifs { GIF_ROW * 2. } else { STICKER * 2. };
-            self.fetch(want, edge as u32, cx);
+        if self.tab == tab {
+            self.requery(cx);
         }
-        self.requery(cx);
     }
 
     /// A file the picker asked for landed.
     pub fn media_landed(&mut self, file: &MediaFile, cx: &mut Context<Self>) {
+        if file.path.is_some() {
+            // A later query may list the same id without its local path.
+            self.fetched.remove(&file.id);
+        }
         let mut hit = false;
         let mut set = |held: &mut Option<MediaFile>| {
             if let Some(held) = held.as_mut().filter(|held| held.id == file.id) {
@@ -677,6 +739,10 @@ impl Picker {
 
     /// Return: the keyboard's cell, else the first. Shift-Return keeps the picker open.
     fn choose(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if self.tab == Tab::Gifs && self.selected.is_none() && self.query(cx).chars().count() == 1 {
+            // The browse page is still showing, not a result for the text being entered.
+            return;
+        }
         let (row, column) = self.selected.unwrap_or((0, 0));
         match self.tab {
             Tab::Emoji => {
@@ -727,7 +793,7 @@ impl Picker {
     fn widths(&self, row: usize) -> (Vec<f32>, f32) {
         match self.tab {
             Tab::Emoji => match self.rows.get(row) {
-                Some(Row::Cells(cells)) => (vec![CELL; cells.len()], 0.),
+                Some(Row::Cells(cells)) => (vec![self.grid().cell; cells.len()], 0.),
                 _ => (Vec::new(), 0.),
             },
             tab => {
@@ -837,7 +903,7 @@ impl Picker {
             ask_later(cx, request, move |answer, cx| {
                 if matches!(answer, Ok(Response::Ok)) {
                     let _ = this.update(cx, |this, cx| {
-                        this.ask(Tab::Gifs, String::new(), None, cx);
+                        this.ask(Tab::Gifs, this.gifs.query.clone(), None, cx);
                     });
                 }
             });
@@ -932,7 +998,6 @@ impl Picker {
             CatalogKind::Stickers => Tab::Stickers,
             CatalogKind::Gifs => Tab::Gifs,
         };
-        let query = if refresh == Tab::Emoji { String::new() } else { self.query(cx) };
         let this = cx.weak_entity();
         ask_later(cx, request, move |answer, cx| {
             if matches!(answer, Ok(Response::Ok)) {
@@ -941,8 +1006,8 @@ impl Picker {
                         this.custom_asked = true;
                         this.ask(Tab::Emoji, String::new(), None, cx);
                     }
-                    Tab::Stickers => this.ask(Tab::Stickers, query, None, cx),
-                    Tab::Gifs => this.ask(Tab::Gifs, query, None, cx),
+                    Tab::Stickers => this.ask(Tab::Stickers, String::new(), None, cx),
+                    Tab::Gifs => this.ask(Tab::Gifs, this.gifs.query.clone(), None, cx),
                 });
             }
         });
@@ -1016,12 +1081,19 @@ impl Picker {
         if self.setup.tabs.len() < 2 {
             return None;
         }
-        let mut control = segmented().w_full();
+        let mut control = segmented().w_full().when(phone::active(), |tabs| tabs.h(px(tokens::TOUCH + 4.)));
         for (ix, tab) in self.setup.tabs.iter().enumerate() {
             let tab = *tab;
             control = control.child(
                 segment(("picker-tab", ix), tab.label(), tab == self.tab)
                     .flex_1()
+                    .min_w_0()
+                    .px(px(2.))
+                    .role(gpui::Role::Button)
+                    .aria_label(tab.label())
+                    .aria_selected(tab == self.tab)
+                    .when(phone::active(), |button| button.h(px(tokens::TOUCH)))
+                    .when(self.width < 240., |button| button.type_small())
                     .justify_center()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.switch(tab, cx);
@@ -1029,16 +1101,30 @@ impl Picker {
                     })),
             );
         }
-        Some(div().flex_none().h(px(TABS)).px(px(self.side())).pt(px(6.)).child(control).into_any_element())
+        Some(div().flex_none().h(px(band_height(TABS))).px(px(PAD)).pt(px(4.)).child(control).into_any_element())
     }
 
-    fn search_band(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn search_band(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let focused = self.input.focus_handle(cx).is_focused(window);
         let field = crate::gui::components::field_on(focused, theme::overlay())
             .w_full()
+            .when(phone::active(), |field| field.h(px(tokens::TOUCH)))
             .child(glyph("icons/search.svg", 14., theme::text_faint()))
-            .child(div().flex_1().min_w_0().child(self.input.clone()));
-        div().flex_none().h(px(SEARCH)).px(px(self.side())).pb(px(8.)).flex().items_end().child(field).into_any_element()
+            .child(div().flex_1().min_w_0().child(self.input.clone()))
+            .when(!self.input.read(cx).text().is_empty(), |field| {
+                field.pr(px(2.)).child(
+                    div().id("picker-clear-search").role(gpui::Role::Button).aria_label("Clear search")
+                        .size(px(if phone::active() { tokens::TOUCH } else { 24. }))
+                        .rounded(px(theme::R_CONTROL)).flex_none().flex().items_center().justify_center().cursor_pointer()
+                        .hover(|style| style.bg(theme::hover()))
+                        .child(glyph("icons/x.svg", 14., theme::text_soft()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.input.update(cx, |input, cx| input.clear(cx));
+                            window.focus(&this.input.focus_handle(cx), cx);
+                        })),
+                )
+            });
+        div().flex_none().h(px(band_height(SEARCH))).px(px(PAD)).pb(px(4.)).flex().items_end().child(field).into_any_element()
     }
 
     fn strip_band(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1046,7 +1132,9 @@ impl Picker {
             div()
                 .id(id)
                 .flex_none()
-                .size(px(28.))
+                .size(px(if phone::active() { tokens::TOUCH } else { 28. }))
+                .role(gpui::Role::Button)
+                .aria_selected(selected)
                 .rounded(px(theme::R_CONTROL))
                 .flex()
                 .items_center()
@@ -1060,8 +1148,8 @@ impl Picker {
         let strip = div()
             .id("picker-strip")
             .flex_none()
-            .h(px(STRIP))
-            .px(px(self.side()))
+            .h(px(band_height(STRIP)))
+            .px(px(PAD))
             .flex()
             .items_center()
             .gap(px(2.))
@@ -1087,18 +1175,21 @@ impl Picker {
                     };
                     strip = strip.child(
                         button(("picker-section", ix), self.section == Some(ix))
+                            .aria_label(label.clone())
+                            .tooltip(crate::gui::components::tip(label.clone(), None))
                             .on_click(cx.listener(move |this, _, _, cx| this.jump(ix, cx)))
                             .child(mark),
                     );
                 }
                 Some(strip.into_any_element())
             }
-            Tab::Stickers => {
+            Tab::Stickers if !self.stickers.items.is_empty() => {
                 // A pack shows its first sticker; until that lands, the sticker's emoji.
                 let mut packs: Vec<(String, Option<String>, String)> = Vec::new();
                 let mut want = Vec::new();
+                let mut seen = HashSet::new();
                 for item in &self.stickers.items {
-                    if !packs.iter().any(|(name, ..)| *name == item.pack) {
+                    if seen.insert(item.pack.as_str()) {
                         let path = item.file.as_ref().and_then(|file| file.path.clone());
                         if let (None, Some(file)) = (&path, &item.file) {
                             want.push(file.id.clone());
@@ -1109,6 +1200,8 @@ impl Picker {
                 self.fetch(want, (STICKER * 2.) as u32, cx);
                 let mut strip = strip.child(
                     button(("picker-pack", 0), self.pack.is_none())
+                        .aria_label("All stickers")
+                        .tooltip(crate::gui::components::tip("All stickers", None))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pack = None;
                             this.requery(cx);
@@ -1123,6 +1216,8 @@ impl Picker {
                     let shown = self.pack.as_deref() == Some(name.as_str());
                     strip = strip.child(
                         button(("picker-pack", ix + 1), shown)
+                            .aria_label(name.clone())
+                            .tooltip(crate::gui::components::tip(name.clone(), None))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pack = Some(name.clone());
                                 this.requery(cx);
@@ -1147,8 +1242,8 @@ impl Picker {
     fn footer_band(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let footer = div()
             .flex_none()
-            .h(px(FOOTER))
-            .px(px(self.side()))
+            .h(px(band_height(FOOTER)))
+            .px(px(PAD))
             .border_t_1()
             .border_color(theme::hairline())
             .flex()
@@ -1156,10 +1251,29 @@ impl Picker {
             .gap(px(8.))
             .type_small()
             .text_color(theme::text_soft());
+        if self.tab != Tab::Emoji && self.catalog(self.tab).failed.is_some() {
+            let words = if self.lines.is_empty() { "Try loading again" } else { "Couldn't load more" };
+            let retry = div().id("picker-retry").role(gpui::Role::Button).aria_label("Retry loading")
+                .flex_none().h(px(if phone::active() { tokens::TOUCH } else { 28. })).px(px(8.))
+                .flex().items_center().gap(px(4.)).rounded(px(theme::R_CONTROL))
+                .cursor_pointer().text_color(theme::accent_text()).hover(|style| style.bg(theme::hover()))
+                .child(glyph("icons/refresh-cw.svg", 13., theme::accent_text())).child("Retry")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let tab = this.tab;
+                    let catalog = this.catalog(tab);
+                    let (query, cursor) = (catalog.query.clone(), catalog.cursor.clone());
+                    this.ask(tab, query, cursor, cx);
+                    cx.notify();
+                }));
+            return footer.child(div().flex_1().min_w_0().truncate().child(words)).child(retry).into_any_element();
+        }
         match self.tab {
             Tab::Emoji => {
                 if self.choosing_tone {
-                    let mut swatches = footer.child(div().flex_1().text_color(theme::text_faint()).child("Skin tone"));
+                    let mut swatches = footer.gap(px(2.)).justify_between()
+                        .when(self.width >= if phone::active() { 370. } else { 260. }, |row| {
+                            row.child(div().flex_1().text_color(theme::text_soft()).child("Skin tone"))
+                        });
                     for tone in 0..TONES.len() {
                         let hand = emoji::toned(&table::EMOJI[emoji::find("✋").unwrap_or(0)], tone);
                         swatches = swatches.child(
@@ -1167,7 +1281,7 @@ impl Picker {
                                 .id(("tone", tone))
                                 .role(gpui::Role::Button)
                                 .aria_label(format!("Skin tone {} of {}", tone + 1, TONES.len()))
-                                .size(px(24.))
+                                .size(px(if phone::active() { tokens::TOUCH } else { 24. }))
                                 .rounded(px(theme::R_CONTROL))
                                 .flex()
                                 .items_center()
@@ -1213,7 +1327,9 @@ impl Picker {
                         .gap(px(8.))
                         .child(big)
                         .child(div().min_w_0().truncate().type_ui().text_color(theme::text()).child(name))
-                        .when(!pack.is_empty(), |line| line.child(div().flex_none().text_color(theme::text_soft()).child(pack)))
+                        .when(!pack.is_empty() && self.width >= 320., |line| {
+                            line.child(div().max_w(px(self.width * 0.28)).truncate().text_color(theme::text_soft()).child(pack))
+                        })
                 });
                 let hand = emoji::toned(&table::EMOJI[emoji::find("✋").unwrap_or(0)], self.tone);
                 let tone = div()
@@ -1221,7 +1337,7 @@ impl Picker {
                     .role(gpui::Role::Button)
                     .aria_label("Skin tone")
                     .flex_none()
-                    .size(px(28.))
+                    .size(px(if phone::active() { tokens::TOUCH } else { 28. }))
                     .rounded(px(theme::R_CONTROL))
                     .flex()
                     .items_center()
@@ -1273,8 +1389,9 @@ impl Picker {
             }
             Tab::Gifs => {
                 let network = self.setup.network.map_or("the network", |network| network.label());
-                let words = match &self.gifs.asking {
-                    Some(query) if !query.is_empty() => format!("Searching {network} for “{query}”…"),
+                let words = match self.gifs.asking {
+                    true if !self.gifs.query.is_empty() => format!("Searching {network} for “{}”…", self.gifs.query),
+                    _ if self.query(cx).chars().count() == 1 => "Type at least two characters to search".to_owned(),
                     _ if self.setup.network == Some(Network::Telegram) => "Searches go to @gif".to_owned(),
                     _ => match gif_provider(&self.gifs.items, self.setup.network) {
                         Some(provider) => format!("Searches go to {network} · via {provider}"),
@@ -1284,8 +1401,10 @@ impl Picker {
                 footer.child(div().truncate().child(words)).into_any_element()
             }
             Tab::Stickers => {
-                let item = self.hovered_item.and_then(|ix| self.stickers.items.get(ix));
-                let words = item.map(|item| format!("{} {}", item.name, item.pack)).unwrap_or_default();
+                let item = self.hovered_item.or_else(|| self.selected.and_then(|(row, col)| self.item_at(row, col)))
+                    .and_then(|ix| self.stickers.items.get(ix));
+                let words = item.map(|item| format!("{} {}", item.name, item.pack))
+                    .or_else(|| self.pack.clone()).unwrap_or_else(|| "All stickers".to_owned());
                 footer.child(div().truncate().child(words)).into_any_element()
             }
         }
@@ -1310,16 +1429,16 @@ impl Picker {
                 if !self.lines.is_empty() {
                     return None;
                 }
-                match (&catalog.failed, &catalog.asking) {
+                match (&catalog.failed, catalog.asking) {
                     (Some(why), _) if why == "offline" => (
                         "icons/wifi-off.svg",
                         format!("{} need a connection", tab.label()),
                         if tab == Tab::Gifs { format!("Favorites come back with {network}.") } else { String::new() },
                     ),
                     (Some(why), _) => ("icons/circle-alert.svg", format!("Couldn't load {}", tab.label()), why.clone()),
-                    (None, Some(_)) => return Some(div().h(px(height)).into_any_element()),
-                    (None, None) if query.is_empty() => ("icons/image.svg", format!("No {} yet", tab.label()), String::new()),
-                    (None, None) => ("icons/search.svg", format!("No {} for “{query}”", tab.label()), String::new()),
+                    (None, true) => ("icons/search.svg", format!("Loading {}…", tab.label()), String::new()),
+                    (None, false) if query.is_empty() => ("icons/image.svg", format!("No {} yet", tab.label()), String::new()),
+                    (None, false) => ("icons/search.svg", format!("No {} for “{query}”", tab.label()), String::new()),
                 }
             }
         };
@@ -1332,21 +1451,22 @@ impl Picker {
                 .items_center()
                 .justify_center()
                 .gap(px(4.))
-                .child(glyph(icon, 20., theme::text_faint()))
-                .child(div().mt(px(4.)).type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(title))
-                .when(!line.is_empty(), |empty| empty.child(div().type_small().text_color(theme::text_soft()).child(line)))
+                .when(height >= 76., |empty| empty.child(glyph(icon, 20., theme::text_faint())))
+                .child(div().max_w_full().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(title))
+                .when(!line.is_empty() && height >= 90., |empty| empty.child(div().max_w_full().truncate().type_small().text_color(theme::text_soft()).child(line)))
                 .into_any_element(),
         )
     }
 
     fn emoji_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let edge = (24. * window.scale_factor()).ceil() as u32;
+        let grid = self.grid();
         let mut want = Vec::new();
         let mut out = Vec::with_capacity(range.len());
         for ix in range {
             let element = match self.rows.get(ix).cloned() {
                 Some(Row::Label(words)) => div()
-                    .h(px(CELL))
+                    .h(px(grid.cell))
                     .px(px(4.))
                     .pb(px(4.))
                     .flex()
@@ -1356,7 +1476,7 @@ impl Picker {
                     .child(words)
                     .into_any_element(),
                 Some(Row::Cells(cells)) => {
-                    let mut line = div().h(px(CELL)).flex();
+                    let mut line = div().h(px(grid.cell)).flex();
                     for (column, cell) in cells.into_iter().enumerate() {
                         let selected = self.selected == Some((ix, column));
                         let shown = match &cell {
@@ -1389,11 +1509,11 @@ impl Picker {
                         let menu_cell = cell.clone();
                         line = line.child(
                             div()
-                                .id(("cell", ix * COLUMNS + column))
+                                .id(("cell", ix * grid.columns + column))
                                 .role(gpui::Role::Button)
                                 .aria_label(emoji::name_of(&cell, &self.customs))
                                 .aria_selected(selected)
-                                .size(px(CELL))
+                                .size(px(grid.cell))
                                 .flex_none()
                                 .rounded(px(theme::R_CONTROL))
                                 .flex()
@@ -1420,7 +1540,7 @@ impl Picker {
                     }
                     line.into_any_element()
                 }
-                None => div().h(px(CELL)).into_any_element(),
+                None => div().h(px(grid.cell)).into_any_element(),
             };
             out.push(element);
         }
@@ -1437,8 +1557,8 @@ impl Picker {
         if ix + 1 >= self.lines.len() {
             let tab = self.tab;
             let catalog = self.catalog(tab);
-            if let (Some(cursor), None) = (catalog.cursor.clone(), catalog.asking.as_ref()) {
-                let query = catalog.answered.clone();
+            if let Some(cursor) = catalog.next_page() {
+                let query = catalog.query.clone();
                 self.ask(tab, query, Some(cursor), cx);
             }
         }
@@ -1456,7 +1576,7 @@ impl Picker {
                 .gap(px(8.))
                 .type_micro()
                 .text_color(theme::text_soft())
-                .child(div().flex_1().min_w_0().child(label))
+                .child(div().flex_1().min_w_0().truncate().child(label))
                 .when_some(set, |row, set| {
                     row.child(
                         div()
@@ -1473,6 +1593,10 @@ impl Picker {
         let mut want = Vec::new();
         let gap = if gifs { GIF_GAP } else { STICKER_GAP };
         let mut row = div().h(px(height + gap)).pb(px(gap)).flex().gap(px(gap));
+        if !gifs {
+            let used = sticker_columns(self.width) as f32 * (STICKER + STICKER_GAP) - STICKER_GAP;
+            row = row.pl(px(((self.width - 2. * PAD - used) / 2.).floor().max(0.)));
+        }
         for (column, (at, width)) in line.items.iter().copied().enumerate() {
             let items = if gifs { &self.gifs.items } else { &self.stickers.items };
             let Some(item) = items.get(at).cloned() else {
@@ -1487,7 +1611,15 @@ impl Picker {
                 self.favorites.contains(&item.id)
             };
             let path = item.file.as_ref().and_then(|file| file.path.clone());
-            let tile = || div().size_full().rounded(px(theme::R_CONTROL)).bg(theme::raised()).into_any_element();
+            let category = if gifs { item.id.strip_prefix("cat:") } else { None };
+            let tile = || div().size_full().rounded(px(theme::R_CONTROL)).bg(theme::raised());
+            let fallback = || {
+                tile().flex().flex_col().items_center().justify_center().gap(px(4.)).px(px(6.))
+                    .when(category.is_none(), |tile| {
+                        tile.child(glyph("icons/image.svg", 18., theme::text_faint()))
+                            .child(div().max_w_full().truncate().type_small().text_color(theme::text_soft()).child(item.name.clone()))
+                    }).into_any_element()
+            };
             let picture = match (&path, &item.file) {
                 (Some(path), _) => {
                     let edge = (w.max(h) * scale).ceil() as u32;
@@ -1500,15 +1632,18 @@ impl Picker {
                             .h(px(if gifs { h } else { STICKER - 8. }))
                             .child(anim::picture(image, if gifs { ObjectFit::Fill } else { ObjectFit::Contain }, theme::R_CONTROL, Play::Inline))
                             .into_any_element(),
-                        _ => tile(),
+                        Picture::Loading => tile().into_any_element(),
+                        Picture::Failed => fallback(),
                     }
                 }
                 (None, Some(file)) => {
                     want.push(file.id.clone());
-                    tile()
+                    tile().into_any_element()
                 }
-                (None, None) => tile(),
+                (None, None) => fallback(),
             };
+            // Discord suggestions can be text only. Categories with cover art need the
+            // search term too, so they never look like GIFs that will send immediately.
             let fav_id = item.id.clone();
             let saved_on_net = gifs && self.setup.save_gif && item.pack == "Saved";
             let star_tip = if saved_on_net {
@@ -1521,7 +1656,7 @@ impl Picker {
                 "Add to Favorites  F"
             };
             let star_lit = saved_on_net || starred;
-            let star = (hovered || selected).then(|| {
+            let star = (category.is_none() && (hovered || selected)).then(|| {
                 div()
                     .id(("star", at))
                     .role(gpui::Role::Button)
@@ -1549,7 +1684,13 @@ impl Picker {
                 div()
                     .id(("item", at))
                     .role(gpui::Role::Button)
-                    .aria_label(if item.name.is_empty() { if gifs { "GIF".to_owned() } else { "Sticker".to_owned() } } else { item.name.clone() })
+                    .aria_label(match category {
+                        Some(term) => format!("Search GIFs for {term}"),
+                        None if !item.name.is_empty() => item.name.clone(),
+                        None if gifs => "GIF".to_owned(),
+                        None => "Sticker".to_owned(),
+                    })
+                    .aria_disabled(item.locked)
                     .aria_selected(selected)
                     .relative()
                     .w(px(w))
@@ -1586,6 +1727,17 @@ impl Picker {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.emit_item(at, false, cx)))
                     .child(picture)
+                    .when_some(category, |cell, term| {
+                        cell.child(
+                            div().absolute().inset_0().p(px(6.)).flex().items_center().justify_center().child(
+                                div().max_w_full().px(px(7.)).py(px(4.)).rounded(px(theme::R_CONTROL))
+                                    .flex().items_center().gap(px(4.)).bg(theme::media_chip()).text_color(theme::on_media())
+                                    .type_small().font_weight(theme::SEMIBOLD)
+                                    .child(glyph("icons/search.svg", 12., theme::on_media()))
+                                    .child(div().min_w_0().truncate().child(term.to_owned())),
+                            ),
+                        )
+                    })
                     .when(selected || hovered, |cell| {
                         cell.child(
                             div()
@@ -1608,7 +1760,11 @@ impl Picker {
 /// A neutral tile for a picture that has not landed: a sticker's emoji when it has one, never
 /// a cut-off name.
 fn standin(glyph: &str, size: f32) -> AnyElement {
-    let tile = div().flex_none().size(px(size)).rounded(px(4.)).bg(theme::raised()).flex().items_center().justify_center();
+    let tile = div().flex_none().size(px(size)).overflow_hidden().rounded(px(4.)).bg(theme::raised()).flex().items_center().justify_center();
+    let glyph = match glyph.chars().next() {
+        Some(first) if first.is_alphanumeric() => &glyph[..first.len_utf8()],
+        _ => glyph,
+    };
     match glyph.is_empty() {
         true => tile.into_any_element(),
         false => tile.bg(gpui::transparent_black()).text_size(px(size * 0.8)).line_height(px(size)).child(glyph.to_owned()).into_any_element(),
@@ -1744,10 +1900,10 @@ fn justify(line: Vec<(usize, f32)>, used: f32, width: f32, full: bool) -> Line {
     Line { label: None, items: line.into_iter().map(|(ix, w)| (ix, (w * scale).floor())).collect() }
 }
 
-/// Stickers four to a row: with nothing typed and no pack chosen, "Recent" (the last sent)
+/// Stickers grouped into rows that fit. With nothing typed and no pack chosen, "Recent" (the last sent)
 /// and "Favorites" first; then each pack under its name, a pack chosen in the strip alone, and a
 /// search matching name or emoji.
-fn sticker_lines(items: &[CatalogItem], query: &str, pack: Option<&str>, favorites: &[String], recent: &[String]) -> Vec<Line> {
+fn sticker_lines(columns: usize, items: &[CatalogItem], query: &str, pack: Option<&str>, favorites: &[String], recent: &[String]) -> Vec<Line> {
     let query = query.to_lowercase();
     let mut lines = Vec::new();
     let section = |lines: &mut Vec<Line>, label: String, shown: &[usize]| {
@@ -1755,7 +1911,7 @@ fn sticker_lines(items: &[CatalogItem], query: &str, pack: Option<&str>, favorit
             return;
         }
         lines.push(Line { label: Some(label), items: Vec::new() });
-        for chunk in shown.chunks(STICKER_COLUMNS) {
+        for chunk in shown.chunks(columns) {
             lines.push(Line { label: None, items: chunk.iter().map(|ix| (*ix, STICKER)).collect() });
         }
     };
@@ -1766,19 +1922,24 @@ fn sticker_lines(items: &[CatalogItem], query: &str, pack: Option<&str>, favorit
         let starred: Vec<usize> = favorites.iter().filter_map(by_id).collect();
         section(&mut lines, "Favorites".to_owned(), &starred);
     }
-    let mut packs: Vec<&str> = Vec::new();
-    for item in items {
-        if !packs.contains(&item.pack.as_str()) {
-            packs.push(&item.pack);
+    // Some networks return hundreds of packs. Index them once in provider order.
+    let mut positions = HashMap::new();
+    let mut packs: Vec<(&str, bool, Vec<usize>)> = Vec::new();
+    for (ix, item) in items.iter().enumerate() {
+        let name = item.pack.as_str();
+        if pack.is_some_and(|selected| selected != name) {
+            continue;
+        }
+        let position = *positions.entry(name).or_insert_with(|| {
+            packs.push((name, query.is_empty() || name.to_lowercase().contains(&query), Vec::new()));
+            packs.len() - 1
+        });
+        let (_, matched, shown) = &mut packs[position];
+        if *matched || item.name.to_lowercase().contains(&query) {
+            shown.push(ix);
         }
     }
-    for name in packs.into_iter().filter(|name| pack.is_none_or(|pack| pack == *name)) {
-        let shown: Vec<usize> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.pack == name && (query.is_empty() || item.name.to_lowercase().contains(&query) || name.to_lowercase().contains(&query)))
-            .map(|(ix, _)| ix)
-            .collect();
+    for (name, _, shown) in packs {
         // Discord already drew these ids in the leading Favorites section.
         let covered = query.is_empty()
             && pack.is_none()
@@ -1826,7 +1987,8 @@ impl Render for Picker {
         });
         let tabs = self.tabs_band(cx);
         let strip = self.strip_band(cx);
-        let bands = tabs.as_ref().map_or(6., |_| TABS) + SEARCH + strip.as_ref().map_or(0., |_| STRIP) + FOOTER;
+        let bands = tabs.as_ref().map_or(6., |_| band_height(TABS)) + band_height(SEARCH)
+            + strip.as_ref().map_or(0., |_| band_height(STRIP)) + band_height(FOOTER);
         let grid_height = (self.height - bands - 2.).max(CELL);
         let grid = match self.empty(grid_height, cx) {
             Some(empty) => empty,
@@ -1834,7 +1996,7 @@ impl Render for Picker {
                 Tab::Emoji => div().h(px(grid_height)).w_full().child(crate::gui::components::scroll_frame("picker-emoji-scroll-frame", self.scroll.clone(), uniform_list("picker-emoji", self.rows.len(), cx.processor(Self::emoji_rows))
                     .track_scroll(&self.scroll)
                     .size_full()
-                    .px(px(self.grid_pad()))).keyboard(false)).into_any_element(),
+                    .px(px(self.grid().pad))).keyboard(false)).into_any_element(),
                 // The list lays its rows edge to edge: the padding is its holder's.
                 _ => div()
                     .h(px(grid_height))
@@ -1912,6 +2074,58 @@ mod tests {
     fn gif(id: &str, w: u32, h: u32) -> CatalogItem {
         let file = MediaFile { width: w, height: h, ..MediaFile::new(id, MediaKind::Gif) };
         CatalogItem { id: id.into(), name: id.into(), file: Some(file), pack: String::new(), animated: true, set: String::new(), locked: false }
+    }
+
+    #[test]
+    fn picker_grids_fit_narrow_popovers_and_phone_sheets() {
+        for width in [200., 248., 296., 320., 352., 390., 430., 720.] {
+            for phone in [false, true] {
+                let grid = Grid::new(width, phone);
+                assert!(grid.columns >= 4);
+                assert!(grid.columns as f32 * grid.cell + 2. * grid.pad <= width);
+                assert!(grid.cell >= if phone { 44. } else { 36. });
+            }
+            let columns = sticker_columns(width);
+            let row = columns as f32 * STICKER + (columns - 1) as f32 * STICKER_GAP;
+            assert!(row + 2. * PAD <= width);
+        }
+        assert_eq!(Grid::new(WIDTH, false).columns, 9);
+        assert_eq!(sticker_columns(WIDTH), 4);
+        assert_eq!(sticker_columns(320.), 3);
+    }
+
+    #[test]
+    fn typing_over_a_gif_search_hides_old_results_and_rejects_late_answers() {
+        let mut catalog = Catalog::new();
+        let first = catalog.begin();
+        catalog.items.push(gif("old", 20, 20));
+        catalog.cursor = Some("next".into());
+        assert!(catalog.change_query("cat"));
+        assert!(catalog.items.is_empty() && catalog.cursor.is_none());
+        let search = catalog.begin();
+        assert!(catalog.change_query(""));
+        let home = catalog.begin();
+        assert!(!catalog.finish(first));
+        assert!(!catalog.finish(search));
+        assert!(catalog.asking);
+        assert!(catalog.finish(home));
+        assert!(!catalog.asking);
+    }
+
+    #[test]
+    fn failed_catalog_queries_wait_for_retry_without_losing_a_good_page() {
+        let mut catalog = Catalog::new();
+        assert!(catalog.change_query("rain"));
+        let request = catalog.begin();
+        assert!(catalog.finish(request));
+        catalog.items.push(gif("rain", 10, 10));
+        catalog.cursor = Some("2".into());
+        catalog.failed = Some("offline".into());
+        assert!(!catalog.change_query("rain"));
+        assert!(catalog.next_page().is_none());
+        catalog.begin();
+        assert!(catalog.failed.is_none());
+        assert_eq!(catalog.items.len(), 1);
     }
 
     #[test]
@@ -2010,36 +2224,36 @@ mod tests {
     fn stickers_sit_four_to_a_row_under_their_pack_and_filter_by_name() {
         let sticker = |id: &str, name: &str, pack: &str| CatalogItem { id: id.into(), name: name.into(), file: None, pack: pack.into(), animated: false, set: String::new(), locked: false };
         let items: Vec<CatalogItem> = (0..6).map(|n| sticker(&n.to_string(), if n == 2 { "😮" } else { "👋" }, "Forest Friends")).chain([sticker("x", "🦊", "Foxes")]).collect();
-        let lines = sticker_lines(&items, "", None, &[], &[]);
+        let lines = sticker_lines(4, &items, "", None, &[], &[]);
         assert_eq!(lines[0].label.as_deref(), Some("Forest Friends · 6"));
         assert_eq!(lines[1].items.len(), 4);
         assert_eq!(lines[2].items.len(), 2);
         assert_eq!(lines[3].label.as_deref(), Some("Foxes · 1"));
-        let only = sticker_lines(&items, "", Some("Foxes"), &[], &[]);
+        let only = sticker_lines(4, &items, "", Some("Foxes"), &[], &[]);
         assert_eq!(only.len(), 2);
-        let found = sticker_lines(&items, "😮", None, &[], &[]);
+        let found = sticker_lines(4, &items, "😮", None, &[], &[]);
         assert_eq!(found[1].items, [(2, STICKER)]);
         // Recent and Favorites lead with nothing typed, and only then.
-        let lines = sticker_lines(&items, "", None, &["x".to_owned()], &["2".to_owned(), "gone".to_owned()]);
+        let lines = sticker_lines(4, &items, "", None, &["x".to_owned()], &["2".to_owned(), "gone".to_owned()]);
         assert_eq!(lines[0].label.as_deref(), Some("Recent"));
         assert_eq!(lines[1].items, [(2, STICKER)]);
         assert_eq!(lines[2].label.as_deref(), Some("Favorites"));
         assert_eq!(lines[3].items, [(6, STICKER)]);
         assert_eq!(lines[4].label.as_deref(), Some("Forest Friends · 6"));
-        assert!(sticker_lines(&items, "", Some("Foxes"), &["x".to_owned()], &["2".to_owned()])[0].label.as_deref() == Some("Foxes · 1"));
+        assert!(sticker_lines(4, &items, "", Some("Foxes"), &["x".to_owned()], &["2".to_owned()])[0].label.as_deref() == Some("Foxes · 1"));
     }
 
     #[test]
     fn a_favorites_pack_is_not_listed_twice_when_its_ids_already_lead() {
         let sticker = |id: &str, name: &str, pack: &str| CatalogItem { id: id.into(), name: name.into(), file: None, pack: pack.into(), animated: false, set: String::new(), locked: false };
         let items = vec![sticker("a", "wave", "Favorites"), sticker("b", "dance", "Frequently used"), sticker("c", "hi", "Forest Friends")];
-        let lines = sticker_lines(&items, "", None, &["a".into()], &[]);
+        let lines = sticker_lines(4, &items, "", None, &["a".into()], &[]);
         let labels: Vec<&str> = lines.iter().filter_map(|line| line.label.as_deref()).collect();
         assert_eq!(labels.iter().filter(|label| label.starts_with("Favorites")).count(), 1);
         assert!(labels.iter().any(|label| label.starts_with("Frequently used")));
         assert!(labels.iter().any(|label| label.starts_with("Forest Friends")));
         // A pack named Favorites whose ids are not the account list still shows.
-        let other = sticker_lines(&items, "", None, &[], &[]);
+        let other = sticker_lines(4, &items, "", None, &[], &[]);
         assert!(other.iter().any(|line| line.label.as_deref() == Some("Favorites · 1")));
     }
 }

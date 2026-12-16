@@ -389,6 +389,16 @@ pub struct Store {
     db: Connection,
 }
 
+/// A channel's read state from a server snapshot. A missing newest id leaves the preview alone.
+pub(crate) struct ChannelCounts {
+    pub id: String,
+    pub unread: u32,
+    pub mentions: u32,
+    pub last_read: Option<String>,
+    pub updated: i64,
+    pub newest: Option<String>,
+}
+
 /// What an adapter knows about a conversation. Unread state, the preview and what the user did
 /// locally (starred) are not here: writing a row never disturbs them.
 #[derive(Debug, Clone)]
@@ -1116,7 +1126,7 @@ fn upsert_conversation(tx: &Transaction, account: &AccountKey, row: &Conversatio
     let mut topic = row.topic.lines().next().unwrap_or("").to_owned();
     clip(&mut topic, TOPIC);
     let filing = row.filing.clone().unwrap_or_default();
-    tx.execute(
+    let mut statement = tx.prepare_cached(
         "INSERT INTO conversation
              (network, account, id, kind, title, space, section, position, avatar, peer, call, listed,
               topic, parent, root, read_only, private, bot, meeting, special, mark, opted_out,
@@ -1152,6 +1162,8 @@ fn upsert_conversation(tx: &Transaction, account: &AccountKey, row: &Conversatio
              pin = CASE WHEN ?23 THEN excluded.pin ELSE pin END,
              hidden = CASE WHEN ?23 THEN excluded.hidden ELSE hidden END,
              followed = CASE WHEN ?23 THEN excluded.followed ELSE followed END",
+    )?;
+    statement.execute(
         params![
             word(&account.network),
             account.account,
@@ -2176,6 +2188,18 @@ impl Store {
                 conversation_from,
             )
             .optional()
+    }
+
+    /// The read marker alone. Discord checks it for every unread channel at connect.
+    pub fn read_up_to(&self, conversation: &Key) -> rusqlite::Result<Option<String>> {
+        self.db
+            .prepare_cached("SELECT last_read FROM conversation WHERE network = ?1 AND account = ?2 AND id = ?3")?
+            .query_row(
+                params![word(&conversation.network), conversation.account, conversation.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|marker| marker.and_then(some))
     }
 
     /// Known threads whose `parent` is `parent` (active or archived, in or out of the tree).
@@ -3393,7 +3417,7 @@ impl Store {
     }
 
     pub fn set_counts(
-        &mut self,
+        &self,
         conversation: &Key,
         unread: u32,
         mentions: u32,
@@ -3402,9 +3426,11 @@ impl Store {
     ) -> rusqlite::Result<bool> {
         let current: Option<(u32, u32, String, String, i64)> = self
             .db
-            .query_row(
+            .prepare_cached(
                 "SELECT unread, mentions, last_read, preview_id, updated FROM conversation
                   WHERE network = ?1 AND account = ?2 AND id = ?3",
+            )?
+            .query_row(
                 params![word(&conversation.network), conversation.account, conversation.id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
@@ -3442,7 +3468,7 @@ impl Store {
             (unread, mentions, net_read)
         };
 
-        let changed = self.db.execute(
+        let mut statement = self.db.prepare_cached(
             "UPDATE conversation SET
                  noticed = CASE WHEN ?5 > mentions THEN CAST(strftime('%s', 'now') AS INTEGER) ELSE noticed END,
                  unread = ?4, mentions = ?5, updated = max(updated, ?7),
@@ -3450,6 +3476,8 @@ impl Store {
               WHERE network = ?1 AND account = ?2 AND id = ?3
                 AND (unread != ?4 OR mentions != ?5 OR updated < ?7
                      OR (?6 IS NOT NULL AND last_read != ?6))",
+        )?;
+        let changed = statement.execute(
             params![
                 word(&conversation.network),
                 conversation.account,
@@ -3463,12 +3491,12 @@ impl Store {
         Ok(changed == 1)
     }
 
-    fn set_flag(&mut self, conversation: &Key, column: &str, on: bool) -> rusqlite::Result<bool> {
-        let changed = self.db.execute(
-            &format!(
-                "UPDATE conversation SET {column} = ?4
-                  WHERE network = ?1 AND account = ?2 AND id = ?3 AND {column} != ?4"
-            ),
+    fn set_flag(&self, conversation: &Key, column: &str, on: bool) -> rusqlite::Result<bool> {
+        let mut statement = self.db.prepare_cached(&format!(
+            "UPDATE conversation SET {column} = ?4
+              WHERE network = ?1 AND account = ?2 AND id = ?3 AND {column} != ?4"
+        ))?;
+        let changed = statement.execute(
             params![word(&conversation.network), conversation.account, conversation.id, on],
         )?;
         Ok(changed == 1)
@@ -3476,6 +3504,39 @@ impl Store {
 
     pub fn set_muted(&mut self, conversation: &Key, muted: bool) -> rusqlite::Result<bool> {
         self.set_flag(conversation, "muted", muted)
+    }
+
+    /// Commit one server at a time. Forum posts can have counts without a mute,
+    /// and a voice channel can have a mute without unread state.
+    pub(crate) fn set_tree_state(
+        &mut self,
+        account: &AccountKey,
+        counts: &[ChannelCounts],
+        mutes: &[(&str, bool)],
+    ) -> rusqlite::Result<Vec<Key>> {
+        // The row helpers use this same connection. Keep the outer exclusive borrow
+        // while sharing the connection with them, and roll back on any row error.
+        let tx = self.db.unchecked_transaction()?;
+        let mut changes = Vec::new();
+        let mut counted = std::collections::HashSet::new();
+        for row in counts {
+            let key = Key::new(account, &row.id);
+            if let Some(id) = &row.newest {
+                self.note_newest(&key, id)?;
+            }
+            if self.set_counts(&key, row.unread, row.mentions, row.last_read.as_deref(), row.updated)? {
+                counted.insert(row.id.as_str());
+                changes.push(key);
+            }
+        }
+        for &(id, muted) in mutes {
+            let key = Key::new(account, id);
+            if self.set_flag(&key, "muted", muted)? && !counted.contains(id) {
+                changes.push(key);
+            }
+        }
+        tx.commit()?;
+        Ok(changes)
     }
 
     pub fn set_starred(&mut self, conversation: &Key, starred: bool) -> rusqlite::Result<bool> {
@@ -3785,14 +3846,16 @@ impl Store {
 
     /// The newest message id the network named, without touching the preview text. Moves only
     /// forward, so a later history page cannot replace a newer id with an older one.
-    pub fn note_newest(&mut self, conversation: &Key, message_id: &str) -> rusqlite::Result<bool> {
+    pub fn note_newest(&self, conversation: &Key, message_id: &str) -> rusqlite::Result<bool> {
         if message_id.is_empty() {
             return Ok(false);
         }
-        let changed = self.db.execute(
+        let mut statement = self.db.prepare_cached(
             "UPDATE conversation SET preview_id = ?4
               WHERE network = ?1 AND account = ?2 AND id = ?3
                 AND (preview_id = '' OR (length(preview_id), preview_id) < (length(?4), ?4))",
+        )?;
+        let changed = statement.execute(
             params![word(&conversation.network), conversation.account, conversation.id, message_id],
         )?;
         Ok(changed == 1)
@@ -5270,13 +5333,14 @@ impl Store {
     pub fn upsert_people(&mut self, account: &AccountKey, people: &[PersonRow]) -> rusqlite::Result<()> {
         let tx = self.db.transaction()?;
         for person in people {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO person (network, account, id, name, handle, avatar, bot, status, link)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT (network, account, id) DO UPDATE SET
                      name = excluded.name, handle = excluded.handle, avatar = excluded.avatar,
                      bot = excluded.bot, status = excluded.status,
                      link = CASE WHEN excluded.link = '' THEN link ELSE excluded.link END",
+            )?.execute(
                 params![
                     word(&account.network),
                     account.account,
@@ -5313,8 +5377,9 @@ impl Store {
             params![network, id],
         )?;
         for (person, relation) in relations {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE person SET relation = ?4 WHERE network = ?1 AND account = ?2 AND id = ?3",
+            )?.execute(
                 params![network, id, person, word(relation)],
             )?;
         }
@@ -5443,7 +5508,7 @@ impl Store {
     pub fn register_media(&mut self, account: &AccountKey, files: &[(MediaFile, String)]) -> rusqlite::Result<()> {
         let tx = self.db.transaction()?;
         for (file, url) in files {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO media (network, account, id, kind, width, height, bytes, url)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (network, account, id) DO UPDATE SET
@@ -5451,6 +5516,7 @@ impl Store {
                      url = CASE WHEN size = 0 THEN excluded.url ELSE url END,
                      width = max(width, excluded.width), height = max(height, excluded.height),
                      bytes = CASE WHEN path IS NULL THEN excluded.bytes ELSE bytes END",
+            )?.execute(
                 params![word(&account.network), account.account, file.id, word(&file.kind), file.width, file.height, file.bytes as i64, url],
             )?;
         }
@@ -6562,6 +6628,71 @@ mod tests {
         store.ingest(&key, &echoed, true).unwrap();
         let row = store.conversation(&key).unwrap().unwrap();
         assert_eq!((row.unread, row.last_read.as_deref()), (0, Some("99")));
+    }
+
+    #[test]
+    fn tree_state_publishes_each_changed_row_once_and_preserves_a_local_read() {
+        let (mut store, key) = store();
+        let account = key.account();
+        let voice = Key::new(&account, "lounge");
+        store.upsert_conversation(&account, &ConversationRow::new("lounge", ConversationKind::Voice, "Lounge")).unwrap();
+        let counts = [ChannelCounts {
+            id: key.id.clone(),
+            unread: 1,
+            mentions: 1,
+            last_read: Some("41".into()),
+            updated: 12,
+            newest: Some("42".into()),
+        }];
+        let mutes = [("general", true), ("lounge", true)];
+        let changed = store.set_tree_state(&account, &counts, &mutes).unwrap();
+        assert_eq!(changed, [key.clone(), voice.clone()]);
+        let row = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((row.unread, row.mentions, row.muted), (1, 1, true));
+        assert_eq!(store.preview_id(&key).unwrap(), "42");
+        assert!(store.conversation(&voice).unwrap().unwrap().muted);
+        assert!(store.set_tree_state(&account, &counts, &mutes).unwrap().is_empty());
+
+        store.mark_read(&key, "42").unwrap();
+        assert!(store.set_tree_state(&account, &counts, &[]).unwrap().is_empty());
+        let row = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((row.unread, row.mentions, row.last_read.as_deref()), (0, 0, Some("42")));
+    }
+
+    #[test]
+    fn tree_state_rolls_back_the_read_and_preview_if_the_mute_fails() {
+        let (mut store, key) = store();
+        store.db.execute_batch(
+            "CREATE TRIGGER fail_mute BEFORE UPDATE OF muted ON conversation
+             BEGIN SELECT RAISE(ABORT, 'failed mute'); END;",
+        ).unwrap();
+        let counts = [ChannelCounts {
+            id: key.id.clone(),
+            unread: 1,
+            mentions: 0,
+            last_read: Some("41".into()),
+            updated: 12,
+            newest: Some("42".into()),
+        }];
+        assert!(store.set_tree_state(&key.account(), &counts, &[("general", true)]).is_err());
+        let row = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((row.unread, row.last_read, row.muted), (0, None, false));
+        assert_eq!(store.preview_id(&key).unwrap(), "");
+    }
+
+    #[test]
+    fn read_markers_follow_the_conversation_and_account_across_cached_queries() {
+        let (mut store, key) = store();
+        let mut other = key.clone();
+        other.account = "other".into();
+        assert_eq!(store.read_up_to(&key).unwrap(), None);
+        assert_eq!(store.read_up_to(&other).unwrap(), None);
+        store.set_counts(&key, 1, 0, Some("42"), 10).unwrap();
+        assert_eq!(store.read_up_to(&key).unwrap().as_deref(), Some("42"));
+        assert_eq!(store.read_up_to(&other).unwrap(), None);
+        store.set_counts(&key, 0, 0, Some("45"), 12).unwrap();
+        assert_eq!(store.read_up_to(&key).unwrap(), store.conversation(&key).unwrap().unwrap().last_read);
+        assert_eq!(store.read_up_to(&key).unwrap().as_deref(), Some("45"));
     }
 
     /// Tiny OpenSpace refresh (and any late network count) must not put the badge back after

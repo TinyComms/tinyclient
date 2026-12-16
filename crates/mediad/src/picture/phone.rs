@@ -172,7 +172,6 @@ enum ActiveDecoder {
 pub struct Incoming {
     decoder: Option<ActiveDecoder>,
     canvas: Canvas,
-    generation: u64,
     /// Painted at once, taken by `painted`.
     pending: Vec<(Tag, Painted)>,
 }
@@ -189,8 +188,7 @@ impl Incoming {
             colors = scale_rgb(&colors, width, height, tw, th);
             (width, height) = (tw, th);
         }
-        self.generation = self.generation.wrapping_add(1);
-        if let Some(painted) = self.canvas.paint(&colors, width, height, self.generation) {
+        if let Some(painted) = self.canvas.paint(&colors, width, height, super::received_generation()) {
             self.pending.push((tag, painted));
         }
     }
@@ -301,6 +299,20 @@ mod tests {
                 Err(words) => panic!("{words}"),
             }
         }
+    }
+
+    #[test]
+    fn moving_a_phone_feed_to_a_fresh_decoder_keeps_generations_in_order() {
+        let (mut tile, mut stage) = (Incoming::default(), Incoming::default());
+        let tag = Tag { user: "ada".into(), kind: protocol::PictureKind::Camera, small: true };
+        for _ in 0..3 {
+            tile.paint_rgb(vec![0; 12], 2, 2, tag.clone());
+        }
+        let last = tile.painted().pop().unwrap().1.generation;
+        stage.paint_rgb(vec![0; 12], 2, 2, Tag { small: false, ..tag });
+        assert!(stage.painted().pop().unwrap().1.generation > last);
+        tile.forget();
+        stage.forget();
     }
 
     #[test]

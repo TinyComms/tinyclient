@@ -499,7 +499,10 @@ impl Link {
             self.undo();
             return Err("refused".to_owned());
         }
-        let answer = SdpAnswer::from_sdp_string(sdp).map_err(|err| format!("{err:?}"))?;
+        let answer = SdpAnswer::from_sdp_string(sdp).map_err(|err| {
+            self.undo();
+            format!("{err:?}")
+        })?;
         match self.rtc.sdp_api().accept_answer(pending, answer) {
             Ok(()) => {
                 self.flipped = None;
@@ -736,6 +739,72 @@ impl Slot {
     }
 }
 
+fn watch_allows(watch: Option<&[protocol::WatchSource]>, picture: &TinyPicture) -> bool {
+    watch.is_some_and(|sources| {
+        sources.is_empty() || sources.iter().any(|s| s.user_id == picture.user_id && s.kind == picture.kind)
+    })
+}
+
+/// A legacy SFU can keep forwarding the same slot after we stopped watching its source.
+/// Keep its assignment for later resubscription, but only deliver the selected pictures.
+fn watched_slots(
+    assigned: &HashMap<Mid, TinyPicture>,
+    watch: Option<&[protocol::WatchSource]>,
+) -> HashMap<Mid, TinyPicture> {
+    assigned.iter().filter(|(_, p)| watch_allows(watch, p)).map(|(&mid, p)| (mid, p.clone())).collect()
+}
+
+/// The UI keys a picture by user and kind, independent of the slot carrying it. A pin can
+/// move a live camera between slots in the same update. Only clear a source that disappeared.
+fn source_gone(old: &TinyPicture, next: &HashMap<Mid, TinyPicture>) -> bool {
+    !next.values().any(|picture| picture.user_id == old.user_id && picture.kind == old.kind)
+}
+
+/// The last negotiated direction is independent of the user's consent to capture. A refused
+/// stop leaves the m-line open, but the camera or screen stays off. Retry only the signaling.
+#[derive(Default)]
+struct Publication {
+    negotiated: bool,
+    stop_failures: u8,
+    retry_at: Option<Instant>,
+}
+
+impl Publication {
+    fn active(&self, requested: bool) -> bool {
+        self.negotiated && requested
+    }
+
+    fn needs_offer(&mut self, requested: bool, now: Instant) -> bool {
+        if requested || !self.negotiated {
+            self.stop_failures = 0;
+            self.retry_at = None;
+        }
+        requested != self.negotiated && self.stop_failures < 3 && self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    fn failed(&mut self, controls: &Controls, share: bool, detail: String, now: Instant) -> Option<String> {
+        let requested = if share { controls.share() } else { controls.camera() };
+        if self.negotiated {
+            if requested {
+                // The user explicitly turned the track back on while its stop was in flight.
+                return None;
+            }
+            self.stop_failures += 1;
+            self.retry_at = Some(now + Duration::from_secs(u64::from(self.stop_failures)));
+            return (self.stop_failures == 3).then(|| {
+                let what = if share { "Screen sharing" } else { "Your camera" };
+                format!("{what} stopped locally. The server didn't confirm it. Rejoin if others still see your tile.")
+            });
+        }
+        if share {
+            controls.set_share(false);
+        } else {
+            controls.set_camera(false);
+        }
+        requested.then_some(detail)
+    }
+}
+
 struct Call {
     controls: Arc<Controls>,
     user_id: String,
@@ -793,13 +862,14 @@ struct Call {
     /// When padding was last thrown away ([`Call::transmit`]).
     padding_dropped: Option<Instant>,
     /// What the last accepted answer left sending. str0m's direction flips before the answer.
-    sending_share: bool,
-    sending_camera: bool,
+    share: Publication,
+    camera: Publication,
     /// `Some(true)` is a share offer still out; `Some(false)` is a camera offer.
     offered: Option<bool>,
     pli_at: HashMap<Mid, Instant>,
+    assigned: HashMap<Mid, TinyPicture>,
     shown: HashMap<Mid, TinyPicture>,
-    watching: bool,
+    watch: Option<Arc<[protocol::WatchSource]>>,
     share_noted: bool,
     camera_noted: bool,
     /// Video lifecycle logging state (info-level, never per frame).
@@ -869,8 +939,8 @@ impl Call {
         }
         self.lost.get_or_insert_with(Instant::now);
         self.silenced = false;
-        self.sending_share = false;
-        self.sending_camera = false;
+        self.share = Publication::default();
+        self.camera = Publication::default();
         self.offered = None;
         self.estimate = None;
         self.rates = Rates::default();
@@ -879,7 +949,9 @@ impl Call {
         self.desired = 0;
         self.padding_dropped = None;
         self.path_said = None;
+        self.video.clear();
         self.video.reset_all();
+        self.assigned.clear();
         self.shown.clear();
         self.pli_at.clear();
         // The new link has not been announced dead. A death of the one we just left already was.
@@ -957,7 +1029,7 @@ impl Call {
                 let pair = stats.selected_candidate_pair.as_ref();
                 self.meter.round_trip(pair.and_then(|pair| pair.current_round_trip_time), stats.rtt);
                 let egress = egress_loss(stats.egress_loss_fraction, self.padding_dropped, Instant::now());
-                let ingress = ingress_loss(stats.ingress_loss_fraction, self.watching && !self.shown.is_empty());
+                let ingress = ingress_loss(stats.ingress_loss_fraction, !self.shown.is_empty());
                 self.meter.path_loss(egress, ingress);
                 let sent = video::Sent { media: stats.bytes_tx, video: self.video_bytes, estimate: self.estimate, loss: egress, rtt: stats.rtt };
                 self.uplink.heard(sent, Instant::now());
@@ -1291,116 +1363,122 @@ impl Call {
         }
     }
 
+    fn tell_sending(&self) {
+        out::send(&MediaResponse::Sending {
+            share: self.share.active(self.controls.share()),
+            camera: self.camera.active(self.controls.camera()),
+        });
+    }
+
+    fn video_change_failed(&mut self, share: bool, detail: String) {
+        let track = if share { &mut self.share } else { &mut self.camera };
+        if let Some(detail) = track.failed(&self.controls, share, detail, Instant::now()) {
+            out::send(&MediaResponse::Notice { detail });
+        }
+    }
+
     /// One renegotiation at a time, then frames on the lines whose answers are in.
     fn picture_step(&mut self) {
-        if let Some(sdp) = self.controls.take_picture_answer() {
-            let refused = sdp.is_empty();
-            let offered_share = self.offered == Some(true);
-            let _ = self.link.take_answer(&sdp);
-            let prev_share = self.sending_share;
-            let prev_camera = self.sending_camera;
-            self.sending_share = self.link.direction(true) == Direction::SendOnly;
-            self.sending_camera = self.link.direction(false) == Direction::SendOnly;
+        if let (Some(offered_share), Some(answer)) = (self.offered, self.controls.take_picture_answer()) {
             self.offered = None;
+            let prev_share = self.share.negotiated;
+            let prev_camera = self.camera.negotiated;
+            if self.link.take_answer(answer.as_deref().unwrap_or_default()).is_err() {
+                let detail = answer.err().unwrap_or_else(|| "The server didn't confirm the video change. Try again.".to_owned());
+                self.video_change_failed(offered_share, detail);
+            } else {
+                self.share.negotiated = self.link.direction(true) == Direction::SendOnly;
+                self.camera.negotiated = self.link.direction(false) == Direction::SendOnly;
+                let unchanged = if offered_share {
+                    self.share.negotiated == prev_share
+                } else {
+                    self.camera.negotiated == prev_camera
+                };
+                if unchanged {
+                    self.video_change_failed(offered_share, "The server declined the video change.".to_owned());
+                }
+            }
             let now = Instant::now();
-            if self.sending_share && !prev_share {
+            if self.share.negotiated && !prev_share {
                 self.share_started_at = Some(now);
                 self.share_first_key_sent = false;
                 tracing::info!("share started");
-            } else if !self.sending_share && prev_share {
+            } else if !self.share.negotiated && prev_share {
                 self.share_started_at = None;
                 self.share_first_key_sent = false;
                 tracing::info!("share stopped");
             }
-            if self.sending_camera && !prev_camera {
+            if self.camera.negotiated && !prev_camera {
                 self.camera_started_at = Some(now);
                 self.camera_first_key_sent = false;
                 tracing::info!("camera started");
-            } else if !self.sending_camera && prev_camera {
+            } else if !self.camera.negotiated && prev_camera {
                 self.camera_started_at = None;
                 self.camera_first_key_sent = false;
                 tracing::info!("camera stopped");
             }
-            if refused {
-                if offered_share {
-                    tracing::info!(reason = "share_taken", "share refused");
-                    self.controls.set_share(self.sending_share);
-                    out::send(&MediaResponse::Notice { detail: "Someone else is already sharing.".to_owned() });
-                } else {
-                    self.controls.set_camera(self.sending_camera);
-                }
-            }
-            out::send(&MediaResponse::Sending { share: self.sending_share, camera: self.sending_camera });
+            self.tell_sending();
         }
-        if let Some(slots) = self.controls.take_pictures() {
-            let mut next_shown: HashMap<Mid, TinyPicture> = HashMap::new();
-            for pic in slots {
-                let mid = Mid::from(pic.mid.as_str());
-                if self.link.screen_index(mid).is_some() {
-                    next_shown.insert(mid, pic);
+        let watch = self.controls.tiny_watch();
+        let watching = watch.is_some();
+        let slots = self.controls.take_pictures();
+        if slots.is_some() || self.watch != watch {
+            if let Some(slots) = slots {
+                self.assigned.clear();
+                for pic in slots {
+                    let mid = Mid::from(pic.mid.as_str());
+                    if self.link.screen_index(mid).is_some() {
+                        self.assigned.insert(mid, pic);
+                    }
                 }
             }
+            if self.watch.is_none() && watching {
+                self.watch_started_at = Some(Instant::now());
+                self.first_key_received_for = None;
+            }
+            if self.watch.is_some() && !watching {
+                self.watch_started_at = None;
+                self.first_key_received_for = None;
+                self.video.clear();
+            }
+            let next_shown = watched_slots(&self.assigned, watch.as_deref());
             let mids: Vec<Mid> = self.link.screen_mids().to_vec();
             for (slot_idx, mid) in mids.into_iter().enumerate() {
                 let prev = self.shown.get(&mid);
                 let next = next_shown.get(&mid);
                 let prev_key = prev.map(|p| (p.user_id.as_str(), p.kind));
                 let next_key = next.map(|p| (p.user_id.as_str(), p.kind));
-                if prev_key != next_key {
-                    match (prev, next) {
-                        (Some(old), None) => {
-                            tracing::info!(slot = slot_idx, user_id = "", kind = "none", "picture slot");
-                            self.video.clear_slot(slot_idx, old.user_id.clone(), old.kind);
-                        }
-                        (_, Some(pictured)) => {
-                            tracing::info!(slot = slot_idx, user_id = %pictured.user_id, kind = ?pictured.kind, "picture slot");
-                            if slot_idx == 0 {
-                                self.first_key_received_for = None;
-                            }
-                            self.video.reset_slot(slot_idx);
-                            self.ask_keyframe_mid(mid);
-                        }
-                        (None, None) => {}
+                if prev_key == next_key {
+                    continue;
+                }
+                if !watching {
+                    continue;
+                }
+                if let Some(old) = prev.filter(|old| source_gone(old, &next_shown)) {
+                    self.video.clear_slot(slot_idx, old.user_id.clone(), old.kind);
+                }
+                if next.is_some() {
+                    self.video.watch_slot(slot_idx, slot_idx != 0);
+                }
+                self.video.reset_slot(slot_idx);
+                if let Some(pictured) = next {
+                    tracing::info!(slot = slot_idx, user_id = %pictured.user_id, kind = ?pictured.kind, "picture slot");
+                    if slot_idx == 0 {
+                        self.first_key_received_for = None;
                     }
+                    self.ask_keyframe_mid(mid);
+                } else {
+                    tracing::info!(slot = slot_idx, user_id = "", kind = "none", "picture slot");
                 }
             }
             self.shown = next_shown;
+            self.watch = watch;
         }
-        let watching = self.controls.watch();
-        if !self.watching && watching {
-            self.watch_started_at = Some(Instant::now());
-            self.first_key_received_for = None;
-        }
-        if self.watching && !watching {
-            self.watch_started_at = None;
-            self.first_key_received_for = None;
-            self.video.clear();
-        }
-        if watching {
-            let watch_sources = self.controls.watch_sources();
-            let mids: Vec<Mid> = self.link.screen_mids().to_vec();
-            self.video.watch_slot(0, false);
-            if !self.watching {
-                self.video.reset_slot(0);
-                if let Some(&mid) = mids.first() {
-                    self.ask_keyframe_mid(mid);
-                }
-            }
-            for (slot_idx, mid) in mids.iter().enumerate().skip(1) {
-                if let Some(pictured) = self.shown.get(mid) {
-                    let small = watch_sources
-                        .iter()
-                        .find(|s| s.user_id == pictured.user_id && s.kind == pictured.kind)
-                        .is_none_or(|s| s.size == protocol::WatchSize::Small);
-                    self.video.watch_slot(slot_idx, small);
-                }
-            }
-        }
-        self.watching = watching;
-        self.controls.video_stats.lock().unwrap().expect(watching && !self.shown.is_empty(), Instant::now());
+        self.controls.video_stats.lock().unwrap().expect(!self.shown.is_empty(), Instant::now());
         if self.offered.is_none() && !self.link.pending() {
             let (want_share, want_camera) = (self.controls.share(), self.controls.camera());
-            if want_share != self.sending_share {
+            let now = Instant::now();
+            if self.share.needs_offer(want_share, now) {
                 if want_share {
                     crate::picture::retry_codec();
                 } else {
@@ -1411,9 +1489,13 @@ impl Call {
                         self.offered = Some(true);
                         out::send(&MediaResponse::TinyRenegotiate { sdp });
                     }
-                    Err(err) => tracing::warn!("mediad: the share could not be offered: {err}"),
+                    Err(err) => {
+                        tracing::warn!("mediad: the share could not be offered: {err}");
+                        self.video_change_failed(true, "Couldn't start screen sharing. Try again.".to_owned());
+                        self.tell_sending();
+                    }
                 }
-            } else if want_camera != self.sending_camera {
+            } else if self.camera.needs_offer(want_camera, now) {
                 if want_camera {
                     crate::picture::retry_codec();
                 } else {
@@ -1424,14 +1506,18 @@ impl Call {
                         self.offered = Some(false);
                         out::send(&MediaResponse::TinyRenegotiate { sdp });
                     }
-                    Err(err) => tracing::warn!("mediad: the camera could not be offered: {err}"),
+                    Err(err) => {
+                        tracing::warn!("mediad: the camera could not be offered: {err}");
+                        self.video_change_failed(false, "Couldn't start the camera. Try again.".to_owned());
+                        self.tell_sending();
+                    }
                 }
             }
         }
         let preview_camera = !self.controls.camera() && self.controls.camera_preview();
         let keep_camera = self.controls.camera() || preview_camera;
-        let share = self.connected && self.sending_share && self.controls.share();
-        let camera = self.connected && self.sending_camera && self.controls.camera();
+        let share = self.connected && self.share.active(self.controls.share());
+        let camera = self.connected && self.camera.active(self.controls.camera());
         let share_version = crate::picture::share_config_version();
         let desired = video::desired(share, camera);
         if desired != self.desired {
@@ -1458,7 +1544,7 @@ impl Call {
                         self.share_noted = true;
                         self.controls.set_share(false);
                         out::send(&MediaResponse::Notice { detail: words });
-                        out::send(&MediaResponse::Sending { share: false, camera: self.sending_camera });
+                        self.tell_sending();
                     }
                 }
                 Word::SelfView { share, painted } => out::send(&match painted {
@@ -1470,7 +1556,7 @@ impl Call {
                         self.camera_noted = true;
                         self.controls.set_camera(false);
                         out::send(&MediaResponse::Notice { detail: words });
-                        out::send(&MediaResponse::Sending { share: self.sending_share && self.controls.share(), camera: false });
+                        self.tell_sending();
                     }
                 }
             }
@@ -1478,7 +1564,7 @@ impl Call {
         if watching {
             for slot_idx in self.video.keys_wanted() {
                 if let Some(&mid) = self.link.screen_mids().get(slot_idx) {
-                    if slot_idx == 0 || self.shown.contains_key(&mid) {
+                    if self.shown.contains_key(&mid) {
                         self.ask_keyframe_mid(mid);
                     }
                 }
@@ -1490,11 +1576,11 @@ impl Call {
     /// turned off) goes no further.
     fn write_video(&mut self, track: Track, payload: Vec<u8>, rtp: u64, at: Instant) {
         let (mid, rid, sending) = match track {
-            Track::Share => (self.link.share_mid(), None, self.sending_share),
-            Track::High => (self.link.camera_mid(), Some("h"), self.sending_camera),
-            Track::Low => (self.link.camera_mid(), Some("l"), self.sending_camera),
+            Track::Share => (self.link.share_mid(), None, self.share.active(self.controls.share())),
+            Track::High => (self.link.camera_mid(), Some("h"), self.camera.active(self.controls.camera())),
+            Track::Low => (self.link.camera_mid(), Some("l"), self.camera.active(self.controls.camera())),
         };
-        if !sending {
+        if !self.connected || !sending {
             return;
         }
         let Some(writer) = self.link.rtc.writer(mid) else {
@@ -1546,7 +1632,10 @@ impl Call {
         let Some(slot_idx) = self.link.screen_index(data.mid) else {
             return;
         };
-        if !self.controls.watch() {
+        // A watch can change after picture_step but before this packet is handed to us.
+        let watch = self.controls.tiny_watch();
+        let pictured = self.shown.get(&data.mid).filter(|picture| watch_allows(watch.as_deref(), picture));
+        let Some(pictured) = pictured else {
             self.unwatched_count += 1;
             self.unwatched_bytes += data.data.len() as u64;
             let now = Instant::now();
@@ -1556,9 +1645,6 @@ impl Call {
                 self.unwatched_bytes = 0;
                 self.unwatched_logged = Some(now);
             }
-            return;
-        }
-        let Some(pictured) = self.shown.get(&data.mid) else {
             return;
         };
         let user = pictured.user_id.clone();
@@ -1694,7 +1780,7 @@ impl Call {
         if self.ticks.is_multiple_of(SECOND) && self.connected {
             let mut stats = self.meter.second(self.slots.values_mut().map(|slot| slot.stream.counts()));
             let mut vmeter = self.controls.video_stats.lock().unwrap();
-            if self.sending_share || self.sending_camera {
+            if self.share.active(self.controls.share()) || self.camera.active(self.controls.camera()) {
                 let info = crate::picture::outbound_info();
                 vmeter.sending(info.width, info.height, info.target_fps, info.encoder);
             } else {
@@ -1702,7 +1788,7 @@ impl Call {
             }
             let video = vmeter.sample(Instant::now());
             drop(vmeter);
-            if self.sending_share || self.sending_camera || self.watching {
+            if self.share.active(self.controls.share()) || self.camera.active(self.controls.camera()) || !self.shown.is_empty() {
                 stats.video = Some(video);
             }
             self.controls.publish_stats(stats);
@@ -1900,12 +1986,13 @@ pub fn run(link: Link, user_id: String, controls: Arc<Controls>) {
         video_bytes: 0,
         desired: 0,
         padding_dropped: None,
-        sending_share: false,
-        sending_camera: false,
+        share: Publication::default(),
+        camera: Publication::default(),
         offered: None,
         pli_at: HashMap::new(),
+        assigned: HashMap::new(),
         shown: HashMap::new(),
-        watching: false,
+        watch: None,
         share_noted: false,
         camera_noted: false,
         share_started_at: None,
@@ -2513,6 +2600,90 @@ mod tests {
         assert_eq!(link.direction(false), Direction::Inactive);
         assert!(link.is_picture(link.screen_mid()));
         assert!(!link.is_picture(link.microphone_mid()));
+    }
+
+    #[test]
+    fn a_camera_only_watch_hides_a_legacy_slots_share_until_selected_again() {
+        use protocol::{PictureKind, WatchSize, WatchSource};
+        let controls = Controls::default();
+        let mid = Mid::from("legacy");
+        let share = TinyPicture { mid: "legacy".into(), user_id: "ada".into(), kind: PictureKind::Share };
+        let camera = TinyPicture { kind: PictureKind::Camera, ..share.clone() };
+        let assigned = HashMap::from([(mid, share.clone())]);
+        let visible = || watched_slots(&assigned, controls.tiny_watch().as_deref());
+        let source = |kind| WatchSource { user_id: "ada".into(), kind, size: WatchSize::Large };
+        assert!(visible().is_empty(), "off");
+        controls.set_watch_sources(true, vec![]);
+        assert_eq!(visible(), assigned, "legacy auto watch follows the SFU");
+        controls.set_watch_sources(true, vec![source(PictureKind::Share)]);
+        assert_eq!(visible(), assigned);
+        controls.set_watch_sources(true, vec![source(PictureKind::Camera)]);
+        assert!(source_gone(&share, &visible()), "remove the old frame without waiting for call.slots");
+        let watch = controls.tiny_watch();
+        assert!(!watch_allows(watch.as_deref(), &share), "same user, different kind");
+        assert!(watch_allows(watch.as_deref(), &camera));
+        assert!(!watch_allows(watch.as_deref(), &TinyPicture { user_id: "bea".into(), ..camera }));
+        controls.set_watch_sources(true, vec![source(PictureKind::Share)]);
+        assert_eq!(visible(), assigned, "the unchanged slot can be watched again");
+        controls.set_watch_sources(false, vec![]);
+        assert!(visible().is_empty());
+    }
+
+    #[test]
+    fn replacing_a_share_with_the_same_persons_camera_clears_only_the_departed_picture() {
+        let share = TinyPicture { mid: "one".into(), user_id: "ada".into(), kind: protocol::PictureKind::Share };
+        let camera = TinyPicture { kind: protocol::PictureKind::Camera, ..share.clone() };
+        let mut next = HashMap::from([(Mid::from("one"), camera.clone())]);
+        assert!(source_gone(&share, &next));
+        assert!(!source_gone(&camera, &next));
+        next.insert(Mid::from("two"), TinyPicture { mid: "two".into(), ..share.clone() });
+        assert!(!source_gone(&share, &next), "a moved screen stays visible");
+    }
+
+    #[test]
+    fn a_refused_stop_cannot_restart_capture_or_interrupt_the_other_track() {
+        for share in [true, false] {
+            let controls = Controls::default();
+            controls.set_share(!share);
+            controls.set_camera(share);
+            let mut track = Publication { negotiated: true, ..Default::default() };
+            let mut now = Instant::now();
+            for attempt in 1..=3 {
+                assert!(track.needs_offer(false, now));
+                let notice = track.failed(&controls, share, "Timeout".into(), now);
+                assert_eq!(notice.is_some(), attempt == 3, "warn once after the final retry");
+                assert!(!track.needs_offer(false, now), "no retry loop");
+                assert_eq!((controls.share(), controls.camera()), (!share, share));
+                assert!(!track.active(if share { controls.share() } else { controls.camera() }));
+                now += Duration::from_secs(5);
+            }
+            assert!(!track.needs_offer(false, now), "bounded retries");
+            assert!(!track.needs_offer(true, now), "an explicit restart can use the existing m-line");
+            assert!(track.needs_offer(false, now), "a new stop gets its own retry budget");
+        }
+    }
+
+    #[test]
+    fn a_refused_start_disables_only_the_requested_track_and_keeps_the_reason() {
+        for share in [true, false] {
+            let controls = Controls::default();
+            controls.set_share(true);
+            controls.set_camera(true);
+            let mut track = Publication::default();
+            let detail = "The server didn't answer.";
+            assert_eq!(track.failed(&controls, share, detail.into(), Instant::now()).as_deref(), Some(detail));
+            assert_eq!((controls.share(), controls.camera()), (!share, share));
+            assert!(!track.needs_offer(false, Instant::now()));
+        }
+    }
+
+    #[test]
+    fn a_bad_video_answer_restores_the_direction_and_allows_a_new_offer() {
+        let (mut link, _) = linked(1);
+        link.offer_send(true, true).unwrap();
+        assert!(link.take_answer("not sdp").is_err());
+        assert_eq!(link.direction(true), Direction::Inactive);
+        link.offer_send(true, true).expect("can try again");
     }
 
     #[test]

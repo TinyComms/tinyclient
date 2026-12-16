@@ -127,6 +127,8 @@ pub fn token(parts: &[&str]) -> u64 {
 
 #[derive(Default)]
 pub struct State {
+    /// The list may use the whole screen. Separate from desktop's saved column choice.
+    pub(in crate::gui) rail_hidden: bool,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     share: Option<sharing::State>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -235,11 +237,6 @@ pub fn sheet_title(words: impl Into<gpui::SharedString>) -> Div {
     div().flex_none().h(px(44.)).px(px(8.)).flex().items_center().child(div().min_w_0().truncate().phone_title().child(words.into()))
 }
 
-/// A Tiny server on a phone opens on its channel list; only a picked channel or an asked-for
-/// Home is pushed over it.
-pub(in crate::gui) fn tiny_pushed(on_tiny: bool, channel: bool, home_asked: bool) -> bool {
-    on_tiny && (channel || home_asked)
-}
 
 impl Shell {
     /// The phone, whole: what is pushed on top (the right pane's page, else the conversation),
@@ -273,16 +270,13 @@ impl Shell {
         let tiny_settings = self.tiny_settings_phone_page(window, cx);
         // A Tiny server's People, asked for by hand, is a page of its own on a phone.
         let tiny_drawer = !right && tiny_settings.is_none() && self.tiny_state.drawer_asked && self.tiny_drawer_context(snapshot);
-        // A Tiny server's channel, or its Home, pushed over the channel list.
-        let tiny_pushed = !right && tiny_settings.is_none() && !tiny_drawer && snapshot.open.is_none() && self.tiny_pushed();
-        let is_home = self.keychain_state(window, cx).is_none() && tiny_settings.is_none() && !right && !tiny_drawer && !tiny_pushed && snapshot.open.is_none();
+        let is_home = self.keychain_state(window, cx).is_none() && tiny_settings.is_none() && !right && !tiny_drawer && snapshot.open.is_none();
         let screen: AnyElement = match self.keychain_state(window, cx) {
             Some(waiting) if snapshot.open.is_none() => self.phone_page(waiting).into_any_element(),
             _ if tiny_settings.is_some() => tiny_settings.unwrap_or_else(|| div().into_any_element()),
             _ if right => self.phone_right_page(window, cx).into_any_element(),
             _ if tiny_drawer => self.phone_tiny_drawer_page(width, window, cx).into_any_element(),
             _ if snapshot.open.is_some() => self.phone_page(self.conversation(snapshot, window, cx)).into_any_element(),
-            _ if tiny_pushed => self.phone_page(self.tiny_page(false, window, cx)).into_any_element(),
             _ => self.phone_home(snapshot, width, window, cx).into_any_element(),
         };
         // What covers the whole window measures from the real status bar again.
@@ -325,17 +319,41 @@ impl Shell {
             .children(self.phone_menu(snapshot, window, cx))
     }
 
-    /// The home: the desktop's rail and its sidebar beside it, filling the screen. On a Tiny
-    /// server the sidebar is its channel list; a channel or the server's Home pushes over it.
-    fn phone_home(&self, snapshot: &Snapshot, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let rest = width - crate::gui::layout::rail_width();
-        div().size_full().flex().bg(theme::sidebar()).child(self.rail(snapshot, window, cx)).child(self.sidebar(snapshot, rest, window, cx))
+    pub(in crate::gui) fn phone_rail_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let visible = !self.phone_state.rail_hidden;
+        super::components::icon_button("phone-rail", "icons/panel-left.svg", false)
+            .size(px(tokens::TOUCH))
+            .aria_label(if visible { "Hide networks" } else { "Show networks" })
+            .aria_expanded(visible)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.phone_state.rail_hidden = !this.phone_state.rail_hidden;
+                this.phone_state.press_cancel();
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
-    /// A Tiny server's channel or Home is pushed over its channel list.
-    fn tiny_pushed(&self) -> bool {
-        let on_tiny = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) && self.tiny_open();
-        tiny_pushed(on_tiny, self.tiny_state.channel.is_some(), self.tiny_state.home_asked)
+    /// The network rail shares the screen with the list, or Tiny's Channels and Home tabs.
+    fn phone_home(&self, snapshot: &Snapshot, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let hidden = self.phone_state.rail_hidden;
+        let rest = if hidden { width } else { width - crate::gui::layout::rail_width() };
+        let tiny = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) && self.tiny_open();
+        let list: AnyElement = if tiny {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pt(px(tokens::safe_top()))
+                .pb(px(tokens::safe_bottom()))
+                .bg(theme::sidebar())
+                .child(self.tiny_page(false, window, cx))
+                .into_any_element()
+        } else {
+            self.sidebar(snapshot, rest, window, cx).into_any_element()
+        };
+        div().size_full().flex().bg(theme::sidebar())
+            .when(!hidden, |home| home.child(self.rail(snapshot, window, cx)))
+            .child(list)
     }
 
     /// A pushed page: the status bar's band in the strip's color, then the page.
@@ -447,8 +465,8 @@ impl Shell {
                 return true;
             }
         }
-        if self.layout_state.menu.is_some() {
-            self.close_menu(cx);
+        if self.menu_back() {
+            cx.notify();
             return true;
         }
         if self.close_slack_menu(cx) {
@@ -473,13 +491,6 @@ impl Shell {
             cx.notify();
             return true;
         }
-        // A Tiny channel or Home goes back to the channel list; a call in it carries on.
-        if self.tiny_pushed() && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.open.is_none()) && !(self.layout_state.right.is_some() && !self.pane_tucked()) {
-            self.tiny_state.channel = None;
-            self.tiny_state.home_asked = false;
-            cx.notify();
-            return true;
-        }
         if self.layout_state.right.is_some() && !self.pane_tucked() {
             // A page pushed over another (a Profile from Members) goes back to that one.
             if !self.pane_pop(cx) {
@@ -498,8 +509,18 @@ impl Shell {
             cx.notify();
             return true;
         }
+        if matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny))
+            && self.tiny_open() && self.tiny_phone_server_back(cx)
+        {
+            return true;
+        }
         if self.sidebar_state.drill.is_some() || matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Space(_)) {
             self.up_level(cx);
+            return true;
+        }
+        if self.phone_state.rail_hidden {
+            self.phone_state.rail_hidden = false;
+            cx.notify();
             return true;
         }
         false

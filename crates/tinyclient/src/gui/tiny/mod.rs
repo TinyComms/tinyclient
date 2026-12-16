@@ -32,7 +32,6 @@ pub(super) mod panel;
 pub(super) mod settings;
 mod setup;
 mod share;
-pub(in crate::gui) use share::{share_preview_flag, share_sound_flag};
 
 use super::input::{InputEvent, InputKey, TextInput};
 use super::sidebar::Mode;
@@ -224,8 +223,9 @@ pub struct State {
     /// What the server said no to, under the channel.
     pub(in crate::gui) call_error: Option<String>,
 
-    /// The channel on show. None is the server's home.
+    /// The voice room on show. Without one, a phone shows its server tab.
     pub(in crate::gui) channel: Option<String>,
+    phone_tab: pane::PhoneTab,
     /// A room deep link waiting for its server page to finish loading.
     pending_room_link: Option<(AccountKey, String)>,
     /// The share picker's screens and windows, `None` while `mediad --screens` looks.
@@ -234,6 +234,11 @@ pub struct State {
     screen_windows: bool,
     /// The one picked in the picker, by id.
     screen_pick: Option<String>,
+    /// Invalidates a previous asynchronous enumeration when the picker is reopened.
+    screen_request: u64,
+    share_resolution: protocol::ShareResolution,
+    share_fps: u32,
+    share_advanced: bool,
     /// How much the share spends, as the picker has it. Kept for the next share.
     share_quality: protocol::ShareQuality,
     /// Whether my share shows my pointer, as the picker has it. Kept for the next share.
@@ -253,8 +258,6 @@ pub struct State {
     pub(in crate::gui) directs_expanded: bool,
     /// The drawer was asked for by hand where it does not fit beside the pane: it replaces the pane.
     pub(in crate::gui) drawer_asked: bool,
-    /// A phone pushed the server's Home over its channel list.
-    pub(in crate::gui) home_asked: bool,
     /// The Home timeline's filter chip.
     pub(super) home_filter: home::Filter,
 
@@ -358,10 +361,15 @@ impl State {
             warmed: None,
             call_error: None,
             channel: None,
+            phone_tab: pane::PhoneTab::default(),
             pending_room_link: None,
             screens: None,
             screen_windows: false,
             screen_pick: None,
+            screen_request: 0,
+            share_resolution: protocol::ShareResolution::default(),
+            share_fps: 60,
+            share_advanced: false,
             share_quality: protocol::ShareQuality::default(),
             share_cursor: true,
             share_sound: true,
@@ -372,7 +380,6 @@ impl State {
             members_open: true,
             directs_expanded: false,
             drawer_asked: false,
-            home_asked: false,
             home_filter: home::Filter::default(),
             float: None,
             sub: None,
@@ -411,9 +418,9 @@ impl State {
         self.community = None;
         self.error = None;
         self.channel = None;
+        self.phone_tab = pane::PhoneTab::default();
         self.directs_expanded = false;
         self.drawer_asked = false;
-        self.home_asked = false;
         self.home_filter = home::Filter::default();
         self.call_error = None;
         self.drawn_ahead = false;
@@ -1150,7 +1157,6 @@ impl Shell {
             self.call_state.view = None;
         }
         self.tiny_state.channel = room_id;
-        self.tiny_state.home_asked = false;
         cx.notify();
     }
 
@@ -1513,8 +1519,7 @@ impl Shell {
         if crate::gui::phone::active() {
             return false;
         }
-        let sidebar = if self.layout_state.sidebar_hidden { 0. } else { self.layout_state.sidebar_width };
-        drawer_fits(f32::from(window.viewport_size().width) - crate::gui::layout::RAIL_WIDTH - sidebar)
+        drawer_fits(self.tiny_drawer_room(window))
     }
 
     /// The header's People button. Where Details holds the right slot, it gives way; beside the
@@ -2164,6 +2169,9 @@ impl Shell {
             .collect();
         let seats: Vec<String> = community.rooms.iter().flat_map(|room| room.participants.iter().map(|seat| seat.user_id.clone())).filter(|id| *id != community.me).collect();
         let at = Point::new(gpui::px(420.), gpui::px(220.));
+        if flag("--tiny-tab").as_deref() == Some("home") {
+            self.tiny_state.phone_tab = pane::PhoneTab::Home;
+        }
         if let Some(ix) = flag("--tiny-room").and_then(|n| n.parse::<usize>().ok()) {
             self.tiny_state.channel = rooms.get(ix).cloned();
         }

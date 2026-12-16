@@ -9,7 +9,7 @@ use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, Div, ElementId, Hsla, Rgba, SharedString, Stateful};
 
 /// The content column.
-pub const COLUMN: f32 = 480.;
+pub const COLUMN: f32 = 680.;
 /// Every menu button. One width, so a short name and a long one share a column.
 pub const POPUP_WIDTH: f32 = 220.;
 /// The space kept left of every control that has a default, for its reset button.
@@ -32,7 +32,7 @@ pub fn side() -> f32 {
     }
 }
 
-/// The page's column: up to 480 on the desktop (shrinking cleanly inside narrow windows),
+/// The page's column: capped on desktop (shrinking cleanly inside narrow windows),
 /// full width on a phone.
 pub fn column() -> Div {
     if phone::active() {
@@ -44,7 +44,7 @@ pub fn column() -> Div {
 
 /// A group of rows: `raised`, radius 8, no border (a step, not a line). 12 on a phone.
 pub fn card() -> Div {
-    div().w_full().flex().flex_col().rounded(px(if phone::active() { 12. } else { theme::R_CARD })).bg(theme::raised())
+    div().w_full().flex_none().flex().flex_col().rounded(px(if phone::active() { 12. } else { theme::R_CARD })).bg(theme::raised())
 }
 
 /// The 1 pt line between two rows of a card, inset 12 on both sides (16 on a phone).
@@ -54,8 +54,10 @@ pub fn rule() -> Div {
 
 /// The label above a card.
 pub fn group_label(words: impl Into<SharedString>) -> Div {
-    let label = div().h(px(24.)).pl(px(side())).flex().items_end().pb(px(4.)).type_micro().text_color(theme::text_faint());
-    label.when(phone::active(), |label| label.h(px(32.)).pb(px(6.)).text_size(px(tokens::scaled(12.)))).child(words.into())
+    div().flex_none().min_h(px(28.)).px(px(2.)).pb(px(7.)).type_ui()
+        .font_weight(theme::SEMIBOLD).text_color(theme::text_soft())
+        .when(phone::active(), |label| label.text_size(px(tokens::scaled(14.))))
+        .child(words.into())
 }
 
 /// The words under a card, 6 below it.
@@ -64,16 +66,15 @@ pub fn caption(words: impl Into<SharedString>) -> Div {
     div()
         .pt(px(6.))
         .px(px(side()))
-        .max_w(px(456.))
+        .max_w(px(COLUMN))
         .type_small()
         .when(phone::active(), |caption| caption.pt(px(8.)).max_w(gpui::relative(1.)).phone_preview())
-        .text_color(theme::text_faint())
+        .text_color(theme::text_soft())
         .child(crate::gui::shortcuts::label(&words))
 }
 
 /// A row: its label (and the line saying what the value does) on the left, the control on the
-/// right. 40 high with one line, 52 with two, 2 more for each text step past +0, as the rows
-/// of the main window grow. 6 above and below at least, so a label that wraps has room.
+/// right. Keep the label and the caption together even when the caption wraps.
 pub fn row(label: impl Into<SharedString>, second: Option<SharedString>, control: impl IntoElement) -> Div {
     if phone::active() {
         return phone_row(label.into(), second, control, false);
@@ -81,9 +82,10 @@ pub fn row(label: impl Into<SharedString>, second: Option<SharedString>, control
     let step = theme::text_step().max(0) as f32 * 2.;
     let two = second.is_some();
     div()
-        .min_h(px(if two { 52. } else { 40. } + step))
+        .flex_none()
+        .min_h(px(if two { 60. } else { 48. } + step))
         .px(px(12.))
-        .py(px(if two { 8. } else { 6. }))
+        .py(px(if two { 10. } else { 8. }))
         .flex()
         .items_center()
         .gap(px(16.))
@@ -94,7 +96,7 @@ pub fn row(label: impl Into<SharedString>, second: Option<SharedString>, control
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().type_ui().text_color(theme::text()).child(label.into()))
+                .child(div().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child(label.into()))
                 .children(second.map(|line| div().type_small().text_color(theme::text_soft()).child(line))),
         )
         .child(div().flex_none().flex().items_center().child(control))
@@ -115,24 +117,24 @@ pub fn wide_row(label: impl Into<SharedString>, second: Option<SharedString>, co
 fn phone_row(label: SharedString, second: Option<SharedString>, control: impl IntoElement, stacked: bool) -> Div {
     let two = second.is_some();
     let words = div()
-        .flex_1()
+        .when(!stacked, |line| line.flex_1())
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(2.))
         .child(div().phone_row().text_color(theme::text()).child(label))
         .children(second.map(|line| div().phone_preview().text_color(theme::text_soft()).child(line)));
-    let row = div().min_h(px(if two { 64. } else { 52. })).px(px(tokens::GUTTER)).py(px(10.));
+    let row = div().flex_none().min_h(px(if two { 64. } else { 52. })).px(px(tokens::GUTTER)).py(px(10.));
     if stacked {
         return row.flex().flex_col().gap(px(10.)).child(words).child(div().w_full().flex().items_center().child(control));
     }
     row.flex().items_center().gap(px(12.)).child(words).child(div().flex_none().flex().items_center().child(control))
 }
 
-/// A row's button sized for a thumb on a phone: 36 high, a pill. The desktop's own elsewhere.
+/// A row's button sized for a thumb on a phone.
 pub fn touch<E: Styled>(button: E) -> E {
     if phone::active() {
-        button.h(px(36.)).px(px(16.)).rounded(px(18.)).text_size(px(tokens::scaled(15.)))
+        button.min_h(px(tokens::TOUCH)).px(px(14.)).rounded(px(10.)).text_size(px(tokens::scaled(15.)))
     } else {
         button
     }
@@ -142,7 +144,7 @@ pub fn touch<E: Styled>(button: E) -> E {
 /// A phone keeps no empty slot: the control sits on the row's edge until it has a reset.
 pub fn reset_slot(button: Option<Stateful<Div>>) -> Div {
     if phone::active() {
-        return div().flex_none().flex().items_center().children(button.map(|button| button.mr(px(8.)).size(px(32.))));
+        return div().flex_none().flex().items_center().children(button.map(|button| button.mr(px(4.)).size(px(tokens::TOUCH))));
     }
     div().flex_none().w(px(RESET_SLOT)).h(px(28.)).flex().items_center().children(button)
 }

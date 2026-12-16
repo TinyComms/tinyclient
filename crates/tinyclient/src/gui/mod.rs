@@ -632,24 +632,6 @@ pub(crate) fn prove_calls_tiny_responsive() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The lab's tiny-phone-channels driver. A Tiny server on a phone opens on its channel list,
-/// and a channel or the server's Home is pushed over it.
-pub(crate) fn prove_tiny_phone_channels() -> Result<(), &'static str> {
-    if phone::tiny_pushed(true, false, false) {
-        return Err("a Tiny server on a phone did not open on its channel list");
-    }
-    if !phone::tiny_pushed(true, true, false) {
-        return Err("a picked Tiny channel was not pushed over the channel list");
-    }
-    if !phone::tiny_pushed(true, false, true) {
-        return Err("the server's Home was not reachable from the channel list");
-    }
-    if phone::tiny_pushed(false, true, true) {
-        return Err("a Tiny page was pushed while another network was on show");
-    }
-    Ok(())
-}
-
 /// The lab's slack-channel-visibility driver. Verifies that a Slack workspace whose channel
 /// sections were persisted with `unread_only: true` still shows its channel sections and read
 /// channels in All mode, while Unread mode filters them out.
@@ -1608,6 +1590,7 @@ mod shot {
                 let _ = window.update(cx, |shell, window, cx| stage(shell, step, window, cx));
                 cx.background_executor().timer(settle).await;
             }
+            let _ = window.update(cx, |shell, _, cx| shell.prepare_video_shot(cx));
             if has("--mark-all") {
                 let _ = window.update(cx, |shell, _, cx| shell.mark_all_read(cx));
                 cx.background_executor().timer(Duration::from_millis(1200)).await;
@@ -1895,6 +1878,23 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                 }
             };
             cx.default_global::<MainWindowHost>().window = Some(window);
+            #[cfg(all(target_os = "android", feature = "mobile"))]
+            {
+                use futures_lite::StreamExt;
+                let mut events = crate::mobile::android::back_events();
+                cx.spawn(async move |cx| {
+                    while events.next().await.is_some() {
+                        let handled = window.update(cx, |shell, window, cx| {
+                            !lock::held() && shell.close_top(window, cx)
+                        });
+                        match handled {
+                            Ok(true) => {}
+                            Ok(false) => crate::mobile::android::leave_task(),
+                            Err(_) => break,
+                        }
+                    }
+                }).detach();
+            }
             // The HWND can die while GPUI's loop keeps spinning on "Invalid window handle"
             // and never drains timers. Watch from a plain OS thread so a hung UI still exits.
             watch_for_vanished_window();
@@ -2196,7 +2196,6 @@ mod tests {
     #[test]
     fn calls_tiny_discord_responsive_invariants_hold() {
         assert_eq!(prove_calls_tiny_responsive(), Ok(()));
-        assert_eq!(prove_tiny_phone_channels(), Ok(()));
     }
 
 }
