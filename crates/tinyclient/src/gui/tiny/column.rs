@@ -387,6 +387,11 @@ impl Shell {
             );
         }
         if phone {
+            let held = key.to_owned();
+            let row = row.relative().child(phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                this.phone_state.press_cancel();
+                this.tiny_open_float(Float::Category { key: held.clone(), at: event.start_position }, cx);
+            })));
             return row.into_any_element();
         }
         if let (Some(category_id), true) = (id, page.may.layout) {
@@ -491,6 +496,11 @@ impl Shell {
         let row = list_row(SharedString::from(format!("tiny-room-{}", room.id)), directory_row_height(), selected, false, content);
         if phone {
             let token = phone::token(&["tiny-room", &page.account.account, &room.id]);
+            let held = room.id.clone();
+            let row = row.relative().child(phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                this.phone_state.press_cancel();
+                this.tiny_open_float(Float::Channel { room_id: held.clone(), at: event.start_position }, cx);
+            })));
             return self.tap(row.flex_none(), token, None, move |this, _, cx| this.tiny_pick_channel(Some(pick.clone()), cx), cx).into_any_element();
         }
         let mut row = row
@@ -585,7 +595,13 @@ impl Shell {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Person { user_id: menu_id.clone(), at: event.position }, cx)),
             );
-        if !phone::active() && !model::person_menu(page.community, &seat.user_id).move_to.is_empty() {
+        if phone::active() {
+            let held = seat.user_id.clone();
+            row = row.relative().child(phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                this.phone_state.press_cancel();
+                this.tiny_open_float(Float::Person { user_id: held.clone(), at: event.start_position }, cx);
+            })));
+        } else if !model::person_menu(page.community, &seat.user_id).move_to.is_empty() {
             row = row.cursor_grab().on_drag(Dragged::Person { user_id: seat.user_id.clone(), name }, |dragged, _, _, cx| cx.new(|_| Ghost(dragged.label())));
         }
         row.into_any_element()

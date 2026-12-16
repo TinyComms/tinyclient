@@ -137,13 +137,6 @@ impl Shell {
         let compact = usable < 480.;
         let tiny = usable < 380.;
         let beside = (!compact).then(|| self.beside(open)).flatten();
-        let can_add = self.can_add_people(open);
-        let can_threads = open.key.network == Network::Discord
-            && matches!(open.kind, ConversationKind::Channel | ConversationKind::Announcement);
-        let can_thread_settings = open.key.network == Network::Discord
-            && open.kind == ConversationKind::Thread
-            && (open.rights.manage_threads || open.rights.rename);
-        let can_setup = open.key.network == Network::Discord && open.space.is_some();
         // When the sidebar is visible, the call dock already shows the active call; only show the
         // top-bar live-call hint when the sidebar is collapsed/hidden.
         let live_hint = self.snapshot.as_ref().filter(|_| !sidebar_shown).and_then(|snapshot| {
@@ -263,7 +256,7 @@ impl Shell {
                 )
         };
         let overflow_menu = overflow_open
-            .then(|| self.header_overflow_menu(open, direct, can_setup, can_thread_settings, can_threads, can_add, secondary, window, cx))
+            .then(|| self.header_overflow_menu(open, secondary, window, cx))
             .flatten();
         // The title keeps 96 (48 when narrow), or its whole width when shorter, so a short name is
         // not padded away from what follows. The line after it truncates first, then the title.
@@ -389,30 +382,93 @@ impl Shell {
             .when(window_buttons, |bar| bar.child(div().flex_none().ml(px(8.)).w(px(1.)).h(px(16.)).bg(theme::hairline())))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Whether the strip's More is open: the desktop's menu, or the phone's sheet.
+    pub(in crate::gui) fn header_more_open(&self) -> bool {
+        self.conversation_state.header_overflow.get()
+    }
+
+    pub(in crate::gui) fn set_header_more(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.conversation_state.header_overflow.set(open);
+        cx.notify();
+    }
+
+    /// The phone strip's More as a bottom sheet: the desktop menu's items, with Search first
+    /// (the desktop has it as its own button) and no "Open in New Window".
+    pub(in crate::gui) fn phone_more_sheet(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.header_more_open() {
+            return None;
+        }
+        let open = self.snapshot.as_ref()?.open.clone()?;
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(crate::gui::phone::sheet_title(open.title.clone()))
+            .child(self.header_overflow_items(&open, div().id("phone-actions").w_full().flex().flex_col(), true, cx));
+        let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.set_header_more(false, cx));
+        Some(crate::gui::phone::sheet("phone-more-sheet", f32::from(window.viewport_size().height), body, close))
+    }
+
     fn header_overflow_menu(
         &self,
         open: &Conversation,
-        direct: bool,
-        can_setup: bool,
-        can_thread_settings: bool,
-        can_threads: bool,
-        can_add: bool,
         secondary: Vec<gpui::Stateful<Div>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let anchor = self.conversation_state.header_overflow_anchor.get()?;
         let max_w = (f32::from(window.viewport_size().width) - 16.).max(180.);
-        let mut items = menu()
+        let items = menu()
             .id("conversation-actions")
             .role(gpui::Role::Menu)
             .aria_label("Conversation actions")
             .w(px(240.0_f32.min(max_w)))
             .children(secondary);
+        let mut items = self.header_overflow_items(open, items, false, cx);
+        let pop_key = open.key.clone();
+        items = items.child(menu_item("header-ov-popout", Some("icons/external-link.svg"), "Open in New Window", None).on_click(
+            cx.listener(move |this, _, _, cx| {
+                this.conversation_state.header_overflow.set(false);
+                this.pop_out_conversation(pop_key.clone(), cx);
+            }),
+        ));
+        let items = items
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                // Let the trigger's click toggle it once, instead of closing and immediately reopening.
+                if !anchor.contains(&event.position) && this.close_header_overflow() {
+                    cx.notify();
+                }
+            }));
+        Some(placed("header-overflow-menu", Place::Below(anchor), OverlayLayer::Menu, window, items))
+    }
+
+    fn header_overflow_items(
+        &self,
+        open: &Conversation,
+        mut items: gpui::Stateful<Div>,
+        phone: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let direct = open.kind == ConversationKind::Direct;
+        let can_add = self.can_add_people(open);
+        let can_threads = open.key.network == Network::Discord
+            && matches!(open.kind, ConversationKind::Channel | ConversationKind::Announcement);
+        let can_thread_settings = open.key.network == Network::Discord
+            && open.kind == ConversationKind::Thread
+            && (open.rights.manage_threads || open.rights.rename);
+        let can_setup = open.key.network == Network::Discord && open.space.is_some();
+        if phone {
+            items = items.child(menu_item("header-ov-search", Some("icons/search.svg"), "Search in conversation", None).on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.close_header_overflow();
+                    this.toggle_conversation_search(window, cx);
+                },
+            )));
+        }
         // Details (Profile beside a person) and the pinned messages over it.
         items = items.child(
-            menu_item("header-ov-details", Some("icons/info.svg"), if direct { "Profile" } else { "Details" }, Some("⌘.")).on_click(
+            menu_item("header-ov-details", Some("icons/info.svg"), if direct { "Profile" } else { "Details" }, (!phone).then_some("⌘.")).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.conversation_state.header_overflow.set(false);
                     this.toggle_details(cx);
@@ -496,22 +552,7 @@ impl Shell {
                 }),
             ));
         }
-        let pop_key = open.key.clone();
-        items = items.child(menu_item("header-ov-popout", Some("icons/external-link.svg"), "Open in New Window", None).on_click(
-            cx.listener(move |this, _, _, cx| {
-                this.conversation_state.header_overflow.set(false);
-                this.pop_out_conversation(pop_key.clone(), cx);
-            }),
-        ));
-        let items = items
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                // Let the trigger's click toggle it once, instead of closing and immediately reopening.
-                if !anchor.contains(&event.position) && this.close_header_overflow() {
-                    cx.notify();
-                }
-            }));
-        Some(placed("header-overflow-menu", Place::Below(anchor), OverlayLayer::Menu, window, items))
+        items
     }
 
     /// The Discord account's name, when two Discord accounts are signed in.

@@ -237,6 +237,7 @@ pub fn sheet_title(words: impl Into<gpui::SharedString>) -> Div {
     div().flex_none().h(px(44.)).px(px(8.)).flex().items_center().child(div().min_w_0().truncate().phone_title().child(words.into()))
 }
 
+
 impl Shell {
     /// The phone, whole: what is pushed on top (the right pane's page, else the conversation),
     /// or the home of rail and sidebar; then the switcher and the open menu over it.
@@ -314,6 +315,7 @@ impl Shell {
             .children(self.folder_edit_modal(window, cx))
             .children(self.forum_post_modal(window, cx))
             .children(self.phone_slack_sheet(window, cx))
+            .children(self.phone_more_sheet(window, cx))
             .children(self.phone_menu(snapshot, window, cx))
     }
 
@@ -368,7 +370,17 @@ impl Shell {
     /// A Tiny server's People as a page of its own: the drawer at the full width, with its way back.
     fn phone_tiny_drawer_page(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let drawer = self.tiny_members_drawer(width, true, window, cx).unwrap_or_else(|| div().into_any_element());
+        // As the right pane's page: the edge swipes back, and the home indicator keeps its room.
         self.phone_page(drawer)
+            .relative()
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.phone_drag_back(f32::from(event.position.x), true, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.phone_release_edge()))
+            .child(div().flex_none().h(px(tokens::safe_bottom())))
+            .child(self.phone_edge(cx))
     }
 
     /// The right pane as a page of its own: back, its title and count, then the desktop pane's
@@ -458,6 +470,10 @@ impl Shell {
             return true;
         }
         if self.close_slack_menu(cx) {
+            return true;
+        }
+        if self.header_more_open() {
+            self.set_header_more(false, cx);
             return true;
         }
         // A picture, a message's sheet or the reaction picker over the messages.
