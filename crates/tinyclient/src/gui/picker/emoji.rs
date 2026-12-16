@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+#[cfg(test)]
 pub const COLUMNS: usize = 9;
 /// Kept per account; the first two rows are shown.
 pub const KEPT: usize = 36;
@@ -113,8 +114,8 @@ fn account_glyph(custom: &Custom) -> Option<&str> {
     }
 }
 
-fn chunked(rows: &mut Vec<Row>, cells: Vec<Cell>) {
-    for chunk in cells.chunks(COLUMNS) {
+fn chunked(columns: usize, rows: &mut Vec<Row>, cells: Vec<Cell>) {
+    for chunk in cells.chunks(columns) {
         rows.push(Row::Cells(chunk.to_vec()));
     }
 }
@@ -124,12 +125,12 @@ pub type Sections = Vec<(String, usize)>;
 
 /// The grid with no query: frequently used, the customs by their Space, then the Unicode
 /// groups.
-pub fn browse(recent: &[String], customs: &[Custom]) -> (Vec<Row>, Sections) {
+pub fn browse(columns: usize, recent: &[String], customs: &[Custom]) -> (Vec<Row>, Sections) {
     let mut rows = Vec::new();
     let mut sections = Vec::new();
     let recent: Vec<Cell> = recent
         .iter()
-        .take(SHOWN)
+        .take(SHOWN.min(2 * columns))
         .filter_map(|used| match used.starts_with(':') {
             // A custom emoji is offered only where its image is known: from this account.
             true => customs.iter().position(|custom| custom.name == *used).map(|ix| Cell::Custom(ix as u32)),
@@ -144,7 +145,7 @@ pub fn browse(recent: &[String], customs: &[Custom]) -> (Vec<Row>, Sections) {
     if !recent.is_empty() && !account_sections {
         sections.push(("Frequently used".to_owned(), rows.len()));
         rows.push(Row::Label("Frequently used".to_owned()));
-        chunked(&mut rows, recent);
+        chunked(columns, &mut rows, recent);
     }
     let mut packs: Vec<&str> = Vec::new();
     for custom in customs {
@@ -165,13 +166,13 @@ pub fn browse(recent: &[String], customs: &[Custom]) -> (Vec<Row>, Sections) {
                 None => Cell::Custom(ix as u32),
             })
             .collect();
-        chunked(&mut rows, cells);
+        chunked(columns, &mut rows, cells);
     }
     for (group, label) in GROUPS.iter().enumerate() {
         sections.push(((*label).to_owned(), rows.len()));
         rows.push(Row::Label((*label).to_owned()));
         let cells = EMOJI.iter().enumerate().filter(|(_, emoji)| emoji.group as usize == group).map(|(ix, _)| Cell::Unicode(ix as u16)).collect();
-        chunked(&mut rows, cells);
+        chunked(columns, &mut rows, cells);
     }
     (rows, sections)
 }
@@ -222,9 +223,9 @@ pub fn search(query: &str, recent: &[String], customs: &[Custom], limit: usize) 
     found.into_iter().take(limit).map(|(.., cell)| cell).collect()
 }
 
-pub fn search_rows(query: &str, recent: &[String], customs: &[Custom]) -> Vec<Row> {
+pub fn search_rows(columns: usize, query: &str, recent: &[String], customs: &[Custom]) -> Vec<Row> {
     let mut rows = Vec::new();
-    chunked(&mut rows, search(query, recent, customs, usize::MAX));
+    chunked(columns, &mut rows, search(query, recent, customs, usize::MAX));
     rows
 }
 
@@ -250,7 +251,7 @@ pub fn allows(rules: &ReactionRules, cell: &Cell, tone: usize, customs: &[Custom
     }
 }
 
-fn kept_rows(rows: Vec<Row>, keep: impl Fn(&Cell) -> bool) -> (Vec<Row>, Sections) {
+fn kept_rows(columns: usize, rows: Vec<Row>, keep: impl Fn(&Cell) -> bool) -> (Vec<Row>, Sections) {
     let mut sections: Vec<(String, Vec<Cell>)> = Vec::new();
     for row in rows {
         match row {
@@ -266,16 +267,16 @@ fn kept_rows(rows: Vec<Row>, keep: impl Fn(&Cell) -> bool) -> (Vec<Row>, Section
     for (label, cells) in sections.into_iter().filter(|(_, cells)| !cells.is_empty()) {
         starts.push((label.clone(), out.len()));
         out.push(Row::Label(label));
-        chunked(&mut out, cells);
+        chunked(columns, &mut out, cells);
     }
     (out, starts)
 }
 
 /// The grid with no query, for a reaction: only what the conversation takes, each section
 /// left out when nothing in it is allowed. A listed emoji the table does not have goes last.
-pub fn browse_for(rules: &ReactionRules, recent: &[String], customs: &[Custom], tone: usize) -> (Vec<Row>, Sections) {
-    let (rows, _) = browse(recent, customs);
-    let (mut rows, mut sections) = kept_rows(rows, |cell| allows(rules, cell, tone, customs));
+pub fn browse_for(columns: usize, rules: &ReactionRules, recent: &[String], customs: &[Custom], tone: usize) -> (Vec<Row>, Sections) {
+    let (rows, _) = browse(columns, recent, customs);
+    let (mut rows, mut sections) = kept_rows(columns, rows, |cell| allows(rules, cell, tone, customs));
     let missing: Vec<Cell> = rules
         .only
         .iter()
@@ -285,16 +286,16 @@ pub fn browse_for(rules: &ReactionRules, recent: &[String], customs: &[Custom], 
     if !missing.is_empty() {
         sections.push(("More".to_owned(), rows.len()));
         rows.push(Row::Label("More".to_owned()));
-        chunked(&mut rows, missing);
+        chunked(columns, &mut rows, missing);
     }
     (rows, sections)
 }
 
 /// A search's matches that the conversation takes.
-pub fn search_for(rules: &ReactionRules, query: &str, recent: &[String], customs: &[Custom], tone: usize) -> Vec<Row> {
+pub fn search_for(columns: usize, rules: &ReactionRules, query: &str, recent: &[String], customs: &[Custom], tone: usize) -> Vec<Row> {
     let mut rows = Vec::new();
     let found = search(query, recent, customs, usize::MAX).into_iter().filter(|cell| allows(rules, cell, tone, customs)).collect();
-    chunked(&mut rows, found);
+    chunked(columns, &mut rows, found);
     rows
 }
 
@@ -563,9 +564,20 @@ mod tests {
     }
 
     #[test]
+    fn narrow_rows_preserve_group_jumps_and_every_matching_emoji() {
+        let (rows, sections) = browse(5, &[], &[]);
+        assert!(rows.iter().all(|row| !matches!(row, Row::Cells(cells) if cells.len() > 5)));
+        for (label, offset) in sections {
+            assert_eq!(rows[offset], Row::Label(label));
+        }
+        assert_eq!(cells(&rows), cells(&browse(COLUMNS, &[], &[]).0));
+        assert_eq!(cells(&search_rows(5, "heart", &[], &[])), cells(&search_rows(COLUMNS, "heart", &[], &[])));
+    }
+
+    #[test]
     fn browsing_shows_frequent_then_the_spaces_emoji_then_every_group() {
         let customs = [custom(":mossparrot:", "Moss & Lichen")];
-        let (rows, sections) = browse(&["🚀".into(), ":mossparrot:".into(), ":elsewhere:".into()], &customs);
+        let (rows, sections) = browse(COLUMNS, &["🚀".into(), ":mossparrot:".into(), ":elsewhere:".into()], &customs);
         assert_eq!(rows[0], Row::Label("Frequently used".into()));
         let Row::Cells(first) = &rows[1] else { panic!("cells") };
         // A custom emoji with no image here is left out.
@@ -576,7 +588,7 @@ mod tests {
         assert!(rows.iter().all(|row| !matches!(row, Row::Cells(cells) if cells.len() > COLUMNS)));
         let total: usize = rows.iter().map(|row| if let Row::Cells(cells) = row { cells.len() } else { 0 }).sum();
         assert_eq!(total, 2 + 1 + EMOJI.len());
-        let (empty, sections) = browse(&[], &[]);
+        let (empty, sections) = browse(COLUMNS, &[], &[]);
         assert_eq!(empty[0], Row::Label("Smileys & people".into()));
         assert_eq!(sections.len(), GROUPS.len());
     }
@@ -588,7 +600,7 @@ mod tests {
             custom(":mossparrot:", "Rustaceans"),
             Custom { name: "🎉".into(), id: String::new(), file: None, pack: "Frequently used".into(), animated: false },
         ];
-        let (rows, sections) = browse(&["🚀".into()], &customs);
+        let (rows, sections) = browse(COLUMNS, &["🚀".into()], &customs);
         let labels: Vec<&str> = sections.iter().map(|(label, _)| label.as_str()).collect();
         assert_eq!(labels[0], "Favorites");
         assert_eq!(labels.iter().filter(|label| **label == "Frequently used").count(), 1);
@@ -617,7 +629,7 @@ mod tests {
             ..ReactionRules::default()
         };
         let customs = [custom(":mossparrot:", "Moss & Lichen")];
-        let (rows, sections) = browse_for(&rules, &["🚀".into(), "👍".into()], &customs, 0);
+        let (rows, sections) = browse_for(COLUMNS, &rules, &["🚀".into(), "👍".into()], &customs, 0);
         let mut shown = glyphs(&cells(&rows), &customs);
         // Frequently used keeps 👍 alone, the groups hold the rest, and one the table lacks
         // goes last.
@@ -627,7 +639,7 @@ mod tests {
         let labels: Vec<&str> = sections.iter().map(|(label, _)| label.as_str()).collect();
         assert_eq!((labels[0], labels[labels.len() - 1]), ("Frequently used", "More"));
         assert!(!labels.contains(&"Moss & Lichen") && !labels.contains(&"Flags"));
-        assert_eq!(glyphs(&cells(&search_for(&rules, "heart", &[], &customs, 0)), &customs), ["❤️"]);
+        assert_eq!(glyphs(&cells(&search_for(COLUMNS, &rules, "heart", &[], &customs, 0)), &customs), ["❤️"]);
         // A tone is another reaction here: none is applied.
         assert!(!allows(&rules, &Cell::Unicode(find("👍").unwrap() as u16), 3, &customs));
         assert!(allows(&rules, &Cell::Unicode(find("👍").unwrap() as u16), 0, &customs));
@@ -639,12 +651,12 @@ mod tests {
         parrot.animated = true;
         let customs = [custom(":mossparrot:", "Moss & Lichen"), parrot];
         let space = ReactionRules { custom: protocol::EmojiScope::Space, ..ReactionRules::default() };
-        let shown = glyphs(&cells(&browse_for(&space, &[], &customs, 0).0), &customs);
+        let shown = glyphs(&cells(&browse_for(COLUMNS, &space, &[], &customs, 0).0), &customs);
         assert!(shown.contains(&":mossparrot:".to_owned()) && !shown.contains(&":party_parrot:".to_owned()));
         let nitro = ReactionRules { animated: true, ..space.clone() };
-        assert!(glyphs(&cells(&browse_for(&nitro, &[], &customs, 0).0), &customs).contains(&":party_parrot:".to_owned()));
+        assert!(glyphs(&cells(&browse_for(COLUMNS, &nitro, &[], &customs, 0).0), &customs).contains(&":party_parrot:".to_owned()));
         let none = ReactionRules::default();
-        assert!(!glyphs(&cells(&browse_for(&none, &[], &customs, 0).0), &customs).iter().any(|glyph| glyph.starts_with(':')));
+        assert!(!glyphs(&cells(&browse_for(COLUMNS, &none, &[], &customs, 0).0), &customs).iter().any(|glyph| glyph.starts_with(':')));
     }
 
     #[test]

@@ -127,6 +127,8 @@ pub fn token(parts: &[&str]) -> u64 {
 
 #[derive(Default)]
 pub struct State {
+    /// The list may use the whole screen. Separate from desktop's saved column choice.
+    pub(in crate::gui) rail_hidden: bool,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     share: Option<sharing::State>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -315,10 +317,24 @@ impl Shell {
             .children(self.phone_menu(snapshot, window, cx))
     }
 
-    /// The home: the desktop's rail and its sidebar beside it, filling the screen. Tiny's page
-    /// takes the sidebar's place, as it does in a narrow desktop window.
+    pub(in crate::gui) fn phone_rail_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let visible = !self.phone_state.rail_hidden;
+        super::components::icon_button("phone-rail", "icons/panel-left.svg", false)
+            .size(px(tokens::TOUCH))
+            .aria_label(if visible { "Hide networks" } else { "Show networks" })
+            .aria_expanded(visible)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.phone_state.rail_hidden = !this.phone_state.rail_hidden;
+                this.phone_state.press_cancel();
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The network rail shares the screen with the list, or Tiny's Channels and Home tabs.
     fn phone_home(&self, snapshot: &Snapshot, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let rest = width - crate::gui::layout::rail_width();
+        let hidden = self.phone_state.rail_hidden;
+        let rest = if hidden { width } else { width - crate::gui::layout::rail_width() };
         let tiny = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) && self.tiny_open();
         let list: AnyElement = if tiny {
             div()
@@ -333,7 +349,9 @@ impl Shell {
         } else {
             self.sidebar(snapshot, rest, window, cx).into_any_element()
         };
-        div().size_full().flex().bg(theme::sidebar()).child(self.rail(snapshot, window, cx)).child(list)
+        div().size_full().flex().bg(theme::sidebar())
+            .when(!hidden, |home| home.child(self.rail(snapshot, window, cx)))
+            .child(list)
     }
 
     /// A pushed page: the status bar's band in the strip's color, then the page.
@@ -435,8 +453,8 @@ impl Shell {
                 return true;
             }
         }
-        if self.layout_state.menu.is_some() {
-            self.close_menu(cx);
+        if self.menu_back() {
+            cx.notify();
             return true;
         }
         if self.close_slack_menu(cx) {
@@ -475,8 +493,18 @@ impl Shell {
             cx.notify();
             return true;
         }
+        if matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny))
+            && self.tiny_open() && self.tiny_phone_server_back(cx)
+        {
+            return true;
+        }
         if self.sidebar_state.drill.is_some() || matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Space(_)) {
             self.up_level(cx);
+            return true;
+        }
+        if self.phone_state.rail_hidden {
+            self.phone_state.rail_hidden = false;
+            cx.notify();
             return true;
         }
         false
