@@ -231,7 +231,11 @@ impl DirectXAtlasTextures {
                 bytes_per_pixel = 4;
             }
             AtlasTextureKind::Subpixel => {
-                pixel_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                // tinyclient patch: the rasterizer hands ClearType coverage over as
+                // `BgraSubpixelMask` (B, G, R, 0 bytes), so the texture must be BGRA too. As
+                // R8G8B8A8 the shader read blue coverage as red, which mirrored ClearType on an
+                // RGB panel: fringes on the wrong side and glyphs nudged the wrong way.
+                pixel_format = DXGI_FORMAT_B8G8R8A8_UNORM;
                 bind_flag = D3D11_BIND_SHADER_RESOURCE;
                 bytes_per_pixel = 4;
             }

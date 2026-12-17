@@ -91,6 +91,15 @@ impl DirectWriteTextSystem {
             "Segoe UI",
             BitmapFallbackGlyphRasterizer::new(SharedDirectWriteRenderer(renderer.clone())),
         )
+        // tinyclient patch: Windows 11's interface face, as its own apps draw it. Segoe UI has
+        // no 500, so Medium came out as a synthetic bold of Regular; the variable face has a
+        // real one. Windows 10 does not ship it and keeps Segoe UI. Its `opsz` follows the
+        // logical font size, as Windows sets it, so small text gets the wider Small/Text design
+        // at any display scale.
+        .with_system_ui_families(["Segoe UI Variable Text", "Segoe UI"])
+        .with_automatic_optical_sizing()
+        // tinyclient patch: Segoe UI Emoji and Segoe UI Symbol first, for the plane-1
+        // mathematical letters some display names use.
         .with_fallback_families(["Segoe UI Emoji", "Segoe UI Symbol", "Lilex", "IBM Plex Sans", "Arial"]);
 
         Ok(Self { parley, renderer })
