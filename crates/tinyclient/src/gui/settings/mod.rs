@@ -1440,8 +1440,7 @@ impl SettingsWindow {
                     scroller.child(
                         div()
                             .w_full()
-                            .flex()
-                            .justify_center()
+                            .pl(px(layout.inset))
                             .child(div().w(px(layout.column)).pt(px(18.)).pb(px(28.)).child(body)),
                     ),
                 )),
