@@ -74,7 +74,13 @@ impl ScrollTarget {
     }
 }
 
-pub(super) const TRACK_WIDTH: f32 = 14.;
+const TRACK_WIDTH: f32 = 14.;
+
+/// Keep the viewport stable as rows load or filters change. The track owns
+/// its whole hit area, including the space around the painted thumb.
+pub(in crate::gui) fn gutter() -> f32 {
+    if crate::gui::phone::active() { 0. } else { TRACK_WIDTH }
+}
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -127,8 +133,8 @@ fn compute_tracks(
         }
         let track_len = f32::from(extent)
             - 6.
-            - if horizontal || max.x > px(0.) {
-                14.
+            - if max.x > px(0.) && max.y > px(0.) {
+                TRACK_WIDTH
             } else {
                 0.
             };
@@ -138,8 +144,8 @@ fn compute_tracks(
         let (at, length) = thumb(track_len, page.into(), limit.into(), current.into());
         let track = if horizontal {
             Bounds::new(
-                point(bounds.left() + px(3.), bounds.bottom() - px(14.)),
-                size(px(track_len), px(14.)),
+                point(bounds.left() + px(3.), bounds.bottom() - px(TRACK_WIDTH)),
+                size(px(track_len), px(TRACK_WIDTH)),
             )
         } else {
             Bounds::new(
@@ -179,6 +185,7 @@ pub struct ScrollFrame {
     content: AnyElement,
     target: ScrollTarget,
     natural_height: bool,
+    horizontal: bool,
     keyboard: bool,
     thumb_released: Option<Rc<Cell<bool>>>,
 }
@@ -192,12 +199,18 @@ pub fn scroll_frame(
         target: target.into(),
         content: content.into_any_element(),
         natural_height: false,
+        horizontal: false,
         keyboard: true,
         thumb_released: None,
     }
 }
 
 impl ScrollFrame {
+    fn horizontal(mut self) -> Self {
+        self.horizontal = true;
+        self
+    }
+
     /// Records a thumb release for the owner to consume after the input event is dispatched.
     pub fn on_thumb_release(mut self, released: Rc<Cell<bool>>) -> Self {
         self.thumb_released = Some(released);
@@ -257,7 +270,11 @@ impl RenderOnce for ScrollPage {
             .content
             .when(!self.natural_height, |content| content.size_full());
         let mut frame = scroll_frame(self.id, handle.clone(), content.track_scroll(&handle));
-        frame.natural_height = self.natural_height;
+        // Only scroll_content is horizontal. Vertical popovers also use
+        // ScrollFrame::fit_content, so height alone cannot determine the axis.
+        if self.natural_height {
+            frame = frame.horizontal().fit_content();
+        }
         frame.keyboard = self.keyboard;
         frame
     }
@@ -311,14 +328,14 @@ impl RenderOnce for ScrollFrame {
                         Bounds::new(
                             point(
                                 track.track.left() + px(track.at),
-                                track.track.top() + px((14. - width) / 2.),
+                                track.track.top() + px((TRACK_WIDTH - width) / 2.),
                             ),
                             size(px(track.length), px(width)),
                         )
                     } else {
                         Bounds::new(
                             point(
-                                track.track.left() + px((14. - width) / 2.),
+                                track.track.left() + px((TRACK_WIDTH - width) / 2.),
                                 track.track.top() + px(track.at),
                             ),
                             size(px(width), px(track.length)),
@@ -334,6 +351,29 @@ impl RenderOnce for ScrollFrame {
                             .corner_radii(px(width / 2.)),
                     );
                 }
+                // The track is outside the scrollable child, so wheel input
+                // there needs to be routed to the same scroll handle.
+                let wheel_target = target.clone();
+                let wheel_hitbox = hitbox.clone();
+                let wheel_tracks = tracks.clone();
+                window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
+                    if !phase.bubble() || !wheel_hitbox.is_hovered(window) { return; }
+                    let Some(track) = wheel_tracks.iter().find(|t| t.track.contains(&event.position)) else { return };
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let (mut offset, max, _) = wheel_target.geometry();
+                    let old = offset;
+                    if track.horizontal {
+                        let change = if delta.x == px(0.) { delta.y } else { delta.x };
+                        offset.x = (offset.x + change).clamp(-max.x, px(0.));
+                    } else {
+                        offset.y = (offset.y + delta.y).clamp(-max.y, px(0.));
+                    }
+                    if offset != old {
+                        wheel_target.set(offset);
+                        window.refresh();
+                        cx.stop_propagation();
+                    }
+                });
                 let down_target = target.clone();
                 let down_pointer = pointer.clone();
                 let down_tracks = tracks.clone();
@@ -532,7 +572,12 @@ impl RenderOnce for ScrollFrame {
                 cx.stop_propagation();
                 window.refresh();
             })
-            .child(self.content)
+            // Size the content independently of the absolute scrollbar canvas.
+            // This covers ordinary divs, variable lists and uniform lists alike.
+            .child(div().w_full().min_w_0().min_h_0()
+                .when(!self.natural_height, |area| area.h_full())
+                .map(|area| if self.horizontal { area.pb(px(gutter())) } else { area.pr(px(gutter())) })
+                .child(self.content))
             .when(!crate::gui::phone::active(), |frame| frame.child(bars))
     }
 }
@@ -600,6 +645,29 @@ mod tests {
         frame_focus_ring, mouse_press_focuses_scroll_frame, scrollbar_mouseup_releases_pointer,
         scrollbar_press_focuses_frame, thumb,
     };
+    #[test]
+    fn track_hit_areas_stay_beside_the_content_and_clear_of_each_other() {
+        use super::*;
+        let frame = Bounds::new(point(px(21.), px(37.)), size(px(205.), px(431.)));
+        for (x, y) in [(false, true), (true, false), (true, true)] {
+            let mut viewport = frame;
+            if x { viewport.size.height -= px(TRACK_WIDTH); }
+            if y { viewport.size.width -= px(TRACK_WIDTH); }
+            let max = point(px(if x { 50. } else { 0. }), px(if y { 80. } else { 0. }));
+            let tracks = compute_tracks(frame, point(px(0.), px(0.)), max, viewport);
+            assert_eq!(tracks.len(), x as usize + y as usize);
+            for bar in tracks {
+                if bar.horizontal {
+                    assert_eq!(bar.track.top(), viewport.bottom());
+                    assert!(bar.track.right() <= viewport.right());
+                } else {
+                    assert_eq!(bar.track.left(), viewport.right());
+                    assert!(bar.track.bottom() <= viewport.bottom());
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_resize_during_drag_preserves_grab_and_immediate_reversal() {
         let drag = super::Drag { horizontal: false, grab: 0.5 };
@@ -703,7 +771,12 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.scroll.bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
+        window.simulate_scroll(point(x, bounds.top() + px(20.)), point(px(0.), px(-60.)));
+        window.draw();
+        window.read(|page, _| assert!(page.scroll.offset().y < px(0.)));
+        window.update(|page, _, _| page.scroll.set_offset(point(px(0.), px(0.))));
+        window.draw();
         window.simulate_click(point(x, bounds.bottom() - px(25.)), MouseButton::Left);
         window.draw();
         window.read(|page, _| assert!(page.scroll.offset().y < px(0.)));
@@ -819,7 +892,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         window.simulate_mouse_down(point(x, bounds.top() + px(10.)), MouseButton::Left);
         window.read(|page, _| assert!(page.list.is_scrollbar_dragging()));
         let end = point(x, bounds.bottom() - px(3.));
@@ -844,7 +917,7 @@ mod interaction_tests {
         window.draw();
         window.read(|page, _| assert_eq!(page.list.is_scrolled_to_end(), Some(true)));
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         let top = point(x, bounds.top() + px(3.));
         window.simulate_mouse_down(point(x, bounds.bottom() - px(10.)), MouseButton::Left);
         window.simulate_event(MouseMoveEvent {
@@ -896,7 +969,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         // Every row has a height before it is drawn, so the thumb describes the whole list.
         let whole = (px(200. * 40.) - bounds.size.height).max(px(0.));
         window.read(|page, _| assert_eq!(page.list.max_offset_for_scrollbar().y, whole));
@@ -936,6 +1009,7 @@ mod interaction_tests {
                     .track_scroll(&self.scroll)
                     .child(div().w(px(4000.)).h(px(40.))),
             )
+            .horizontal()
         }
     }
 
@@ -947,7 +1021,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.scroll.bounds());
-        let y = bounds.bottom() - px(7.);
+        let y = bounds.bottom() + px(TRACK_WIDTH / 2.);
         window.simulate_click(point(bounds.right() - px(25.), y), MouseButton::Left);
         window.draw();
         window.read(|page, _| assert!(page.scroll.offset().x < px(0.)));
@@ -987,7 +1061,7 @@ mod interaction_tests {
                             .pb(px(16.))
                             .child(div().w(px(4000.)).h(px(80.))),
                     )
-                    .fit_content(),
+                    .horizontal().fit_content(),
                 )
                 .child(div().h(px(40.)).flex_none())
         }

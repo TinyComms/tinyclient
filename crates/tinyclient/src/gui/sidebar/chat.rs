@@ -435,8 +435,8 @@ impl Shell {
         let mark_w = if badge.is_some() { 56. } else { 0. };
         let pin_w = if look.pin && c.pin.is_some() { 18. } else { 0. };
         let scale = f32::from(theme::sized(13.)) / 13.;
-        let end = crate::gui::components::row_end_padding(crate::gui::phone::active());
-        let room = self.sidebar_state.width.get() - theme::INSET - end - 16. - avatar_size - 10. - 12.
+        let room = self.sidebar_state.width.get() - crate::gui::components::scroll::gutter()
+            - 2. * theme::INSET - 16. - avatar_size - 10. - 12.
             - if look.mark { 20. } else { 0. }
             - pin_w
             - mark_w;

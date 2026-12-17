@@ -2836,7 +2836,7 @@ impl Pane {
                             })),
                     ),
             )
-            .child(crate::gui::components::scroll::scroll_content(("code-scroll-frame", block), body.pb(px(10.)).child(
+            .child(crate::gui::components::scroll::scroll_content(("code-scroll-frame", block), body.pb(px(if phone { 10. } else { 0. })).child(
                 div()
                     .type_code()
                     .when(phone, |code| code.text_size(px(tokens_phone::scaled(14.))).line_height(px(tokens_phone::scaled(20.))))
@@ -3767,7 +3767,7 @@ impl Pane {
                 )
                 .child(crate::gui::components::scroll::scroll_content(
                     ("tp-scroll-frame", block_id),
-                    body.pb(px(14.)).child(
+                    body.pb(px(if crate::gui::phone::active() { 14. } else { 0. })).child(
                         div()
                             .type_code()
                             .when(phone, |code| code.text_size(px(tokens_phone::scaled(14.))).line_height(px(tokens_phone::scaled(20.))))

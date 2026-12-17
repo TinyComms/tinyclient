@@ -442,7 +442,10 @@ impl Shell {
         let phone = super::phone::active();
         let short = phone && f32::from(window.viewport_size().height) - tokens::safe_top() - tokens::safe_bottom() < 500.;
         let spacing = if short { 2. } else { 8. };
-        let mut places = div().flex().flex_col().items_center().gap(px(spacing)).child(rule());
+        // Balance the track without clipping the unread dot on the 44 pt buttons.
+        let lead = (rail_width() - 1. - crate::gui::components::scroll::gutter() - 44. - 4.).max(0.);
+        let mut places = div().flex().flex_col().items_center().when(!phone, |column| column.pl(px(lead)))
+            .gap(px(spacing)).child(rule());
         for network in snapshot.signed_in() {
             let link = snapshot.link(network);
             let workspaces = snapshot.accounts_of(network);
