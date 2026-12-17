@@ -1752,12 +1752,13 @@ pub enum Command {
     },
     /// A picker's catalog: custom emoji (of one Space when `space_id` is set), stickers, or GIFs
     /// for `query`. Register every preview through [`Context::media`]. Only on a key press:
-    /// never ahead.
+    /// never ahead. `refresh` asks the network again instead of an adapter's kept list.
     Catalog {
         kind: CatalogKind,
         space_id: Option<String>,
         query: String,
         cursor: Option<String>,
+        refresh: bool,
         reply: Reply<CatalogPage>,
     },
     /// These rows are on screen with no preview line. Fetch each one's newest message, at most

@@ -177,27 +177,64 @@ pub fn browse(columns: usize, recent: &[String], customs: &[Custom]) -> (Vec<Row
     (rows, sections)
 }
 
-/// How well an emoji's words answer a query: 0 its code is the query, 1 its code starts with
-/// it, 2 a word does, 3 a word contains it.
-pub fn score(code: &str, words: &str, query: &str) -> Option<u8> {
-    if code == query {
-        Some(0)
-    } else if code.starts_with(query) {
-        Some(1)
-    } else if words.split(' ').any(|word| word.starts_with(query)) {
-        Some(2)
-    } else if words.contains(query) {
-        Some(3)
-    } else {
-        None
+fn is_sep(c: char) -> bool {
+    matches!(c, ' ' | '_' | '-')
+}
+
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(is_sep).filter(|token| !token.is_empty())
+}
+
+fn compact_eq(a: &str, b: &str) -> bool {
+    a.chars().filter(|c| !is_sep(*c)).eq(b.chars().filter(|c| !is_sep(*c)))
+}
+
+fn compact_starts_with(outer: &str, inner: &str) -> bool {
+    let mut outer = outer.chars().filter(|c| !is_sep(*c));
+    inner.chars().filter(|c| !is_sep(*c)).all(|c| outer.next() == Some(c))
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut needle = needle.chars().filter(|c| !is_sep(*c)).peekable();
+    for c in haystack.chars().filter(|c| !is_sep(*c)) {
+        if needle.peek() == Some(&c) {
+            needle.next();
+        }
     }
+    needle.peek().is_none()
+}
+
+/// How well an emoji's words answer a query: 0 its code is the query, 1 its code starts with
+/// it, 2 every word of the query starts a word of its words, 3 the query is a subsequence of
+/// its code, 4 every word of the query is in its words. Separators (` `, `_`, `-`) do not
+/// count, so `party_parrot`, `party parrot` and `partyparrot` are the same query.
+pub fn score(code: &str, words: &str, query: &str) -> Option<u8> {
+    if code == query || compact_eq(code, query) {
+        return Some(0);
+    }
+    if tokens(query).next().is_none() {
+        return None;
+    }
+    if compact_starts_with(code, query) {
+        return Some(1);
+    }
+    if tokens(query).all(|token| tokens(words).any(|word| word.starts_with(token))) {
+        return Some(2);
+    }
+    if query.chars().filter(|c| !is_sep(*c)).count() >= 2 && is_subsequence(query, code) {
+        return Some(3);
+    }
+    if tokens(query).all(|token| words.contains(token)) {
+        return Some(4);
+    }
+    None
 }
 
 /// Every match for a query, best first: by score, then used most, then the table's order.
 /// Customs rank with the rest.
 pub fn search(query: &str, recent: &[String], customs: &[Custom], limit: usize) -> Vec<Cell> {
     let query = query.trim().trim_matches(':').to_lowercase();
-    if query.is_empty() {
+    if tokens(&query).next().is_none() {
         return Vec::new();
     }
     let used = |text: &str| recent.iter().position(|held| held == text).unwrap_or(usize::MAX);
@@ -210,7 +247,8 @@ pub fn search(query: &str, recent: &[String], customs: &[Custom], limit: usize) 
             continue;
         }
         let name = custom.name.trim_matches(':').to_lowercase();
-        if let Some(score) = score(&name, &name.replace('_', " "), &query) {
+        let words = format!("{} {}", name.replace('_', " "), custom.pack.to_lowercase());
+        if let Some(score) = score(&name, &words, &query) {
             found.push((score, used(&custom.name), ix, Cell::Custom(ix as u32)));
         }
     }
@@ -227,6 +265,29 @@ pub fn search_rows(columns: usize, query: &str, recent: &[String], customs: &[Cu
     let mut rows = Vec::new();
     chunked(columns, &mut rows, search(query, recent, customs, usize::MAX));
     rows
+}
+
+/// The lab's emoji-custom-search driver (`TINYCLIENT_PROVE`): a custom emoji is found by its
+/// tokens in any order, by its pack, and by subsequence, and an exact custom name beats a
+/// Unicode keyword hit.
+pub(crate) fn prove_custom_search() -> Result<(), &'static str> {
+    let customs = [
+        Custom { name: ":party_parrot:".into(), id: "1".into(), file: None, pack: "Moss & Lichen".into(), animated: false },
+        Custom { name: ":heart:".into(), id: "2".into(), file: None, pack: "Party".into(), animated: false },
+    ];
+    let texts = |query: &str| search(query, &[], &customs, 16).iter().map(|cell| text_of(cell, 0, &customs)).collect::<Vec<_>>();
+    for query in ["party parrot", "parrot party", "partyparrot", "lichen", "pp"] {
+        if !texts(query).iter().any(|text| text == ":party_parrot:") {
+            return Err("a custom emoji is not found by token, pack or subsequence search");
+        }
+    }
+    if texts("heart").first().map(String::as_str) != Some(":heart:") {
+        return Err("an exact custom name does not beat a Unicode keyword hit");
+    }
+    if !search("_", &[], &customs, 8).is_empty() {
+        return Err("a separator-only query matches everything");
+    }
+    Ok(())
 }
 
 // What a conversation takes as a reaction.
@@ -561,6 +622,21 @@ mod tests {
         let used = glyphs(&search("heart", &["💜".into()], &[], 3), &[]);
         assert_ne!(plain[0], "💜");
         assert!(used.iter().position(|g| g == "💜") < plain.iter().position(|g| g == "💜").or(Some(usize::MAX)));
+    }
+
+    #[test]
+    fn search_finds_customs_by_tokens_pack_and_subsequence() {
+        let customs = [custom(":party_parrot:", "Moss & Lichen"), custom(":heart:", "Party")];
+        for query in ["party parrot", "parrot party", "partyparrot", "party_parrot", "lichen", "moss lichen", "pp"] {
+            assert!(
+                glyphs(&search(query, &[], &customs, 16), &customs).iter().any(|glyph| glyph == ":party_parrot:"),
+                "{query}"
+            );
+        }
+        // An exact custom name beats the Unicode emoji a keyword search would offer.
+        assert_eq!(glyphs(&search("heart", &[], &customs, 4), &customs)[0], ":heart:");
+        assert!(search("_", &[], &customs, 8).is_empty());
+        assert!(prove_custom_search().is_ok());
     }
 
     #[test]

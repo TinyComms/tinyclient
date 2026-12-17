@@ -4391,6 +4391,8 @@ impl Composer {
             // Shift-Return: chosen, and the picker stays open with its search focused.
             let (event, keep) = match event {
                 PickerEvent::Kept(inner) => (inner.as_ref(), true),
+                // A refetch lands in place; the picker stays open for it.
+                PickerEvent::Refreshed => (event, true),
                 event => (event, false),
             };
             match event {
@@ -4400,6 +4402,11 @@ impl Composer {
                 PickerEvent::OpenUrl(url) => {
                     let url = url.clone();
                     let _ = this.shell.update(cx, |shell, cx| shell.open_external_link(&url, window, cx));
+                }
+                // The picker's list was refetched: ours is stale, to be asked again on next use.
+                PickerEvent::Refreshed => {
+                    this.customs_for = None;
+                    this.customs.clear();
                 }
                 PickerEvent::Kept(_) | PickerEvent::Closed => {}
             }
@@ -5128,26 +5135,42 @@ impl Composer {
         }
         self.customs_for = wanted;
         self.customs.clear();
-        let request = Request::Catalog { account: account.clone(), kind: CatalogKind::Emoji, space, query: String::new(), cursor: None };
         let this = cx.weak_entity();
-        ask_later(cx, request, move |answer, cx| {
-            let Ok(Response::Catalog { items, .. }) = answer else {
-                return;
-            };
+        cx.spawn(async move |_, cx| {
+            // Catalogs page a few hundred at a time and `:` search reads everything loaded, so
+            // every page is asked for, each page shown as it lands.
+            let mut customs: Vec<Custom> = Vec::new();
+            let mut cursor = None;
+            for _ in 0..128 {
+                let request = Request::Catalog { account: account.clone(), kind: CatalogKind::Emoji, space: space.clone(), query: String::new(), cursor: cursor.clone(), refresh: false };
+                let Ok(Response::Catalog { items, cursor: next }) = ask_async(request).await else {
+                    break;
+                };
+                customs.extend(items.into_iter().map(|item| Custom {
+                    name: if item.name.starts_with(':') { item.name } else { format!(":{}:", item.name) },
+                    id: item.id,
+                    file: item.file,
+                    pack: item.pack,
+                    animated: item.animated,
+                }));
+                let shown = customs.clone();
+                let _ = this.update(cx, |this, cx| {
+                    if this.customs_for.as_ref().map(|(held, _)| held) != Some(&account) {
+                        return;
+                    }
+                    this.customs = shown;
+                    this.look_up(cx);
+                    cx.notify();
+                });
+                cursor = next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 if this.customs_for.as_ref().map(|(held, _)| held) != Some(&account) {
                     return;
                 }
-                this.customs = items
-                    .into_iter()
-                    .map(|item| Custom {
-                        name: if item.name.starts_with(':') { item.name } else { format!(":{}:", item.name) },
-                        id: item.id,
-                        file: item.file,
-                        pack: item.pack,
-                        animated: item.animated,
-                    })
-                    .collect();
                 let missing: Vec<String> = this.customs.iter().filter_map(|custom| custom.file.as_ref()).filter(|file| file.path.is_none()).map(|file| file.id.clone()).collect();
                 if !missing.is_empty() && live() {
                     ask_later(cx, Request::Fetch { account, ids: missing, size: Some(40), retry: false, span: None }, |_, _| {});
@@ -5155,7 +5178,8 @@ impl Composer {
                 this.look_up(cx);
                 cx.notify();
             });
-        });
+        })
+        .detach();
     }
 
     fn looked_up(&mut self, target: &Target, trigger: &mention::Trigger, answer: std::io::Result<Response>, cx: &mut Context<Self>) {

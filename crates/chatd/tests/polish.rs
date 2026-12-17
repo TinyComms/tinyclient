@@ -486,7 +486,7 @@ fn files_go_from_their_paths_with_progress_within_the_account_s_limits_and_can_b
 fn the_pickers_are_answered_on_demand_by_page_and_what_an_account_may_send_is_in_its_status() {
     let chatd = Daemon::demo(&[]);
     let telegram = AccountKey { network: Network::Telegram, account: TELEGRAM.to_owned() };
-    let catalog = |account: &AccountKey, kind, query: &str, cursor: Option<String>| match chatd.ask(Request::Catalog { account: account.clone(), kind, space: None, query: query.to_owned(), cursor }) {
+    let catalog = |account: &AccountKey, kind, query: &str, cursor: Option<String>| match chatd.ask(Request::Catalog { refresh: false, account: account.clone(), kind, space: None, query: query.to_owned(), cursor }) {
         Response::Catalog { items, cursor } => (items, cursor),
         other => panic!("not a catalog: {other:?}"),
     };

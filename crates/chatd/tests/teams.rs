@@ -5998,7 +5998,7 @@ fn gif_search_and_stickers_work_in_catalog_and_send() {
     assert!(status.can.stickers, "Teams should advertise Stickers picker");
 
     // 2. Trending GIFs and searched GIFs come from Teams' middle-tier Giphy proxy.
-    let Response::Catalog { items: trending, cursor } = world.ask(Request::Catalog {
+    let Response::Catalog { items: trending, cursor } = world.ask(Request::Catalog { refresh: false,
         account: ana.account(),
         kind: protocol::CatalogKind::Gifs,
         space: None,
@@ -6011,7 +6011,7 @@ fn gif_search_and_stickers_work_in_catalog_and_send() {
     assert_eq!(trending[0].pack, "Trending");
     assert!(cursor.is_some());
 
-    let Response::Catalog { items: searched, .. } = world.ask(Request::Catalog {
+    let Response::Catalog { items: searched, .. } = world.ask(Request::Catalog { refresh: false,
         account: ana.account(),
         kind: protocol::CatalogKind::Gifs,
         space: None,
@@ -6057,7 +6057,7 @@ fn gif_search_and_stickers_work_in_catalog_and_send() {
     assert!(gif_html.contains(&chosen_gif), "{gif_html}");
 
     // 4. Sticker & meme packs are listed, filtered by query, and sent as Sticker markup.
-    let Response::Catalog { items: stickers, .. } = world.ask(Request::Catalog {
+    let Response::Catalog { items: stickers, .. } = world.ask(Request::Catalog { refresh: false,
         account: ana.account(),
         kind: protocol::CatalogKind::Stickers,
         space: None,
