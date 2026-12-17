@@ -40,7 +40,7 @@ use history::History;
 use pages::Pages;
 use protocol::{
     AccountKey, Badge, CallSupport, Conversation, ConversationKind, GroupKind, InboxCounts, InboxFilter, Key, Link, Network,
-    Occupants, Request, Response, PAGE_LIMIT,
+    Occupants, Page, Request, Response, PAGE_LIMIT,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -441,6 +441,14 @@ pub struct CreateServerModal {
     pub template: String,
     pub error: Option<String>,
     pub busy: bool,
+}
+
+/// The message a thread grew out of, from the thread's own conversation id: `channel:root` on
+/// Slack, Mattermost and Tiny, `channel;messageid=root` on Teams. Discord's threads are channels
+/// of their own, so their id names no root and there is nothing to fetch.
+fn thread_root(thread: &str) -> Option<String> {
+    let (_, root) = thread.split_once(";messageid=").or_else(|| thread.split_once(':'))?;
+    (!root.is_empty()).then(|| root.to_owned())
 }
 
 fn list_state() -> ListState {
@@ -1633,8 +1641,42 @@ impl Shell {
             .find(|c| c.key == item.conversation)
             .map(|c| c.title.clone())
             .unwrap_or_else(|| item.conversation.id.clone());
+        // Activity that happened in a thread belongs in the thread pane beside its channel: the
+        // reply itself is not in the channel's own history, so opening the channel on it found
+        // nothing.
+        if let Some(thread) = item.thread_id.clone().filter(|id| !id.is_empty()) {
+            self.open_activity_thread(item.conversation, thread, &title, cx);
+            cx.notify();
+            return;
+        }
         self.open_resolved_link(item.conversation, message_id, &title, cx);
         cx.notify();
+    }
+
+    /// Opens the channel an activity happened in, then the thread beside it. The thread pane is
+    /// drawn from the message the thread grew out of, which the channel's own history holds under
+    /// the id the thread id encodes.
+    fn open_activity_thread(&mut self, conversation: Key, thread: String, title: &str, cx: &mut Context<Self>) {
+        self.open_resolved_link(conversation.clone(), None, title, cx);
+        let Some(root_id) = thread_root(&thread) else {
+            return;
+        };
+        let request = Request::Messages { conversation: conversation.clone(), page: Page::Around { id: root_id.clone() }, limit: 5 };
+        cx.spawn(async move |this, cx| {
+            let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let Ok(Response::Messages { messages, .. }) = answer else {
+                    return;
+                };
+                let Some(root) = messages.into_iter().find(|message| message.id == root_id) else {
+                    return;
+                };
+                // The thread belongs to the conversation on show: a click that raced a switch
+                // opened another one, and this thread is not its.
+                this.open_thread_of(conversation, Rc::new(root), cx);
+            });
+        })
+        .detach();
     }
 
     /// What Return or a click does to the tree row at `ix`.
@@ -7661,6 +7703,20 @@ fn inbox_filter_widths(available: f32, names: [f32; 4], counts: [f32; 4]) -> ([f
 pub(crate) mod tests {
     use super::*;
     use protocol::{AccountKey, AccountStatus, Presence};
+
+    #[test]
+    fn a_thread_id_names_the_message_its_thread_grew_from() {
+        // Slack, Mattermost and Tiny join the channel and the root with a colon.
+        assert_eq!(thread_root("C01ABC:1699999999.123456"), Some("1699999999.123456".to_owned()));
+        // Teams names the root after a marker instead.
+        assert_eq!(
+            thread_root("19:abc@thread.skype;messageid=1699999999123"),
+            Some("1699999999123".to_owned())
+        );
+        // Nothing to fetch when the id carries no root, as Discord's own thread channels do not.
+        assert_eq!(thread_root("1234567890"), None);
+        assert_eq!(thread_root("C01ABC:"), None);
+    }
 
     #[test]
     fn a_slack_demand_can_continue_and_a_blocked_browser_cannot() {
