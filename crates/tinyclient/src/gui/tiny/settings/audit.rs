@@ -331,15 +331,13 @@ impl Shell {
             return;
         };
         let queries = community.has(TINY_FEATURE_AUDIT_QUERY);
-        let kept = community.audit.clone();
         let Some(overlay) = self.tiny_state.settings.as_mut() else {
             return;
         };
         let draft = &mut overlay.audit;
         draft.asked = true;
         if !queries {
-            // An older server: what the page was read with is the whole of it.
-            draft.rows = kept;
+            // Older servers render the latest community snapshot directly, including retries.
             draft.end = true;
             cx.notify();
             return;
@@ -483,7 +481,7 @@ pub(in crate::gui::tiny) fn audit(shell: &Shell, facts: &Facts, window: &mut Win
     if let Some(error) = &draft.error {
         page = page.child(kit::note("icons/circle-alert.svg", theme::danger(), error.clone()));
     }
-    let rows = collapse(&draft.rows);
+    let rows = collapse(if queries { &draft.rows } else { &community.audit });
     if rows.is_empty() {
         let words = if draft.loading || !draft.asked {
             "Reading the log…"

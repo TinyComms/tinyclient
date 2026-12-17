@@ -264,7 +264,7 @@ pub fn rollup_badge(attention: u32, unread: bool) -> Option<Div> {
     }
 }
 
-/// A list row: `height` tall (28 or 48), inset 8 from the pane, radius 6, with its fill for
+/// A list row: `height` tall (28 or 48), inset from the pane and clear of the desktop track, with its fill for
 /// hover and selection and a ring for keyboard focus. `content` is laid out in a row.
 pub fn list_row(
     id: impl Into<ElementId>,
@@ -300,6 +300,10 @@ pub(in crate::gui) fn list_row_inner(mut content: Div, grow: bool) -> Div {
     }
 }
 
+pub(in crate::gui) fn row_end_padding(phone: bool) -> f32 {
+    if phone { theme::INSET } else { theme::INSET.max(scroll::TRACK_WIDTH) }
+}
+
 fn list_row_in(
     id: impl Into<ElementId>,
     height: f32,
@@ -328,7 +332,10 @@ fn list_row_in(
         .child(inner);
     let row = div().id(id).w_full();
     let row = if grow { row.min_h(px(height)) } else { row.h(px(height)) };
-    let row = row.px(px(theme::INSET)).py(px(1.)).cursor_pointer();
+    // Keep the highlighted face, focus ring and row actions out of the
+    // overlaid desktop track even when the list starts overflowing mid-frame.
+    let end = row_end_padding(phone);
+    let row = row.pl(px(theme::INSET)).pr(px(end)).py(px(1.)).cursor_pointer();
     // The face must be stateful: GPUI only keeps `hover_state` and notifies on enter/leave when
     // the hovered element has an id. Hover on an anonymous child painted the fill only when
     // something else happened to redraw, so the highlight lagged and skipped rows (R18).

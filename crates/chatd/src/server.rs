@@ -1770,13 +1770,11 @@ impl Chat {
     fn fetch_for_playback(&self, account: &AccountKey, file_id: &str) {
         let adapter = lock(&self.adapters).get(account).map(Adapter::sender);
         let ids = [file_id.to_owned()];
-        if let Ok(files) = self.blobs.request(account, &ids, adapter.clone()) {
+        if let Ok(files) = self.blobs.request(account, &ids, adapter, false) {
             if let Some(found) = files.iter().find(|file| file.id == file_id) {
                 if found.path.is_some() || found.failed.is_some() {
                     self.hub.player.file_landed(account, found);
                 }
-            } else if let Some(adapter) = adapter {
-                let _ = adapter.send(Command::Wanted(vec![file_id.to_owned()]));
             }
         }
     }
@@ -2164,6 +2162,9 @@ impl Chat {
         let conversation_id = conversation.id;
         let asked = match text {
             Some(text) => {
+                if account.network == Network::Slack && message_id.starts_with("scheduled:") {
+                    return error(ErrorCode::Refused, "Change this message in Scheduled messages.");
+                }
                 let suppress_only = suppress_embeds && text.is_empty() && keep_attachments.is_none();
                 if suppress_only {
                     if !message.outgoing && !can_moderate {
@@ -5072,11 +5073,11 @@ impl Chat {
                     Err(err) => internal(err),
                 }
             }
-            Request::SearchMessages { conversation, network, space, query, limit } => {
+            Request::SearchMessages { home, conversation, network, space, query, limit } => {
                 let query = query.trim();
                 let found = match query.is_empty() {
                     true => Ok(Vec::new()),
-                    false => self.hub.store().search_messages(conversation.as_ref(), network, space.as_ref(), query, limit.min(PAGE_LIMIT)),
+                    false => self.hub.store().search_scoped(conversation.as_ref(), network, space.as_ref(), home.as_ref(), query, limit.min(PAGE_LIMIT)),
                 };
                 match found {
                     Ok(hits) => {
@@ -6689,22 +6690,11 @@ impl Chat {
                     self.blobs.retried(&account, ids);
                 }
                 let asked = match span {
-                    Some(span) => self.blobs.request_span(&account, ids, adapter.clone(), span),
-                    None => self.blobs.request(&account, ids, adapter.clone()),
+                    Some(span) => self.blobs.request_span(&account, ids, adapter, span),
+                    None => self.blobs.request(&account, ids, adapter, retry),
                 };
                 match asked {
-                    Ok(files) => {
-                        // What the cache has never heard of may be the adapter's to fetch itself.
-                        let unknown: Vec<String> = ids.iter().filter(|id| !files.iter().any(|file| file.id == **id)).cloned().collect();
-                        if let (false, Some(adapter)) = (unknown.is_empty(), adapter) {
-                            let command = match span {
-                                Some(span) => Command::WantedSpan { ids: unknown, span },
-                                None => Command::Wanted(unknown),
-                            };
-                            let _ = adapter.send(command);
-                        }
-                        Response::Media { files }
-                    }
+                    Ok(files) => Response::Media { files },
                     Err(err) => internal(err),
                 }
             }

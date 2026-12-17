@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Open a seeded Tiny channel in a phone-sized window and operate its More sheet.
-
-The old header put Details in the last slot. Details replaces the page, whereas
-More covers only its lower portion and dismisses when the scrim is tapped.
+"""Opening a phone-sized desktop frame keeps the desktop layout.
 
 The window is read and driven in its own pixels: on Windows through `window.ps1` (PrintWindow of
 the client area, clicks and Escape posted as window messages, so nothing at the desk moves);
@@ -28,8 +25,8 @@ HELPER = os.environ.get("E2E_HELPER", "")
 NO_WINDOW = 0x08000000 if PLATFORM == "windows" else 0
 WINDOW_PS1 = Path(__file__).resolve().parent / "window.ps1"
 
-# The window, in points: narrower than `layout::PHONE` (600), so it is a phone.
-WIDE, TALL = 400, 800
+# Ask for the old 400 pt frame. The desktop minimum must apply before first paint.
+WIDE, TALL = 600, 800
 LIST_BOX = (8, 56, WIDE - 8, TALL - 8)
 NOISE = 16
 SAME = 0.03
@@ -135,18 +132,6 @@ def click(pid, frame, point):
                        check=True, timeout=10)
 
 
-def back(pid):
-    """Escape, which is back on a phone."""
-    if PLATFORM == "windows":
-        powershell(pid, "-Action", "escape")
-    elif PLATFORM == "macos":
-        if not helper("key", "--pid", pid, "--combo", "escape").startswith("ok"):
-            raise RuntimeError("TinyLabHelper could not press Escape")
-    else:
-        window, _ = x_window(pid)
-        subprocess.run(["xdotool", "key", "--window", window, "Escape"], check=True, timeout=10)
-
-
 class Frame:
     """An uncompressed 24 or 32 bit BMP of the window, read in window points."""
 
@@ -180,25 +165,6 @@ class Frame:
         blue, green, red = self.data[begin:begin + 3]
         return red, green, blue
 
-    def caption(self):
-        # The client draws a 52 pt caption on Windows and client-decorated Linux.
-        # On Linux locate the selected Channels tab before aiming at the header.
-        if PLATFORM == "linux":
-            return 52 if sum(self.at(96, 126)) > sum(self.at(96, 74)) else 0
-        return 52 if PLATFORM == "windows" else 0
-
-    def has_grabber(self):
-        # The bottom sheet has a 36 x 4 pt handle centered above its title.
-        # Details on the old build replaces the whole page and has no handle.
-        mid = WIDE // 2
-        for y in range(TALL // 2, TALL - 90):
-            fill = self.at(mid, y)
-            if (all(self.at(mid + dx, y) == fill for dx in (-14, -7, 7, 14))
-                    and all(sum(fill) - sum(self.at(mid + dx, y)) > 45 for dx in (-21, 21))
-                    and sum(fill) - sum(self.at(mid, y - 6)) > 45):
-                return True
-        return False
-
     def changed(self, other, box=LIST_BOX):
         """The share of sampled points in `box` that differ between this picture and `other`."""
         left, top, right, bottom = box
@@ -230,7 +196,7 @@ def run(data):
         try:
             step("The seeded demo's Tiny server is connected", until(connected, 45))
             (data / "shell.prefs").write_text("mode\tnetwork\ttiny\nappearance\tdark\n", encoding="utf-8")
-            window = subprocess.Popen([str(program("tinyclient")), "--size", "%dx%d" % (WIDE, TALL)],
+            window = subprocess.Popen([str(program("tinyclient")), "--size", "%dx%d" % (400, TALL)],
                                       cwd=data, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
             (OUT / "app.pid").write_text(str(window.pid), encoding="utf-8")
             pid = window.pid
@@ -251,26 +217,15 @@ def run(data):
 
             listed = settled("00-list")
             step("The server channel list settles", bool(listed), "00-list.bmp")
-            top = listed.caption()
-            more = (WIDE - 26, top + 24)
-            click(pid, listed, (136, top + 177))
+            # Compare aspect ratios so a HiDPI capture cannot make a 400 pt
+            # phone layout pass. Allow for the native title bar on macOS.
+            step("Desktop minimum applies to the requested 400 by 800 frame",
+                 0.68 < listed.width / listed.height < 0.82, "00-list.bmp")
+            # The seeded server home has one unread mention in #general.
+            click(pid, listed, (235, 512))
             channel = settled("01-channel")
-            step("The phone-sized channel settles", bool(channel) and channel.changed(listed) > 0.05, "01-channel.bmp")
-            click(pid, channel, more)
-            sheet = settled("02-more")
-            step("More opens a sheet over the channel", bool(sheet) and
-                 sheet.has_grabber() and not channel.has_grabber(), "02-more.bmp")
-            click(pid, sheet, (WIDE // 2, 112))
-            closed = settled("03-dismissed")
-            step("Tapping the scrim returns to the conversation", bool(closed) and
-                 closed.changed(channel) < SAME, "03-dismissed.bmp")
-            click(pid, closed, more)
-            reopened = settled("04-reopened")
-            step("The same sheet opens again", bool(reopened) and reopened.changed(sheet) < SAME, "04-reopened.bmp")
-            back(pid)
-            again = settled("05-back")
-            step("Back dismisses More without leaving the channel", bool(again) and
-                 again.changed(channel) < SAME, "05-back.bmp")
+            step("Open a Tiny channel in the narrow desktop layout", bool(channel)
+                 and channel.changed(listed) > 0.05, "01-channel.bmp")
             step("The window stays open", window.poll() is None)
         finally:
             stop(window)

@@ -12,7 +12,9 @@ param(
     [Parameter(Mandatory)][int]$ProcessId,
     [ValidateSet('shot', 'click', 'escape')][string]$Action,
     [string]$Path,
-    [int]$X, [int]$Y
+    [int]$X, [int]$Y,
+    [string]$TypeAfter = '',
+    [long]$WindowHandle = 0
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -51,6 +53,12 @@ public static class TinyPhoneWin {
 }
 [TinyPhoneWin]::SetProcessDPIAware() | Out-Null
 $h = [TinyPhoneWin]::Find([uint32]$ProcessId)
+if ($WindowHandle) {
+    $h = [IntPtr]$WindowHandle
+    [uint32]$owner = 0
+    [TinyPhoneWin]::GetWindowThreadProcessId($h, [ref]$owner) | Out-Null
+    if ($owner -ne $ProcessId) { throw "Window does not belong to the test app" }
+}
 if ($h -eq [IntPtr]::Zero) { throw "no visible window for pid $ProcessId" }
 switch ($Action) {
     'shot' {
@@ -76,6 +84,10 @@ switch ($Action) {
         [TinyPhoneWin]::PostMessage($h, 0x201, [IntPtr]1, $lp) | Out-Null       # WM_LBUTTONDOWN
         Start-Sleep -Milliseconds 80
         [TinyPhoneWin]::PostMessage($h, 0x202, [IntPtr]::Zero, $lp) | Out-Null  # WM_LBUTTONUP
+        foreach ($ch in $TypeAfter.ToCharArray()) {
+            [TinyPhoneWin]::PostMessage($h, 0x102, [IntPtr]([int]$ch), [IntPtr]1) | Out-Null
+            Start-Sleep -Milliseconds 25
+        }
     }
     'escape' {
         [TinyPhoneWin]::PostMessage($h, 0x100, [IntPtr]0x1B, [IntPtr]0x00010001) | Out-Null   # WM_KEYDOWN

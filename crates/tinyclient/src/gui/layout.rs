@@ -29,9 +29,9 @@ pub const RIGHT_WIDTH: f32 = 300.;
 pub const RIGHT_RANGE: (f32, f32) = (260., 420.);
 /// The conversation is the only region that gives up width, down to this.
 pub const CONVERSATION_MIN: f32 = 392.;
-/// A window may be a phone: the minimum is the smallest phone in portrait, not a desktop
-/// window that happens to be narrow (`20-implementation-map.md` §1.2).
+/// Detached conversations can be narrower than the main workspace.
 pub const WINDOW_MIN: (f32, f32) = (360., 480.);
+pub const MAIN_MIN: (f32, f32) = (600., WINDOW_MIN.1);
 /// Below this width a window is a phone: one full-screen surface and a tab bar, never a rail
 /// beside a list. Above every phone in portrait, below every tablet split.
 pub const PHONE: f32 = 600.;
@@ -178,6 +178,7 @@ pub struct State {
     pub floating: bool,
     pub resizing: Option<Edge>,
     pub menu: Option<Menu>,
+    menu_popup: super::menu_popup::Popup,
     mute_target: Option<MuteTarget>,
     /// The list of servers or workspaces that hangs off a rail icon while the pointer rests on it.
     pub flyout: Option<super::rail::Flyout>,
@@ -212,6 +213,7 @@ impl State {
             floating: false,
             resizing: None,
             menu: None,
+            menu_popup: Default::default(),
             mute_target: None,
             flyout: None,
             flyout_focus,
@@ -487,6 +489,7 @@ impl Shell {
             self.own_menu_opened(cx);
         }
         self.layout_state.mute_target = None;
+        self.layout_state.menu_popup = Default::default();
         self.layout_state.menu = Some(menu);
         cx.notify();
     }
@@ -584,6 +587,7 @@ impl Shell {
 
     fn resize(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         super::lock::touch();
+        self.people_state.hub().watch_input(cx);
         let Some(edge) = self.layout_state.resizing else {
             return;
         };
@@ -989,6 +993,17 @@ impl Shell {
     /// The open menu, over everything, with a catcher behind it that closes it.
     fn menu_layer(&self, snapshot: &Snapshot, sidebar: f32, overview: f32, top_offset: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let open = self.layout_state.menu.as_ref()?;
+        let popup = &self.layout_state.menu_popup;
+        if let Menu::Row(_, at) | Menu::VoiceOccupant(_, _, at) | Menu::Group { at, .. } | Menu::Folder(_, at) = open {
+            if popup.show(*at, window, cx, |this, _, cx| {
+                let open = this.layout_state.menu.as_ref()?;
+                let width = if matches!(open, Menu::Folder(..)) { 240. } else { 260. };
+                let items = menu().w(px(width)).children(this.menu_items(open, this.snapshot.as_ref()?, cx));
+                Some(div().id("row-popup").size_full().overflow_y_scroll().child(items).into_any_element())
+            }, Self::close_menu) {
+                return None;
+            }
+        }
         let tall = f32::from(window.viewport_size().height);
         // The rail's add button and own avatar, anchored to the full rail width so popovers open outside the rail.
         let rail_button = |from_bottom: f32| place::anchor(0., tall - from_bottom - 40., RAIL_WIDTH, 40.);
@@ -1028,15 +1043,15 @@ impl Shell {
             }
             Menu::Group { at, .. } => {
                 let items = menu().w(px(260.)).children(self.menu_items(open, snapshot, cx));
-                placed("menu-group-at", Place::Pointer(*at), Layer::Menu, window, fade_in("menu-group", 120, items))
+                popup.placed("menu-group-at", Place::Pointer(*at), Layer::Menu, window, fade_in("menu-group", 120, items))
             }
             Menu::Row(_, position) | Menu::VoiceOccupant(_, _, position) => {
                 let items = menu().w(px(260.)).children(self.menu_items(open, snapshot, cx));
-                placed("menu-row-at", Place::Pointer(*position), Layer::Menu, window, fade_in("menu-row", 120, items))
+                popup.placed("menu-row-at", Place::Pointer(*position), Layer::Menu, window, fade_in("menu-row", 120, items))
             }
             Menu::Folder(_, position) => {
                 let items = menu().w(px(240.)).children(self.menu_items(open, snapshot, cx));
-                placed("menu-folder-at", Place::Pointer(*position), Layer::Menu, window, fade_in("menu-folder", 120, items))
+                popup.placed("menu-folder-at", Place::Pointer(*position), Layer::Menu, window, fade_in("menu-folder", 120, items))
             }
         };
         let viewport = window.viewport_size();
@@ -1131,7 +1146,7 @@ impl Shell {
                             menu_item_check(("show-server", items_id(&account.key.account)), on, account.name.clone(), None)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.close_menu(cx);
-                                    this.prefer_tiny(show.clone(), cx);
+                                    this.switch_tiny_server(show.clone(), cx);
                                 }))
                                 .into_any_element(),
                         );
@@ -2480,18 +2495,10 @@ impl Render for Shell {
                     first.children(window_chrome(window))
                 };
             }
-            // A narrow desktop window uses the phone pages but keeps its caption controls.
-            // Their band replaces the status bar where there is one (e.g. a phone preview).
             chrome::clear_end();
             self.note_room(true, Some(width));
             let screen = self.phone_screen(snapshot, window, cx);
-            let root = if !super::phone::HANDHELD && chrome::width(window) > 0. {
-                let extra = (TOP_BAR - super::phone::tokens::status_bar()).max(0.);
-                root.child(div().size_full().pt(px(extra)).child(screen))
-                    .child(drags_window(div().absolute().top_0().left_0().w_full().h(px(TOP_BAR))))
-            } else {
-                root.child(screen)
-            };
+            let root = root.child(screen);
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let root = root.children(self.phone_share_layer(window, cx));
             let root = self.mount_shared_modals(root, window, cx);
@@ -2503,7 +2510,6 @@ impl Render for Shell {
                 .children(super::settings::phone_page(window, cx))
                 // Settings is a pushed page too: the edge swipe over it goes back as its back button does.
                 .children(super::settings::phone_shown(cx).then(|| self.phone_edge(cx)))
-                .when(!super::phone::HANDHELD, |root| root.children(window_chrome(window)))
                 .children(self.floating(cx))
                 .children(self.streamer_mark(window, cx));
         }
@@ -3284,10 +3290,9 @@ mod tests {
     }
 
     #[test]
-    fn the_window_can_be_a_phone() {
-        assert_eq!(WINDOW_MIN, (360., 480.));
-        assert!(WINDOW_MIN.0 < PHONE);
-        assert!(phone(WINDOW_MIN.0));
+    fn the_main_window_stays_in_the_desktop_width_range() {
+        assert!(!phone(MAIN_MIN.0));
+        assert!(WINDOW_MIN.0 < MAIN_MIN.0);
     }
 
     #[test]

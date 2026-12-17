@@ -1186,7 +1186,10 @@ impl Shell {
                     .child(div().flex_1().min_w_0().truncate().type_small().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(label))
                     .children(badge)
                     .child(mark_btn);
-                let row = click(list_row(("unread-group", ix), theme::row_height(32.), false, focused, content), cx);
+                let row = list_row(("unread-group", ix), theme::row_height(32.), false, focused, content);
+                let picked = conv.clone();
+                let row = self.tap(row, crate::gui::phone::token(&["home-item", &ix.to_string()]), None,
+                    move |this, window, cx| this.click_chat(&picked, window, cx), cx);
                 row.when(!first_group, |row| row.mt(px(8.))).into_any_element()
             }
             Item::UnreadMessage { conversation, message, .. } => {
@@ -1379,11 +1382,11 @@ impl Shell {
                 row.on_mouse_down(
                     MouseButton::Left,
                     // A voice channel joins on a double-click here too; a single click only opens.
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         if join && event.click_count == 2 {
                             this.call_start(picked.key.clone(), cx);
                         } else {
-                            this.pick_row(&picked, cx);
+                            this.click_chat(&picked, window, cx);
                         }
                     }),
                 )

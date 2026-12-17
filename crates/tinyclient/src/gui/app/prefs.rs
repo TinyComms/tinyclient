@@ -342,7 +342,7 @@ pub fn parse(text: &str) -> Prefs {
             "frame" => {
                 let numbers: Vec<f32> = fields.filter_map(|n| n.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
                 if let [x, y, w, h] = numbers[..] {
-                    let (min_w, min_h) = layout::WINDOW_MIN;
+                    let (min_w, min_h) = layout::MAIN_MIN;
                     prefs.frame = Some((x, y, w.max(min_w), h.max(min_h)));
                 }
             }
@@ -651,7 +651,7 @@ mod tests {
         assert_eq!(odd.right, layout::RIGHT_WIDTH);
         assert_eq!(odd.pins, vec![key(Network::Slack, "T1")]);
         // A frame below the minimum grows to it; the text step stops at +3.
-        assert_eq!(odd.frame, Some((1., 2., layout::WINDOW_MIN.0, layout::WINDOW_MIN.1)));
+        assert_eq!(odd.frame, Some((1., 2., layout::MAIN_MIN.0, layout::MAIN_MIN.1)));
         let tiny = parse("conversation_window\ttelegram\tT1\tdm\t10\t10\t10\t10\n");
         assert_eq!(tiny.conversation_windows, vec![(key(Network::Telegram, "dm"), (10., 10., layout::WINDOW_MIN.0, layout::WINDOW_MIN.1))]);
         assert_eq!((odd.text_step, odd.mode, odd.autoplay), (3, Mode::Inbox, Autoplay::Always));

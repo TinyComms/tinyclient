@@ -1029,11 +1029,31 @@ impl Shell {
                 self.load_space_events(space.clone(), cx);
             }
         }
+        // Keep the local Tiny directories warm while visiting other networks.
+        // The daemon supplies these from the store, independently of the
+        // remote community page. Drop them as soon as their space disappears.
+        let mut wanted = wanted;
+        if !matches!(self.sidebar_state.mode, Mode::Network(Network::Tiny)) {
+            for space in self.spaces.iter().filter(|s| s.key.network == Network::Tiny) {
+                if !wanted.contains(&space.key) {
+                    wanted.push(space.key.clone());
+                }
+            }
+        }
         self.trees.retain(|space, _| wanted.contains(space));
         for space in wanted {
-            if !self.trees.contains_key(&space) {
-                self.load_tree(space, cx);
+            let tiny = space.network == Network::Tiny;
+            let visible = matches!(self.sidebar_state.mode, Mode::Network(Network::Tiny))
+                || matches!(&self.sidebar_state.mode, Mode::Space(key) if key == &space);
+            if let Some(tree) = self.trees.get_mut(&space) {
+                if !tiny { continue; }
+                if !visible {
+                    tree.opened = false;
+                    continue;
+                }
+                if tree.opened { continue; }
             }
+            self.load_tree(space, cx);
         }
         self.rebuild_rows(cx);
     }
@@ -1840,6 +1860,11 @@ impl Shell {
         )
     }
 
+    pub(in crate::gui) fn click_chat(&mut self, row: &Conversation, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_row(row, cx);
+        self.focus_picked_chat(&row.key, window, cx);
+    }
+
     pub(in crate::gui) fn pick_row(&mut self, row: &Conversation, cx: &mut Context<Self>) {
         self.sidebar_state.walked.clear();
         if row.key.network == Network::Discord && row.kind.is_direct() && matches!(&self.sidebar_state.mode, Mode::Space(space) if space.network == Network::Discord) {
@@ -2476,7 +2501,7 @@ impl Shell {
                 row.on_mouse_down(
                     MouseButton::Left,
                     // A voice row joins on a double-click; a single click only opens its chat.
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         if crate::gui::conversation::modifier_click(event.click_count, event.modifiers) {
                             this.pop_out_conversation(picked.key.clone(), cx);
                             return;
@@ -2488,7 +2513,7 @@ impl Shell {
                         if voice_join && event.click_count == 2 {
                             this.call_start(picked.key.clone(), cx);
                         } else {
-                            this.pick_row(&picked, cx);
+                            this.click_chat(&picked, window, cx);
                         }
                     }),
                 )
@@ -3508,7 +3533,9 @@ impl Shell {
             // Channels, direct messages, rooms, and people. The pane is the invite, a person, or a room.
             Mode::Network(Network::Tiny) => match snapshot.link(Network::Tiny) {
                 Link::Connected => self.tiny_directory(cx),
-                Link::Offline => empty("icons/wifi-off.svg", "Tiny server is offline", "It shows up here once it connects."),
+                Link::Offline => self.tiny_cached_rows(false, cx).unwrap_or_else(|| {
+                    empty("icons/wifi-off.svg", "Tiny server is offline", "It shows up here once it connects.")
+                }),
                 _ => empty("icons/users.svg", "Tiny server", "Sign in to see who's here."),
             },
             _ if state.listed() => self.home_list(snapshot, window, cx),

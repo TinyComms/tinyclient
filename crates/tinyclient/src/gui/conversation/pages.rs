@@ -132,6 +132,11 @@ impl Window {
         !unchanged
     }
 
+    /// An explicit navigation target takes precedence over the previous viewport.
+    pub fn trim_to_message(&mut self, id: &str) {
+        self.trim(self.position(id).unwrap_or(self.messages.len() / 2));
+    }
+
     /// Brings the window back under [`WINDOW`] by dropping the end farther from `keep`.
     pub fn trim(&mut self, keep: usize) {
         let extra = self.messages.len().saturating_sub(WINDOW);
@@ -229,6 +234,19 @@ mod tests {
 
     fn before(id: u32) -> Page {
         Page::Before { id: id.to_string() }
+    }
+
+    #[test]
+    fn a_jump_keeps_its_target_even_when_the_old_viewport_was_at_the_opposite_end() {
+        for (id, range) in [(100, 70..=129), (401, 371..=430)] {
+            let mut window = Window::default();
+            window.merge(&Page::Newest, run(101..=400), true, true);
+            let id = id.to_string();
+            window.merge(&Page::Around { id: id.clone() }, run(range), true, true);
+            window.trim_to_message(&id);
+            assert!(window.position(&id).is_some());
+            assert_eq!(window.messages.len(), WINDOW);
+        }
     }
 
     #[test]

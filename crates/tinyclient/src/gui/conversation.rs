@@ -6,6 +6,7 @@
 //! the pictures). A thread is a second, dense `Pane` in the right pane.
 
 mod actions;
+pub(super) use actions::message_edit_allowed;
 mod busy;
 pub(super) mod draw;
 mod forum;
@@ -237,6 +238,20 @@ struct ReadMark {
     /// The first frame after the mark records where the list sat. A later move is a scroll.
     armed: bool,
     held_at: Option<(usize, f32)>,
+}
+
+impl ReadMark {
+    fn hold(&mut self) {
+        // Invalidate the old high-water mark as well as any delayed send.
+        *self = Self { suppress: true, ..Self::default() };
+    }
+
+    fn failed(&mut self, at: Instant) {
+        if self.at == Some(at) {
+            // Keep the throttle, but let the next observation retry this rank.
+            self.sent = None;
+        }
+    }
 }
 
 /// Selected text, by message and place in it rather than by anything drawn, so it outlives
@@ -1565,16 +1580,15 @@ impl Pane {
             self.hold = self.held_place();
         }
         self.window.merge(page, messages, older, newer);
-        let keep = match purpose {
-            Purpose::Older => 0,
-            Purpose::Around | Purpose::Jump(_) => {
+        match &purpose {
+            Purpose::Older => self.window.trim(0),
+            Purpose::Around => {
                 let at = reading.as_ref().and_then(|message| self.window.position(&message.id));
-                at.unwrap_or(self.window.messages.len() / 2)
+                self.window.trim(at.unwrap_or(self.window.messages.len() / 2));
             }
-            Purpose::Restore(ref id, _) => self.window.position(id).unwrap_or(self.window.messages.len() / 2),
-            _ => self.window.messages.len().saturating_sub(1),
-        };
-        self.window.trim(keep);
+            Purpose::Jump(id) | Purpose::Restore(id, _) => self.window.trim_to_message(id),
+            _ => self.window.trim(self.window.messages.len().saturating_sub(1)),
+        }
         // A thread keeps its root at the very top; stepping off it would hide what the thread is.
         // Only ever set here: a later page landing must not wipe a step this release still owes.
         if from_release && !self.is_thread() {
@@ -1965,6 +1979,7 @@ impl Pane {
     fn landed(&mut self, file: &MediaFile, fresh: bool, cx: &mut Context<Self>) {
         if file.path.is_some() || file.failed.is_some() {
             self.fetching.remove(&file.id);
+            self.stream_progress.remove(&file.id);
         }
         if let Some(path) = &file.path {
             if fresh && self.known.get(&file.id) == Some(path) {
@@ -2140,6 +2155,14 @@ impl Pane {
         .detach();
     }
 
+    fn download_failed(&mut self, id: &str, reason: &str, cx: &mut Context<Self>) {
+        if self.fetching.contains(id) && !self.known.contains_key(id) {
+            let mut file = MediaFile::new(id, protocol::MediaKind::File);
+            file.failed = Some(reason.to_owned());
+            self.landed(&file, false, cx);
+        }
+    }
+
     fn fetch(&mut self, ids: Vec<String>, size: Option<u32>, retry: bool, cx: &mut Context<Self>) {
         if self.is_gated() {
             return;
@@ -2148,25 +2171,34 @@ impl Pane {
             return;
         };
         self.fetching.extend(ids.iter().filter(|id| !self.known.contains_key(*id)).cloned());
-        let asked = ids.clone();
-        let request = Request::Fetch { retry, size, span: None, account: account.clone(), ids };
+        for batch in fetch_batches(&ids) {
+            self.fetch_batch(account.clone(), batch.to_vec(), size, retry, cx);
+        }
+    }
+
+    fn fetch_batch(
+        &mut self,
+        account: protocol::AccountKey,
+        asked: Vec<String>,
+        size: Option<u32>,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let request = Request::Fetch { retry, size, span: None, account: account.clone(), ids: asked.clone() };
         cx.spawn(async move |this, cx| {
             let answer = ask_async(request).await;
-            let Ok(Response::Media { files }) = answer else {
-                let _ = this.update(cx, |this, cx| {
-                    if this.key().map(Key::account) != Some(account) {
-                        return;
-                    }
-                    for id in &asked {
-                        this.fetching.remove(id);
-                    }
-                    cx.notify();
-                });
-                return;
-            };
             let _ = this.update(cx, |this, cx| {
                 if this.key().map(Key::account) != Some(account) {
                     return;
+                }
+                let files = match answer {
+                    Ok(Response::Media { files }) => files,
+                    _ => Vec::new(),
+                };
+                for id in &asked {
+                    if !files.iter().any(|file| &file.id == id) {
+                        this.download_failed(id, "The download could not start. Try again.", cx);
+                    }
                 }
                 // What is already on disk, or already known to have failed, is answered here;
                 // the rest arrives as changes.
@@ -2711,10 +2743,7 @@ impl Pane {
         if let Some(open) = self.open.as_mut() {
             open.last_read = previous;
         }
-        self.read.suppress = true;
-        self.read.armed = false;
-        self.read.held_at = None;
-        self.read.next = None;
+        self.read.hold();
         let top = self.list.logical_scroll_top();
         self.relay(self.pinned(), top);
         cx.notify();
@@ -2734,10 +2763,7 @@ impl Pane {
         if let Some(open) = self.open.as_mut() {
             open.last_read = previous;
         }
-        self.read.suppress = true;
-        self.read.armed = false;
-        self.read.held_at = None;
-        self.read.next = None;
+        self.read.hold();
         let top = self.list.logical_scroll_top();
         self.relay(false, top);
         let message_id = message.id.clone();
@@ -2793,9 +2819,13 @@ impl Pane {
         };
         let request = Request::MarkRead { conversation, message_id: order.5.clone() };
         self.read.sent = Some(order);
-        self.read.at = Some(Instant::now());
-        cx.spawn(async move |_, _| {
-            let _ = ask_async(request).await;
+        let at = Instant::now();
+        self.read.at = Some(at);
+        self.read.next = None;
+        cx.spawn(async move |this, cx| {
+            if !matches!(ask_async(request).await, Ok(Response::Ok)) {
+                let _ = this.update(cx, |this, _| this.read.failed(at));
+            }
         })
         .detach();
     }
@@ -4977,9 +5007,24 @@ pub(crate) fn prove_return_to_bottom() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// chatd takes at most one page of IDs per Fetch. Match each reply to just its page.
+fn fetch_batches(ids: &[String]) -> impl Iterator<Item = &[String]> {
+    ids.chunks(PAGE_LIMIT as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_media_batch_reaches_chatd_in_full_including_the_last_partial_page() {
+        let limit = PAGE_LIMIT as usize;
+        let ids: Vec<_> = (0..2 * limit + 1).map(|index| format!("d{index}")).collect();
+        let batches: Vec<_> = fetch_batches(&ids).collect();
+        assert_eq!(batches.iter().map(|batch| batch.len()).collect::<Vec<_>>(), [limit, limit, 1]);
+        assert_eq!(batches.concat(), ids);
+        assert_eq!(fetch_batches(&[]).count(), 0);
+    }
 
     /// `polish/01` §5: with nothing open, the conversation region names every network the window
     /// offers, each by `Network::label`, in `layout::NETWORK_ORDER`. The old line named four and
@@ -5101,6 +5146,23 @@ mod tests {
         assert!((offset - (47. * 5. - 200.)).abs() < 0.01);
         // Too little history above: the top of what is held.
         assert_eq!(place(landing(900., 600., 2, |_| 40.)), Some((0, 0.)));
+    }
+
+    #[test]
+    fn manual_unread_and_failed_writes_release_the_read_watermark() {
+        let mut read = super::ReadMark::default();
+        let row = protocol::Message::plain("1", "Mara", "ok", 1, false).rank();
+        read.sent = Some(row.clone());
+        read.next = Some("2".into());
+        read.hold();
+        assert!(read.sent.is_none() && read.next.is_none() && read.suppress);
+        let first = std::time::Instant::now();
+        read.at = Some(first);
+        read.sent = Some(row);
+        read.failed(first + std::time::Duration::from_secs(1));
+        assert!(read.sent.is_some(), "a stale failure must not rewind a newer send");
+        read.failed(first);
+        assert!(read.sent.is_none());
     }
 
     #[test]

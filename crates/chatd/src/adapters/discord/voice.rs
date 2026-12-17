@@ -346,13 +346,34 @@ struct StreamSlot {
     drop: bool,
     /// Post a small preview to Discord. A watch leg never does.
     preview: bool,
-    /// When the last preview was posted. `None` until the stream exists.
+    /// When the last preview was queued. Turning previews off also cancels that job.
     preview_at: Option<Instant>,
     viewer_ids: Vec<String>,
     paused: bool,
 }
 
 impl StreamSlot {
+    fn set_preview(&mut self, enabled: bool) {
+        self.preview = enabled;
+        if !enabled {
+            self.preview_at = None;
+        }
+    }
+
+    fn queue_preview(&mut self, now: Instant) -> Option<(String, Instant)> {
+        if !self.preview || self.drop || self.key.is_empty()
+            || self.preview_at.is_some_and(|at| now.saturating_duration_since(at) < PREVIEW_EVERY)
+        {
+            return None;
+        }
+        self.preview_at = Some(now);
+        Some((self.key.clone(), now))
+    }
+
+    fn can_post(&self, queued: &(String, Instant)) -> bool {
+        self.preview && !self.drop && self.key == queued.0 && self.preview_at == Some(queued.1)
+    }
+
     fn open(key: String, preview: bool) -> Self {
         Self {
             key,
@@ -1453,12 +1474,18 @@ impl Discord {
             Picture::Share { on: true, preview } => {
                 let (guild, channel) = {
                     let mut state = lock(&self.state);
+                    if let Some(slot) = state.voice.share.as_mut().filter(|slot| !slot.drop) {
+                        slot.set_preview(preview);
+                        let upload = slot.queue_preview(Instant::now());
+                        drop(state);
+                        if let Some(job) = upload {
+                            self.enqueue_bg(move |discord| discord.post_preview(&job));
+                        }
+                        return;
+                    }
                     let Some(call) = state.voice.call.as_ref() else {
                         return;
                     };
-                    if state.voice.share.as_ref().is_some_and(|slot| !slot.drop) {
-                        return;
-                    }
                     let guild = call.guild.clone();
                     let channel = call.conversation.clone();
                     state.voice.share = Some(StreamSlot::open(String::new(), preview));
@@ -1589,10 +1616,7 @@ impl Discord {
                 } else if fits {
                     let slot = state.voice.share.as_mut().expect("the share was just found");
                     note_stream(slot, &made);
-                    if slot.preview && slot.preview_at.is_none() && !slot.key.is_empty() {
-                        slot.preview_at = Some(Instant::now());
-                        upload = Some(slot.key.clone());
-                    }
+                    upload = slot.queue_preview(Instant::now());
                     StreamNext::Flush(StreamTarget::Share)
                 } else {
                     StreamNext::Quiet
@@ -1832,7 +1856,7 @@ impl Discord {
     /// minutes. Nothing here runs at sign-in: there is no call yet, so no request and nothing kept.
     fn note_previews(&self) {
         let (due, refresh) = {
-            let state = lock(&self.state);
+            let mut state = lock(&self.state);
             let Some(call) = &state.voice.call else {
                 return;
             };
@@ -1849,9 +1873,7 @@ impl Discord {
                     due.push((key, id.clone()));
                 }
             }
-            let refresh = state.voice.share.as_ref().and_then(|slot| {
-                (slot.preview && !slot.key.is_empty() && slot.preview_at.is_some_and(|at| at.elapsed() >= PREVIEW_EVERY)).then(|| slot.key.clone())
-            });
+            let refresh = state.voice.share.as_mut().and_then(|slot| slot.queue_preview(Instant::now()));
             (due, refresh)
         };
         for (key, user) in due {
@@ -1862,12 +1884,6 @@ impl Discord {
             self.enqueue_bg(move |discord| discord.fetch_preview(&key, &user));
         }
         if let Some(key) = refresh {
-            {
-                let mut state = lock(&self.state);
-                if let Some(slot) = state.voice.share.as_mut() {
-                    slot.preview_at = Some(Instant::now());
-                }
-            }
             self.enqueue_bg(move |discord| discord.post_preview(&key));
         }
     }
@@ -1895,9 +1911,17 @@ impl Discord {
         self.roster();
     }
 
-    fn post_preview(&self, key: &str) {
+    fn post_preview(&self, job: &(String, Instant)) {
+        let permitted = || lock(&self.state).voice.share.as_ref().is_some_and(|slot| slot.can_post(job));
+        if !permitted() {
+            return;
+        }
         let thumbnail = self.ctx.share_frame().and_then(|path| jpeg_uri(&path)).unwrap_or_else(tiny_jpeg);
-        let path = format!("/streams/{key}/preview");
+        // The share can change while the thumbnail is being read and encoded.
+        if !permitted() {
+            return;
+        }
+        let path = format!("/streams/{}/preview", job.0);
         if let Err(err) = self.rest.call("POST", &path, Some(json!({ "thumbnail": thumbnail }))) {
             tracing::warn!("chatd: discord stream preview was not posted ({err})");
         }
@@ -2378,6 +2402,24 @@ fn tiny_jpeg() -> String {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn switching_preview_off_invalidates_queued_uploads_and_stops_refreshes() {
+        let now = Instant::now();
+        let mut slot = StreamSlot::open("key".into(), true);
+        let queued = slot.queue_preview(now).unwrap();
+        assert!(slot.can_post(&queued));
+        assert!(slot.queue_preview(now).is_none());
+        slot.set_preview(false);
+        assert!(!slot.can_post(&queued));
+        assert!(slot.queue_preview(now + PREVIEW_EVERY * 2).is_none());
+        slot.set_preview(true);
+        let fresh = slot.queue_preview(now + PREVIEW_EVERY * 2).unwrap();
+        assert!(!slot.can_post(&queued));
+        assert!(slot.can_post(&fresh));
+        slot.drop = true;
+        assert!(!slot.can_post(&fresh));
+    }
 
     #[test]
     fn a_public_key_is_posted_as_standard_base64() {

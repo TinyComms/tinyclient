@@ -141,7 +141,12 @@ impl Shell {
         // Search, pins, threads and the network's own actions: the desktop's More, as a sheet.
         let more = action("phone-more", "icons/ellipsis.svg")
             .aria_label("More conversation actions")
-            .on_click(cx.listener(|this, _, _, cx| this.set_header_more(true, cx)));
+            .on_click(cx.listener(|this, _, window, cx| {
+                // Back belongs to the visible sheet, even when the composer
+                // underneath it was the last field to receive keyboard input.
+                window.focus(&this.focus, cx);
+                this.set_header_more(true, cx);
+            }));
         let actions = [call.is_some(), meeting.is_some(), add_people.is_some(), members.is_some(), details.is_some(), true]
             .into_iter().filter(|&shown| shown).count();
         let room = width - 6. - size - 10. - tokens::TOUCH * (1 + actions) as f32;

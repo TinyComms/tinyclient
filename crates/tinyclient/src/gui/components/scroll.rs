@@ -74,11 +74,22 @@ impl ScrollTarget {
     }
 }
 
+pub(super) const TRACK_WIDTH: f32 = 14.;
+
 #[derive(Clone, Copy)]
 struct Drag {
     horizontal: bool,
-    start_mouse: f32,
-    start_offset: f32,
+    grab: f32,
+}
+
+impl Drag {
+    // Keep the same point of the thumb under the pointer when measured rows
+    // replace estimates. Both directions use the current scrollable range.
+    fn offset(self, position: f32, extent: f32, length: f32, limit: f32) -> f32 {
+        let travel = extent - length;
+        if travel <= 0. { return 0.; }
+        -((position - self.grab * length) / travel).clamp(0., 1.) * limit
+    }
 }
 
 #[derive(Default)]
@@ -132,8 +143,8 @@ fn compute_tracks(
             )
         } else {
             Bounds::new(
-                point(bounds.right() - px(14.), bounds.top() + px(3.)),
-                size(px(14.), px(track_len)),
+                point(bounds.right() - px(TRACK_WIDTH), bounds.top() + px(3.)),
+                size(px(TRACK_WIDTH), px(track_len)),
             )
         };
         tracks.push(Track {
@@ -346,17 +357,10 @@ impl RenderOnce for ScrollFrame {
                         if position >= track.at && position <= track.at + track.length {
                             down_target.dragging(true);
                             window.capture_pointer(hitbox.id);
-                            let (offset, _, _) = down_target.geometry();
-                            let (start_offset, start_mouse) = if track.horizontal {
-                                (f32::from(offset.x), f32::from(event.position.x))
-                            } else {
-                                (f32::from(offset.y), f32::from(event.position.y))
-                            };
                             down_pointer.update(cx, |state, _| {
                                 state.drag = Some(Drag {
                                     horizontal: track.horizontal,
-                                    start_mouse,
-                                    start_offset,
+                                    grab: (position - track.at) / track.length,
                                 });
                                 state.drag_target = Some(down_target.clone());
                             });
@@ -424,22 +428,12 @@ impl RenderOnce for ScrollFrame {
                         let Some(track) = tracks.iter().find(|track| track.horizontal == drag.horizontal) else {
                             return;
                         };
-                        let travel = f32::from(if drag.horizontal {
-                            track.track.size.width
+                        let (position, extent) = if drag.horizontal {
+                            (event.position.x - track.track.left(), track.track.size.width)
                         } else {
-                            track.track.size.height
-                        }) - track.length;
-                        if travel <= 0. || track.limit <= 0. {
-                            return;
-                        }
-                        let mouse = f32::from(if drag.horizontal {
-                            event.position.x
-                        } else {
-                            event.position.y
-                        });
-                        let delta = mouse - drag.start_mouse;
-                        let value = (drag.start_offset - (delta / travel) * track.limit)
-                            .clamp(-track.limit, 0.);
+                            (event.position.y - track.track.top(), track.track.size.height)
+                        };
+                        let value = drag.offset(position.into(), extent.into(), track.length, track.limit);
                         let (mut offset, _, _) = move_target.geometry();
                         if drag.horizontal {
                             offset.x = px(value);
@@ -606,6 +600,17 @@ mod tests {
         frame_focus_ring, mouse_press_focuses_scroll_frame, scrollbar_mouseup_releases_pointer,
         scrollbar_press_focuses_frame, thumb,
     };
+    #[test]
+    fn a_resize_during_drag_preserves_grab_and_immediate_reversal() {
+        let drag = super::Drag { horizontal: false, grab: 0.5 };
+        // Track shrinks from 1000 to 800 pixels of content range.
+        assert_eq!(drag.offset(190., 200., 20., 800.), -800.);
+        assert!(drag.offset(189., 200., 20., 800.) > -800.);
+        assert_eq!(drag.offset(10., 200., 20., 800.), 0.);
+        assert!(drag.offset(11., 200., 20., 800.) < 0.);
+        assert_eq!(drag.offset(100., 200., 40., 1200.), -600.);
+    }
+
     #[test]
     fn thumb_tracks_endpoints_and_clamps() {
         assert_eq!(thumb(200., 200., 600., 0.), (0., 50.));

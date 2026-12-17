@@ -80,7 +80,10 @@ fn text_row(shell: &Shell, chat: &Rc<Conversation>, draggable: bool, cx: &mut Co
     }
     let menu_id = key.id.clone();
     let mut row = row
-        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select(key.clone(), &title, cx)))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+            this.select(key.clone(), &title, cx);
+            this.focus_picked_chat(&key, window, cx);
+        }))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
             this.tiny_open_float(Float::TextChannel { id: menu_id.clone(), at: event.position }, cx);
         }));
@@ -159,11 +162,58 @@ pub(super) fn seat_glyphs(seat: &TinySeat) -> Vec<(&'static str, gpui::Rgba, &'s
 }
 
 impl Shell {
+    pub(super) fn tiny_cached_name(&self) -> String {
+        self.tiny_state.account.as_ref()
+            .and_then(|key| self.snapshot.as_ref()?.account(key))
+            .map(|status| status.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Tiny server".to_owned())
+    }
+
+    fn tiny_retry_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let detail = self.tiny_state.error.clone()?;
+        let account = self.tiny_state.account.clone()?;
+        Some(div().px(px(theme::PANE_PAD)).py(px(8.)).flex().flex_col().gap(px(6.))
+            .child(div().whitespace_normal().type_small().text_color(theme::danger()).child(detail))
+            .child(crate::gui::components::button("tiny-refresh", crate::gui::components::ButtonKind::Secondary, "Retry")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tiny_state.retry_count = 0;
+                    this.fetch(account.clone(), None, cx);
+                    cx.notify();
+                })))
+            .into_any_element())
+    }
+
+    /// The local tree is independent of the community request. Keep the
+    /// channels usable even if a slow server never returns its member list.
+    pub(in crate::gui) fn tiny_cached_rows(&self, recent: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if super::loading::shot_loading() { return None; }
+        let mut channels = channels_in_server(&self.tiny_chats());
+        if channels.is_empty() && self.tiny_state.error.is_none() { return None; }
+        let mut list = div().id(if recent { "tiny-recent" } else { "tiny-local" })
+            .size_full().overflow_y_scroll().pt(px(4.)).pb(px(12.)).flex().flex_col();
+        if recent {
+            channels.sort_by_key(|row| std::cmp::Reverse(row.updated));
+            channels.truncate(8);
+            if !channels.is_empty() {
+                list = list.child(div().px(px(theme::PANE_PAD)).py(px(12.)).type_title().child("Recent channels"));
+            }
+        } else {
+            list = list.children(self.tiny_retry_row(cx));
+        }
+        for chat in &channels {
+            list = list.child(text_row(self, chat, false, cx).flex_none());
+        }
+        if recent && channels.is_empty() { return None; }
+        let id = if recent { "tiny-recent-frame" } else { "tiny-local-frame" };
+        Some(crate::gui::components::scroll::scroll_page(id, list).into_any_element())
+    }
+
     /// The sidebar's title strip on a Tiny server: the server's icon and name, which open its
     /// menu.
     pub(in crate::gui) fn tiny_header(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let page = self.tiny_page_facts();
-        let name = page.as_ref().map(|page| page.name.clone()).unwrap_or_else(|| "Tiny server".to_owned());
+        let name = page.as_ref().map(|page| page.name.clone()).unwrap_or_else(|| self.tiny_cached_name());
         let phone = phone::active();
         let size = if phone { 30. } else { 24. };
         // Before the server answers there is no icon to show: the network's mark stands in, as
@@ -214,11 +264,7 @@ impl Shell {
     /// place.
     pub(in crate::gui) fn tiny_directory(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(page) = self.tiny_page_facts() else {
-            let Some(detail) = self.tiny_state.error.clone() else {
-                return self.tiny_loading_column();
-            };
-            let line = div().px(px(theme::PANE_PAD)).pt(px(12.)).whitespace_normal();
-            return line.type_small().text_color(theme::danger()).child(detail).into_any_element();
+            return self.tiny_cached_rows(false, cx).unwrap_or_else(|| self.tiny_loading_column());
         };
         let chats = self.tiny_chats();
         let text_channels = channels_in_server(&chats);
@@ -236,6 +282,7 @@ impl Shell {
             phone::active(),
         );
         let mut list = div().id("tiny-channels").size_full().overflow_y_scroll().pt(px(4.)).pb(px(12.)).flex().flex_col();
+        list = list.children(self.tiny_retry_row(cx));
         let channel_drag = page.may.layout && page.community.has(TINY_FEATURE_CHANNEL_LAYOUT);
         // Fallback for servers whose `TinyCommunity.channels` is empty while the store still has
         // text channels.

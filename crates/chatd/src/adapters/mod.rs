@@ -1907,12 +1907,13 @@ pub enum Command {
     /// the original a picture's viewer opened, and records each as the cache would. Telegram
     /// also takes it as what is on screen: a picture a message shows goes ahead of those that
     /// are not, even one no page has named yet. Others ignore it.
-    Wanted(Vec<String>),
+    Wanted { ids: Vec<String>, retry: bool, conversation: Option<Key> },
     /// A byte range `[start, end)` of files the player asked for (`Fetch { span }`), for
     /// progressive/ranged playback without downloading the entire file first.
     WantedSpan {
         ids: Vec<String>,
         span: (u64, u64),
+        conversation: Option<Key>,
     },
     /// The user stopped the download of this file (`Request::CancelDownload`). An adapter that
     /// fetches files over its own session stops at the piece on its way and keeps nothing of

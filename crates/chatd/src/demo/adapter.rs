@@ -1819,7 +1819,7 @@ impl Demo {
             | Command::FollowLink { .. }
             | Command::Draft { .. }
             | Command::Watch(_)
-            | Command::Wanted(_)
+            | Command::Wanted { .. }
             | Command::WantedSpan { .. }
             | Command::CancelDownload { .. }
             | Command::TelegramCallSignal { .. }

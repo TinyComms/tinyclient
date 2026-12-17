@@ -1816,14 +1816,17 @@ impl Slack {
         // The huddle's own message as Slack changes it: who joined, who left, that it ended.
         // Read before the shell is told, so the row already says it when it is read again.
         self.rooms_read(channel, std::slice::from_ref(inner));
-        let root = inner["thread_ts"].as_str().unwrap_or(&message.id);
-        let reply = root != message.id;
-        let in_channel = !reply || inner["subtype"] == "thread_broadcast";
-        let places = [Some(thread_id(channel, root)), in_channel.then(|| channel.to_owned())];
-        for place in places.into_iter().flatten() {
-            let Some(stored) = self.ctx.stored_message(&place, &message.id)? else {
-                continue;
-            };
+        // chat.update can omit the broadcast flags and thread_ts. Only broadcast
+        // replies carry a quote in the channel. Use it to find the existing thread
+        // without ever inserting a thread-only reply into its parent channel.
+        let parent = self.ctx.stored_message(channel, &message.id)?;
+        let root = inner["thread_ts"].as_str()
+            .or_else(|| parent.as_ref()?.reply_to.as_ref().map(|quote| quote.id.as_str()))
+            .unwrap_or(&message.id);
+        let thread = thread_id(channel, root);
+        let reply = self.ctx.stored_message(&thread, &message.id)?;
+        for (place, stored) in [(thread.as_str(), reply), (channel, parent)] {
+            let Some(stored) = stored else { continue };
             let mut message = message.clone();
             message.reply_to = stored.reply_to;
             message.client_id = stored.client_id;
@@ -1834,7 +1837,7 @@ impl Slack {
             if inner["reactions"].is_null() && !message.deleted {
                 message.reactions = stored.reactions;
             }
-            self.ctx.message(&place, &message)?;
+            self.ctx.message(place, &message)?;
         }
         Ok(())
     }

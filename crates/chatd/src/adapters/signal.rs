@@ -5234,7 +5234,7 @@ fn serve(account: &Arc<Account>, command: Command) {
         Command::Handoff { conversation_id, reply } => {
             let _ = reply.send(call_link_handoff(account, &conversation_id));
         }
-        Command::Wanted(ids) | Command::WantedSpan { ids, .. } => wanted(account, &ids),
+        Command::Wanted { ids, .. } | Command::WantedSpan { ids, .. } => wanted(account, &ids),
         Command::SearchShared { conversation_id, kind, before, limit, reply } => {
             let _ = reply.send(shared(account, &conversation_id, kind, before.as_deref(), limit));
         }
