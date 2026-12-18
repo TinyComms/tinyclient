@@ -370,6 +370,13 @@ pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
                             shell.open_listed(row, cx);
                         }
                     }
+                    // `activity:<n>`: a click on the Nth row of the Inbox's Activity feed.
+                    Some(("activity", ix)) => {
+                        match ix.parse::<usize>().ok().and_then(|ix| shell.sidebar_state.activity_items.get(ix).cloned()) {
+                            Some(item) => shell.open_activity_item(item, cx),
+                            None => tracing::warn!("shot: no activity item {ix}"),
+                        }
+                    }
                     // `profile:<person id>`: a tap on someone of the open conversation, as on a
                     // member's row (over Members, the Profile is pushed on it).
                     Some(("profile", id)) => {
@@ -385,6 +392,9 @@ pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
                         None => tracing::warn!("shot: no demo conversation {id}"),
                     },
                     _ => match step.as_str() {
+                        // Changes nothing: the log line written after every step is what records
+                        // what is on screen, for a scenario that waits on work that finished late.
+                        "state" => {}
                         "members" => shell.toggle_member_list(cx),
                         "details" => shell.toggle_details(cx),
                         "back" => shell.travel(true, cx),
