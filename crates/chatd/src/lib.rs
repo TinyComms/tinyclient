@@ -18,6 +18,7 @@ pub mod recorder;
 pub mod server;
 pub mod sendtime;
 pub mod session;
+pub mod slack_fake;
 pub mod store;
 pub mod tls;
 pub mod transfer;

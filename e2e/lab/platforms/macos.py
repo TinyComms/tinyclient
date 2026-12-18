@@ -35,14 +35,15 @@ def run(ctx):
         raise RuntimeError("the Mac scripts assume the work folder %s; hosts.json says %s" % (_mac.WORK, host.get("work")))
     run_id = "macos-%s-%s" % (ctx.app_sha[:7], ctx.label)
     started = time.time()
+    gui_shot = ctx.scenario.get("build") == "gui-shot"
 
     _mac.ship_scripts(host)
     remote_tar = "/tmp/lab-src-%s.tar" % ctx.app_sha[:7]
     _mac.put(host, ctx.source_tar, remote_tar)
 
-    log("building the macOS app on the Mac (release profile: gui + chatd + mediad)")
+    log("building the macOS app on the Mac (%s: gui + chatd + mediad)" % ("debug gui-shot" if gui_shot else "release profile"))
     t = time.time()
-    code, text = _mac.remote(host, _read("build-macos.sh"), {"SRC_TAR": remote_tar, "RUN": run_id}, log, timeout=int(host.get("build_timeout", 3600)))
+    code, text = _mac.remote(host, _read("build-macos.sh"), {"SRC_TAR": remote_tar, "RUN": run_id, "FLAVOUR": "gui-shot" if gui_shot else "release"}, log, timeout=int(host.get("build_timeout", 3600)))
     build_log = os.path.join(ctx.out_dir, "build.log")
     with open(build_log, "w", encoding="utf-8") as f:
         f.write(text)
@@ -76,7 +77,10 @@ def run(ctx):
             logs.append(os.path.join(out, name))
     recording, steps = os.path.join(out, "recording.mp4"), os.path.join(out, "steps.jsonl")
     rc = _mac.value(text, "DRIVER_RC")
+    note = "driver exit %s; adapter total %.0f s" % (rc or "?", time.time() - started)
+    if gui_shot:
+        note = "a debug gui-shot build (the --shot harness), not the shipped binary; " + note
     return common.Outcome(
         passed=(rc == "0"), recording=recording if os.path.isfile(recording) else "",
         steps=steps if os.path.isfile(steps) else "", seconds=float(_mac.value(text, "SECONDS") or 0),
-        logs=logs, binary_sha256=binary, note="driver exit %s; adapter total %.0f s" % (rc or "?", time.time() - started))
+        logs=logs, binary_sha256=binary, note=note)
