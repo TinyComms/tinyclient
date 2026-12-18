@@ -1655,26 +1655,35 @@ impl Shell {
 
     /// Opens the channel an activity happened in, then the thread beside it. The thread pane is
     /// drawn from the message the thread grew out of, which the channel's own history holds under
-    /// the id the thread id encodes.
+    /// the id the thread id encodes. That history may not have arrived when the click lands, so
+    /// the root is asked for again until the channel's backfill has stored it.
     fn open_activity_thread(&mut self, conversation: Key, thread: String, title: &str, cx: &mut Context<Self>) {
         self.open_resolved_link(conversation.clone(), None, title, cx);
         let Some(root_id) = thread_root(&thread) else {
             return;
         };
-        let request = Request::Messages { conversation: conversation.clone(), page: Page::Around { id: root_id.clone() }, limit: 5 };
         cx.spawn(async move |this, cx| {
-            let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
-            let _ = this.update(cx, |this, cx| {
-                let Ok(Response::Messages { messages, .. }) = answer else {
-                    return;
+            for attempt in 0..20 {
+                let request = Request::Messages {
+                    conversation: conversation.clone(),
+                    page: Page::Around { id: root_id.clone() },
+                    limit: 5,
                 };
-                let Some(root) = messages.into_iter().find(|message| message.id == root_id) else {
-                    return;
-                };
-                // The thread belongs to the conversation on show: a click that raced a switch
-                // opened another one, and this thread is not its.
-                this.open_thread_of(conversation, Rc::new(root), cx);
-            });
+                let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
+                if let Ok(Response::Messages { messages, .. }) = answer {
+                    if let Some(root) = messages.into_iter().find(|message| message.id == root_id) {
+                        let _ = this.update(cx, |this, cx| {
+                            // The thread belongs to the conversation on show: a click that raced a
+                            // switch opened another one, and this thread is not its.
+                            this.open_thread_of(conversation, Rc::new(root), cx);
+                        });
+                        return;
+                    }
+                }
+                if attempt < 19 {
+                    cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                }
+            }
         })
         .detach();
     }
