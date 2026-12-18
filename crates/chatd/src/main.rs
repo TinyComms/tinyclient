@@ -1239,6 +1239,17 @@ fn main() -> io::Result<()> {
     }
     let _log = protocol::log_policy::install("chatd", protocol::log_policy::LogPolicy::from_env());
     protocol::crash::install_panic_hook("chatd");
+    // The lab's inbox-thread-activity scenario: a loopback fake Slack for the real window to
+    // drive through this core. A build without it serves an empty scratch store and stays up.
+    if chatd::slack_fake::requested() {
+        match chatd::slack_fake::start() {
+            Ok(fake) => tracing::warn!("chatd: fake Slack at {} ({})", fake.api, fake.socket),
+            Err(err) => {
+                eprintln!("slack-fake: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     let dir = protocol::support_dir();
     let demo = chatd::demo::requested(std::env::args());
     let seed_dir = dir.clone();
