@@ -5,9 +5,9 @@ the token service, authz, trouter's socket, the registrar, the teams list, the c
 middle tier. The answers have the shape of the hand-written payloads in crates/chatd/tests/fixtures/teams/,
 which tests/teams.rs replays the same way. Nothing here reaches Microsoft.
 
-Two teams are listed. Locked says its members may not delete channels
+Three teams are listed. Locked says its members may not delete channels
 (`memberSettings.allowDeleteChannels`); Platform's listing says nothing against it, which the
-adapter reads as allowed. Neither lets General be deleted. Ben mentioned me in Deploys and in
+adapter reads as allowed. Retired is archived, so its channel Notes may not be renamed. Neither lets General be deleted. Ben mentioned me in Deploys and in
 Plans, so each carries a mention and stands in the window's Inbox, where the rename and the
 delete are on camera. One unread group chat gives the Inbox one more row.
 
@@ -37,6 +37,8 @@ PLATFORM = "19:platform0general@thread.tacv2"
 DEPLOYS = "19:platform0deploys@thread.tacv2"
 LOCKED = "19:locked0general@thread.tacv2"
 PLANS = "19:locked0plans@thread.tacv2"
+RETIRED = "19:retired0general@thread.tacv2"
+NOTES = "19:retired0notes@thread.tacv2"
 CHAT = "19:lab0crew@thread.v2"
 # Teams' Activity stream, where its notifications arrive.
 ACTIVITY = "48:notifications"
@@ -61,9 +63,9 @@ def iso(ms):
 def teams_fixture():
     lock = Lock()
     asked = []
-    titles = {PLATFORM: "General", DEPLOYS: "Deploys", LOCKED: "General", PLANS: "Plans"}
+    titles = {PLATFORM: "General", DEPLOYS: "Deploys", LOCKED: "General", PLANS: "Plans", RETIRED: "General", NOTES: "Notes"}
     # Each team's channels in Teams' order (General first). A channel made while the run is on is Platform's.
-    channels = {PLATFORM: [PLATFORM, DEPLOYS], LOCKED: [LOCKED, PLANS]}
+    channels = {PLATFORM: [PLATFORM, DEPLOYS], LOCKED: [LOCKED, PLANS], RETIRED: [RETIRED, NOTES]}
     # Channels deleted, and the ones Teams refuses to delete.
     gone, refused = [], []
     said = int(time.time() * 1000) - 5 * 60_000
@@ -115,7 +117,11 @@ def teams_fixture():
             }
 
         return {
-            "teams": [team(PLATFORM, "Platform", {}), team(LOCKED, "Locked", {"memberSettings": {"allowDeleteChannels": False}})],
+            "teams": [
+                team(PLATFORM, "Platform", {}),
+                team(LOCKED, "Locked", {"memberSettings": {"allowDeleteChannels": False}}),
+                team(RETIRED, "Retired", {"isArchived": True}),
+            ],
             "chats": [{
                 "id": CHAT, "title": "Launch crew", "isOneOnOne": False, "isRead": False, "chatType": "chat",
                 "members": [{"mri": ME, "objectId": ME_ID, "role": "Admin"}, {"mri": BEN, "objectId": BEN_ID, "role": "Admin"}],

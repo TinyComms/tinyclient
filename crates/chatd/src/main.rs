@@ -11,6 +11,15 @@ fn main() -> io::Result<()> {
         print!("{}", chatd::adapters::parity::markdown());
         return Ok(());
     }
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    match protocol::extract_profile_arg(&cli_args) {
+        Ok(Some(profile)) => std::env::set_var(protocol::PROFILE_ENV, &profile),
+        Ok(None) => {}
+        Err(why) => {
+            let _ = writeln!(io::stderr(), "chatd: {why}");
+            std::process::exit(64);
+        }
+    }
     // The lab's device-transfer driver: two scratch transfer sessions and a mock Tiny server.
     if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("device-transfer") {
         if let Err(err) = chatd::transfer::prove_device_transfer() {

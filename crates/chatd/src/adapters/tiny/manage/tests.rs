@@ -758,6 +758,41 @@ fn community_loads_channels_with_categories_positions_overrides_and_permissions(
 }
 
 #[test]
+fn optional_requests_can_fail_without_hiding_the_directory() {
+    let base = serve(|request| {
+        let first = request.lines().next().unwrap_or("");
+        if first.starts_with("GET /v1/rooms ") || first.starts_with("GET /v1/members ") {
+            return http(200, "OK", "[]");
+        }
+        if first.starts_with("GET /v1/channels ") {
+            return http(200, "OK", r#"[{"id":"c","name":"General"}]"#);
+        }
+        if first.starts_with("GET /v1/invites ") || first.starts_with("GET /v1/audit?") {
+            return http(500, "Server error", "{}");
+        }
+        http(404, "Not found", "{}")
+    });
+    with_session(&base, "owner", |account| match community(&test_hub(), account) {
+        Response::TinyCommunity { community } => {
+            assert_eq!(community.channels[0].id, "c");
+            assert_eq!(community.unavailable, ["invites", "audit"]);
+        }
+        other => panic!("expected the available parts of the page, got {other:?}"),
+    });
+}
+
+#[test]
+fn a_failed_channel_refresh_is_not_an_empty_directory() {
+    for (status, body) in [(500, "{}"), (200, "{}"), (200, r#"[{"name":"no id"}]"#)] {
+        let base = serve(move |_| http(status, "Reply", body));
+        with_session(&base, "owner", |account| {
+            let saved = open(&account).unwrap();
+            assert!(channels_of(&saved).is_err());
+        });
+    }
+}
+
+#[test]
 fn community_loads_rooms_when_channels_route_answers_404() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let base = newer(OWNER, log);

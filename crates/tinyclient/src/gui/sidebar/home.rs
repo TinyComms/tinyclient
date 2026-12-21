@@ -4,7 +4,7 @@
 //! Meetings and teams. Slack's home is its workspace's tree (`tree.rs`). Rows are 48 and 28
 //! mixed, so the list is a GPUI `list` whose heights are known from each item's kind.
 
-use protocol::{Badge, Conversation, Folder, Key, MeetingEvent, Network, Space, Special};
+use protocol::{AccountStatus, Badge, Conversation, Folder, Key, Link, MeetingEvent, Network, Space, Special};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -63,6 +63,8 @@ pub enum Act {
     Discover,
     /// Join one server from that list. The id is a snowflake, never a URL.
     JoinFound(String),
+    /// The sheet that picks people for a new Messages group.
+    NewGroup,
 }
 
 /// A section of the Discord home the user can fold and move.
@@ -146,6 +148,7 @@ impl Item {
         match self {
             Item::Header { first: true, .. } => crate::gui::theme::SECTION_FIRST,
             Item::Header { first: false, .. } => crate::gui::theme::SECTION,
+            Item::Section { .. } if crate::gui::phone::active() => crate::gui::theme::row_height(crate::gui::theme::ROW_ONE),
             Item::Section { first: true, .. } => crate::gui::theme::SECTION_FIRST,
             Item::Section { first: false, .. } => crate::gui::theme::SECTION,
             Item::UnreadGroupHeader(_) => crate::gui::theme::row_height(32.),
@@ -410,11 +413,25 @@ pub fn servers(spaces: &[Space], folders: &[Folder], opened: &HashSet<String>, o
     let mut done: HashSet<&str> = HashSet::new();
     let news = |space: &Space| space.attention > 0 || space.unread;
     let wanted = |space: &Space| !unread || news(space) || open_space == Some(space.key.id.as_str());
-    for (index, space) in spaces.iter().enumerate() {
+    // Keep indices into the shell's mixed-network list. Look up each folder member
+    // by account and id without rescanning the list or cloning the servers.
+    let discord = spaces.iter().enumerate().filter(|(_, s)| s.key.network == Network::Discord);
+    let mut by_folder = HashMap::new();
+    let mut by_server = HashMap::new();
+    for folder in folders {
+        by_folder.entry((folder.key.account.as_str(), folder.key.id.as_str())).or_insert(folder);
+    }
+    if !folders.is_empty() {
+        for (index, space) in discord.clone() {
+            by_server.entry((space.key.account.as_str(), space.key.id.as_str())).or_insert((index, space));
+        }
+    }
+    for (index, space) in discord {
         if done.contains(space.key.id.as_str()) {
             continue;
         }
-        let folder = space.folder.as_ref().and_then(|id| folders.iter().find(|f| f.key.id == *id && f.key.account == space.key.account));
+        let account = space.key.account.as_str();
+        let folder = space.folder.as_deref().and_then(|id| by_folder.get(&(account, id)).copied());
         let Some(folder) = folder.filter(|folder| folder.spaces.len() > 1) else {
             done.insert(&space.key.id);
             if wanted(space) {
@@ -425,18 +442,14 @@ pub fn servers(spaces: &[Space], folders: &[Folder], opened: &HashSet<String>, o
         let members: Vec<(usize, &Space)> = folder
             .spaces
             .iter()
-            .filter_map(|id| spaces.iter().enumerate().find(|(_, s)| s.key.id == *id && s.key.account == space.key.account))
+            .filter_map(|id| by_server.get(&(account, id.as_str())).copied())
             .collect();
         for (_, member) in &members {
             done.insert(&member.key.id);
         }
         let open = opened.contains(&folder.key.id);
-        let children: Vec<(usize, &Space)> = members
-            .iter()
-            .copied()
-            .filter(|(_, s)| if open { wanted(s) } else { s.attention > 0 || open_space == Some(s.key.id.as_str()) })
-            .collect();
-        let hidden_news = members.iter().any(|(_, s)| news(s) && !children.iter().any(|(_, shown)| shown.key == s.key));
+        let shown = |s: &Space| if open { wanted(s) } else { s.attention > 0 || open_space == Some(s.key.id.as_str()) };
+        let hidden_news = members.iter().any(|(_, s)| news(s) && !shown(s));
         if unread && !members.iter().any(|(_, s)| news(s)) {
             continue;
         }
@@ -448,7 +461,7 @@ pub fn servers(spaces: &[Space], folders: &[Folder], opened: &HashSet<String>, o
         let mention = members.iter().any(|(_, s)| s.attention > 0) && hidden_news;
         out.push(Item::Folder { key: folder.key.clone(), name, color: folder.color, open, lit: hidden_news, mention });
         let color = folder.color.unwrap_or(0);
-        out.extend(children.into_iter().map(|(index, _)| Item::Space { index, child: Some(color), open: None }));
+        out.extend(members.into_iter().filter(|(_, s)| shown(s)).map(|(index, _)| Item::Space { index, child: Some(color), open: None }));
     }
     out
 }
@@ -490,10 +503,19 @@ pub fn signal(home: &Home) -> Vec<Item> {
     out
 }
 
-/// The Messages home: the phone's Archive and its Spam & blocked folder as rows when they hold
-/// something, then the chats.
-pub fn messages(home: &Home) -> Vec<Item> {
+/// Whether a network's home offers starting a group: a connected account of it may
+/// (`Capabilities::groups`). Absent, not disabled, everywhere else.
+pub fn offers_new_group(network: Network, accounts: &[AccountStatus]) -> bool {
+    accounts.iter().any(|account| account.key.network == network && account.link == Link::Connected && account.can.groups > 0)
+}
+
+/// The Messages home: "New group" on an account that may start one, then the phone's Archive and
+/// its Spam & blocked folder as rows when they hold something, then the chats.
+pub fn messages(home: &Home, new_group: bool) -> Vec<Item> {
     let mut out = Vec::new();
+    if new_group {
+        out.push(Item::Action { act: Act::NewGroup, icon: "icons/users.svg", words: "New group".into(), after: String::new(), dot: None });
+    }
     if home.archive_total > 0 {
         let names: Vec<&str> = home.archive.iter().take(3).map(|c| c.title.as_str()).collect();
         out.push(Item::Action { act: Act::Archive, icon: "icons/inbox.svg", words: "Archive".into(), after: names.join(", "), dot: None });
@@ -594,7 +616,7 @@ pub fn teams(home: &Home, spaces: &[Space], channels: &dyn Fn(&Key) -> Vec<Rc<Co
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::ConversationKind;
+    use protocol::{AccountKey, ConversationKind};
 
     fn key(id: &str) -> Key {
         Key { network: Network::Discord, account: "me".into(), id: id.into() }
@@ -684,6 +706,31 @@ mod tests {
         assert_eq!(more, 4);
         assert_eq!(shown_dms(&chats, true, false).0.len(), 14);
         assert_eq!(shown_dms(&chats, false, true).0.len(), 1);
+    }
+
+    #[test]
+    fn discord_rows_keep_global_indices_and_folder_order_across_mixed_networks() {
+        let mut other = space("first", None, 1, true);
+        other.key.network = Network::Slack;
+        let spaces = [
+            other,
+            space("last", Some("trail"), 0, false),
+            space("lobby", None, 1, true),
+            space("first", Some("trail"), 0, true),
+        ];
+        let mut wrong = folder("trail", &["lobby", "last"]);
+        wrong.key.account = "other".into();
+        let folders = [wrong, folder("trail", &["first", "missing", "last"])];
+        let open = HashSet::from(["trail".to_owned()]);
+        let rows = servers(&spaces, &folders, &open, None, false);
+        assert_eq!(shape(&rows, &spaces), ["vtrail", ".first", ".last", "lobby"]);
+        let indices: Vec<_> = rows.iter().filter_map(|row| match row {
+            Item::Space { index, .. } => Some(*index),
+            _ => None,
+        }).collect();
+        assert_eq!(indices, [3, 1, 2]);
+        let unread = servers(&spaces, &folders, &open, None, true);
+        assert_eq!(shape(&unread, &spaces), ["vtrail", ".first", "lobby"]);
     }
 
     #[test]
@@ -888,9 +935,46 @@ mod tests {
     #[test]
     fn messages_shows_the_phones_archive_and_spam_folders_when_they_hold_something() {
         let mut home = Home { chats: vec![chat("ana", 0)], ..Home::for_network(Network::Messages) };
-        assert_eq!(shape(&messages(&home), &[]), ["ana"]);
+        assert_eq!(shape(&messages(&home, false), &[]), ["ana"]);
         (home.archive_total, home.requests) = (1, 2);
-        assert_eq!(shape(&messages(&home), &[]), ["<Archive>", "<Spam & blocked>", "ana"]);
+        assert_eq!(shape(&messages(&home, false), &[]), ["<Archive>", "<Spam & blocked>", "ana"]);
+        // "New group" leads, above both.
+        assert_eq!(shape(&messages(&home, true), &[]), ["<New group>", "<Archive>", "<Spam & blocked>", "ana"]);
+    }
+
+    fn account(network: Network, link: Link, groups: u32) -> AccountStatus {
+        AccountStatus {
+            key: AccountKey { network, account: network.label().into() },
+            name: String::new(),
+            link,
+            detail: String::new(),
+            me: String::new(),
+            attention: 0,
+            unread: false,
+            reconnecting: false,
+            required: String::new(),
+            avatar: None,
+            presence: protocol::Presence::Unknown,
+            status: String::new(),
+            status_emoji: String::new(),
+            status_until: None,
+            can: protocol::Capabilities { groups, ..protocol::Capabilities::default() },
+            send_as: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_home_offers_a_new_group_only_where_a_connected_account_may_start_one() {
+        let able = account(Network::Messages, Link::Connected, 99);
+        assert!(offers_new_group(Network::Messages, &[able.clone()]));
+        // Signed out, offline, or an account that cannot start one: no row.
+        for unable in [account(Network::Messages, Link::SignedOut, 99), account(Network::Messages, Link::Offline, 99), account(Network::Messages, Link::Connected, 0)] {
+            assert!(!offers_new_group(Network::Messages, &[unable]));
+        }
+        // Another network's account says nothing for Messages.
+        assert!(!offers_new_group(Network::Messages, &[account(Network::Discord, Link::Connected, 9)]));
+        // Of two accounts, the one that may is enough.
+        assert!(offers_new_group(Network::Messages, &[account(Network::Messages, Link::Offline, 0), able]));
     }
 
     #[test]

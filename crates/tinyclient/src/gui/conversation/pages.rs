@@ -2,7 +2,7 @@
 //! History beyond it stays in chatd and is asked for a page at a time.
 
 use protocol::{MediaFile, Message, Page};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Most messages held. Scrolling further drops the far end.
@@ -52,7 +52,7 @@ impl Window {
     /// Takes chatd's answer to `page`. What the answer covers replaces what was held there, so
     /// edits, deletions and arrivals all land; the rest stays. An answer about somewhere the
     /// window does not reach replaces the window. Returns false when nothing changed.
-    pub fn merge(&mut self, page: &Page, found: Vec<Message>, older: bool, newer: bool) -> bool {
+    pub fn merge(&mut self, page: &Page, mut found: Vec<Message>, older: bool, newer: bool) -> bool {
         let first = found.first().map(order);
         let last = found.last().map(order);
         let held = |id: &str| self.messages.iter().find(|message| message.id == id).map(|m| order(m));
@@ -86,47 +86,38 @@ impl Window {
             && (before == self.messages.len() || after == self.messages.len())
             && !matches!(page, Page::Before { .. } | Page::After { .. });
 
-        let mut next = Vec::with_capacity(found.len() + before + after);
-        if !apart {
-            next.extend(self.messages[..before].iter().cloned());
-        }
         // An answer may reach a row past what it says it covers (201 rows for a limit of 200,
         // or the same row twice): the answer's copy is the one kept, once. A settled message
         // carrying `client_id` also replaces any held Pending/Failed row whose `id` is that
         // `client_id`, even when that held row sits outside `covered`.
         let mut answered: HashSet<String> = HashSet::with_capacity(found.len());
         let mut answered_clients: HashSet<String> = HashSet::new();
-        for message in &found {
+        found.retain(|message| {
             if let Some(client_id) = &message.client_id {
                 answered_clients.insert(client_id.clone());
             }
-        }
-        next.retain(|held: &Rc<Message>| {
-            !found.iter().any(|message| {
-                message.id == held.id
-                    || (held.state != protocol::SendState::Sent
-                        && message.client_id.as_deref() == Some(held.id.as_str()))
-            })
+            answered.insert(message.id.clone())
         });
-        for message in found {
-            if !answered.insert(message.id.clone()) {
-                continue;
-            }
-            // The same message keeps its allocation, so a row can tell cheaply that it did not change.
-            let same = self.messages.iter().find(|held| ***held == message);
-            next.push(same.cloned().unwrap_or_else(|| Rc::new(message)));
-        }
+        let keep = |held: &&Rc<Message>| {
+            !answered.contains(&held.id)
+                && (held.state == protocol::SendState::Sent || !answered_clients.contains(&held.id))
+        };
         let kept_before = !apart && before > 0;
         let kept_after = !apart && after > 0;
+        let mut next = Vec::with_capacity(found.len() + before + after);
+        if kept_before {
+            next.extend(self.messages[..before].iter().filter(keep).cloned());
+        }
+        // Compare the complete message only with its previous version. Searching every
+        // held row for every arrival was quadratic when refreshing a full window.
+        let by_id: HashMap<_, _> = self.messages.iter().map(|held| (held.id.as_str(), held)).collect();
+        for message in found {
+            // The same message keeps its allocation, so a row can tell cheaply that it did not change.
+            let same = by_id.get(message.id.as_str()).copied().filter(|held| ***held == message);
+            next.push(same.cloned().unwrap_or_else(|| Rc::new(message)));
+        }
         if kept_after {
-            let tail = self.messages[self.messages.len() - after..].iter();
-            next.extend(
-                tail.filter(|held| {
-                    !answered.contains(&held.id)
-                        && !(held.state != protocol::SendState::Sent && answered_clients.contains(&held.id))
-                })
-                .cloned(),
-            );
+            next.extend(self.messages[self.messages.len() - after..].iter().filter(keep).cloned());
         }
 
         let next_older = if kept_before { self.older } else { older };
@@ -139,6 +130,11 @@ impl Window {
         self.older = next_older;
         self.newer = next_newer;
         !unchanged
+    }
+
+    /// An explicit navigation target takes precedence over the previous viewport.
+    pub fn trim_to_message(&mut self, id: &str) {
+        self.trim(self.position(id).unwrap_or(self.messages.len() / 2));
     }
 
     /// Brings the window back under [`WINDOW`] by dropping the end farther from `keep`.
@@ -241,6 +237,19 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_keeps_its_target_even_when_the_old_viewport_was_at_the_opposite_end() {
+        for (id, range) in [(100, 70..=129), (401, 371..=430)] {
+            let mut window = Window::default();
+            window.merge(&Page::Newest, run(101..=400), true, true);
+            let id = id.to_string();
+            window.merge(&Page::Around { id: id.clone() }, run(range), true, true);
+            window.trim_to_message(&id);
+            assert!(window.position(&id).is_some());
+            assert_eq!(window.messages.len(), WINDOW);
+        }
+    }
+
+    #[test]
     fn merging_subsecond_messages_keeps_the_older_end() {
         let message = |id: &str, millis| {
             let mut value = serde_json::to_value(Message::plain(id, "Ada", id, 20, false)).unwrap();
@@ -303,6 +312,22 @@ mod tests {
         assert!(Rc::ptr_eq(&window.messages[0], &untouched));
 
         assert!(!window.merge(&Page::Newest, again, false, false), "the same answer changes nothing");
+    }
+
+    #[test]
+    fn refreshing_the_latest_page_reuses_every_unchanged_row_of_a_full_window() {
+        let mut window = Window::default();
+        let last = WINDOW as u32;
+        window.merge(&Page::Newest, run(1..=last), true, false);
+        let original = window.messages.clone();
+        let mut latest = run(last - PAGE + 1..=last);
+        latest[0].text = "edited".into();
+        latest.insert(1, said(last - PAGE + 1)); // A duplicate must not undo the edit.
+        assert!(window.merge(&Page::Newest, latest, true, false));
+        assert_eq!(window.messages.len(), WINDOW);
+        assert_eq!(window.messages[WINDOW - PAGE as usize].text, "edited");
+        let reused = original.iter().zip(&window.messages).filter(|(old, new)| Rc::ptr_eq(old, new)).count();
+        assert_eq!(reused, WINDOW - 1);
     }
 
     #[test]

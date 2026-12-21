@@ -39,7 +39,7 @@ use aes::Aes256;
 use cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 use grammers_tl_types as tl;
-use protocol::{Change, Key, MediaKind, SharedKind};
+use protocol::{Change, Key, MediaKind};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -225,6 +225,8 @@ enum Job {
 struct Lost {
     at: Instant,
     ids: Vec<String>,
+    conversation: Option<Key>,
+    retry: bool,
     /// The player's window, when it is the player that asked.
     span: Option<(u64, u64)>,
 }
@@ -886,21 +888,21 @@ impl Files {
     /// has named yet goes ahead when a page does (`Held::asked`); one no page names soon is
     /// looked for among the open conversation's messages, and the shell is told if it is gone,
     /// so it never waits forever. Answers how many were known.
-    pub fn asked(&self, ids: &[String]) -> usize {
+    pub fn asked(&self, ids: &[String], retry: bool, conversation: Option<Key>) -> usize {
         let (jobs, unknown) = lock(&self.held).asked(ids, Instant::now());
         let count = jobs.len();
         self.ahead(jobs);
-        self.lose(unknown, None);
+        self.lose(unknown, None, retry, conversation);
         count
     }
 
     /// The video player asked for a byte window `[start, end)` of these files: fetched into a
     /// sparse `.stream` file without waiting for the whole file to download.
-    pub fn asked_span(&self, ids: &[String], span: (u64, u64)) -> usize {
+    pub fn asked_span(&self, ids: &[String], span: (u64, u64), conversation: Option<Key>) -> usize {
         let (jobs, unknown) = lock(&self.held).asked_span(ids, span);
         let count = jobs.len();
         self.ahead(jobs);
-        self.lose(unknown, Some(span));
+        self.lose(unknown, Some(span), false, conversation);
         count
     }
 
@@ -926,9 +928,11 @@ impl Files {
     }
 
     /// Files the shell asked for that nothing here knows: looked for in a moment.
-    fn lose(&self, ids: Vec<String>, span: Option<(u64, u64)>) {
+    fn lose(&self, ids: Vec<String>, span: Option<(u64, u64)>, retry: bool, conversation: Option<Key>) {
         if !ids.is_empty() {
-            let _ = self.lost.send(Lost { at: Instant::now(), ids, span });
+            // The user may switch chats during LOST_GRACE. Keep the original lookup scope.
+            let conversation = conversation.filter(|key| key.account() == self.ctx.account);
+            let _ = self.lost.send(Lost { at: Instant::now(), ids, span, conversation, retry });
         }
     }
 
@@ -944,12 +948,12 @@ impl Files {
 
 /// The thread that answers an ask no page named. A conversation read again within
 /// [`LOST_GRACE`] names it and nothing is left to do. Otherwise the file is looked for among the
-/// shared files of the conversation on screen (read from the store alone), that message is
+/// cached attachments of the watched chat, then across this account for documents. Each owner is
 /// asked of Telegram again, and its files named: they go straight to the front. If the file
 /// is still not known the shell is told it failed, so a viewer never shows "Downloading…"
 /// for ever.
 fn look_for_lost(ctx: Context, held: Arc<Mutex<Held>>, home: Arc<Mutex<Weak<Account>>>, inbox: Receiver<Lost>) {
-    let mut tried: HashMap<String, Instant> = HashMap::new();
+    let mut tried: HashMap<(Option<Key>, String), Instant> = HashMap::new();
     while let Ok(lost) = inbox.recv() {
         if ctx.pause(LOST_GRACE.saturating_sub(lost.at.elapsed())) {
             return;
@@ -957,15 +961,17 @@ fn look_for_lost(ctx: Context, held: Arc<Mutex<Held>>, home: Arc<Mutex<Weak<Acco
         let Some(account) = lock(&home).upgrade() else { continue };
         tried.retain(|_, at| at.elapsed() < LOST_AGAIN);
         let known = |id: &str| lock(&held).places.get(id).is_some();
-        let open: Vec<String> = lost.ids.iter().filter(|id| !known(id) && !tried.contains_key(*id)).cloned().collect();
+        let open: Vec<String> = lost.ids.iter()
+            .filter(|id| !known(id) && (lost.retry || !tried.contains_key(&(lost.conversation.clone(), (*id).clone()))))
+            .cloned().collect();
         if !open.is_empty() {
-            tried.extend(open.iter().map(|id| (id.clone(), Instant::now())));
-            refresh_missing(&account, &open);
+            tried.extend(open.iter().map(|id| ((lost.conversation.clone(), id.clone()), Instant::now())));
+            refresh_missing(&account, lost.conversation.as_ref(), &open);
         }
         for id in lost.ids {
             match (known(&id), lost.span) {
                 // Named now: an ask for the whole file went ahead with it, a window is asked again.
-                (true, Some(span)) => drop(account.files.asked_span(std::slice::from_ref(&id), span)),
+                (true, Some(span)) => drop(account.files.asked_span(std::slice::from_ref(&id), span, lost.conversation.clone())),
                 (true, None) => {}
                 (false, span) => give_up(&account, &held, &id, span.is_some()),
             }
@@ -973,57 +979,30 @@ fn look_for_lost(ctx: Context, held: Arc<Mutex<Held>>, home: Arc<Mutex<Weak<Acco
     }
 }
 
-/// The messages of the open conversation that hold one of these files, read again from
-/// Telegram and named: their files go ahead if the shell asked for them. Nothing is asked when
-/// the store does not show which message it is.
-fn refresh_missing(account: &Arc<Account>, ids: &[String]) {
-    let ctx = &account.ctx;
-    let watching = ctx.watching();
-    let Some(open) = watching.conversation.as_ref().filter(|open| open.account() == ctx.account) else {
+/// Refresh the owning messages in bounded batches, even if the user already left this chat.
+fn refresh_missing(account: &Arc<Account>, chat: Option<&Key>, ids: &[String]) {
+    let watch = chat.map(|key| key.id.as_str());
+    let Ok(groups) = account.ctx.hub.store().media_owners(&account.ctx.account, watch, ids) else {
         return;
     };
-    let Some((who, _)) = Who::parse(&open.id) else {
-        return;
-    };
-    let mut owners: Vec<i32> = Vec::new();
-    {
-        let store = ctx.hub.store();
-        for kind in [SharedKind::Media, SharedKind::Files] {
-            let Ok(Some((items, _))) = store.shared(open, kind, None, u32::MAX) else {
-                continue;
-            };
-            for item in items {
-                let named = item.attachment.as_ref().is_some_and(|attachment| {
-                    let names = |file: &protocol::MediaFile| ids.contains(&file.id);
-                    names(&attachment.file)
-                        || attachment.thumb.as_ref().is_some_and(names)
-                        || attachment.preview.as_ref().is_some_and(names)
-                        || attachment.variants.iter().any(names)
-                });
-                if let (true, Ok(id)) = (named, item.message_id.parse::<i32>()) {
-                    owners.push(id);
+    for (channel, owners) in groups {
+        let Some((who, _)) = Who::parse(&channel) else { continue };
+        let owners: Vec<i32> = owners.iter().filter_map(|id| id.parse().ok()).collect();
+        for batch in owners.chunks(16) {
+            let raw = match messages_of(account, who, batch) {
+                Ok(raw) => raw,
+                Err(fault) => {
+                    tracing::warn!("chatd: Telegram: files: look again: {fault}");
+                    continue;
                 }
-            }
+            };
+            let wants: Vec<Want> = {
+                let dir = account.dir();
+                raw.iter().filter_map(|message| content::map(&dir, message)).flat_map(|mapped| mapped.wants).collect()
+            };
+            account.files.want(wants);
         }
     }
-    owners.sort_unstable();
-    owners.dedup();
-    owners.truncate(16);
-    if owners.is_empty() {
-        return;
-    }
-    let raw = match messages_of(account, who, &owners) {
-        Ok(raw) => raw,
-        Err(fault) => {
-            tracing::warn!("chatd: Telegram: files: look again: {fault}");
-            return;
-        }
-    };
-    let wants: Vec<Want> = {
-        let dir = account.dir();
-        raw.iter().filter_map(|message| content::map(&dir, message)).flat_map(|mapped| mapped.wants).collect()
-    };
-    account.files.want(wants);
 }
 
 /// Nothing here, in Telegram or in the store names this file: the shell is told it failed.
@@ -1653,6 +1632,32 @@ fn hash_end(hash: &tl::types::FileHash) -> u64 {
     (hash.offset.max(0) as u64).saturating_add(hash.limit.max(0) as u64)
 }
 
+fn report_progress(kind: MediaKind, last: &mut Instant, now: Instant) -> bool {
+    if matches!(kind, MediaKind::Video | MediaKind::Gif) && now.duration_since(*last) >= Duration::from_secs(1) {
+        *last = now;
+        true
+    } else {
+        false
+    }
+}
+
+/// Whole videos take the same progress path as ranged downloads. The viewer must
+/// distinguish a slow transfer from a disconnected adapter without opening the part.
+fn video_progress(account: &Account, want: &Want, loaded: u64, last: &mut Instant) {
+    if report_progress(want.file.kind, last, Instant::now()) {
+        let ctx = &account.ctx;
+        let part = blobs::path_of(&media_dir(), &ctx.account, &want.file.id).with_extension("part");
+        ctx.hub.changed(Change::MediaProgress {
+            account: ctx.account.clone(),
+            id: want.file.id.clone(),
+            path: part.to_string_lossy().into_owned(),
+            loaded,
+            total: want.file.bytes,
+            complete: false,
+        });
+    }
+}
+
 /// The pieces of one file, in order, from the datacenter that holds it. `start` is the part
 /// already on disk. A file reference that has run out is renewed from the message the file was
 /// in (and kept for the next ask) and the piece asked again; a flood wait is slept in full,
@@ -1672,6 +1677,7 @@ fn download(account: &Account, want: &mut Want, urgency: Urgency, start: u64, ou
         most => most,
     };
     let mut offset = start as i64;
+    let mut last_progress = Instant::now();
     let (mut renewed, mut floods) = (false, 0);
     loop {
         // Only a flood wait Telegram gave (or the pace of what nobody asked for) holds a piece back.
@@ -1712,6 +1718,7 @@ fn download(account: &Account, want: &mut Want, urgency: Urgency, start: u64, ou
                 if offset as u64 > most {
                     return Err(too_large(want));
                 }
+                video_progress(account, want, offset as u64, &mut last_progress);
             }
             tl::enums::upload::File::CdnRedirect(redirect) => {
                 return download_cdn(account, &redirect, offset as u64, most, want, urgency, out);
@@ -1771,6 +1778,7 @@ fn download_cdn(
     let wire = account.wire.as_ref();
     let limit = FILE_PIECE;
     let mut offset = start;
+    let mut last_progress = Instant::now();
     let mut reuploaded = false;
     loop {
         if pace(account, Some(redirect.dc_id), urgency) {
@@ -1819,6 +1827,7 @@ fn download_cdn(
         if offset > most {
             return Err(too_large(want));
         }
+        video_progress(account, want, offset, &mut last_progress);
     }
 }
 
@@ -1857,6 +1866,16 @@ pub(super) fn prove_large_files() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_video_downloads_refresh_the_viewer_without_an_event_for_every_piece() {
+        let mut last = Instant::now();
+        let start = last;
+        assert!(!report_progress(MediaKind::Video, &mut last, start + Duration::from_millis(100)));
+        assert!(report_progress(MediaKind::Video, &mut last, start + Duration::from_secs(2)));
+        assert!(!report_progress(MediaKind::Video, &mut last, start + Duration::from_millis(2100)));
+        assert!(!report_progress(MediaKind::Image, &mut last, start + Duration::from_secs(4)));
+    }
 
     #[test]
     fn a_parked_picture_releases_its_waiting_slot_once_when_it_times_out() {

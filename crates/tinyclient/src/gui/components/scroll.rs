@@ -101,17 +101,56 @@ impl ScrollTarget {
     }
 }
 
+const TRACK_WIDTH: f32 = 14.;
+
+/// Keep the viewport stable as rows load or filters change. The track owns
+/// its whole hit area, including the space around the painted thumb.
+pub(in crate::gui) fn gutter() -> f32 {
+    if crate::gui::phone::active() { 0. } else { TRACK_WIDTH }
+}
+
 #[derive(Clone, Copy)]
 struct Drag {
     horizontal: bool,
-    start_mouse: f32,
-    start_offset: f32,
+    grab: f32,
     /// The last position this drag asked for. The thumb is drawn from it, so measuring rows above
     /// or below the viewport cannot move the thumb away from the mouse.
     applied: f32,
     /// The scroll range when the thumb was grabbed. The mouse's map to a position and the thumb's
     /// length keep this for the whole drag, so the thumb does not resize while rows measure.
     limit: f32,
+}
+
+impl Drag {
+    // Keep the same point of the thumb under the pointer when measured rows
+    // replace estimates. Both directions use the current scrollable range.
+    fn offset(self, position: f32, extent: f32, length: f32, limit: f32) -> f32 {
+        let travel = extent - length;
+        if travel <= 0. {
+            return 0.;
+        }
+        -((position - self.grab * length) / travel).clamp(0., 1.) * limit
+    }
+}
+
+/// First-step absolute offset when dragging away from the pinned bottom of a virtual list.
+///
+/// Anchors the reverse step to the *live* scrollable range (`live_limit`) rather than the range
+/// captured at drag start: if remeasurement shrank the range from 1000 to 800, reversing `value`
+/// from -1000 to -990 moves proportionally off -800 (to -792) instead of clamping -990 to -800
+/// and leaving the content stuck while the thumb moves.
+fn reverse_from_end_offset(live_limit: f32, applied: f32, value: f32) -> f32 {
+    let live_limit = live_limit.max(0.);
+    if value <= applied {
+        return -live_limit;
+    }
+    let to_top = -applied;
+    let step = if to_top > 0. {
+        (live_limit * (value - applied) / to_top).min(live_limit)
+    } else {
+        0.
+    };
+    -(live_limit - step)
 }
 
 #[derive(Default)]
@@ -149,8 +188,8 @@ fn compute_tracks(
         }
         let track_len = f32::from(extent)
             - 6.
-            - if horizontal || max.x > px(0.) {
-                14.
+            - if max.x > px(0.) && max.y > px(0.) {
+                TRACK_WIDTH
             } else {
                 0.
             };
@@ -160,13 +199,13 @@ fn compute_tracks(
         let (at, length) = thumb(track_len, page.into(), limit.into(), current.into());
         let track = if horizontal {
             Bounds::new(
-                point(bounds.left() + px(3.), bounds.bottom() - px(14.)),
-                size(px(track_len), px(14.)),
+                point(bounds.left() + px(3.), bounds.bottom() - px(TRACK_WIDTH)),
+                size(px(track_len), px(TRACK_WIDTH)),
             )
         } else {
             Bounds::new(
-                point(bounds.right() - px(14.), bounds.top() + px(3.)),
-                size(px(14.), px(track_len)),
+                point(bounds.right() - px(TRACK_WIDTH), bounds.top() + px(3.)),
+                size(px(TRACK_WIDTH), px(track_len)),
             )
         };
         tracks.push(Track {
@@ -201,6 +240,7 @@ pub struct ScrollFrame {
     content: AnyElement,
     target: ScrollTarget,
     natural_height: bool,
+    horizontal: bool,
     keyboard: bool,
     thumb_released: Option<Rc<Cell<bool>>>,
 }
@@ -214,12 +254,18 @@ pub fn scroll_frame(
         target: target.into(),
         content: content.into_any_element(),
         natural_height: false,
+        horizontal: false,
         keyboard: true,
         thumb_released: None,
     }
 }
 
 impl ScrollFrame {
+    fn horizontal(mut self) -> Self {
+        self.horizontal = true;
+        self
+    }
+
     /// Records a thumb release for the owner to consume after the input event is dispatched.
     pub fn on_thumb_release(mut self, released: Rc<Cell<bool>>) -> Self {
         self.thumb_released = Some(released);
@@ -279,7 +325,11 @@ impl RenderOnce for ScrollPage {
             .content
             .when(!self.natural_height, |content| content.size_full());
         let mut frame = scroll_frame(self.id, handle.clone(), content.track_scroll(&handle));
-        frame.natural_height = self.natural_height;
+        // Only scroll_content is horizontal. Vertical popovers also use
+        // ScrollFrame::fit_content, so height alone cannot determine the axis.
+        if self.natural_height {
+            frame = frame.horizontal().fit_content();
+        }
         frame.keyboard = self.keyboard;
         frame
     }
@@ -346,14 +396,14 @@ impl RenderOnce for ScrollFrame {
                         Bounds::new(
                             point(
                                 track.track.left() + px(track.at),
-                                track.track.top() + px((14. - width) / 2.),
+                                track.track.top() + px((TRACK_WIDTH - width) / 2.),
                             ),
                             size(px(track.length), px(width)),
                         )
                     } else {
                         Bounds::new(
                             point(
-                                track.track.left() + px((14. - width) / 2.),
+                                track.track.left() + px((TRACK_WIDTH - width) / 2.),
                                 track.track.top() + px(track.at),
                             ),
                             size(px(width), px(track.length)),
@@ -369,6 +419,29 @@ impl RenderOnce for ScrollFrame {
                             .corner_radii(px(width / 2.)),
                     );
                 }
+                // The track is outside the scrollable child, so wheel input
+                // there needs to be routed to the same scroll handle.
+                let wheel_target = target.clone();
+                let wheel_hitbox = hitbox.clone();
+                let wheel_tracks = tracks.clone();
+                window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
+                    if !phase.bubble() || !wheel_hitbox.is_hovered(window) { return; }
+                    let Some(track) = wheel_tracks.iter().find(|t| t.track.contains(&event.position)) else { return };
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let (mut offset, max, _) = wheel_target.geometry();
+                    let old = offset;
+                    if track.horizontal {
+                        let change = if delta.x == px(0.) { delta.y } else { delta.x };
+                        offset.x = (offset.x + change).clamp(-max.x, px(0.));
+                    } else {
+                        offset.y = (offset.y + delta.y).clamp(-max.y, px(0.));
+                    }
+                    if offset != old {
+                        wheel_target.set(offset);
+                        window.refresh();
+                        cx.stop_propagation();
+                    }
+                });
                 let down_target = target.clone();
                 let down_pointer = pointer.clone();
                 let down_tracks = tracks.clone();
@@ -393,16 +466,11 @@ impl RenderOnce for ScrollFrame {
                             down_target.dragging(true);
                             window.capture_pointer(hitbox.id);
                             let (offset, _, _) = down_target.geometry();
-                            let (start_offset, start_mouse) = if track.horizontal {
-                                (f32::from(offset.x), f32::from(event.position.x))
-                            } else {
-                                (f32::from(offset.y), f32::from(event.position.y))
-                            };
+                            let start_offset = f32::from(if track.horizontal { offset.x } else { offset.y });
                             down_pointer.update(cx, |state, _| {
                                 state.drag = Some(Drag {
                                     horizontal: track.horizontal,
-                                    start_mouse,
-                                    start_offset,
+                                    grab: (position - track.at) / track.length,
                                     applied: start_offset,
                                     limit: track.limit,
                                 });
@@ -487,23 +555,13 @@ impl RenderOnce for ScrollFrame {
                         let Some(track) = tracks.iter().find(|track| track.horizontal == drag.horizontal) else {
                             return;
                         };
-                        let travel = f32::from(if drag.horizontal {
-                            track.track.size.width
+                        let (position, extent) = if drag.horizontal {
+                            (event.position.x - track.track.left(), track.track.size.width)
                         } else {
-                            track.track.size.height
-                        }) - track.length;
-                        if travel <= 0. || track.limit <= 0. {
-                            return;
-                        }
-                        let mouse = f32::from(if drag.horizontal {
-                            event.position.x
-                        } else {
-                            event.position.y
-                        });
-                        let delta = mouse - drag.start_mouse;
-                        let value = (drag.start_offset - (delta / travel) * track.limit)
-                            .clamp(-track.limit, 0.);
-                        let (mut target, _, _) = move_target.geometry();
+                            (event.position.y - track.track.top(), track.track.size.height)
+                        };
+                        let value = drag.offset(position.into(), extent.into(), track.length, track.limit);
+                        let mut target = offset;
                         if drag.horizontal {
                             target.x = px(value);
                         } else {
@@ -511,8 +569,10 @@ impl RenderOnce for ScrollFrame {
                         }
                         if drag.horizontal
                             || matches!(move_target, ScrollTarget::Container(_))
-                            || move_target.at_end()
                         {
+                            move_target.set(target);
+                        } else if move_target.at_end() {
+                            target.y = px(reverse_from_end_offset(f32::from(max.y), drag.applied, value));
                             move_target.set(target);
                         } else if value > drag.applied {
                             // Toward the top. A list started out guessing how tall the rows above
@@ -640,7 +700,12 @@ impl RenderOnce for ScrollFrame {
                 cx.stop_propagation();
                 window.refresh();
             })
-            .child(self.content)
+            // Size the content independently of the absolute scrollbar canvas.
+            // This covers ordinary divs, variable lists and uniform lists alike.
+            .child(div().w_full().min_w_0().min_h_0()
+                .when(!self.natural_height, |area| area.h_full())
+                .map(|area| if self.horizontal { area.pb(px(gutter())) } else { area.pr(px(gutter())) })
+                .child(self.content))
             .when(!crate::gui::phone::active(), |frame| frame.child(bars))
     }
 }
@@ -708,6 +773,52 @@ mod tests {
         frame_focus_ring, mouse_press_focuses_scroll_frame, scrollbar_mouseup_releases_pointer,
         scrollbar_press_focuses_frame, thumb,
     };
+    #[test]
+    fn track_hit_areas_stay_beside_the_content_and_clear_of_each_other() {
+        use super::*;
+        let frame = Bounds::new(point(px(21.), px(37.)), size(px(205.), px(431.)));
+        for (x, y) in [(false, true), (true, false), (true, true)] {
+            let mut viewport = frame;
+            if x { viewport.size.height -= px(TRACK_WIDTH); }
+            if y { viewport.size.width -= px(TRACK_WIDTH); }
+            let max = point(px(if x { 50. } else { 0. }), px(if y { 80. } else { 0. }));
+            let tracks = compute_tracks(frame, point(px(0.), px(0.)), max, viewport);
+            assert_eq!(tracks.len(), x as usize + y as usize);
+            for bar in tracks {
+                if bar.horizontal {
+                    assert_eq!(bar.track.top(), viewport.bottom());
+                    assert!(bar.track.right() <= viewport.right());
+                } else {
+                    assert_eq!(bar.track.left(), viewport.right());
+                    assert!(bar.track.bottom() <= viewport.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_resize_during_drag_preserves_grab_and_immediate_reversal() {
+        let drag = super::Drag { horizontal: false, grab: 0.5, applied: 0., limit: 1000. };
+        // Track shrinks from 1000 to 800 pixels of content range.
+        assert_eq!(drag.offset(190., 200., 20., 800.), -800.);
+        assert!(drag.offset(189., 200., 20., 800.) > -800.);
+        assert_eq!(drag.offset(10., 200., 20., 800.), 0.);
+        assert!(drag.offset(11., 200., 20., 800.) < 0.);
+        assert_eq!(drag.offset(100., 200., 40., 1200.), -600.);
+    }
+
+    #[test]
+    fn reversing_from_a_shrunk_bottom_moves_immediately_from_live_range() {
+        // Drag started at limit 1000, reached bottom (applied = -1000), remeasurement shrank live
+        // range to 800. A small upward drag (value = -990) must move off -800 immediately instead
+        // of clamping -990 to -800 and sticking at the bottom.
+        let reversed = super::reverse_from_end_offset(800., -1000., -990.);
+        assert_eq!(reversed, -792.);
+        assert!(reversed > -800.);
+        assert_eq!(super::reverse_from_end_offset(800., -1000., -1000.), -800.);
+        assert_eq!(super::reverse_from_end_offset(800., -1000., 0.), 0.);
+    }
+
     #[test]
     fn thumb_tracks_endpoints_and_clamps() {
         assert_eq!(thumb(200., 200., 600., 0.), (0., 50.));
@@ -800,7 +911,12 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.scroll.bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
+        window.simulate_scroll(point(x, bounds.top() + px(20.)), point(px(0.), px(-60.)));
+        window.draw();
+        window.read(|page, _| assert!(page.scroll.offset().y < px(0.)));
+        window.update(|page, _, _| page.scroll.set_offset(point(px(0.), px(0.))));
+        window.draw();
         window.simulate_click(point(x, bounds.bottom() - px(25.)), MouseButton::Left);
         window.draw();
         window.read(|page, _| assert!(page.scroll.offset().y < px(0.)));
@@ -916,7 +1032,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         window.simulate_mouse_down(point(x, bounds.top() + px(10.)), MouseButton::Left);
         window.read(|page, _| assert!(page.list.is_scrollbar_dragging()));
         let end = point(x, bounds.bottom() - px(3.));
@@ -941,7 +1057,7 @@ mod interaction_tests {
         window.draw();
         window.read(|page, _| assert_eq!(page.list.is_scrolled_to_end(), Some(true)));
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         let top = point(x, bounds.top() + px(3.));
         window.simulate_mouse_down(point(x, bounds.bottom() - px(10.)), MouseButton::Left);
         window.simulate_event(MouseMoveEvent {
@@ -993,7 +1109,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         // Every row has a height before it is drawn, so the thumb describes the whole list.
         let whole = (px(200. * 40.) - bounds.size.height).max(px(0.));
         window.read(|page, _| assert_eq!(page.list.max_offset_for_scrollbar().y, whole));
@@ -1068,7 +1184,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         window.simulate_mouse_down(point(x, bounds.bottom() - px(10.)), MouseButton::Left);
         let mut mouse_y = f32::from(bounds.bottom()) - 10.;
         // Step once first: at the tail no row is at the top of the viewport to follow.
@@ -1144,7 +1260,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         let start_y = f32::from(bounds.bottom()) - 10.;
         window.simulate_mouse_down(point(x, px(start_y)), MouseButton::Left);
         let (start_offset, limit) = window.read(|page, _| {
@@ -1230,7 +1346,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         let start_y = f32::from(bounds.top()) + 3. + 10.;
         let track = f32::from(bounds.size.height) - 6.;
         window.simulate_mouse_down(point(x, px(start_y)), MouseButton::Left);
@@ -1315,7 +1431,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.list.viewport_bounds());
-        let x = bounds.right() - px(7.);
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
         let mut mouse_y = f32::from(bounds.bottom()) - 10.;
         window.simulate_mouse_down(point(x, px(mouse_y)), MouseButton::Left);
         for _ in 0..40 {
@@ -1338,6 +1454,88 @@ mod interaction_tests {
         );
     }
 
+    /// Dragging down through rows shorter than the estimate shrinks the live scrollable range while
+    /// the drag reaches the pinned bottom. Reversing upward by one step must leave the bottom
+    /// immediately rather than clamping against the shrunk range and sticking.
+    #[test]
+    fn a_reverse_drag_after_reaching_the_bottom_moves_immediately_when_remeasurement_shrank_the_list() {
+        struct ShortPage {
+            list: ListState,
+        }
+        impl Render for ShortPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                scroll_frame(
+                    "shrunk-reverse-page",
+                    self.list.clone(),
+                    list(self.list.clone(), |ix, _, _| {
+                        div().id(ix).h(px(28.)).into_any_element()
+                    })
+                    .size_full(),
+                )
+                .keyboard(false)
+            }
+        }
+
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| ShortPage {
+            list: ListState::new(300, ListAlignment::Bottom, px(400.))
+                .with_uniform_item_height(px(64.)),
+        });
+        window.draw();
+        window.update(|page, _, _| {
+            page.list.set_offset_from_scrollbar(point(px(0.), px(0.)));
+        });
+        window.draw();
+        let bounds = window.read(|page, _| page.list.viewport_bounds());
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
+        let start_y = f32::from(bounds.top()) + 3. + 10.;
+        let track = f32::from(bounds.size.height) - 6.;
+        window.simulate_mouse_down(point(x, px(start_y)), MouseButton::Left);
+        let initial_limit = window.read(|page, _| f32::from(page.list.max_offset_for_scrollbar().y));
+        let (_, length) = thumb(track, f32::from(bounds.size.height), initial_limit, 0.);
+        let bottom_y = start_y + (track - length);
+        let mut mouse_y = start_y;
+        while mouse_y < bottom_y {
+            mouse_y = (mouse_y + 4.).min(bottom_y);
+            window.simulate_event(MouseMoveEvent {
+                position: point(x, px(mouse_y)),
+                modifiers: Default::default(),
+                pressed_button: Some(MouseButton::Left),
+            });
+            window.draw();
+        }
+        let (at_end, live_limit) = window.read(|page, _| {
+            (
+                page.list.is_scrolled_to_end(),
+                f32::from(page.list.max_offset_for_scrollbar().y),
+            )
+        });
+        assert_eq!(at_end, Some(true), "drag down should reach the pinned bottom");
+        assert!(
+            live_limit < initial_limit - 1000.,
+            "remeasuring shorter rows should shrink the live range ({live_limit} vs {initial_limit})"
+        );
+        // First reverse step upward from the bottom must immediately leave the end.
+        mouse_y -= 2.;
+        window.simulate_event(MouseMoveEvent {
+            position: point(x, px(mouse_y)),
+            modifiers: Default::default(),
+            pressed_button: Some(MouseButton::Left),
+        });
+        window.draw();
+        let (after_end, after_offset) = window.read(|page, _| {
+            (
+                page.list.is_scrolled_to_end(),
+                f32::from(page.list.scroll_px_offset_for_scrollbar().y),
+            )
+        });
+        assert_ne!(after_end, Some(true), "first upward move must leave the pinned bottom");
+        assert!(
+            after_offset > -live_limit,
+            "content must move off the bottom immediately ({after_offset} vs -{live_limit})"
+        );
+    }
+
     struct HorizontalPage {
         scroll: ScrollHandle,
     }
@@ -1353,6 +1551,7 @@ mod interaction_tests {
                     .track_scroll(&self.scroll)
                     .child(div().w(px(4000.)).h(px(40.))),
             )
+            .horizontal()
         }
     }
 
@@ -1364,7 +1563,7 @@ mod interaction_tests {
         });
         window.draw();
         let bounds = window.read(|page, _| page.scroll.bounds());
-        let y = bounds.bottom() - px(7.);
+        let y = bounds.bottom() + px(TRACK_WIDTH / 2.);
         window.simulate_click(point(bounds.right() - px(25.), y), MouseButton::Left);
         window.draw();
         window.read(|page, _| assert!(page.scroll.offset().x < px(0.)));
@@ -1404,7 +1603,7 @@ mod interaction_tests {
                             .pb(px(16.))
                             .child(div().w(px(4000.)).h(px(80.))),
                     )
-                    .fit_content(),
+                    .horizontal().fit_content(),
                 )
                 .child(div().h(px(40.)).flex_none())
         }

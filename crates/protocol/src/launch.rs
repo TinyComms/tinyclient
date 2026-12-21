@@ -48,11 +48,14 @@ pub fn chatd_answers(timeout: Duration) -> bool {
 }
 
 /// Whether the user enabled systemd management of the default Linux daemon.
-/// Scratch directories and explicit binary overrides always use direct startup.
+/// Scratch directories, named profiles, and explicit binary overrides always use direct startup.
 pub fn systemd_chatd() -> bool {
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("TINYCLIENT_DIR").is_some() || std::env::var_os(CHATD_ENV).is_some() {
+        if std::env::var_os("TINYCLIENT_DIR").is_some()
+            || crate::profile().is_some()
+            || std::env::var_os(CHATD_ENV).is_some()
+        {
             return false;
         }
         return systemd_enabled(std::process::Command::new("systemctl"));

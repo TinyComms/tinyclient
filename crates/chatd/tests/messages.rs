@@ -3,10 +3,9 @@
 //! the contract. It proves nothing about Google's relay, which needs a real phone.
 
 use protocol::{
-    read_frame, write_frame, AccountKey, CallSupport, Change, ChatStream, ConversationKind,
-    Encryption, ErrorCode, Key, Link, MediaKind, Message, MessageKind, Network, Notify, Outgoing,
-    OutgoingFile, Page, ReactionSet, RelateAction, Request, Response, SendState, SharedKind, Shelf,
-    SignInInput, SignInStep, Special,
+    read_frame, write_frame, AccountKey, CallSupport, Change, ChatStream, ConversationKind, Encryption, ErrorCode, GroupTransport, Key,
+    Link, MediaKind, Message, MessageKind, Network, Notify, Outgoing, OutgoingFile, Page, ReactionSet, RelateAction, Request, Response,
+    SendState, SharedKind, Shelf, SignInInput, SignInStep, Special,
 };
 use std::io::Write;
 use std::path::PathBuf;
@@ -1694,6 +1693,7 @@ fn an_older_line_is_found_without_opening_the_chat() {
     let world = World::many();
     world.connected();
     let hit = |query: &str, conversation: Option<Key>| match world.ask(Request::SearchMessages {
+        home: None,
         conversation,
         network: Some(Network::Messages),
         space: None,
@@ -2107,6 +2107,135 @@ fn create_group_starts_a_named_group_conversation_with_multiple_numbers() {
     }
 }
 
+#[test]
+fn a_group_started_from_the_sheet_arrives_on_the_update_stream_with_its_name_and_members() {
+    let world = World::linked();
+    world.connected();
+
+    // The window draws "New group" and "+ Group" only where the account says it may.
+    let can = world.status().0.into_iter().find(|status| status.key == account()).map(|status| status.can).expect("the Messages account");
+    assert!(can.groups > 0, "a Messages account could not start a group: {can:?}");
+
+    // One person is not a group, and a hundred is past what one may name. The phone hears of neither.
+    let hundred: Vec<Key> = (0..100).map(|n| key(&format!("+1555010{n:04}"))).collect();
+    for people in [vec![key("participant-grace")], hundred] {
+        match world.ask(Request::StartGroup { account: account(), people, title: None }) {
+            Response::Error { detail, .. } => assert!(detail.contains("group"), "{detail}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    assert!(world.calls().iter().all(|call| !call.starts_with("create ")), "the phone was asked for a group that was refused: {:?}", world.calls());
+
+    // The sheet's request, the one every other network's sheet sends: the people picked, and the
+    // name typed under them.
+    let seq = world.status().1;
+    let id = match world.ask(Request::StartGroup {
+        account: account(),
+        people: vec![key("participant-grace"), key("participant-linnea")],
+        title: Some("Weekend trip".into()),
+    }) {
+        Response::Conversation { conversation } => {
+            assert_eq!(conversation.kind, ConversationKind::Group);
+            assert_eq!(conversation.title, "Weekend trip");
+            conversation.key.id
+        }
+        other => panic!("expected group Conversation, got {other:?}"),
+    };
+    world.heard("create +15550100002,+15550100004 Weekend trip");
+
+    // The new row arrives through the update stream, which is how the window's lists hear of it.
+    let arrived = world.changed(seq, "the new group on the update stream", |change| match change {
+        Change::Conversation { conversation } if conversation.id == id => Some(conversation.clone()),
+        _ => None,
+    });
+    assert_eq!((arrived.network, arrived.account.as_str()), (Network::Messages, ME));
+
+    // The store holds it under that name with those people, and the network's own list shows it.
+    let stored = world.conversation(&id).expect("the group row is stored");
+    assert_eq!((stored.title.as_str(), stored.kind), ("Weekend trip", ConversationKind::Group));
+    match world.ask(Request::Members { conversation: key(&id), offset: 0, limit: 20 }) {
+        Response::Members { members, .. } => {
+            let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
+            assert_eq!(names, ["Ada Quill", "Grace Ombra", "Linnea Sol"]);
+        }
+        other => panic!("expected Members, got {other:?}"),
+    }
+    assert!(world.home(Shelf::Main).iter().any(|row| row.key.id == id), "the Messages home does not list the new group");
+}
+
+#[test]
+fn a_new_groups_transport_comes_from_the_chats_already_read() {
+    let world = World::linked();
+    world.connected();
+    let transport = |members: &[&str]| {
+        match world.ask(Request::GroupTransport {
+            account: account(),
+            members: members.iter().map(|member| (*member).to_owned()).collect(),
+        }) {
+            Response::GroupTransport { transport } => Ok(transport),
+            Response::Error { detail, .. } => Err(detail),
+            other => panic!("expected GroupTransport, got {other:?}"),
+        }
+    };
+
+    // Nothing has said how Grace or Alan are reached, so chatd cannot say yet.
+    assert_eq!(transport(&["participant-grace", "participant-alan"]), Ok(GroupTransport::Unknown));
+
+    // Grace's chat is RCS, but no chat with Alan was read: still unsaid.
+    world.steer("rcs grace");
+    world.until("Grace's chat to say RCS", || world.conversation(GRACE).filter(|chat| chat.topic.contains("RCS message")).map(drop));
+    assert_eq!(transport(&["participant-grace", "participant-alan"]), Ok(GroupTransport::Unknown));
+
+    // A chat with Alan is read, RCS as well: the group will be an RCS chat.
+    match world.ask(Request::StartDirect { person: key("participant-alan") }) {
+        Response::Conversation { conversation } => assert_eq!(conversation.key.id, "phone-new-15550100003"),
+        other => panic!("expected Alan's chat, got {other:?}"),
+    }
+    assert_eq!(transport(&["participant-grace", "participant-alan"]), Ok(GroupTransport::Rcs));
+    assert_eq!(transport(&["+1 (555) 010-0002", "participant-alan"]), Ok(GroupTransport::Rcs), "a typed number is a member too");
+
+    // The phone says Grace gets texts: one such chat makes the group MMS.
+    world.steer("sms grace");
+    world.until("Grace's chat to say Text", || world.conversation(GRACE).filter(|chat| chat.topic.contains("Text message")).map(drop));
+    assert_eq!(transport(&["participant-grace", "participant-alan"]), Ok(GroupTransport::Mms));
+
+    // What cannot be a group is refused in the words of a group that cannot be made, and the
+    // phone is asked for nothing. (Its background read of a new chat's history is not that.)
+    let asked = |calls: Vec<String>| calls.into_iter().filter(|call| call.starts_with("create ") || call == "contacts").collect::<Vec<_>>();
+    let before = asked(world.calls());
+    assert!(transport(&["participant-grace"]).unwrap_err().contains("two"), "one person is not a group");
+    assert!(transport(&["participant-grace", "911"]).unwrap_err().contains("Emergency"), "an emergency number is never texted");
+    assert_eq!(asked(world.calls()), before, "asking what a group would be reached the phone");
+}
+
+#[test]
+fn a_finished_contacts_search_is_announced_so_the_lists_read_what_the_phone_found() {
+    let world = World::linked();
+    world.connected();
+    let people = || Request::People {
+        network: Some(Network::Messages),
+        relation: None,
+        query: Some("Linnea".into()),
+        offset: 0,
+        limit: 20,
+    };
+    // The store answers at once; the phone's address book is asked once the typing has paused.
+    let seq = world.status().1;
+    let _ = world.ask(people());
+    world.heard("contacts");
+    // Until the search says it ended, "Asking Messages…" stays up in the People page and in the
+    // quick switcher, and neither reads the contact the phone just gave.
+    world.changed(seq, "the finished search on the update stream", |change| match change {
+        Change::Searched { account: who, query } if *who == account() && query == "Linnea" => Some(()),
+        _ => None,
+    });
+    let found = world.until("Linnea Sol among the people", || match world.ask(people()) {
+        Response::People { people, .. } => people.into_iter().find(|person| person.name == "Linnea Sol"),
+        _ => None,
+    });
+    assert_eq!(found.key.id, "participant-linnea");
+}
+
 /// A page the loopback page server shows that has no title and no description.
 const BARE: &str = r#"<!doctype html><html><head></head><body><p>Nothing to show here.</p></body></html>"#;
 
@@ -2404,52 +2533,45 @@ const A_PAGE: Duration = Duration::from_secs(1);
 
 #[test]
 fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_left_out() {
-    let (server, answer) = gated();
+    let server = pages(|| {});
     let hits = &server.hits;
     let world = World::linked();
     world.connected();
     // The scripted phone names a message after the length of its text, so every text here has
     // a length of its own.
-    let held = format!("{} http://{}/q/held", "h".repeat(80), server.addr);
     let waiting: Vec<String> = (0..WAITING)
         .map(|n| format!("{}{n} http://{}/queue/{n}", "#".repeat(n), server.addr))
         .collect();
     // Another message with a link that is already waiting.
     let again = format!("{} http://{}/queue/{}", "a".repeat(79), server.addr, WAITING - 1);
     let newest = format!("{} http://{}/q/newest", "z".repeat(81), server.addr);
-    let texts: Vec<&str> = std::iter::once(held.as_str())
-        .chain(waiting.iter().map(String::as_str))
+    let texts: Vec<&str> = waiting.iter().map(String::as_str)
         .chain([again.as_str(), newest.as_str()])
         .collect();
     let ids: std::collections::HashSet<String> = texts.iter().map(|text| format!("m-phone-grace-{}", text.len())).collect();
     assert_eq!(ids.len(), texts.len(), "two texts are as long as each other, so one message would replace the other");
 
-    // The first link's page is held, so the one thread is busy and every other link waits.
-    world.steer(&format!("incoming grace {held}"));
-    world.until("the held page is asked for", || (hits.load(Ordering::SeqCst) == 1).then_some(()));
-    for link in &waiting {
-        world.steer(&format!("incoming grace {link}"));
-    }
-    world.steer(&format!("incoming grace {again}"));
-    // One link more than the queue holds.
-    world.steer(&format!("incoming grace {newest}"));
-    // Wait for a plain message after `newest` to be stored: the adapter handles incoming messages
-    // in order, so once this line arrives, `newest` has already been enqueued before `answer()`.
+    // Holding an HTTP response here races the five-second fetch timeout on a busy runner.
+    // Wait for the worker itself to stop taking links, then send the whole burst together.
+    world.steer("hold-previews");
+    world.heard("previews-held");
+    let burst = texts.iter().map(|text| format!("incoming grace {text}")).collect::<Vec<_>>();
+    world.steer(&burst.join("\n"));
+    // The adapter processes messages in order. Wait until it has queued the last link.
     world.steer("incoming grace queue-ready");
     world.arrived(GRACE, "queue-ready");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a page was fetched before the queue was full");
 
     // Every page but the oldest waiting one is asked for, the newest first. They come one after
     // the other, so the wait grows with their number.
-    answer();
+    world.steer("go-previews");
     world.within(A_PAGE * WAITING as u32, "every page that is kept is asked for", || {
-        (server.asked().len() >= WAITING + 1).then_some(())
+        (server.asked().len() >= WAITING).then_some(())
     });
-    let asked = server.asked();
-    assert_eq!(asked.len(), WAITING + 1, "a page was asked for twice: {asked:?}");
-    assert_eq!(asked[..2].to_vec(), ["/q/held", "/q/newest"], "the newest link was not looked up first: {asked:?}");
-    assert!(!asked.iter().any(|path| path == "/queue/0"), "the oldest waiting link was not dropped: {asked:?}");
-    let shared = format!("/queue/{}", WAITING - 1);
-    assert_eq!(asked.iter().filter(|path| **path == shared).count(), 1, "a link that waits twice was asked for twice: {asked:?}");
+    let expected: Vec<_> = std::iter::once("/q/newest".to_owned())
+        .chain((1..WAITING).rev().map(|n| format!("/queue/{n}")))
+        .collect();
+    assert_eq!(server.asked(), expected, "newest first, each link once, oldest dropped");
 
     // The link that just arrived has its preview, and both messages of the link that waits twice.
     // A page that was just asked for is not answered yet, so each is waited for.
@@ -2463,7 +2585,7 @@ fn the_newest_link_is_looked_up_first_and_one_that_comes_to_a_full_queue_is_not_
     world.steer(&format!("incoming grace {}", waiting[0]));
     let late = world.previewed(GRACE, &waiting[0]);
     assert_eq!(late.previews[0].title, "Bridge Schedule");
-    assert_eq!(hits.load(Ordering::SeqCst), WAITING + 2, "and the page server was asked for it once");
+    assert_eq!(hits.load(Ordering::SeqCst), WAITING + 1, "and the page server was asked for it once");
 }
 
 #[test]

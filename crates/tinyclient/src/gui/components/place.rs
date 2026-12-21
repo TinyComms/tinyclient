@@ -130,6 +130,13 @@ pub fn max_height(place: Place, window: (f32, f32)) -> f32 {
     let (_, tall) = window;
     let full = (tall - 2. * MARGIN).max(0.);
     match place {
+        Place::Below(anchor) => {
+            // Keep an open menu attached to its button. Let long lists scroll on
+            // the roomier side instead of covering the button and its label.
+            let a = rect(anchor);
+            let room = (a.y - GAP - MARGIN).max(tall - a.y - a.h - GAP - MARGIN);
+            if room >= 128. { room.min(full) } else { full }
+        }
         Place::Above(anchor) => {
             let a = rect(anchor);
             let above = a.y - GAP - MARGIN;
@@ -374,6 +381,16 @@ mod tests {
         let popover = fit(Place::Pointer(point(px(300.), px(120.))), (400., 240.), narrow);
         assert_eq!((popover.x, popover.w), (MARGIN, 344.));
         assert!(popover.x + popover.w <= narrow.0 - MARGIN);
+    }
+
+    #[test]
+    fn tall_choice_lists_keep_their_anchor_visible() {
+        for top in [36., 160., 288., 398.] {
+            let button = anchor(350., top, 220., 32.);
+            let frame = fit(Place::Below(button), (260., 650.), (640., 460.));
+            assert!(frame.y >= MARGIN && frame.y + frame.h <= 460. - MARGIN);
+            assert!(frame.y >= top + 32. + GAP || frame.y + frame.h <= top - GAP);
+        }
     }
 
     #[test]

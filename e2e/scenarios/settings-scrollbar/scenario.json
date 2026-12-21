@@ -1,0 +1,14 @@
+{
+  "id": "settings-scrollbar",
+  "title": "Keep the focused Accounts row clear of the Settings scrollbar at large text size",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "linux": "The test addresses a separate Settings window by its Windows handle.",
+    "macos": "The test addresses a separate Settings window by its Windows handle.",
+    "android": "Settings opens as a page on Android.",
+    "ios": "Settings opens as a page on iOS."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

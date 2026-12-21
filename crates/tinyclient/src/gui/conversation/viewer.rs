@@ -9,7 +9,7 @@ use super::tokens;
 use super::Pane;
 use crate::gui::anim::{self, Play};
 use crate::gui::components::place::{placed, Layer, Place};
-use crate::gui::components::{menu, menu_item, menu_separator, tip, Avatar, NO_GLYPH};
+use crate::gui::components::{glyph, menu, menu_item, menu_separator, tip, Avatar, NO_GLYPH};
 use crate::gui::chrome;
 use crate::gui::layout::{drags_window, TOP_BAR};
 use crate::gui::playing;
@@ -84,6 +84,23 @@ fn clipboard_format(head: &[u8]) -> Option<ImageFormat> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ResumeVideo {
+    at: u32,
+    paused: bool,
+    volume: u8,
+}
+
+impl ResumeVideo {
+    fn from_playback(state: &PlayState, at: u32, muted: bool, volume: u8) -> Self {
+        Self {
+            at: if matches!(state, PlayState::Ended) { 0 } else { at },
+            paused: matches!(state, PlayState::Paused | PlayState::Ended),
+            volume: if muted { 0 } else { volume },
+        }
+    }
+}
+
 pub struct Viewer {
     message: String,
     attachment: usize,
@@ -105,6 +122,10 @@ pub struct Viewer {
     decoded: Vec<(String, u32)>,
     /// File id of the video already requested for full download.
     fetched_video: Option<String>,
+    /// Cancels the previous stall timer on retry, step, quality change or close.
+    download_watch: Option<gpui::Task<()>>,
+    /// Position and intent while the newly chosen rendition is still downloading.
+    resume: Option<ResumeVideo>,
     /// File id of the video already started in `mediad --play`.
     started_video: Option<String>,
     /// Volume percent (`0..=100`) remembered for the viewed video.
@@ -163,6 +184,10 @@ fn room_in(wide: f32, tall: f32) -> (f32, f32) {
 }
 
 fn bar_button(id: impl Into<ElementId>, which: Icon) -> Stateful<Div> {
+    bar_control(id).child(icon(which, 16., theme::on_media()))
+}
+
+fn bar_control(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
         .size(px(32.))
@@ -175,7 +200,6 @@ fn bar_button(id: impl Into<ElementId>, which: Icon) -> Stateful<Div> {
         .hover(|style| style.bg(theme::media_hover()))
         .active(|style| style.bg(theme::media_pressed()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(icon(which, 16., theme::on_media()))
 }
 
 fn side_button(id: impl Into<ElementId>, which: Icon) -> Stateful<Div> {
@@ -244,6 +268,8 @@ impl Pane {
             saved: None,
             decoded: Vec::new(),
             fetched_video: None,
+            download_watch: None,
+            resume: None,
             started_video: None,
             volume: 100,
             quality: None,
@@ -270,11 +296,39 @@ impl Pane {
         let Some(account) = self.key().map(protocol::Key::account) else {
             return;
         };
-        let _ = self.shell.update(cx, |shell, cx| {
-            if shell.playing_state.of(&account, &file_id).is_some() {
-                shell.play_stop(cx);
-            }
+        // Android Back enters through Shell -> panes_back -> close_viewer.
+        // Finish that update before touching Shell again. Check ownership at
+        // execution time so switching files can't stop unrelated playback.
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.playing_state.of(&account, &file_id).is_some() {
+                    shell.play_stop(cx);
+                }
+            });
         });
+    }
+
+    fn change_video_quality(&mut self, quality: Option<String>, cx: &mut Context<Self>) {
+        let Some(viewer) = &self.viewer else { return };
+        if viewer.quality == quality {
+            return;
+        }
+        let resume = viewer.started_video.as_ref()
+            .and_then(|id| self.playback_of(id, cx).0)
+            .map(|p| ResumeVideo::from_playback(&p.state, p.position(playing::now_ms()), p.muted, p.volume))
+            .or(viewer.resume);
+        self.stop_viewed_video(cx);
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.resume = resume;
+            if let Some(saved) = resume {
+                viewer.volume = saved.volume;
+            }
+            viewer.quality = quality;
+            viewer.fetched_video = None;
+            viewer.download_watch = None;
+        }
+        cx.notify();
     }
 
     /// Active media file for the viewed attachment, honoring the selected quality variant.
@@ -325,6 +379,43 @@ impl Pane {
         })
     }
 
+    fn fetch_viewed_video(&mut self, file: &MediaFile, retry: bool, cx: &mut Context<Self>) {
+        if retry {
+            let mut cleared = file.clone();
+            cleared.failed = None;
+            self.landed(&cleared, false, cx);
+            self.stream_progress.remove(&file.id);
+        }
+        let Some(viewer) = self.viewer.as_mut() else { return };
+        let id = file.id.clone();
+        viewer.fetched_video = Some(id.clone());
+        viewer.started_video = None;
+        // The daemon acknowledges a queued download before it finishes. An interrupted
+        // adapter may never send the final change. Allow slow transfers while bytes advance.
+        viewer.download_watch = Some(cx.spawn(async move |this, cx| {
+            let mut seen = 0;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(90)).await;
+                let progressing = this.update(cx, |this, cx| {
+                    if !this.fetching.contains(&id) || this.known.contains_key(&id) {
+                        return false;
+                    }
+                    let loaded = this.stream_progress.get(&id).map_or(0, |progress| progress.1);
+                    if loaded > seen {
+                        seen = loaded;
+                        return true;
+                    }
+                    this.download_failed(&id, "The download stopped responding. Try again.", cx);
+                    false
+                });
+                if !matches!(progressing, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+        self.fetch(vec![file.id.clone()], None, retry, cx);
+    }
+
     /// Starts or toggles playback for the video currently open in the viewer.
     fn toggle_viewed_video(&mut self, cx: &mut Context<Self>) {
         let Some((_, attachment)) = self.viewed() else {
@@ -344,20 +435,20 @@ impl Pane {
         }
         let at = match playback.as_ref().map(|p| &p.state) {
             Some(PlayState::Paused) => None,
-            _ => Some(0),
+            _ => Some(self.viewer.as_ref().and_then(|v| v.resume).map_or(0, |saved| saved.at)),
         };
         let vol = self.viewer.as_ref().map_or(100, |v| v.volume);
         if let Some(play) = self.viewed_video_play(at, vol) {
             if let Some(viewer) = self.viewer.as_mut() {
+                viewer.resume = None;
                 viewer.started_video = Some(play.file.clone());
             }
             let _ = self.shell.update(cx, |shell, cx| shell.play(play, cx));
         } else {
-            if let Some(viewer) = self.viewer.as_mut() {
-                viewer.fetched_video = Some(active.id.clone());
-                viewer.started_video = None;
+            if let Some(saved) = self.viewer.as_mut().and_then(|v| v.resume.as_mut()) {
+                saved.paused = false;
             }
-            self.fetch(vec![active.id], None, active.failed.is_some(), cx);
+            self.fetch_viewed_video(&active, active.failed.is_some(), cx);
             cx.notify();
         }
     }
@@ -380,8 +471,16 @@ impl Pane {
             return;
         }
         let vol = self.viewer.as_ref().map_or(100, |v| v.volume);
+        if let Some(saved) = self.viewer.as_mut().and_then(|v| v.resume.as_mut()) {
+            saved.at = at_ms;
+            if saved.paused {
+                cx.notify();
+                return;
+            }
+        }
         if let Some(play) = self.viewed_video_play(Some(at_ms), vol) {
             if let Some(viewer) = self.viewer.as_mut() {
+                viewer.resume = None;
                 viewer.started_video = Some(play.file.clone());
             }
             let _ = self.shell.update(cx, |shell, cx| shell.play(play, cx));
@@ -401,7 +500,13 @@ impl Pane {
             0
         };
         viewer.volume = next;
-        let _ = self.shell.update(cx, |shell, cx| shell.play_volume(next, cx));
+        if let Some(saved) = viewer.resume.as_mut() {
+            saved.volume = next;
+        }
+        let started = viewer.started_video.clone();
+        if started.is_some_and(|id| self.playback_of(&id, cx).0.is_some()) {
+            let _ = self.shell.update(cx, |shell, cx| shell.play_volume(next, cx));
+        }
         cx.notify();
     }
 
@@ -446,6 +551,8 @@ impl Pane {
         viewer.saved = None;
         viewer.fetched_video = None;
         viewer.started_video = None;
+        viewer.download_watch = None;
+        viewer.resume = None;
         viewer.volume = 100;
         viewer.quality = None;
         cx.notify();
@@ -682,7 +789,10 @@ impl Pane {
 
     /// Play/pause, scrub, volume, playback speed, and quality selector for a video or MP4 GIF.
     /// Driven by real `chatd` / `mediad --play` playback state.
-    fn player(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn player(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let phone = crate::gui::phone::active();
+        let compact = phone || width < 540.;
+        let hit = if phone { crate::gui::phone::tokens::TOUCH } else { 32. };
         let Some((_, attachment)) = self.viewed() else {
             return div().into_any_element();
         };
@@ -710,7 +820,7 @@ impl Pane {
         let at_ms = match playback.as_ref() {
             Some(p) if p.state == PlayState::Ended => duration_ms,
             Some(p) => p.position(now).min(if duration_ms > 0 { duration_ms } else { u32::MAX }),
-            None => 0,
+            None => self.viewer.as_ref().and_then(|v| v.resume).map_or(0, |saved| saved.at),
         };
         let at_label = playing::clock(at_ms);
         let length_label = playing::clock(duration_ms.saturating_add(500));
@@ -726,14 +836,29 @@ impl Pane {
         };
         let track = Rc::new(Cell::new((0f32, 1f32)));
         let remembered = Rc::clone(&track);
-        let play = bar_button("viewer-play", if is_playing { Icon::Pause } else { Icon::Play })
-            .tooltip(tip(if is_playing { "Pause" } else { "Play" }, Some("Space")))
+        // This control sits on the themed player surface, unlike the white
+        // icons in the dark title bar.
+        let play = bar_control("viewer-play")
+            .child(icon(if is_playing { Icon::Pause } else { Icon::Play }, 17., theme::text()))
+            .size(px(hit))
+            .role(gpui::Role::Button)
+            .aria_label(if is_playing { "Pause" } else { "Play" })
+            .tab_index(0)
+            .when(!phone, |b| b.tooltip(tip("Play or pause", Some("Space"))))
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.toggle_viewed_video(cx);
             }));
-        let sound = bar_button("viewer-volume", Icon::Music)
-            .tooltip(tip(if vol == 0 { "Unmute" } else { "Volume" }, None))
+        let sound = div().id("viewer-volume")
+            .role(gpui::Role::Button).tab_index(0)
+            .aria_label(format!("Volume {volume_label}. Change volume"))
+            .h(px(hit)).min_w(px(hit)).px(px(6.)).flex_none()
+            .rounded(px(theme::R_CONTROL)).flex().items_center().justify_center().gap(px(5.))
+            .cursor_pointer().hover(|s| s.bg(theme::hover())).active(|s| s.bg(theme::pressed()))
+            .child(glyph(if vol == 0 { "icons/volume-x.svg" } else { "icons/volume-2.svg" }, 17., theme::text()))
+            .when(width >= 360., |b| b.child(div().whitespace_nowrap().type_micro().text_color(theme::text_soft()).child(volume_label)))
+            .when(!phone, |b| b.tooltip(tip("Cycle full, half and muted volume", None)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.cycle_viewed_volume(cx);
@@ -741,7 +866,9 @@ impl Pane {
         let speed_file = active.id.clone();
         let speed = div()
             .id("viewer-speed")
-            .h(px(22.))
+            .role(gpui::Role::Button).tab_index(0)
+            .aria_label(format!("Playback speed {}", playing::rate_label(rate)))
+            .h(px(hit)).min_w(px(hit)).flex_none()
             .px(px(6.))
             .rounded(px(4.))
             .bg(theme::hover())
@@ -752,7 +879,7 @@ impl Pane {
             .type_micro()
             .font_weight(theme::SEMIBOLD)
             .text_color(if rate == 100 { theme::text_soft() } else { theme::accent_text() })
-            .tooltip(tip("Playback speed", None))
+            .when(!phone, |b| b.tooltip(tip("Playback speed", None)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -783,6 +910,7 @@ impl Pane {
             row = row.child(
                 div()
                     .id("viewer-quality-orig")
+                    .min_h(px(hit)).min_w(px(hit)).flex().items_center().justify_center()
                     .px(px(6.))
                     .py(px(1.))
                     .rounded(px(4.))
@@ -793,13 +921,7 @@ impl Pane {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        this.stop_viewed_video(cx);
-                        if let Some(viewer) = this.viewer.as_mut() {
-                            viewer.quality = None;
-                            viewer.fetched_video = None;
-                            viewer.started_video = None;
-                        }
-                        cx.notify();
+                        this.change_video_quality(None, cx);
                     }))
                     .child(orig_label),
             );
@@ -814,6 +936,7 @@ impl Pane {
                 row = row.child(
                     div()
                         .id(gpui::SharedString::from(format!("viewer-quality-{vid}")))
+                        .min_h(px(hit)).min_w(px(hit)).flex().items_center().justify_center()
                         .px(px(6.))
                         .py(px(1.))
                         .rounded(px(4.))
@@ -824,13 +947,7 @@ impl Pane {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.stop_viewed_video(cx);
-                            if let Some(viewer) = this.viewer.as_mut() {
-                                viewer.quality = Some(vid.clone());
-                                viewer.fetched_video = None;
-                                viewer.started_video = None;
-                            }
-                            cx.notify();
+                            this.change_video_quality(Some(vid.clone()), cx);
                         }))
                         .child(label),
                 );
@@ -841,13 +958,15 @@ impl Pane {
             Some(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(div().type_micro().text_color(theme::danger()).child(detail))
+                    .w_full()
+                    .when(compact, |row| row.flex_col().items_start())
+                    .when(!compact, |row| row.items_center().justify_between())
+                    .gap(px(6.))
+                    .child(div().min_w_0().max_w_full().line_clamp(3).type_micro().text_color(theme::danger()).child(detail))
                     .child(
                         div()
                             .id("viewer-open-system")
+                            .min_h(px(hit)).flex().items_center().flex_none()
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(px(4.))
@@ -861,22 +980,23 @@ impl Pane {
                                 cx.stop_propagation();
                                 this.open_viewed(true, cx);
                             }))
-                            .child("Open in system player"),
+                            .child(if compact { "Open externally" } else { "Open in system player" }),
                     )
                     .into_any_element(),
             )
         } else if let Some(reason) = active.failed.clone() {
-            let retry_id = active.id.clone();
+            let retry_file = active.clone();
             Some(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(div().type_micro().text_color(theme::danger()).child(reason))
+                    .child(div().flex_1().min_w_0().line_clamp(3).type_micro().text_color(theme::danger()).child(reason))
                     .child(
                         div()
                             .id("viewer-retry-download")
+                            .min_h(px(hit)).min_w(px(hit)).flex().items_center().justify_center().flex_none()
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(px(4.))
@@ -888,11 +1008,7 @@ impl Pane {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(viewer) = this.viewer.as_mut() {
-                                    viewer.fetched_video = Some(retry_id.clone());
-                                    viewer.started_video = None;
-                                }
-                                this.fetch(vec![retry_id.clone()], None, true, cx);
+                                this.fetch_viewed_video(&retry_file, true, cx);
                                 cx.notify();
                             }))
                             .child("Retry"),
@@ -915,9 +1031,10 @@ impl Pane {
         };
         let scrub = div()
             .id("viewer-scrub")
-            .flex_1()
+            .when(compact, |b| b.w_full().flex_none())
+            .when(!compact, |b| b.flex_1())
             .min_w(px(60.))
-            .h(px(28.))
+            .h(px(if phone { 38. } else { 28. }))
             .flex()
             .items_center()
             .cursor_pointer()
@@ -950,11 +1067,21 @@ impl Pane {
                         )
                     })
                     .child(div().absolute().left_0().top_0().h(px(4.)).w(relative(fraction)).rounded_full().bg(theme::accent()))
+                    .child(div().absolute().left(relative(fraction)).ml(px(-5.)).top(px(-3.)).size(px(10.)).rounded_full().bg(theme::accent()))
                     .child(canvas(
                         move |bounds, _, _| remembered.set((f32::from(bounds.origin.x), f32::from(bounds.size.width).max(1.))),
                         |_, _, _, _| {},
                     ).absolute().inset_0()),
             );
+        let elapsed = div().flex_none().whitespace_nowrap().type_micro().text_color(theme::text())
+            .child(format!("{at_label} / {length_label}"));
+        let row = div().flex().items_center().gap(px(if compact { 4. } else { 8. })).child(play).child(elapsed);
+        // Put seeking in its own row before it would compete with the call to play.
+        let (track, row) = if compact {
+            (Some(scrub), row.child(div().flex_1()))
+        } else {
+            (None, row.child(scrub))
+        };
         div()
             .id("viewer-video-bar")
             .absolute()
@@ -970,21 +1097,9 @@ impl Pane {
             .gap(px(4.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x(px(8.))
-                    .gap_y(px(4.))
-                    .child(play)
-                    .child(div().flex_none().whitespace_nowrap().type_micro().text_color(theme::text()).child(format!("{at_label} / {length_label}")))
-                    .child(scrub)
-                    .child(sound)
-                    .child(div().flex_none().whitespace_nowrap().type_micro().text_color(theme::text_soft()).child(volume_label))
-                    .child(speed)
-                    .children(quality_row),
-            )
+            .children(track)
+            .child(row.child(sound).child(speed))
+            .children(quality_row)
             .children(status_row)
             .into_any_element()
     }
@@ -1018,24 +1133,25 @@ impl Pane {
                     .as_ref()
                     .is_some_and(|v| v.fetched_video.as_deref() != Some(active.id.as_str()));
                 if need_fetch {
-                    if let Some(viewer) = self.viewer.as_mut() {
-                        viewer.fetched_video = Some(active.id.clone());
-                    }
-                    self.fetch(vec![active.id.clone()], None, false, cx);
+                    self.fetch_viewed_video(active, false, cx);
                 }
             } else if on_disk.is_some() {
+                let viewer = self.viewer.as_mut()?;
+                viewer.download_watch = None;
+                let resume = viewer.resume;
                 let need_start = self
                     .viewer
                     .as_ref()
                     .is_some_and(|v| v.started_video.as_deref() != Some(active.id.as_str()));
                 let should_auto = !gif || anim::autoplay() != anim::Autoplay::Never;
-                if need_start && should_auto {
-                    let initial_vol = if gif { 0 } else { 100 };
+                if need_start && should_auto && !resume.is_some_and(|saved| saved.paused) {
+                    let initial_vol = if gif { 0 } else { self.viewer.as_ref()?.volume };
                     if let Some(viewer) = self.viewer.as_mut() {
                         viewer.started_video = Some(active.id.clone());
                         viewer.volume = initial_vol;
+                        viewer.resume = None;
                     }
-                    if let Some(play) = self.viewed_video_play(Some(0), initial_vol) {
+                    if let Some(play) = self.viewed_video_play(Some(resume.map_or(0, |saved| saved.at)), initial_vol) {
                         let shell = self.shell.clone();
                         cx.defer(move |cx| drop(shell.update(cx, |shell, cx| shell.play(play, cx))));
                     }
@@ -1203,46 +1319,6 @@ impl Pane {
                 })
                 .into_any_element(),
         };
-        // The phone's bar has no status row: a download that failed says so on the picture, with the
-        // same Retry as the desktop's, instead of leaving the poster as if it were loading.
-        let failed_note = active_video
-            .as_ref()
-            .filter(|file| phone && file.failed.is_some() && self.viewed_file_path(file).is_none())
-            .map(|file| {
-                let retry_id = file.id.clone();
-                div()
-                    .absolute()
-                    .bottom(px(12.))
-                    .left(px(16.))
-                    .right(px(16.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().type_ui().text_color(theme::danger()).child(file.failed.clone().unwrap_or_default()))
-                    .child(
-                        div()
-                            .id("viewer-retry-download-stage")
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(theme::R_CONTROL))
-                            .bg(theme::overlay())
-                            .type_ui()
-                            .text_color(theme::on_media())
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(viewer) = this.viewer.as_mut() {
-                                    viewer.fetched_video = Some(retry_id.clone());
-                                    viewer.started_video = None;
-                                }
-                                this.fetch(vec![retry_id.clone()], None, true, cx);
-                                cx.notify();
-                            }))
-                            .child("Retry"),
-                    )
-            });
         let stage = div()
             .flex_1()
             .min_h_0()
@@ -1254,8 +1330,7 @@ impl Pane {
             // The original is on its way: the bar moves only when a file lands, never on a timer.
             .children(loading.then(|| div().absolute().top_0().left_0().w(px(wide * 0.3)).h(px(2.)).bg(theme::accent())))
             .child(picture)
-            .children(failed_note)
-            .children(moving.then(|| self.player(cx)))
+            .children(moving.then(|| self.player(wide, cx)))
             .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(20.));
                 if crate::gui::shortcuts::primary(event.modifiers) {
@@ -1850,6 +1925,14 @@ fn meeting_transcript_opens_a_text_viewer_with_its_own_identity() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_quality_preserves_pause_position_and_mute() {
+        let state = ResumeVideo::from_playback(&PlayState::Paused, 12_345, true, 100);
+        assert_eq!((state.at, state.paused, state.volume), (12_345, true, 0));
+        let playing = ResumeVideo::from_playback(&PlayState::Playing, 777, false, 50);
+        assert_eq!((playing.at, playing.paused, playing.volume), (777, false, 50));
+    }
 
     #[test]
     fn zoom_moves_a_stop_at_a_time_and_stays_between_a_tenth_and_eight() {

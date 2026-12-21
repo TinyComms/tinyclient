@@ -7,34 +7,39 @@ def word(text, x, y):
     return {"text": text, "x": x, "y": y, "width": 60, "height": 18}
 
 
-def intro():
-    return [word(text, 420 + index * 65, 160)
-            for index, text in enumerate("This is the start of your conversation with Bea".split())]
+def timeline():
+    return [word("Bea", 500, 25), word("Today", 740, 160)]
 
 
 class LinuxPaneTests(unittest.TestCase):
     def test_sidebar_preview_cannot_certify_the_conversation(self):
-        words = [word("opened-history-cache-commit-rose", 25, 70),
-                 *intro(), word("Can't", 420, 230), word("decrypt", 490, 230)]
-        self.assertIs(native_linux.conversation_marker(words, "opened-history-cache-commit-rose"), False)
+        words = [word("opened-history-cache-commit-rose", 90, 210),
+                 *timeline(), word("Can't", 420, 230), word("decrypt", 490, 230)]
+        self.assertIs(native_linux.conversation_marker(words, "opened-history-cache-commit-rose", "Bea"), False)
 
     def test_body_marker_survives_ocr_word_and_line_splits(self):
-        words = [*intro(), word("opened-history-", 420, 220),
+        words = [*timeline(), word("opened-history-", 420, 220),
                  word("cache-commit-rose", 420, 245)]
-        self.assertIs(native_linux.conversation_marker(words, "opened-history-cache-commit-rose"), True)
+        self.assertIs(native_linux.conversation_marker(words, "opened-history-cache-commit-rose", "Bea"), True)
 
     def test_partial_body_marker_does_not_pass(self):
-        words = [*intro(), word("opened-history-cache-commit", 420, 220)]
-        self.assertIs(native_linux.conversation_marker(words, "opened-history-cache-commit-rose"), False)
+        words = [*timeline(), word("opened-history-cache-commit", 420, 220)]
+        self.assertIs(native_linux.conversation_marker(words, "opened-history-cache-commit-rose", "Bea"), False)
 
-    def test_missing_conversation_intro_is_setup_incomplete(self):
-        self.assertIsNone(native_linux.conversation_marker(
-            [word("opened-history-cache-commit-rose", 25, 70)], "opened-history-cache-commit-rose"))
+    def test_missing_or_wrong_peer_and_missing_divider_are_setup_incomplete(self):
+        title, divider = timeline()
+        for words in ([title], [divider], [word("Ada", 500, 25), divider]):
+            self.assertIsNone(native_linux.conversation_marker(words, "opened-history-cache-commit-rose", "Bea"))
 
-    def test_welcome_this_computer_text_is_not_a_conversation_intro(self):
-        words = [word("Link", 400, 513), word("this", 427, 513), word("computer", 460, 513),
-                 word("Your", 350, 701), word("sign-in", 390, 701), word("this", 646, 701)]
-        self.assertIsNone(native_linux.conversation_marker(words, "opened-history-cache-commit-rose"))
+    def test_yesterday_works_also_on_builds_that_show_an_intro(self):
+        words = [word("Bea", 500, 25), word("This", 420, 120), word("Yesterday", 740, 160),
+                 word("opened-history-cache-commit-rose", 420, 220)]
+        self.assertIs(native_linux.conversation_marker(words, "opened-history-cache-commit-rose", "Bea"), True)
+
+    def test_sender_anchors_the_message_when_ocr_misses_the_small_day_label(self):
+        words = [word("Bea", 500, 25), word("Bea", 420, 190),
+                 word("opened-history-cache-commit-rose", 420, 220)]
+        self.assertIs(native_linux.conversation_marker(words, "opened-history-cache-commit-rose", "Bea"), True)
 
 
 if __name__ == "__main__":

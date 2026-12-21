@@ -1,0 +1,14 @@
+{
+  "id": "sidebar-gutter",
+  "title": "Keep the scrollbar clear and type immediately after selecting or reselecting a chat",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "This pixel test targets the Windows client area and caption.",
+    "linux": "This pixel test uses Windows client-area captures.",
+    "android": "Touch lists do not use the desktop track.",
+    "ios": "Touch lists do not use the desktop track."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

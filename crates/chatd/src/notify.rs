@@ -368,6 +368,8 @@ struct Group {
 /// Every notification on screen, and what they were for.
 pub struct Notes {
     sink: Box<dyn Sink>,
+    /// Whether the window's lock is held, asked each time a note is made.
+    locked: fn() -> bool,
     groups: HashMap<Key, Group>,
     /// Note ids back to their conversations, for what the user does with one.
     ids: HashMap<String, Key>,
@@ -380,7 +382,17 @@ pub struct Notes {
 
 impl Notes {
     pub fn new(sink: Box<dyn Sink>) -> Notes {
-        Notes { sink, groups: HashMap::new(), ids: HashMap::new(), codes: HashMap::new(), ringing: None, ringing_busy: false, sounded: None }
+        Notes::asking(sink, app_locked)
+    }
+
+    /// As [`Notes::new`], with `locked` asked whether the window's lock is held.
+    pub fn asking(sink: Box<dyn Sink>, locked: fn() -> bool) -> Notes {
+        Notes { sink, locked, groups: HashMap::new(), ids: HashMap::new(), codes: HashMap::new(), ringing: None, ringing_busy: false, sounded: None }
+    }
+
+    /// Whether the window's lock is held, as this `Notes` asks it.
+    pub fn locked(&self) -> bool {
+        (self.locked)()
     }
 
     /// The conversation a note is about.
@@ -403,6 +415,8 @@ impl Notes {
     /// A message that notifies: posts or replaces its conversation's notification. Answers the
     /// sound to play, if any.
     pub fn message(&mut self, conversation: &Conversation, message: &Message, verdict: &Verdict, at: Instant) -> Option<String> {
+        // Asked before the group is borrowed: a later ask would borrow this `Notes` twice.
+        let locked = self.locked();
         let key = &conversation.key;
         let group = self.groups.entry(key.clone()).or_insert_with(|| Group { lines: VecDeque::new(), mention: false, sounded: None });
         let raw_text = crate::store::preview_text(message);
@@ -435,7 +449,6 @@ impl Notes {
             Preview::Sender => (newest.clone(), place(conversation), what.to_owned()),
             Preview::Nothing => (key.network.label().to_owned(), String::new(), what.to_owned()),
         };
-        let locked = app_locked();
         let (title, subtitle, body, can_reply) = redact_for_app_lock(title, subtitle, body, !conversation.read_only, locked);
         let id = note_id(key);
         let copy_code = if verdict.preview == Preview::Full && !locked && !message.outgoing {
@@ -497,7 +510,7 @@ impl Notes {
             Preview::Sender => (who.to_owned(), place(conversation), format!("Reacted {emoji}")),
             Preview::Nothing => (key.network.label().to_owned(), String::new(), "New reaction".to_owned()),
         };
-        let locked = app_locked();
+        let locked = self.locked();
         let (title, subtitle, body, _) = redact_for_app_lock(title, subtitle, body, false, locked);
         let id = note_id(key);
         let note = Note {
@@ -547,7 +560,7 @@ impl Notes {
     pub fn reminder(&mut self, conversation: &Key, message_id: &str, title: &str, subtitle: &str, text: &str) {
         let id = reminder_id(conversation, message_id);
         let said = if text.trim().is_empty() { "Saved message".to_owned() } else { text.chars().take(120).collect() };
-        let locked = app_locked();
+        let locked = self.locked();
         let (title, subtitle, body, _) = redact_for_app_lock(title.to_owned(), subtitle.to_owned(), said, false, locked);
         let note = Note {
             id: id.clone(),
@@ -739,7 +752,7 @@ impl Notes {
         } else {
             format!("Live in {place}")
         };
-        let locked = app_locked();
+        let locked = self.locked();
         let (title, subtitle, body, _) = redact_for_app_lock(name.to_owned(), subtitle, body, false, locked);
         let note = Note {
             id: format!("event:{}:{}:{}", space.network.label(), space.id, event_id),
@@ -818,7 +831,7 @@ pub enum Event {
     PhoneRingStopped(Key),
     Activated(Activation),
     Test(Sender<(bool, String)>),
-    /// S11: a sound, played once whatever S1 says.
+    /// S11: a sound, played once whatever S1 says. "none" stops any current preview.
     Play(String),
     /// Tactile call lifecycle feedback (e.g., accept / decline), played when sounds are on.
     CallFeedback(&'static str),
@@ -931,6 +944,9 @@ fn moment(hub: &Hub, conversation: &Key, notes: &Notes, values: &Values, at: Ins
 
 /// One sound through mediad. A ring is kept so it can be stopped.
 fn play(word: &str, volume: u32, repeat: Option<u64>, limit: u64) -> Option<MediaChild> {
+    if volume == 0 {
+        return None;
+    }
     let mediad = crate::media::mediad_path().ok()?;
     let mut command = Command::new(mediad);
     command.arg("--sound").arg(word).arg(volume.min(100).to_string()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -992,6 +1008,14 @@ fn stop(child: &mut Option<MediaChild>) {
     }
 }
 
+/// S11 has its own player. Stop it before starting another sample and leave real alerts alone.
+fn replace_preview(preview: &mut Option<MediaChild>, word: &str, start: impl FnOnce() -> Option<MediaChild>) {
+    stop(preview);
+    if word != "none" {
+        *preview = start();
+    }
+}
+
 /// Stops the ring back, if one is playing.
 fn stop_back(back: &mut Option<(String, MediaChild)>) {
     if let Some((_, mut child)) = back.take() {
@@ -1007,6 +1031,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
     let mut back: Option<(String, MediaChild)> = None;
     let mut was_ringing_out = false;
     let mut playing: Vec<MediaChild> = Vec::new();
+    let mut preview: Option<MediaChild> = None;
     loop {
         let event = match reminder_wait(hub) {
             Some(wait) => match told.recv_timeout(wait) {
@@ -1021,6 +1046,9 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
             },
         };
         playing.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        if preview.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None))) {
+            preview = None;
+        }
         // Rows change many times a second; most need no settings at all.
         let busy = match &event {
             Event::Row(conversation) => !notes.has(conversation),
@@ -1222,7 +1250,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
                 }
                 let _ = answer.send((posted, detail));
             }
-            Event::Play(word) => playing.extend(play(&word, volume, None, 0)),
+            Event::Play(word) => replace_preview(&mut preview, &word, || play(&word, volume, None, 0)),
             Event::CallFeedback(word) => {
                 if values.on(settings::SOUNDS) {
                     playing.extend(play(word, volume, None, 0));
@@ -1244,6 +1272,7 @@ fn run(hub: &Arc<Hub>, chat: &Weak<Chat>, mut notes: Notes, told: &Receiver<Even
             }
         }
     }
+    stop(&mut preview);
 }
 
 /// How long the notification thread sleeps before a reminder needs it: until the earliest one
@@ -1325,7 +1354,7 @@ fn act(hub: &Hub, chat: &Weak<Chat>, notes: &Notes, done: Activation) {
         Activation::Open(_) => open(hub, &conversation),
         Activation::MarkRead(_) => read(&chat),
         Activation::CopyCode(id) => {
-            if app_locked() {
+            if notes.locked() {
                 return;
             }
             if let Some(code) = notes.code(&id) {
@@ -1335,7 +1364,7 @@ fn act(hub: &Hub, chat: &Weak<Chat>, notes: &Notes, done: Activation) {
             }
         }
         Activation::Reply { text, .. } => {
-            if app_locked() {
+            if notes.locked() {
                 tracing::warn!("chatd: reply from a notification not sent: tinyclient is locked");
                 return;
             }

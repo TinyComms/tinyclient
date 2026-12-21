@@ -32,7 +32,6 @@ pub(super) mod panel;
 pub(super) mod settings;
 mod setup;
 mod share;
-pub(in crate::gui) use share::{share_preview_flag, share_sound_flag};
 
 use super::input::{InputEvent, InputKey, TextInput};
 use super::sidebar::Mode;
@@ -200,13 +199,38 @@ pub(super) enum Dragged {
     },
 }
 
+/// At most one read and one trailing refresh for a burst. A write that
+/// completes during a read stays busy until a later read has seen it.
+#[derive(Default)]
+struct PageReads {
+    active: bool,
+    pending: Option<Option<u64>>,
+}
+
+impl PageReads {
+    fn begin(&mut self, action: Option<u64>) -> bool {
+        if self.active {
+            self.pending = Some(action.or(self.pending.flatten()));
+            return false;
+        }
+        self.active = true;
+        true
+    }
+
+    fn finish(&mut self) -> Option<Option<u64>> {
+        self.active = false;
+        self.pending.take()
+    }
+}
+
 /// What the server page holds. An invite's token stays until Done and is never logged.
 pub struct State {
     seen: bool,
     pub(crate) account: Option<AccountKey>,
     load_epoch: u64,
     action_epoch: u64,
-    loading: bool,
+    reads: PageReads,
+    retry_count: u8,
     pub(crate) community: Option<TinyCommunity>,
     error: Option<String>,
     busy: bool,
@@ -224,8 +248,9 @@ pub struct State {
     /// What the server said no to, under the channel.
     pub(in crate::gui) call_error: Option<String>,
 
-    /// The channel on show. None is the server's home.
+    /// The voice room on show. Without one, a phone shows its server tab.
     pub(in crate::gui) channel: Option<String>,
+    phone_tab: pane::PhoneTab,
     /// A room deep link waiting for its server page to finish loading.
     pending_room_link: Option<(AccountKey, String)>,
     /// The share picker's screens and windows, `None` while `mediad --screens` looks.
@@ -234,6 +259,11 @@ pub struct State {
     screen_windows: bool,
     /// The one picked in the picker, by id.
     screen_pick: Option<String>,
+    /// Invalidates a previous asynchronous enumeration when the picker is reopened.
+    screen_request: u64,
+    share_resolution: protocol::ShareResolution,
+    share_fps: u32,
+    share_advanced: bool,
     /// How much the share spends, as the picker has it. Kept for the next share.
     share_quality: protocol::ShareQuality,
     /// Whether my share shows my pointer, as the picker has it. Kept for the next share.
@@ -257,6 +287,7 @@ pub struct State {
     pub(super) home_filter: home::Filter,
 
     float: Option<Float>,
+    menu_popup: super::menu_popup::Popup,
     sub: Option<Sub>,
     /// Where the submenu's item was drawn, so the submenu opens beside it.
     sub_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -345,7 +376,8 @@ impl State {
             account: None,
             load_epoch: 0,
             action_epoch: 0,
-            loading: false,
+            reads: PageReads::default(),
+            retry_count: 0,
             community: None,
             error: None,
             busy: false,
@@ -356,13 +388,19 @@ impl State {
             warmed: None,
             call_error: None,
             channel: None,
+            phone_tab: pane::PhoneTab::default(),
             pending_room_link: None,
             screens: None,
             screen_windows: false,
             screen_pick: None,
+            screen_request: 0,
+            share_resolution: protocol::ShareResolution::default(),
+            share_fps: 60,
+            share_advanced: false,
             share_quality: protocol::ShareQuality::default(),
             share_cursor: true,
-            share_sound: true,
+            // A Linux portal can select a window after this picker. System sound is opt-in.
+            share_sound: !cfg!(target_os = "linux"),
             share_preview: true,
             shared: None,
             folded: HashSet::new(),
@@ -372,6 +410,7 @@ impl State {
             drawer_asked: false,
             home_filter: home::Filter::default(),
             float: None,
+            menu_popup: Default::default(),
             sub: None,
             sub_anchor: Rc::default(),
             modal: None,
@@ -405,9 +444,13 @@ impl State {
 
     /// Everything that belongs to one server's page, when another is shown.
     fn forget_page(&mut self) {
+        self.load_epoch += 1;
+        self.reads = PageReads::default();
+        self.retry_count = 0;
         self.community = None;
         self.error = None;
         self.channel = None;
+        self.phone_tab = pane::PhoneTab::default();
         self.directs_expanded = false;
         self.drawer_asked = false;
         self.home_filter = home::Filter::default();
@@ -450,6 +493,11 @@ fn preferred_tiny(accounts: &[(AccountKey, Link)], current: Option<&AccountKey>)
         .find(|(key, link)| key.network == Network::Tiny && *link == Link::Connected)
         .or_else(|| accounts.iter().find(|(key, link)| signed_in(key, *link)))
         .map(|(key, _)| key.clone())
+}
+
+/// An explicit server selection preserves a conversation only on the chosen server.
+fn navigate_to_server(mode: &Mode, open: Option<&Key>, account: &AccountKey) -> bool {
+    !matches!(mode, Mode::Network(Network::Tiny)) || open.is_some_and(|key| key.account() != *account)
 }
 
 /// A join in flight does not swallow a leave. The leave is the cancel.
@@ -542,6 +590,12 @@ impl Shell {
             return;
         }
         self.tiny_state.seen = false;
+        // Returning to an Inbox conversation after leaving it starts a fresh
+        // attempt even when the last delayed retry expired off screen.
+        if self.tiny_state.error.is_some() && !self.open.as_ref().is_some_and(|key| Some(&key.account()) == self.tiny_state.account.as_ref()) {
+            self.tiny_state.error = None;
+            self.tiny_state.retry_count = 0;
+        }
         self.warm_tiny_conversation(cx);
     }
 
@@ -556,7 +610,8 @@ impl Shell {
             return;
         }
         let account = open.key.account();
-        if self.tiny_state.account.as_ref() == Some(&account) && (self.tiny_state.community.is_some() || self.tiny_state.loading) {
+        if self.tiny_state.account.as_ref() == Some(&account)
+            && (self.tiny_state.community.is_some() || self.tiny_state.reads.active || self.tiny_state.error.is_some()) {
             return;
         }
         self.fetch(account, None, cx);
@@ -604,9 +659,18 @@ impl Shell {
         }
     }
 
+    /// Both the rail and the header select a destination. Background account updates
+    /// only change the preference and must not navigate away from another network.
+    pub(in crate::gui) fn switch_tiny_server(&mut self, account: AccountKey, cx: &mut Context<Self>) {
+        if navigate_to_server(&self.sidebar_state.mode, self.open.as_ref(), &account) {
+            self.go(Mode::Network(Network::Tiny), cx);
+        }
+        self.prefer_tiny(account, cx);
+    }
+
     /// Remembers which server the page shows. When the page is up, it loads that server now.
     pub(in crate::gui) fn prefer_tiny(&mut self, account: AccountKey, cx: &mut Context<Self>) {
-        if self.tiny_state.account.as_ref() == Some(&account) && (self.tiny_state.community.is_some() || self.tiny_state.loading) {
+        if self.tiny_state.account.as_ref() == Some(&account) && (self.tiny_state.community.is_some() || self.tiny_state.reads.active) {
             return;
         }
         let showing = matches!(self.sidebar_state.mode, Mode::Network(Network::Tiny)) && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.open.is_none());
@@ -724,10 +788,8 @@ impl Shell {
             self.call_state.connecting = None;
         }
         self.tiny_state.account = Some(account.clone());
-        if self.tiny_state.community.is_none() {
-            self.tiny_state.loading = true;
-            self.tiny_state.error = None;
-        }
+        if !self.tiny_state.reads.begin(clear_busy) { return; }
+        self.tiny_state.error = None;
         if clear_busy.is_some() {
             self.tiny_state.clears_busy = clear_busy;
         }
@@ -737,7 +799,7 @@ impl Shell {
             if this.tiny_state.load_epoch != epoch {
                 return;
             }
-            this.tiny_state.loading = false;
+            let pending = this.tiny_state.reads.finish();
             if let Some(action) = this.tiny_state.clears_busy.take() {
                 if this.tiny_state.action_epoch == action {
                     this.tiny_state.busy = false;
@@ -745,6 +807,9 @@ impl Shell {
             }
             match answer {
                 Ok(Response::TinyCommunity { community }) => {
+                    if community.unavailable.is_empty() {
+                        this.tiny_state.retry_count = 0;
+                    }
                     this.tiny_state.error = None;
                     this.tiny_loaded(community, cx);
                 }
@@ -752,12 +817,37 @@ impl Shell {
                 Ok(_) => this.tiny_state.error = Some(crate::client::OTHER_ANSWER.to_owned()),
                 Err(err) => this.tiny_state.error = Some(crate::client::trouble_words("tiny", &err)),
             }
+            if let Some(account) = this.tiny_state.account.clone() {
+                if let Some(action) = pending {
+                    this.fetch(account, action, cx);
+                } else if this.tiny_state.error.is_some() && this.tiny_state.retry_count < 3 {
+                    let delay = Duration::from_secs(2 << this.tiny_state.retry_count);
+                    this.tiny_state.retry_count += 1;
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = weak.update(cx, |shell, cx| {
+                            let visible = shell.tiny_state.seen || shell.open.as_ref().is_some_and(|key| key.account() == account);
+                            if visible && shell.tiny_state.load_epoch == epoch && shell.tiny_state.error.is_some() {
+                                shell.fetch(account, None, cx);
+                            }
+                        });
+                    }).detach();
+                }
+            }
             cx.notify();
         });
     }
 
     /// A fresh read of the page. What it no longer has goes from the panes and menus with it.
-    fn tiny_loaded(&mut self, community: TinyCommunity, cx: &mut Context<Self>) {
+    fn tiny_loaded(&mut self, mut community: TinyCommunity, cx: &mut Context<Self>) {
+        if !community.unavailable.is_empty() {
+            self.tiny_state.error = Some(format!("Couldn't refresh {}.", community.unavailable.join(", ")));
+            if community.unavailable.iter().any(|list| list == "channels") {
+                if let Some(previous) = &self.tiny_state.community {
+                    community.channels.clone_from(&previous.channels);
+                }
+            }
+        }
         let had_channel = |id: &str| {
             self.tiny_state
                 .community
@@ -767,8 +857,7 @@ impl Shell {
         let channel_gone = |id: &String| community.channels.iter().all(|ch| &ch.id != id);
         if let (Some(account), Some(open)) = (self.tiny_state.account.as_ref(), self.open.as_ref()) {
             if open.network == Network::Tiny && open.account == account.account && had_channel(&open.id) && channel_gone(&open.id) {
-                self.open = None;
-                self.sync_popout_composers(cx);
+                self.clear_open(cx);
             }
         }
         let state = &mut self.tiny_state;
@@ -1508,8 +1597,7 @@ impl Shell {
         if crate::gui::phone::active() {
             return false;
         }
-        let sidebar = if self.layout_state.sidebar_hidden { 0. } else { self.layout_state.sidebar_width };
-        drawer_fits(f32::from(window.viewport_size().width) - crate::gui::layout::RAIL_WIDTH - sidebar)
+        drawer_fits(self.tiny_drawer_room(window))
     }
 
     /// The header's People button. Where Details holds the right slot, it gives way; beside the
@@ -1530,6 +1618,7 @@ impl Shell {
     }
 
     pub(in crate::gui) fn tiny_open_float(&mut self, float: Float, cx: &mut Context<Self>) {
+        self.tiny_state.menu_popup = Default::default();
         self.tiny_state.float = Some(float);
         self.tiny_state.sub = None;
         self.tiny_state.card = None;
@@ -1603,7 +1692,8 @@ impl Shell {
         match change {
             Change::Tiny { account: changed } if *changed == account => {
                 // A page not on show reads again when it is shown.
-                if self.tiny_state.seen && self.tiny_state.community.is_some() {
+                if self.tiny_state.seen || self.tiny_state.reads.active
+                    || (self.tiny_state.error.is_some() && self.open.as_ref().is_some_and(|key| key.account() == account)) {
                     self.fetch(account, None, cx);
                 }
                 // Device changes affect approval/revocation as well as link progress.
@@ -2159,6 +2249,9 @@ impl Shell {
             .collect();
         let seats: Vec<String> = community.rooms.iter().flat_map(|room| room.participants.iter().map(|seat| seat.user_id.clone())).filter(|id| *id != community.me).collect();
         let at = Point::new(gpui::px(420.), gpui::px(220.));
+        if flag("--tiny-tab").as_deref() == Some("home") {
+            self.tiny_state.phone_tab = pane::PhoneTab::Home;
+        }
         if let Some(ix) = flag("--tiny-room").and_then(|n| n.parse::<usize>().ok()) {
             self.tiny_state.channel = rooms.get(ix).cloned();
         }
@@ -2288,6 +2381,31 @@ mod tests {
 
     fn tiny_key(account: &str) -> AccountKey {
         AccountKey { network: Network::Tiny, account: account.to_owned() }
+    }
+
+    #[test]
+    fn community_reads_coalesce_bursts_and_remember_the_latest_action() {
+        let mut reads = PageReads::default();
+        assert!(reads.begin(None));
+        assert!(!reads.begin(Some(8)));
+        assert!(!reads.begin(None));
+        assert!(!reads.begin(Some(9)));
+        assert_eq!(reads.finish(), Some(Some(9)));
+        assert!(reads.begin(Some(9)));
+        assert_eq!(reads.finish(), None);
+        assert!(reads.begin(None));
+        assert!(!reads.begin(None));
+        assert_eq!(reads.finish(), Some(None));
+    }
+
+    #[test]
+    fn an_explicit_server_switch_leaves_the_previous_chat_but_reselecting_keeps_it() {
+        let first = tiny_key("one");
+        let chat = Key::new(&first, "general");
+        let tiny = Mode::Network(Network::Tiny);
+        assert!(navigate_to_server(&tiny, Some(&chat), &tiny_key("two")));
+        assert!(!navigate_to_server(&tiny, Some(&chat), &first));
+        assert!(navigate_to_server(&Mode::Inbox, Some(&chat), &first));
     }
 
     #[test]
