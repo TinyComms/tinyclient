@@ -103,16 +103,17 @@ exit 0
 '''
 
 BUILD_SH = r'''#!/bin/bash
-# build.sh <src-dir> <target-dir> <profile>
+# build.sh <src-dir> <target-dir> <profile> [features]
 set -eu
 src=$1 target=$2 profile=$3
+features=${4:-tinyclient/gui}
 source "$HOME/.cargo/env"
 cd "$src"
 export CARGO_TARGET_DIR=$target
 flag=--release; dir=release
 [ "$profile" = dev ] && { flag=; dir=debug; }
 # Stable: nightly 2026-10-31 hits a query cycle in zvariant_utils (E0391).
-cargo +stable build $flag -p tinyclient --features gui -p chatd -p mediad
+cargo +stable build $flag -p tinyclient --features "$features" -p chatd -p mediad
 sha256sum "$target/$dir/tinyclient" | cut -d' ' -f1 > "$target/$dir/tinyclient.sha256"
 echo "built: $target/$dir"
 '''
@@ -143,6 +144,10 @@ def run(ctx):
     out = ctx.out_dir
     os.makedirs(out, exist_ok=True)
     profile = host.get("profile", "release")
+    gui_shot = ctx.scenario.get("build") == "gui-shot"
+    features = "tinyclient/gui-shot" if gui_shot else "tinyclient/gui"
+    if gui_shot:
+        profile = "dev"
     dirname = "release" if profile == "release" else "debug"
     run_id = "%s-%s-%d" % (ctx.label, ctx.app_sha[:7], int(time.time()))
     started = False
@@ -176,8 +181,8 @@ def run(ctx):
 
         # 2. build
         t = time.time()
-        log("building (%s) into %s" % (profile, tgt))
-        r = subprocess.run(SSH + [target, "bash -s -- %s %s %s" % (shlex.quote(src), shlex.quote(tgt), profile)],
+        log("building (%s) into %s" % (profile + (" gui-shot" if gui_shot else ""), tgt))
+        r = subprocess.run(SSH + [target, "bash -s -- %s %s %s %s" % (shlex.quote(src), shlex.quote(tgt), profile, features)],
                            input=BUILD_SH.encode(), capture_output=True, timeout=host.get("build_timeout", 3600))
         r.stdout, r.stderr = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
         with open(local_build_log, "w", encoding="utf-8") as f:
@@ -232,6 +237,8 @@ def run(ctx):
         steps = local("steps.jsonl")
         failed = [s["step"] for s in common.read_steps(steps) if not s.get("ok", True)]
         note = "driver exit %s%s; build %.0fs" % (rc_text or "?", ("; failed: " + ", ".join(failed)) if failed else "", built)
+        if gui_shot:
+            note = "a debug gui-shot build (the --shot harness), not the shipped binary; " + note
         recording = local("recording.mp4" if headless else "raw.mp4")
         if not recording:
             note += "; no recording"
