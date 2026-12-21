@@ -63,6 +63,33 @@ impl ScrollTarget {
             Self::List(h) => h.set_offset_from_scrollbar(offset),
         }
     }
+    /// Moves a list by a distance in pixels. A thumb drag uses this rather than `set`: a list
+    /// resolves an absolute offset through the heights of the rows above the viewport, so a row
+    /// there that measures during the drag moves the content under a fixed pixel. A distance
+    /// moves the rows that are on screen, whatever the rows above now measure.
+    fn scroll_by(&self, distance: Pixels) {
+        if let Self::List(h) = self {
+            h.scroll_by(distance);
+        }
+    }
+    /// Whether a list is showing its end. At the end a list holds no row position, only the end
+    /// itself, so a distance has nothing to move from: the first step of a drag away from the
+    /// end asks for the absolute place instead, and the rest go by distance from there.
+    fn at_end(&self) -> bool {
+        matches!(self, Self::List(h) if h.is_scrolled_to_end() == Some(true))
+    }
+    /// Reports the content height the list has now, while keeping the drag active.
+    ///
+    /// A list freezes its height when a thumb drag starts, so the thumb's length cannot change
+    /// while it moves. The freeze also hides how much content is really left toward the end as the
+    /// rows below come in and measure. Taking the freeze again gives that answer; the thumb is
+    /// drawn from its own length (see `Drag::limit`) rather than this.
+    fn refresh_drag(&self) {
+        if let Self::List(h) = self {
+            h.scrollbar_drag_ended();
+            h.scrollbar_drag_started();
+        }
+    }
     fn dragging(&self, active: bool) {
         if let Self::List(h) = self {
             if active {
@@ -86,6 +113,12 @@ pub(in crate::gui) fn gutter() -> f32 {
 struct Drag {
     horizontal: bool,
     grab: f32,
+    /// The last position this drag asked for. The thumb is drawn from it, so measuring rows above
+    /// or below the viewport cannot move the thumb away from the mouse.
+    applied: f32,
+    /// The scroll range when the thumb was grabbed. The mouse's map to a position and the thumb's
+    /// length keep this for the whole drag, so the thumb does not resize while rows measure.
+    limit: f32,
 }
 
 impl Drag {
@@ -93,9 +126,31 @@ impl Drag {
     // replace estimates. Both directions use the current scrollable range.
     fn offset(self, position: f32, extent: f32, length: f32, limit: f32) -> f32 {
         let travel = extent - length;
-        if travel <= 0. { return 0.; }
+        if travel <= 0. {
+            return 0.;
+        }
         -((position - self.grab * length) / travel).clamp(0., 1.) * limit
     }
+}
+
+/// First-step absolute offset when dragging away from the pinned bottom of a virtual list.
+///
+/// Anchors the reverse step to the *live* scrollable range (`live_limit`) rather than the range
+/// captured at drag start: if remeasurement shrank the range from 1000 to 800, reversing `value`
+/// from -1000 to -990 moves proportionally off -800 (to -792) instead of clamping -990 to -800
+/// and leaving the content stuck while the thumb moves.
+fn reverse_from_end_offset(live_limit: f32, applied: f32, value: f32) -> f32 {
+    let live_limit = live_limit.max(0.);
+    if value <= applied {
+        return -live_limit;
+    }
+    let to_top = -applied;
+    let step = if to_top > 0. {
+        (live_limit * (value - applied) / to_top).min(live_limit)
+    } else {
+        0.
+    };
+    -(live_limit - step)
 }
 
 #[derive(Default)]
@@ -318,8 +373,21 @@ impl RenderOnce for ScrollFrame {
             move |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hitbox, window, cx| {
                 let (offset, max, viewport) = target.geometry();
-                let tracks = compute_tracks(bounds, offset, max, viewport);
                 let drag = pointer.read(cx).drag;
+                let mut thumb = offset;
+                let mut length_from = max;
+                if let Some(drag) = drag {
+                    // A list's reported offset includes rows above the viewport that measured
+                    // during the drag. Draw the thumb at the drag's own position instead, so it
+                    // stays under the mouse however those rows measure. The content height is
+                    // refreshed during the drag (see `Drag::limit`), so the length comes from the
+                    // range the thumb was grabbed with: it cannot change while it moves.
+                    if !drag.horizontal && matches!(&target, ScrollTarget::List(_)) {
+                        thumb.y = px(drag.applied);
+                        length_from.y = px(drag.limit);
+                    }
+                }
+                let tracks = compute_tracks(bounds, thumb, length_from, viewport);
                 let hovered = pointer.read(cx).hovered;
                 let active = hovered || drag.is_some();
                 for track in &tracks {
@@ -397,10 +465,14 @@ impl RenderOnce for ScrollFrame {
                         if position >= track.at && position <= track.at + track.length {
                             down_target.dragging(true);
                             window.capture_pointer(hitbox.id);
+                            let (offset, _, _) = down_target.geometry();
+                            let start_offset = f32::from(if track.horizontal { offset.x } else { offset.y });
                             down_pointer.update(cx, |state, _| {
                                 state.drag = Some(Drag {
                                     horizontal: track.horizontal,
                                     grab: (position - track.at) / track.length,
+                                    applied: start_offset,
+                                    limit: track.limit,
                                 });
                                 state.drag_target = Some(down_target.clone());
                             });
@@ -463,8 +535,23 @@ impl RenderOnce for ScrollFrame {
                             window.refresh();
                             return;
                         }
+                        let vertical_list =
+                            !drag.horizontal && matches!(&move_target, ScrollTarget::List(_));
+                        if vertical_list {
+                            // Let the list report the content height it has now, so the drag can
+                            // see how much is really left toward the end as rows below come in and
+                            // measure. The thumb keeps the length it was grabbed with.
+                            move_target.refresh_drag();
+                        }
                         let (offset, max, viewport) = move_target.geometry();
-                        let tracks = compute_tracks(bounds, offset, max, viewport);
+                        // The mouse's map to a position keeps the range the thumb was grabbed with;
+                        // a refreshed height would change it mid-drag.
+                        let length_from = if vertical_list {
+                            point(max.x, px(drag.limit))
+                        } else {
+                            max
+                        };
+                        let tracks = compute_tracks(bounds, offset, length_from, viewport);
                         let Some(track) = tracks.iter().find(|track| track.horizontal == drag.horizontal) else {
                             return;
                         };
@@ -474,13 +561,54 @@ impl RenderOnce for ScrollFrame {
                             (event.position.y - track.track.top(), track.track.size.height)
                         };
                         let value = drag.offset(position.into(), extent.into(), track.length, track.limit);
-                        let (mut offset, _, _) = move_target.geometry();
+                        let mut target = offset;
                         if drag.horizontal {
-                            offset.x = px(value);
+                            target.x = px(value);
                         } else {
-                            offset.y = px(value);
+                            target.y = px(value);
                         }
-                        move_target.set(offset);
+                        if drag.horizontal
+                            || matches!(move_target, ScrollTarget::Container(_))
+                        {
+                            move_target.set(target);
+                        } else if move_target.at_end() {
+                            target.y = px(reverse_from_end_offset(f32::from(max.y), drag.applied, value));
+                            move_target.set(target);
+                        } else if value > drag.applied {
+                            // Toward the top. A list started out guessing how tall the rows above
+                            // are, and finds out as they come into view: a fixed distance per
+                            // mouse pixel runs out of content while the thumb still has part of
+                            // the track to go. So the content covers the share of what is left of
+                            // its own range that the thumb covers of the rest of its travel, and
+                            // both reach the top together. The thumb stays under the mouse; only
+                            // how far the content moves under it changes, and it changes as the
+                            // rows measure.
+                            let room = (-f32::from(offset.y)).max(0.);
+                            let to_top = -drag.applied;
+                            let step = if to_top > 0. {
+                                (room * (value - drag.applied) / to_top).min(room)
+                            } else {
+                                0.
+                            };
+                            move_target.scroll_by(px(-step));
+                        } else if value < drag.applied {
+                            // Toward the bottom, the same share of what is really left: the rows
+                            // below measure as they come in too, and the content reached its end
+                            // while the thumb still had a stretch of track to go.
+                            let room = (f32::from(max.y) + f32::from(offset.y)).max(0.);
+                            let to_bottom = drag.limit + drag.applied;
+                            let step = if to_bottom > 0. {
+                                (room * (drag.applied - value) / to_bottom).min(room)
+                            } else {
+                                0.
+                            };
+                            move_target.scroll_by(px(step));
+                        }
+                        move_pointer.update(cx, |state, _| {
+                            if let Some(drag) = state.drag.as_mut() {
+                                drag.applied = value;
+                            }
+                        });
                         window.refresh();
                         cx.stop_propagation();
                     }
@@ -670,13 +798,25 @@ mod tests {
 
     #[test]
     fn a_resize_during_drag_preserves_grab_and_immediate_reversal() {
-        let drag = super::Drag { horizontal: false, grab: 0.5 };
+        let drag = super::Drag { horizontal: false, grab: 0.5, applied: 0., limit: 1000. };
         // Track shrinks from 1000 to 800 pixels of content range.
         assert_eq!(drag.offset(190., 200., 20., 800.), -800.);
         assert!(drag.offset(189., 200., 20., 800.) > -800.);
         assert_eq!(drag.offset(10., 200., 20., 800.), 0.);
         assert!(drag.offset(11., 200., 20., 800.) < 0.);
         assert_eq!(drag.offset(100., 200., 40., 1200.), -600.);
+    }
+
+    #[test]
+    fn reversing_from_a_shrunk_bottom_moves_immediately_from_live_range() {
+        // Drag started at limit 1000, reached bottom (applied = -1000), remeasurement shrank live
+        // range to 800. A small upward drag (value = -990) must move off -800 immediately instead
+        // of clamping -990 to -800 and sticking at the bottom.
+        let reversed = super::reverse_from_end_offset(800., -1000., -990.);
+        assert_eq!(reversed, -792.);
+        assert!(reversed > -800.);
+        assert_eq!(super::reverse_from_end_offset(800., -1000., -1000.), -800.);
+        assert_eq!(super::reverse_from_end_offset(800., -1000., 0.), 0.);
     }
 
     #[test]
@@ -982,7 +1122,8 @@ mod interaction_tests {
             pressed_button: Some(MouseButton::Left),
         });
         window.draw();
-        // The grab froze the content height: the thumb's length cannot change while it moves.
+        // Every row was already the same height, so the range is still the whole list: the thumb
+        // keeps the length it was grabbed with and cannot change while it moves.
         window.read(|page, _| assert_eq!(page.list.max_offset_for_scrollbar().y, whole));
         window.simulate_mouse_up(end, MouseButton::Left);
         window.draw();
@@ -992,6 +1133,407 @@ mod interaction_tests {
             let top = page.list.logical_scroll_top().item_ix;
             assert!((40..160).contains(&top), "a drag to 40% landed at row {top}");
         });
+    }
+
+    /// Dragging a list's thumb never lurches. A list used to be set to the absolute offset the
+    /// mouse asked for, and that offset is resolved through the live row heights: a row above the
+    /// viewport measuring for the first time during the drag moved every row below it by the
+    /// difference, so the content jumped. It is now moved by a distance (see
+    /// `ScrollTarget::scroll_by`), scaled so both ends are met, and one step of the mouse is one
+    /// small change of that rate rather than a jump.
+    #[test]
+    fn a_thumb_drag_through_unmeasured_rows_does_not_lurch() {
+        struct RaggedPage {
+            list: ListState,
+        }
+        impl RaggedPage {
+            // Tall and short rows, none of them the 64 px estimate: each one that measures for
+            // the first time during the drag is a chance to lurch.
+            fn height(ix: usize) -> f32 {
+                if ix % 5 == 0 { 96. } else { 28. }
+            }
+        }
+        impl Render for RaggedPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                scroll_frame(
+                    "ragged-page",
+                    self.list.clone(),
+                    list(self.list.clone(), |ix, _, _| {
+                        div().id(ix).h(px(RaggedPage::height(ix))).into_any_element()
+                    })
+                    .size_full(),
+                )
+                .keyboard(false)
+            }
+        }
+
+        fn snapshot(window: &gpui::TestAppWindow<RaggedPage>) -> Vec<(usize, f32)> {
+            window.read(|page, _| {
+                let top = page.list.logical_scroll_top().item_ix;
+                (top..(top + 40).min(page.list.item_count()))
+                    .filter_map(|ix| page.list.bounds_for_item(ix).map(|bounds| (ix, f32::from(bounds.top()))))
+                    .collect()
+            })
+        }
+
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| RaggedPage {
+            // Every row starts at the estimate. Only the rows drawn before the drag have a real
+            // height, so dragging up crosses rows of both kinds.
+            list: ListState::new(300, ListAlignment::Bottom, px(400.)).with_uniform_item_height(px(64.)),
+        });
+        window.draw();
+        let bounds = window.read(|page, _| page.list.viewport_bounds());
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
+        window.simulate_mouse_down(point(x, bounds.bottom() - px(10.)), MouseButton::Left);
+        let mut mouse_y = f32::from(bounds.bottom()) - 10.;
+        // Step once first: at the tail no row is at the top of the viewport to follow.
+        mouse_y -= 2.;
+        window.simulate_event(MouseMoveEvent {
+            position: point(x, px(mouse_y)),
+            modifiers: Default::default(),
+            pressed_button: Some(MouseButton::Left),
+        });
+        window.draw();
+        let mut previous = snapshot(&window);
+        let mut steps = Vec::new();
+        for _ in 0..39 {
+            mouse_y -= 2.;
+            window.simulate_event(MouseMoveEvent {
+                position: point(x, px(mouse_y)),
+                modifiers: Default::default(),
+                pressed_button: Some(MouseButton::Left),
+            });
+            window.draw();
+            let now = snapshot(&window);
+            // How far the content moved on screen, from a row both frames show.
+            let moved = previous
+                .iter()
+                .find_map(|(ix, before)| now.iter().find(|(jx, _)| jx == ix).map(|(_, after)| after - before))
+                .expect("a row stays on screen from one step of the drag to the next");
+            steps.push(moved);
+            previous = now;
+        }
+        let first = steps[0];
+        assert!(first > 0., "dragging the thumb up should move the content down: {steps:?}");
+        for (step, pair) in steps.windows(2).enumerate() {
+            let (before, after) = (pair[0], pair[1]);
+            assert!(
+                (after - before).abs() < 0.5,
+                "step {} moved the content {after} px after {before} the step before: one mouse \
+                 step must not jump the content: {steps:?}",
+                step + 1
+            );
+        }
+    }
+
+    /// A thumb drag up ends where the content does. The list guessed each row above at 64 px, but
+    /// they are 96 or 28 px, and they take their real height as the drag brings them into view: a
+    /// fixed distance per mouse pixel reached the top with the thumb still a fifth of the track
+    /// away. The drag now gives the content the share of its own remaining range that the thumb
+    /// covers of the rest of its travel, so the first frame showing the very top is also the frame
+    /// showing the thumb at the top. Both ends are met; nothing jumps on the way (the test above).
+    #[test]
+    fn a_thumb_drag_and_the_content_reach_the_top_together() {
+        struct RaggedPage {
+            list: ListState,
+        }
+        impl Render for RaggedPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                scroll_frame(
+                    "ragged-end-page",
+                    self.list.clone(),
+                    list(self.list.clone(), |ix, _, _| {
+                        let height = if ix % 5 == 0 { 96. } else { 28. };
+                        div().id(ix).h(px(height)).into_any_element()
+                    })
+                    .size_full(),
+                )
+                .keyboard(false)
+            }
+        }
+
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| RaggedPage {
+            list: ListState::new(300, ListAlignment::Bottom, px(400.))
+                .with_uniform_item_height(px(64.)),
+        });
+        window.draw();
+        let bounds = window.read(|page, _| page.list.viewport_bounds());
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
+        let start_y = f32::from(bounds.bottom()) - 10.;
+        window.simulate_mouse_down(point(x, px(start_y)), MouseButton::Left);
+        let (start_offset, limit) = window.read(|page, _| {
+            (
+                page.list.scroll_px_offset_for_scrollbar().y,
+                page.list.max_offset_for_scrollbar().y,
+            )
+        });
+        assert_eq!(start_offset, -limit, "the drag starts pinned at the tail");
+        // Where the mouse must be for the thumb to touch the top of the track: the thumb is drawn
+        // from the drag's own position, and that position follows the mouse one for one.
+        let track = f32::from(bounds.size.height) - 6.;
+        let (_, length) = thumb(
+            track,
+            f32::from(bounds.size.height),
+            f32::from(limit),
+            f32::from(start_offset),
+        );
+        let thumb_top_y = start_y - (track - length);
+        let mut top_at = None;
+        let mut mouse_y = start_y;
+        for step in 0..2_000 {
+            mouse_y -= 1.;
+            if mouse_y < f32::from(bounds.top()) {
+                break;
+            }
+            window.simulate_event(MouseMoveEvent {
+                position: point(x, px(mouse_y)),
+                modifiers: Default::default(),
+                pressed_button: Some(MouseButton::Left),
+            });
+            window.draw();
+            let at_top = window.read(|page, _| {
+                let top = page.list.logical_scroll_top();
+                let offset = page.list.scroll_px_offset_for_scrollbar().y;
+                top.item_ix == 0 && top.offset_in_item == px(0.) && offset == px(0.)
+            });
+            if at_top {
+                top_at = Some((step, mouse_y));
+                break;
+            }
+        }
+        let (step, mouse_y) = top_at.expect("a drag to the top of the track reaches the top");
+        assert!(
+            (mouse_y - thumb_top_y).abs() <= 2.,
+            "step {step}: the content reached the top at y={mouse_y}, but the thumb reaches the top \
+             at y={thumb_top_y} (start {start_y}, travel {})",
+            track - length
+        );
+    }
+
+    /// The other end reads the same. Dragging the thumb down from the top reaches the content's end
+    /// when the thumb reaches the bottom of the track, though the rows below measure as they come
+    /// in and the content height they add is only guessed until they do.
+    #[test]
+    fn a_thumb_drag_down_and_the_content_reach_the_bottom_together() {
+        struct RaggedPage {
+            list: ListState,
+        }
+        impl Render for RaggedPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                scroll_frame(
+                    "ragged-bottom-page",
+                    self.list.clone(),
+                    list(self.list.clone(), |ix, _, _| {
+                        let height = if ix % 5 == 0 { 96. } else { 28. };
+                        div().id(ix).h(px(height)).into_any_element()
+                    })
+                    .size_full(),
+                )
+                .keyboard(false)
+            }
+        }
+
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| RaggedPage {
+            list: ListState::new(300, ListAlignment::Bottom, px(400.))
+                .with_uniform_item_height(px(64.)),
+        });
+        window.draw();
+        window.update(|page, _, _| {
+            page.list.set_offset_from_scrollbar(point(px(0.), px(0.)));
+        });
+        window.draw();
+        let bounds = window.read(|page, _| page.list.viewport_bounds());
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
+        let start_y = f32::from(bounds.top()) + 3. + 10.;
+        let track = f32::from(bounds.size.height) - 6.;
+        window.simulate_mouse_down(point(x, px(start_y)), MouseButton::Left);
+        let (start_offset, limit) = window.read(|page, _| {
+            (
+                page.list.scroll_px_offset_for_scrollbar().y,
+                page.list.max_offset_for_scrollbar().y,
+            )
+        });
+        assert_eq!(start_offset, px(0.), "the drag starts with the content at the top");
+        let (at, length) = thumb(
+            track,
+            f32::from(bounds.size.height),
+            f32::from(limit),
+            f32::from(start_offset),
+        );
+        assert_eq!(at, 0., "the thumb starts at the top of the track");
+        // The thumb is drawn from the drag's own position, which tracks the mouse one for one, so
+        // it reaches the bottom of the track when the mouse has gone `travel` pixels.
+        let thumb_bottom_y = start_y + (track - length);
+        let mut end_at = None;
+        let mut mouse_y = start_y;
+        for step in 0..2_000 {
+            mouse_y += 1.;
+            if mouse_y > f32::from(bounds.bottom()) {
+                break;
+            }
+            window.simulate_event(MouseMoveEvent {
+                position: point(x, px(mouse_y)),
+                modifiers: Default::default(),
+                pressed_button: Some(MouseButton::Left),
+            });
+            window.draw();
+            let at_end = window.read(|page, _| {
+                page.list.logical_scroll_top().item_ix == page.list.item_count()
+                    && page.list.is_scrolled_to_end() == Some(true)
+            });
+            if at_end {
+                end_at = Some((step, mouse_y));
+                break;
+            }
+        }
+        let (step, mouse_y) = end_at.expect("a drag to the bottom of the track reaches the end");
+        assert!(
+            (mouse_y - thumb_bottom_y).abs() <= 2.,
+            "step {step}: the content reached the end at y={mouse_y}, but the thumb reaches the \
+             bottom at y={thumb_bottom_y} (start {start_y}, travel {})",
+            track - length
+        );
+    }
+
+    /// A list thumb stays under the mouse while the rows above it measure. The list's own offset
+    /// runs ahead of the mouse: it resolves that offset through the rows above the viewport, and
+    /// those replace their 64 px hint with their real 28 px height as the drag brings them into
+    /// the overdraw. The thumb is drawn from the drag's own position instead (see the paint in
+    /// `ScrollFrame`), so a press where the mouse has dragged lands on the thumb, not the track.
+    #[test]
+    fn a_list_thumb_stays_under_the_mouse_while_rows_above_are_measured() {
+        struct ShortPage {
+            list: ListState,
+        }
+        impl Render for ShortPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                scroll_frame(
+                    "short-page",
+                    self.list.clone(),
+                    list(self.list.clone(), |ix, _, _| {
+                        // Every row is far shorter than the hint, so the list's own offset moves a
+                        // long way as the drag measures the rows above.
+                        div().id(ix).h(px(28.)).into_any_element()
+                    })
+                    .size_full(),
+                )
+                .keyboard(false)
+            }
+        }
+
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| ShortPage {
+            list: ListState::new(2_000, ListAlignment::Bottom, px(400.))
+                .with_uniform_item_height(px(64.)),
+        });
+        window.draw();
+        let bounds = window.read(|page, _| page.list.viewport_bounds());
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
+        let mut mouse_y = f32::from(bounds.bottom()) - 10.;
+        window.simulate_mouse_down(point(x, px(mouse_y)), MouseButton::Left);
+        for _ in 0..40 {
+            mouse_y -= 2.;
+            window.simulate_event(MouseMoveEvent {
+                position: point(x, px(mouse_y)),
+                modifiers: Default::default(),
+                pressed_button: Some(MouseButton::Left),
+            });
+            window.draw();
+        }
+        // The last draw painted the thumb at the mouse. Press there: a thumb press starts a new
+        // drag and leaves the content alone, while a track press pages the list by the viewport.
+        let before = window.read(|page, _| page.list.scroll_px_offset_for_scrollbar().y);
+        window.simulate_mouse_down(point(x, px(mouse_y)), MouseButton::Left);
+        let after = window.read(|page, _| page.list.scroll_px_offset_for_scrollbar().y);
+        assert_eq!(
+            before, after,
+            "a press at the mouse should land on the thumb, not the track"
+        );
+    }
+
+    /// Dragging down through rows shorter than the estimate shrinks the live scrollable range while
+    /// the drag reaches the pinned bottom. Reversing upward by one step must leave the bottom
+    /// immediately rather than clamping against the shrunk range and sticking.
+    #[test]
+    fn a_reverse_drag_after_reaching_the_bottom_moves_immediately_when_remeasurement_shrank_the_list() {
+        struct ShortPage {
+            list: ListState,
+        }
+        impl Render for ShortPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                scroll_frame(
+                    "shrunk-reverse-page",
+                    self.list.clone(),
+                    list(self.list.clone(), |ix, _, _| {
+                        div().id(ix).h(px(28.)).into_any_element()
+                    })
+                    .size_full(),
+                )
+                .keyboard(false)
+            }
+        }
+
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| ShortPage {
+            list: ListState::new(300, ListAlignment::Bottom, px(400.))
+                .with_uniform_item_height(px(64.)),
+        });
+        window.draw();
+        window.update(|page, _, _| {
+            page.list.set_offset_from_scrollbar(point(px(0.), px(0.)));
+        });
+        window.draw();
+        let bounds = window.read(|page, _| page.list.viewport_bounds());
+        let x = bounds.right() + px(TRACK_WIDTH / 2.);
+        let start_y = f32::from(bounds.top()) + 3. + 10.;
+        let track = f32::from(bounds.size.height) - 6.;
+        window.simulate_mouse_down(point(x, px(start_y)), MouseButton::Left);
+        let initial_limit = window.read(|page, _| f32::from(page.list.max_offset_for_scrollbar().y));
+        let (_, length) = thumb(track, f32::from(bounds.size.height), initial_limit, 0.);
+        let bottom_y = start_y + (track - length);
+        let mut mouse_y = start_y;
+        while mouse_y < bottom_y {
+            mouse_y = (mouse_y + 4.).min(bottom_y);
+            window.simulate_event(MouseMoveEvent {
+                position: point(x, px(mouse_y)),
+                modifiers: Default::default(),
+                pressed_button: Some(MouseButton::Left),
+            });
+            window.draw();
+        }
+        let (at_end, live_limit) = window.read(|page, _| {
+            (
+                page.list.is_scrolled_to_end(),
+                f32::from(page.list.max_offset_for_scrollbar().y),
+            )
+        });
+        assert_eq!(at_end, Some(true), "drag down should reach the pinned bottom");
+        assert!(
+            live_limit < initial_limit - 1000.,
+            "remeasuring shorter rows should shrink the live range ({live_limit} vs {initial_limit})"
+        );
+        // First reverse step upward from the bottom must immediately leave the end.
+        mouse_y -= 2.;
+        window.simulate_event(MouseMoveEvent {
+            position: point(x, px(mouse_y)),
+            modifiers: Default::default(),
+            pressed_button: Some(MouseButton::Left),
+        });
+        window.draw();
+        let (after_end, after_offset) = window.read(|page, _| {
+            (
+                page.list.is_scrolled_to_end(),
+                f32::from(page.list.scroll_px_offset_for_scrollbar().y),
+            )
+        });
+        assert_ne!(after_end, Some(true), "first upward move must leave the pinned bottom");
+        assert!(
+            after_offset > -live_limit,
+            "content must move off the bottom immediately ({after_offset} vs -{live_limit})"
+        );
     }
 
     struct HorizontalPage {

@@ -1,0 +1,16 @@
+{
+  "id": "scrollbar-thumb-drag",
+  "title": "Dragging the conversation scrollbar thumb meets both ends and reverses immediately from the bottom",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "Desktop pointer scrollbar thumb drag; phones use native touch scroll views.",
+    "ios": "Desktop pointer scrollbar thumb drag; phones use native touch scroll views."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}
