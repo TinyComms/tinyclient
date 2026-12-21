@@ -13646,6 +13646,25 @@ fn a_share_posts_one_preview_and_viewers_come_from_the_stream() {
     let thumb = posted[0].body["thumbnail"].as_str().unwrap_or("");
     assert!(thumb.starts_with("data:image/jpeg;base64,"), "{thumb}");
 
+    // Apply changes on the existing share. Turning previews on again must start a
+    // fresh preview immediately, without a second STREAM_CREATE.
+    for enabled in [false, true] {
+        world.ask(Request::Media(MediaRequest::ShareSend {
+            on: true,
+            screen: None,
+            quality: None,
+            show_cursor: None,
+            sound: None,
+            preview: Some(enabled),
+            resolution: None,
+            fps: None,
+        }));
+    }
+    wait("preview resumed on the live share", || {
+        (world.discord.requests_to("POST", "/streams/guild:4000:4201:1000/preview").len() == 2).then_some(())
+    });
+    assert_eq!(world.discord.frames_of(18).len(), 1, "changing preview does not restart the stream");
+
     world.discord.push(
         "VOICE_STATE_UPDATE",
         json!({

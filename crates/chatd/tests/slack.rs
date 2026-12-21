@@ -3854,6 +3854,16 @@ fn info_mute_pins_files_emoji_threads_and_a_scheduled_send_ask_slack_once_each()
 
     // Deleting the row that stands for it calls the schedule off: nothing was posted to delete.
     let row = world.until("the scheduled row", || world.messages(&general).into_iter().find(|message| message.id.starts_with("scheduled:")));
+    let edit = Request::Edit {
+        conversation: general.clone(),
+        message_id: row.id.clone(),
+        text: "changed".into(),
+        spans: Vec::new(),
+        suppress_embeds: false,
+        keep_attachments: None,
+    };
+    assert!(matches!(world.ask(edit), Response::Error { code: ErrorCode::Refused, .. }));
+    assert!(world.fake.calls(ALPHA, "chat.update").is_empty());
     let deletes = world.fake.calls(ALPHA, "chat.delete").len();
     assert_eq!(world.ask(Request::Delete { conversation: general.clone(), message_id: row.id.clone(), scope: protocol::DeleteScope::Everyone }), Response::Ok);
     assert_eq!(world.fake.calls(ALPHA, "chat.deleteScheduledMessage").len(), 1);
@@ -4388,6 +4398,32 @@ fn slack_thread_broadcast_posts_to_thread_and_channel() {
     let in_channel = world.until("broadcast reply recorded in parent channel", || world.message(&general, &bc.id));
     assert_eq!(in_channel.text, "also in channel");
     assert_eq!(in_channel.reply_to.as_ref().map(|q| q.id.as_str()), Some(ROOT));
+
+    // chat.update may return no broadcast flags. Both existing copies still need the edit.
+    for (row, text) in [(&bc, "broadcast changed"), (&plain, "thread only changed")] {
+        assert_eq!(world.ask(Request::Edit {
+            conversation: thread.clone(),
+            message_id: row.id.clone(),
+            text: text.into(),
+            spans: Vec::new(),
+            suppress_embeds: false,
+            keep_attachments: None,
+        }), Response::Ok);
+        assert_eq!(world.message(&thread, &row.id).unwrap().text, text);
+    }
+    assert_eq!(world.message(&general, &bc.id).unwrap().text, "broadcast changed");
+    assert!(world.message(&general, &plain.id).is_none());
+
+    // Updating from the channel can also omit thread_ts. The saved quote identifies the root.
+    assert_eq!(world.ask(Request::Edit {
+        conversation: general.clone(),
+        message_id: bc.id.clone(),
+        text: "changed from channel".into(),
+        spans: Vec::new(),
+        suppress_embeds: false,
+        keep_attachments: None,
+    }), Response::Ok);
+    assert_eq!(world.message(&thread, &bc.id).unwrap().text, "changed from channel");
 }
 
 #[test]

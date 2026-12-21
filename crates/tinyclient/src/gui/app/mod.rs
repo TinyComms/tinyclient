@@ -587,6 +587,8 @@ impl Shell {
         });
         prefs::Prefs {
             sidebar: state.sidebar_width,
+            sidebar_hidden: state.sidebar_hidden,
+            overview_hidden: state.overview_hidden,
             right: state.right_width,
             pins: self.sidebar_state.pins.clone(),
             frame: self.frame.get(),
@@ -651,6 +653,10 @@ impl Shell {
         let now_vp = (f32::from(vp.width).round(), f32::from(vp.height).round());
         if let Some(prev) = self.layout_state.last_viewport.replace(Some(now_vp)) {
             if prev != now_vp {
+                // A drawer is transient. Never let a narrow-wide-narrow resize bring it back.
+                if super::phone::active() || self.sidebar_docked(window) {
+                    self.layout_state.floating = false;
+                }
                 self.dismiss_transient_overlays(cx);
             }
         }

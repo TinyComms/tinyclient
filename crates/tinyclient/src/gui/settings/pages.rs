@@ -191,16 +191,10 @@ fn choice_list(id: &str) -> Option<(Vec<(String, String)>, usize, usize)> {
 /// that was removed stays on the list as "Missing sound" rather than the row quietly changing.
 pub(super) fn sound_choice_list(id: &str) -> Option<(Vec<(String, String)>, usize, usize)> {
     let values = prefs::values();
-    let (key, words, labels): (&str, &[&str], &[&str]) = match id {
-        "S2" => (keys::MESSAGE_SOUND, &keys::SOUND_CHOICES, &["Pebble", "Drop", "Tap", "Chime", "Glass", "Marimba", "Bell", "None"]),
-        "S3" => (
-            keys::MENTION_SOUND,
-            &keys::MENTION_SOUND_CHOICES,
-            &["Same as messages", "Pebble", "Drop", "Tap", "Chime", "Glass", "Marimba", "Bell", "None"],
-        ),
-        "S4" => (keys::RING_SOUND, &keys::RING_CHOICES, &["Soft ring", "Classic ring", "Ripple", "None"]),
-        _ => return None,
-    };
+    if !matches!(id, "S2" | "S3" | "S4") {
+        return None;
+    }
+    let (key, words, labels) = super::notify::choices(id)?;
     let mut choices: Vec<(String, String)> = words.iter().zip(labels).map(|(word, label)| ((*word).to_owned(), (*label).to_owned())).collect();
     let customs = values.custom_sounds();
     if !customs.is_empty() {
@@ -446,7 +440,8 @@ impl SettingsWindow {
             }
             Section::Notifications => self.notifications_page(window, cx),
             Section::Sounds => {
-                let mut groups = vec![self.group(&["S1"], None, window, cx).child(caption("Which call sounds play, and how loud, is in Voice."))];
+                let mut groups = vec![self.group(&["S1"], None, window, cx)
+                    .when(!phone::active(), |group| group.child(caption("Choose call sounds and their volume in Voice.")))];
                 groups.extend(self.sound_groups(window, cx));
                 groups
             }
@@ -459,13 +454,17 @@ impl SettingsWindow {
             ],
             // A phone has no Return key to choose: its keyboard's own key sends.
             Section::Messages => {
-                let mut ids: Vec<&'static str> = if phone::active() { vec!["M2", "M3", "M4", "M5", "M6", "M7", "M8"] } else { vec!["M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8"] };
+                let mut writing = if phone::active() { vec!["M3", "M4", "M6"] } else { vec!["M1", "M3", "M4", "M6"] };
                 // Only for someone with a Mattermost server: it names people, and no other network lets you choose.
                 let mattermost = self.shell.upgrade().is_some_and(|shell| shell.read(cx).snapshot.as_ref().is_some_and(|snapshot| snapshot.accounts.iter().any(|account| account.key.network == Network::Mattermost)));
                 if mattermost {
-                    ids.push("M10");
+                    writing.push("M10");
                 }
-                vec![self.group(&ids, None, window, cx)]
+                vec![
+                    self.group(&["M2", "M8"], Some("Reading"), window, cx),
+                    self.group(&writing, Some("Writing"), window, cx),
+                    self.group(&["M5", "M7"], Some("Media and links"), window, cx),
+                ]
             }
             Section::Privacy => {
                 let lock_rows: &[&str] = if cfg!(target_os = "linux") { &["LK", "LS", "LP"] } else { &["LK", "LS"] };
@@ -505,7 +504,7 @@ impl SettingsWindow {
             Section::Voice => {
                 let values = prefs::values();
                 let push = values.on(PUSH_TO_TALK);
-                let mut input = vec!["V8", "V3", "V20", "V21", "V18"];
+                let mut input = vec!["V8", "V3", "V20"];
                 let mode = if push {
                     input.push("V14");
                     if values.hotkey(keys::PTT_KEY).is_none() {
@@ -518,7 +517,8 @@ impl SettingsWindow {
                 };
                 input.push("V19");
                 vec![
-                    self.group(&input, None, window, cx).child(caption(mode)),
+                    self.group(&input, Some("Microphone"), window, cx).child(caption(mode)),
+                    self.group(&["V21", "V18"], Some("Quality and monitoring"), window, cx),
                     self.group(&["V13", "V15", "V16", "V17"], Some("Keys"), window, cx).child(caption(keys_caption())),
                     self.group(&["V10", "V11", "V12"], Some("Processing"), window, cx)
                         .child(caption("Echo cancellation takes out what your speakers play. Noise, on Enhanced, turns down other voices and cries as well as fans. Standard and High are lighter filters and leave other voices in.")),
@@ -1310,8 +1310,8 @@ impl SettingsWindow {
         let button = div()
             .id(SharedString::from(format!("{id}-popup")))
             .relative()
-            .w(px(controls::POPUP_WIDTH))
-            .h(px(theme::CONTROL))
+            .when(phone::active(), |b| b.flex_1().min_w_0().h(px(phone::tokens::TOUCH)))
+            .when(!phone::active(), |b| b.w(px(controls::POPUP_WIDTH)).h(px(32.)).flex_none())
             .pl(px(10.))
             .pr(px(8.))
             .rounded(px(theme::R_CONTROL))
@@ -1319,12 +1319,13 @@ impl SettingsWindow {
             .border_1()
             .border_color(theme::border())
             .flex()
-            .flex_none()
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
             .tab_index(0)
             .role(gpui::Role::ComboBox)
+            .aria_expanded(open)
+            .when(open, |b| b.border_color(theme::accent()))
             .aria_label(label)
             .aria_value(shown.clone())
             .tooltip(crate::gui::components::tip(shown.clone(), None))
@@ -1368,12 +1369,13 @@ impl SettingsWindow {
             ))
         });
         let control = div()
+            .when(phone::active(), |line| line.flex_1().min_w_0())
             .flex()
             .items_center()
             .child(reset_slot(reset))
             .child(button)
             .children(trailing.map(|trailing| div().flex_none().ml(px(4.)).child(trailing)));
-        row(label, second.map(SharedString::from), control)
+        wide_row(label, second.map(SharedString::from), control)
     }
 
     /// Stores choice `ix` of row `id` and closes its menu.
@@ -1503,13 +1505,20 @@ impl SettingsWindow {
         let (choices, current, _) = choice_list(id)?;
         let labels: Vec<String> = choices.iter().map(|(_, label)| label.clone()).collect();
         let cursor = self.menu_cursor.min(labels.len().saturating_sub(1));
-        let hinted = labels.iter().any(|label| super::notify::sound_hint(label).is_some());
+        let hinted = matches!(id, "S2" | "S3" | "S4");
         let min = f32::from(bounds.size.width).max(if hinted { 260. } else { 0. });
-        let mut items = menu().min_w(px(min)).max_w(px(400.));
+        let mut items = if phone::active() {
+            div().flex().flex_col().child(phone::sheet_title(label_of(id)))
+        } else {
+            menu().min_w(px(min)).max_w(px(400.))
+        };
         for (ix, label) in labels.iter().enumerate() {
-            let hint = super::notify::sound_hint(label);
+            let hint = if hinted && !choices[ix].0.starts_with("custom:") { super::notify::sound_hint(label) } else { None };
             let item = if id == "N7" {
                 menu_item((id, ix), None, label.clone(), None)
+            } else if let (true, Some(hint)) = (phone::active(), hint) {
+                // Phones hide the trailing shortcut slot where desktop shows the description.
+                menu_item_check((id, ix), ix == current, format!("{label} · {hint}"), None)
             } else {
                 menu_item_check((id, ix), ix == current, label.clone(), hint)
             };
@@ -1524,6 +1533,12 @@ impl SettingsWindow {
                     .on_click(cx.listener(|this, _, window, cx| this.add_sound(window, cx))),
             );
         }
+        if phone::active() {
+            return Some(phone::sheet("settings-choices", window.viewport_size().height.into(), items,
+                cx.listener(|this, _, window, cx| this.close_choice(window, cx))).into_any_element());
+        }
+        let room = crate::gui::components::place::max_height(Place::Below(bounds), (window.viewport_size().width.into(), window.viewport_size().height.into()));
+        let items = items.id("settings-choice-items").max_h(px(room)).overflow_y_scroll().track_scroll(&self.menu_scroll);
         let menu = div()
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -1561,6 +1576,7 @@ impl SettingsWindow {
             }
             _ => return false,
         }
+        self.menu_scroll.scroll_to_item(self.menu_cursor);
         cx.notify();
         true
     }
@@ -1626,9 +1642,9 @@ impl SettingsWindow {
             _ => 0.,
         };
         // The page's and the row's gutters, the reset's room, the gap and the value.
-        let reset = if reset { 40. } else { 0. };
+        let reset = if reset { phone::tokens::TOUCH + 4. } else { 0. };
         let room = self.width - 4. * crate::gui::phone::tokens::GUTTER - reset - controls::VALUE_GAP - controls::VALUE_BOX - flanks;
-        room.clamp(120., 400.)
+        room.clamp(72., 400.)
     }
 
     /// P1 and P2: a card per setting, one row per account, fixed rows where the network decides.
@@ -1967,6 +1983,7 @@ impl SettingsWindow {
             (_, None) => "This camera gave no picture.",
             (_, Some(_)) => "What this camera sees, as of a moment ago. Everyone in a call sees it this way.",
         };
+        let stacked = self.width < 530.;
         let frame = div()
             .flex_none()
             .w(px(320.))
@@ -1990,8 +2007,9 @@ impl SettingsWindow {
             .flex()
             .gap(px(14.))
             .items_start()
+            .when(stacked, |layout| layout.flex_col())
             .child(frame)
-            .child(div().flex_1().min_w_0().flex().flex_col().items_start().gap(px(10.)).child(caption(words)).child(again))
+            .child(div().when(!stacked, |info| info.flex_1()).min_w_0().flex().flex_col().items_start().gap(px(10.)).child(caption(words).px_0()).child(again))
     }
 
     /// A picker's choices in menu order, by the value stored and the words shown: Automatic,
@@ -2081,6 +2099,8 @@ impl SettingsWindow {
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_device(picker, value.clone(), window, cx)));
             items = items.child(item);
         }
+        let room = crate::gui::components::place::max_height(Place::Below(bounds), (window.viewport_size().width.into(), window.viewport_size().height.into()));
+        let items = items.id("settings-device-items").max_h(px(room)).overflow_y_scroll().track_scroll(&self.menu_scroll);
         let menu = div()
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -2261,8 +2281,7 @@ impl SettingsWindow {
         };
         let (message_words, file_words, total_words) = usage_words(messages, files);
         let total = (messages + files).max(1);
-        let width = 238.;
-        let first = (messages as f32 / total as f32 * width).round();
+        let share = messages as f32 / total as f32;
         let legend = |color: gpui::Rgba, words: String| div().flex().items_center().gap(px(6.)).child(div().size(px(8.)).rounded(px(2.)).bg(color)).child(words);
         div()
             .px(px(controls::side()))
@@ -2291,21 +2310,21 @@ impl SettingsWindow {
             )
             .child(
                 div()
-                    .w(px(width))
-                    .when(phone::active(), |bar| bar.w_full())
+                    .w_full()
                     .h(px(8.))
                     .rounded(px(4.))
                     .overflow_hidden()
                     .flex()
-                    .gap(px(1.))
                     .bg(theme::raised())
-                    .child(div().w(px(first)).h_full().bg(theme::accent()))
-                    .child(div().flex_1().h_full().bg(theme::positive())),
+                    .child(div().w(gpui::relative(share)).h_full().bg(theme::accent()))
+                    .when(files > 0, |bar| bar.child(div().flex_1().h_full().bg(theme::positive()))),
             )
             .child(
                 div()
                     .flex()
-                    .gap(px(16.))
+                    .flex_wrap()
+                    .gap_x(px(16.))
+                    .gap_y(px(4.))
                     .type_small()
                     .text_color(theme::text_soft())
                     .child(legend(theme::accent(), format!("Messages {message_words}")))
@@ -2808,11 +2827,17 @@ impl SettingsWindow {
     /// Search results: each a breadcrumb and its live row, best first; or the honest line.
     pub(super) fn results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let query = self.query.clone();
-        let found: Vec<&'static Row> = rows::search(&query).into_iter().filter(|row| !phone::active() || (super::on_phone(row.section) && !PHONE_LESS.contains(&row.id))).collect();
+        let sections = self.section_matches();
+        let mut found: Vec<&'static Row> = rows::search(&query).into_iter().filter(|row| !self.phone || (super::on_phone(row.section) && !PHONE_LESS.contains(&row.id))).collect();
+        // Input level already contains the live sensitivity control. A second copy
+        // would share its focus and slider anchor in the same result list.
+        if found.iter().any(|row| row.id == "V3") {
+            found.retain(|row| row.id != "V6");
+        }
         // A phone has no keyboard shortcuts to find.
         let keys = if phone::active() { Vec::new() } else { rows::shortcuts(&query) };
         let folded = query.trim().to_lowercase();
-        let place_hit = folded.len() >= 2 && self.shell.upgrade().is_some_and(|shell| {
+        let place_hit = !self.phone && folded.len() >= 2 && self.shell.upgrade().is_some_and(|shell| {
             let shell = shell.read(cx);
             shell.places().into_iter().skip(2).take(7).any(|mode| {
                 let name = match mode {
@@ -2825,7 +2850,13 @@ impl SettingsWindow {
             })
         });
         let mut column = controls::column().flex().flex_col().gap(px(12.));
-        if found.is_empty() && !place_hit && (keys.is_empty() || query.trim().len() < 2) {
+        if !sections.is_empty() {
+            let mut links = card();
+            for (ix, section) in sections.into_iter().enumerate() {
+                links = links.when(ix > 0, |list| list.child(rule())).child(self.section_result(section, cx));
+            }
+            column = column.child(links);
+        } else if found.is_empty() && !place_hit && (keys.is_empty() || query.trim().len() < 2) {
             let honest = rows::not_yet(&query);
             return column.child(
                 div()
@@ -2843,12 +2874,18 @@ impl SettingsWindow {
         for row in found {
             let breadcrumb = div()
                 .id(SharedString::from(format!("crumb-{}", row.id)))
-                .pl(px(12.))
+                .role(gpui::Role::Button)
+                .aria_label(format!("Open {}", rows::crumb(row)))
+                .tab_index(0)
+                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                .min_h(px(if self.phone { phone::tokens::TOUCH } else { 28. }))
+                .flex().items_center().gap(px(6.)).px(px(4.))
                 .cursor_pointer()
                 .type_small()
                 .text_color(theme::text_faint())
                 .hover(|style| style.text_color(theme::text_soft()))
                 .child(rows::crumb(row))
+                .child(glyph("icons/chevron-right.svg", 12., theme::text_faint()))
                 .on_click(cx.listener(move |this, _, window, cx| this.reveal(row, window, cx)));
             // P1 and P2 are their own card of accounts; every other row sits in one.
             let live = if rows::draws_label(row.id) { card().child(self.control_row(row.id, window, cx)) } else { self.control_row(row.id, window, cx) };

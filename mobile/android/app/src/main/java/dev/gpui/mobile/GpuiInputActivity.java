@@ -2,13 +2,15 @@ package dev.gpui.mobile;
 
 import android.app.NativeActivity;
 import android.content.Context;
-import android.graphics.Insets;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -61,20 +63,25 @@ public class GpuiInputActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // GPUI places content inside the reported safe area. Android must not inset it again.
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
         proxy = new ImeProxy(this);
         addContentView(proxy, new ViewGroup.LayoutParams(1, 1));
-        getWindow().getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
-            Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            Insets ime = insets.getInsets(WindowInsets.Type.ime());
+        ViewCompat.setOnApplyWindowInsetsListener(getWindow().getDecorView(), (view, insets) -> {
+            Insets safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
             nativeInsets(safe.top, safe.right, safe.bottom, safe.left, ime.top, ime.right, ime.bottom, ime.left);
-            boolean visible = insets.isVisible(WindowInsets.Type.ime());
+            boolean visible = insets.isVisible(WindowInsetsCompat.Type.ime());
             if (imeVisible && !visible && session != 0) {
                 // Hidden with back or the keyboard's own button while the field keeps focus.
                 send(HIDDEN_BY_USER, "", 0, 0);
             }
             imeVisible = visible;
-            return view.onApplyWindowInsets(insets);
+            return ViewCompat.onApplyWindowInsets(view, insets);
         });
+        getWindow().getDecorView().requestApplyInsets();
     }
 
     private void send(int kind, String text, int start, int end) {

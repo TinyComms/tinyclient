@@ -548,27 +548,18 @@ impl Shell {
                 .unwrap_or_default(),
             (Mode::Network(_), Some(_)) => state.home.drilled.iter().cloned().map(Item::Chat).collect(),
             (Mode::Network(Network::Discord), None) | (Mode::Space(Key { network: Network::Discord, .. }), None) => {
-                let spaces: Vec<protocol::Space> = self.spaces.iter().filter(|s| s.key.network == Network::Discord).cloned().collect();
                 let open_space = match &state.mode {
-                    Mode::Space(space) => Some(space.id.clone()),
-                    _ => self.snapshot.as_ref().and_then(|s| s.open.as_ref()).and_then(|open| open.space.clone()),
+                    Mode::Space(space) => Some(space.id.as_str()),
+                    _ => self.snapshot.as_ref().and_then(|s| s.open.as_ref()).and_then(|open| open.space.as_deref()),
                 };
-                let items = home::discord(&state.home, &spaces, open_space.as_deref(), state.home_unread);
-                // The servers' indexes are into the shell's whole list of Spaces.
-                items
-                    .into_iter()
-                    .map(|item| match item {
-                        Item::Space { index, child, open } => {
-                            let at = self.spaces.iter().position(|s| s.key == spaces[index].key).unwrap_or(index);
-                            Item::Space { index: at, child, open }
-                        }
-                        other => other,
-                    })
-                    .collect()
+                home::discord(&state.home, &self.spaces, open_space, state.home_unread)
             }
             (Mode::Network(Network::Telegram), None) => home::telegram(&state.home),
             (Mode::Network(Network::Signal), None) => home::signal(&state.home),
-            (Mode::Network(Network::Messages), None) => home::messages(&state.home),
+            (Mode::Network(Network::Messages), None) => {
+                let accounts = self.snapshot.as_ref().map(|s| s.accounts.as_slice()).unwrap_or(&[]);
+                home::messages(&state.home, home::offers_new_group(Network::Messages, accounts))
+            }
             (Mode::Network(Network::Teams), None) => {
                 let channels = |team: &Key| -> Vec<Rc<Conversation>> {
                     self.trees.get(team).map(|tree| tree.conversations.iter().filter(|c| c.kind != ConversationKind::Thread).cloned().collect()).unwrap_or_default()
@@ -579,8 +570,7 @@ impl Shell {
         };
         let news = if self.sidebar_state.mode.network() == Some(Network::Discord) && self.sidebar_state.drill.is_none() {
             let state = &self.sidebar_state;
-            let spaces: Vec<protocol::Space> = self.spaces.iter().filter(|s| s.key.network == Network::Discord).cloned().collect();
-            home::discord(&state.home, &spaces, None, true).iter().filter(|item| matches!(item, Item::Chat(_) | Item::Space { .. } | Item::Folder { .. })).count() as u32
+            home::discord(&state.home, &self.spaces, None, true).iter().filter(|item| matches!(item, Item::Chat(_) | Item::Space { .. } | Item::Folder { .. })).count() as u32
         } else {
             0
         };
@@ -765,6 +755,8 @@ impl Shell {
                 }
                 Act::Discover => return self.open_discover(cx),
                 Act::JoinFound(id) => return self.join_discovered(id, cx),
+                // `@` lists people, each with "+ Group".
+                Act::NewGroup => return self.open_switcher("@", window, cx),
             },
             Item::Folder { key, .. } => {
                 let id = key.id.clone();
@@ -905,11 +897,7 @@ impl Shell {
             Item::Header { label, first } => {
                 let mut row = section_header(label, first);
                 if label == "Direct messages" && network == Some(Network::Discord) {
-                    let can_group = self.snapshot.as_ref().is_some_and(|s| {
-                        s.accounts
-                            .iter()
-                            .any(|a| a.key.network == Network::Discord && a.link == protocol::Link::Connected && a.can.groups > 0)
-                    });
+                    let can_group = self.snapshot.as_ref().is_some_and(|s| home::offers_new_group(Network::Discord, &s.accounts));
                     if can_group {
                         row = row.justify_between().child(
                             icon_button("discord-new-group", "icons/plus.svg", false)
@@ -927,6 +915,7 @@ impl Shell {
                 let label = which.label();
                 let mut row = section_header(label, first)
                     .id(("home-section", ix))
+                    .when(phone, |row| row.h(px(theme::row_height(theme::ROW_ONE))).pb(px(0.)).items_center())
                     .pr(px(theme::PANE_PAD))
                     .cursor_pointer()
                     .role(gpui::Role::Button)
@@ -944,7 +933,8 @@ impl Shell {
                     if can_group {
                         row = row.child(
                             icon_button("discord-new-group", "icons/plus.svg", false)
-                                .size(px(20.))
+                                .aria_label("New group DM")
+                                .size(px(if phone { crate::gui::phone::tokens::TOUCH } else { 20. }))
                                 .tooltip(tip("New group DM", None))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, window, cx| this.open_switcher("@", window, cx))),
@@ -1197,7 +1187,10 @@ impl Shell {
                     .child(div().flex_1().min_w_0().truncate().type_small().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(label))
                     .children(badge)
                     .child(mark_btn);
-                let row = click(list_row(("unread-group", ix), theme::row_height(32.), false, focused, content), cx);
+                let row = list_row(("unread-group", ix), theme::row_height(32.), false, focused, content);
+                let picked = conv.clone();
+                let row = self.tap(row, crate::gui::phone::token(&["home-item", &ix.to_string()]), None,
+                    move |this, window, cx| this.click_chat(&picked, window, cx), cx);
                 row.when(!first_group, |row| row.mt(px(8.))).into_any_element()
             }
             Item::UnreadMessage { conversation, message, .. } => {
@@ -1294,6 +1287,9 @@ impl Shell {
             div().absolute().left(px(16.)).top_0().bottom_0().w(px(3.)).bg(color).opacity(0.7)
         });
         list_row(super::row_id("space", &space.key), theme::row_height(theme::ROW_ONE), here, focused, content)
+            .role(gpui::Role::ListItem)
+            .aria_label(space.name.clone())
+            .aria_selected(here)
             .tooltip(crate::gui::components::tip(space.name.clone(), None))
             .relative()
             .children(spine)
@@ -1387,11 +1383,11 @@ impl Shell {
                 row.on_mouse_down(
                     MouseButton::Left,
                     // A voice channel joins on a double-click here too; a single click only opens.
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         if join && event.click_count == 2 {
                             this.call_start(picked.key.clone(), cx);
                         } else {
-                            this.pick_row(&picked, cx);
+                            this.click_chat(&picked, window, cx);
                         }
                     }),
                 )

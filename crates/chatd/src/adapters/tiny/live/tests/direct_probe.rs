@@ -135,6 +135,26 @@ fn real_video_round_trip() {
 #[test]
 #[ignore = "child of real_video_round_trip"]
 fn real_video_peer() {
+    video_peer(false);
+}
+
+#[test]
+#[ignore = "needs a multi-video server and two owned synthetic sessions"]
+fn real_dual_video_round_trip() {
+    let out = run_peers("real_dual_video_peer", true);
+    for scope in ["room", "direct"] {
+        assert!(flagged(out.path(), &format!("{scope}-dual-cleared")));
+    }
+    println!("Simultaneous camera and screen moved in both calls through pin, stop, resume and end.");
+}
+
+#[test]
+#[ignore = "child of real_dual_video_round_trip"]
+fn real_dual_video_peer() {
+    video_peer(true);
+}
+
+fn video_peer(dual: bool) {
     with_mediad();
     let (side, out, fixture, other, saved) = probe_identity();
     let other_id = fixture[other]["user_id"].as_str().expect("other user's id");
@@ -180,55 +200,10 @@ fn real_video_peer() {
         });
         flag(&out, &format!("{scope}-{side}-joined"));
         wait_for("both joined", || flagged(&out, &format!("{scope}-{other}-joined")));
-        for kind in [PictureKind::Share, PictureKind::Camera] {
-            let label = format!("{scope}-{kind:?}");
-            if owner {
-                let send = |on| match kind {
-                    PictureKind::Share => MediaRequest::ShareSend { on, screen: None, quality: None, show_cursor: None, sound: None, preview: None, resolution: None, fps: None },
-                    PictureKind::Camera => MediaRequest::Camera { on },
-                };
-                running.hub.calls.request(&running.hub, &send(true)).unwrap();
-                wait_for(&format!("{label}: encode and local preview"), || call().is_some_and(|call| {
-                    let (content, preview) = match kind {
-                        PictureKind::Share => (protocol::Content::Share, call.share_view),
-                        PictureKind::Camera => (protocol::Content::Camera, call.self_view),
-                    };
-                    preview.is_some() && call.video.iter().any(|stream| stream.content == content && stream.direction == protocol::Direction::Encode)
-                }));
-                prove_codec_stats(&running, &label, true);
-                wait_for(&format!("{label}: viewer proved motion"), || flagged(&out, &format!("{label}-moving")));
-                running.hub.calls.request(&running.hub, &send(false)).unwrap();
-            } else {
-                let picture = || call().and_then(|call| call.picture).filter(|p| p.user_id == other_id && p.kind == kind);
-                wait_for(&format!("{label}: sender advertises video"), || call().is_some_and(|call| {
-                    call.participants.iter().any(|who| who.id == other_id && match kind {
-                        PictureKind::Share => who.sharing,
-                        PictureKind::Camera => who.camera,
-                    })
-                }));
-                // The shell owns direct auto-watch. This headless peer expresses the same
-                // primary selection through Tiny's live Watch path (including multi-video SFUs).
-                // The windowed scenario checks that the actual shell applies it on its own.
-                if !(scope == "room" && kind == PictureKind::Share && std::env::var_os("TINY_VIDEO_SKIP_ROOM_WATCH").is_some()) {
-                    assert_eq!(running.ask(|reply| Ask::Watch {
-                        sources: vec![protocol::WatchSource { user_id: other_id.into(), kind, size: protocol::WatchSize::Large }],
-                        reply,
-                    }), Ok(()));
-                }
-                prove_moving_picture(&label, picture);
-                prove_codec_stats(&running, &label, false);
-                assert!(call().unwrap().video.iter().any(|stream| stream.direction == protocol::Direction::Decode && stream.source == other_id),
-                    "{label}: viewer's decode session is missing");
-                flag(&out, &format!("{label}-moving"));
-                wait_for_within(&format!("{label}: viewer picture clears after sender stops"), Duration::from_secs(5),
-                    || call().is_some_and(|call| call.picture.is_none()));
-                assert_eq!(running.ask(|reply| Ask::Watch { sources: Vec::new(), reply }), Ok(()));
-                let log = std::fs::read_to_string(protocol::log_policy::logs_dir().join("mediad.log")).expect("viewer mediad.log");
-                assert!(log.lines().any(|line| line.contains("first keyframe received")
-                    && line.contains(&format!("kind={kind:?}"))), "{label}: viewer log has no first keyframe");
-                flag(&out, &format!("{label}-cleared"));
-            }
-            wait_for(&format!("{label}: viewer confirms clear"), || flagged(&out, &format!("{label}-cleared")));
+        if dual {
+            prove_dual_video(&running, &out, scope, owner, other_id, &call);
+        } else {
+            prove_one_video_at_a_time(&running, &out, scope, owner, other_id, &call);
         }
         if scope == "room" {
             assert_eq!(running.ask(|reply| Ask::Leave { reply }), Ok(()));
@@ -244,6 +219,110 @@ fn real_video_peer() {
             end(&running, &id);
         }
     }
+}
+
+fn prove_one_video_at_a_time(
+    running: &Running, out: &Path, scope: &str, owner: bool, other_id: &str, call: &impl Fn() -> Option<protocol::Call>,
+) {
+    for kind in [PictureKind::Share, PictureKind::Camera] {
+        let label = format!("{scope}-{kind:?}");
+        if owner {
+            let send = |on| match kind {
+                PictureKind::Share => MediaRequest::ShareSend { on, screen: None, quality: None, show_cursor: None, sound: None, preview: None, resolution: None, fps: None },
+                PictureKind::Camera => MediaRequest::Camera { on },
+            };
+            running.hub.calls.request(&running.hub, &send(true)).unwrap();
+            wait_for(&format!("{label}: encode and local preview"), || call().is_some_and(|call| {
+                let (content, preview) = match kind {
+                    PictureKind::Share => (protocol::Content::Share, call.share_view),
+                    PictureKind::Camera => (protocol::Content::Camera, call.self_view),
+                };
+                preview.is_some() && call.video.iter().any(|stream| stream.content == content && stream.direction == protocol::Direction::Encode)
+            }));
+            prove_codec_stats(running, &label, true);
+            wait_for(&format!("{label}: viewer proved motion"), || flagged(out, &format!("{label}-moving")));
+            running.hub.calls.request(&running.hub, &send(false)).unwrap();
+        } else {
+            let picture = || call().and_then(|call| call.picture).filter(|p| p.user_id == other_id && p.kind == kind);
+            wait_for(&format!("{label}: sender advertises video"), || call().is_some_and(|call| {
+                call.participants.iter().any(|who| who.id == other_id && match kind {
+                    PictureKind::Share => who.sharing,
+                    PictureKind::Camera => who.camera,
+                })
+            }));
+            // The shell owns direct auto-watch. This headless peer expresses the same
+            // primary selection through Tiny's live Watch path (including multi-video SFUs).
+            // The windowed scenario checks that the actual shell applies it on its own.
+            if !(scope == "room" && kind == PictureKind::Share && std::env::var_os("TINY_VIDEO_SKIP_ROOM_WATCH").is_some()) {
+                assert_eq!(running.ask(|reply| Ask::Watch {
+                    sources: vec![protocol::WatchSource { user_id: other_id.into(), kind, size: protocol::WatchSize::Large }],
+                    reply,
+                }), Ok(()));
+            }
+            prove_moving_picture(&label, picture);
+            prove_codec_stats(running, &label, false);
+            let content = match kind { PictureKind::Share => protocol::Content::Share, PictureKind::Camera => protocol::Content::Camera };
+            assert!(call().unwrap().video.iter().any(|stream| stream.direction == protocol::Direction::Decode
+                && stream.source == other_id && stream.content == content),
+                "{label}: viewer's decode session is missing");
+            flag(out, &format!("{label}-moving"));
+            wait_for_within(&format!("{label}: viewer picture clears after sender stops"), Duration::from_secs(5),
+                || call().is_some_and(|call| call.picture.is_none()));
+            assert_eq!(running.ask(|reply| Ask::Watch { sources: Vec::new(), reply }), Ok(()));
+            let log = std::fs::read_to_string(protocol::log_policy::logs_dir().join("mediad.log")).expect("viewer mediad.log");
+            assert!(log.lines().any(|line| line.contains("first keyframe received")
+                && line.contains(&format!("kind={kind:?}"))), "{label}: viewer log has no first keyframe");
+            flag(out, &format!("{label}-cleared"));
+        }
+        wait_for(&format!("{label}: viewer confirms clear"), || flagged(out, &format!("{label}-cleared")));
+    }
+}
+
+/// Change the viewer's selection while the other end keeps publishing both tracks.
+/// Read the JPEGs that the window consumes, including the ones in thumbnail slots.
+fn prove_dual_video(
+    running: &Running, out: &Path, scope: &str, owner: bool, other_id: &str, call: &impl Fn() -> Option<protocol::Call>,
+) {
+    use protocol::{PictureKind::{Camera, Share}, WatchSize::{Large, Small}, WatchSource};
+    let ready = format!("{scope}-dual-live");
+    let seen = format!("{scope}-dual-seen");
+    let cleared = format!("{scope}-dual-cleared");
+    if owner {
+        let send = |request| running.hub.calls.request(&running.hub, &request).unwrap();
+        send(MediaRequest::Camera { on: true });
+        send(MediaRequest::ShareSend { on: true, screen: None, quality: None, show_cursor: None,
+            sound: None, preview: None, resolution: None, fps: None });
+        wait_for("camera and share previews", || call().is_some_and(|c| c.self_view.is_some() && c.share_view.is_some()));
+        flag(out, &ready);
+        wait_for("viewer switched tracks", || flagged(out, &seen));
+        send(super::super::stop_share());
+        send(MediaRequest::Camera { on: false });
+        wait_for("viewer cleared both tracks", || flagged(out, &cleared));
+        return;
+    }
+    wait_for("two active sources", || flagged(out, &ready));
+    let picture = |kind| call()?.pictures.into_iter().find(|p| p.user_id == other_id && p.kind == kind);
+    let source = |kind, size| WatchSource { user_id: other_id.into(), kind, size };
+    let watch = |sources| assert_eq!(running.ask(|reply| Ask::Watch { sources, reply }), Ok(()));
+    let moving = |stage: &str, kind| prove_moving_picture(&format!("{scope}-{stage}-{kind:?}"), || picture(kind));
+    watch(vec![source(Share, Large), source(Camera, Small)]);
+    moving("screen", Share);
+    moving("screen", Camera);
+    watch(vec![source(Camera, Large), source(Share, Small)]);
+    moving("pin", Camera);
+    moving("pin", Share);
+    watch(vec![source(Camera, Large)]);
+    wait_for_within("screen clears while camera stays live", Duration::from_secs(5), || picture(Share).is_none());
+    moving("alone", Camera);
+    assert!(picture(Share).is_none());
+    watch(vec![source(Share, Large), source(Camera, Small)]);
+    moving("resume", Share);
+    moving("resume", Camera);
+    flag(out, &seen);
+    wait_for_within("publisher stopped both tracks", Duration::from_secs(5),
+        || call().is_some_and(|c| c.pictures.is_empty() && c.picture.is_none()));
+    watch(Vec::new());
+    flag(out, &cleared);
 }
 
 /// The codec lab checks the stats returned through the real call daemon while the

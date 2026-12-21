@@ -99,11 +99,14 @@ Ringing shows who, an elapsed counter and Cancel, in the dock; the header pill b
 
 ## 6. The call view and pictures (frames 6, 10)
 
-**Video is a Tiny room, a Tiny direct call, or a Discord call.** Share and Camera appear on the dock (when outside the Tiny server's compact column) and on a Tiny room's call bar while a Tiny room that allows video, a Tiny direct call, or a Discord call is joined. Any other joined call leaves them off. They are absent, not greyed.
+Tiny direct calls, group calls and video-enabled rooms share the same stage. Camera and Share appear once the call connects. Discord uses its own stream subscriptions.
 
-- **Tiny voice channel stage:** the stage holds a wrapping grid of participant tiles (`10-tiny-server.md` §2) plus stream tiles for anyone sharing their screen or camera. Clicking a tile focuses it; clicking a stream watches it and fills the stage, with participant tiles in a strip below, overlaid, or hidden, and a full-screen toggle (Esc leaves full screen or returns to the grid). The floating call bar sits at the bottom of the stage.
-- **Direct calls and Discord calls:** when the call's conversation is open, a picture box sits above the message list showing the watched peer's screen or camera (with a `LIVE` badge for shares, Stop watching / Stop controls, and a 112 × 64 corner self-view PiP when sending your own camera or screen). When another conversation is open, a compact 126 px picture tile appears above the dock card so you can keep watching without leaving your chat.
-- **Capture and codec:** the call sends and receives one H.264 picture (the share, otherwise the active speaker's camera). The camera is the system's camera on Windows, macOS, and Linux, and the phone's camera on Android and iOS; camera device selection lives in Settings › Audio & video (row V22). Screen share is a screen or a window on Windows, the primary screen on macOS, the X11 root on an X11 Linux session, and the desktop portal's picker on Wayland. Android uses MediaProjection. iOS uses a broadcast extension for the whole screen, and the simulator shares this app.
+- The gallery fits the available width and height. Each camera appears inside its owner's tile. A screen gets a separate tile so the presenter can stay on camera.
+- Select a face to pin it. Select a screen to bring it forward. On a wide desktop the other tiles sit beside the presentation. A narrower window puts them below it. The participant controls can hide the strip or move it over the picture. Full screen fits the entire picture. On desktop, use **+** to magnify shared text 2× and move the pointer to pan. **−** fits the whole picture again.
+- On a phone, tap a camera to pin it, **Grid** to see everyone, or the expand button for a larger view. The viewer keeps the whole shared screen in frame. The participant strip moves to the side in landscape when space permits.
+- **Show chat** keeps the call running. The conversation picture, dock preview and pop-out follow the selected screen or pinned camera.
+- Tiny sends H.264 screen and camera tracks independently. With multi-video support, desktop requests one large picture and up to four smaller ones. Phone requests up to two smaller ones. The server and decoder may have lower limits. An older server controls its single incoming picture.
+- The desktop picker lists available screens and windows. Wayland uses the desktop portal, Android uses MediaProjection and iOS uses its broadcast extension. Choose **Slides & code**, **Everyday** or **Motion** for a preset. **Advanced** lets you change resolution, frame rate and bitrate independently. The arrow beside Stop opens the picker again. The current share stays live until you apply a change. Tiny does not send computer sound.
 
 ### Getting to and from the call view
 
@@ -113,8 +116,9 @@ Ringing shows who, an elapsed counter and Cancel, in the dock; the header pill b
 
 ### When a share starts and auto-watch
 
-- **1:1 Tiny direct calls:** auto-watch starts decoding as soon as the peer turns on screen share or camera, and stops when they turn it off. Choosing **Stop watching** is respected until the peer stops and starts again.
-- **Tiny rooms:** Watch remains opt-in — a stream tile appears on the stage ("Watch stream") and clicking it begins decoding and focuses it.
+- Tiny auto-watch follows the setting in Audio & video while the call is in view. An explicit grid or pin stays in place. A share that starts while you are elsewhere is offered in the dock.
+- **Grid** keeps the screen playing as a tile. **Stop watching** drops the screen subscription and keeps cameras. Select the screen to watch again. A new share can auto-open after the previous one ends.
+- When a direct call moves into a group, sharing stops. Start a new share to show the group. Your microphone and camera choices carry over.
 - **Discord calls:** active-speaker camera selection debounces switches by 800 ms (`MediaRequest::Speaker`), and Go Live shares are watched on demand via the Watch control.
 
 When the server offers `e2ee_calls`, the client seals Opus and the H.264 picture and leaves the one-byte NAL header clear. Discord DAVE does not use that lock.
@@ -160,14 +164,13 @@ Voice channels leave no rows. A failed call leaves its card in the dock, not a r
 
 ## GPUI notes
 
-- **What repaints.** The duration and ringing counters: one text element, once a second, stopped while the window is hidden. A speaking ring: one avatar's border color, on a flip only; mediad sends edges with a 250 ms hold so it cannot flicker, about 4 repaints a second per talker at worst. The level meter: 10 Hz, only while the device menu is open. The one H.264 picture: at the stream's frame rate, in its own element in the call view (Tiny room stage, direct/Discord conversation picture box, or compact dock preview). Nothing else in a call animates; idle stays idle.
+- The duration counter updates once a second. Each incoming picture has a feed keyed by sender and kind. The stage and pop-out reuse that decoded image. A slow reader skips to the latest frame.
 - The ring slot (2 px gap + 2 px border) is always laid out with a transparent border, so a ring switching on moves nothing. The participant list is a plain scrolling column of fixed-height rows.
 - The dock is a flex-none child at the end of the sidebar column; the list above it shrinks.
-- The one received picture is drawn in the Tiny room stage (`10-tiny-server.md`) or, for direct and Discord calls, in the conversation's call picture box (and a compact preview above the dock while another chat is open).
 - Strips, the incoming card and failures are the same card with different children: one component.
-- On desktop, screen share uses tinyclient's own share picker (`gui/tiny/share.rs`) with screen/window thumbnails, quality selection (`Best`, `Balanced`, `Low`), and a pointer toggle; Wayland uses the desktop portal picker, and microphone/camera/screen permission prompts are the OS's own.
+- The desktop picker in `gui/tiny/share.rs` includes thumbnails and a pointer toggle. Microphone, camera and screen permission prompts belong to the operating system.
 - Notification action buttons show only when the user's style for tinyclient is Alerts; under Banners they sit behind "Options". First run should say so. Unverified on current macOS.
 
 ## Deliberately absent
 
-A multi-stream video gallery (only one remote H.264 picture is decoded at a time); a pulsing ring, waveform or animated meter; greyed-out buttons for things not built; a second simultaneous call; soundboard, recording, captions, call reactions; a menu-bar call item; auto-rejoin after a failure (a Tiny blip resumes three times in two minutes, §7a); any in-call state before the network confirms the join.
+The design leaves out animated meters, placeholder buttons, a second simultaneous call, soundboards, recording, captions, call reactions and a menu-bar call item. A failed call requires a new join. Tiny still retries brief interruptions three times in two minutes (§7a). In-call controls wait for the network to confirm the join.

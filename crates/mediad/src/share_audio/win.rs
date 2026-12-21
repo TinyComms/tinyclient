@@ -1,6 +1,6 @@
 //! Windows loopback. A window is that process's tree (`ActivateAudioInterfaceAsync`). A screen
-//! is the system mix with this process left out. Either falls back to the render device's
-//! loopback, and the caller still subtracts what we just played.
+//! is the system mix with this process left out. Only a screen can fall back to the render
+//! device's loopback. A window must never silently capture other applications.
 
 use super::{cpal_input, Pcm, Pull, FRAME_SAMPLES};
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -25,35 +25,43 @@ const AUTOCONVERT: u32 = 0x8000_0000;
 const SRC_QUALITY: u32 = 0x0800_0000;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
+#[test]
+fn a_missing_or_unavailable_window_never_opens_system_audio() {
+    assert!(open(Some("window:0")).is_err());
+    assert!(open(Some("window:invalid")).is_err());
+    assert!(open_target(Target::Include(42), |_, _| Err("no process capture".into()), || panic!("system mix")).is_err());
+}
+
 enum Target {
     Include(u32),
     Exclude(u32),
-    System,
 }
 
 pub(super) fn open(screen: Option<&str>) -> Result<Box<dyn Pull>, String> {
-    match target(screen) {
-        Target::Include(pid) => process(pid, false).or_else(|err| {
-            tracing::debug!("mediad: process loopback did not open: {err}");
-            system()
-        }),
-        Target::Exclude(pid) => process(pid, true).or_else(|err| {
-            tracing::debug!("mediad: process loopback did not open: {err}");
-            system()
-        }),
-        Target::System => system(),
-    }
+    let target = match screen {
+        Some(id) if id.starts_with("window:") => {
+            let pid = window_pid(id).filter(|pid| *pid != std::process::id())
+                .ok_or_else(|| "Cannot capture this window’s sound. The share is silent.".to_owned())?;
+            Target::Include(pid)
+        }
+        _ => Target::Exclude(std::process::id()),
+    };
+    open_target(target, process, system)
 }
 
-fn target(screen: Option<&str>) -> Target {
-    let Some(id) = screen else {
-        return Target::Exclude(std::process::id());
-    };
-    // A window of our own process cannot be looped back on its own: that tree is the call.
-    match window_pid(id) {
-        Some(pid) if pid != std::process::id() => Target::Include(pid),
-        Some(_) => Target::System,
-        None => Target::Exclude(std::process::id()),
+fn open_target(
+    target: Target,
+    capture: impl FnOnce(u32, bool) -> Result<Box<dyn Pull>, String>,
+    fallback: impl FnOnce() -> Result<Box<dyn Pull>, String>,
+) -> Result<Box<dyn Pull>, String> {
+    match target {
+        Target::Include(pid) => capture(pid, false).map_err(|err| {
+            format!("Could not share this app’s sound. The share is silent. {err}")
+        }),
+        Target::Exclude(pid) => capture(pid, true).or_else(|err| {
+            tracing::debug!("mediad: process loopback did not open: {err}");
+            fallback()
+        }),
     }
 }
 

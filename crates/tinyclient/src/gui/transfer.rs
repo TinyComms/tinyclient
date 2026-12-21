@@ -129,8 +129,10 @@ pub(super) fn eligible(item: &DeviceTransferNetworkItem, mode: DeviceTransferMod
     }
 }
 
-/// What the approval starts with: everything that can go, except accounts with a caveat (Slack and
-/// Teams in Add mode), which the person opts into, and Tiny servers the new device already has.
+/// What the approval starts with: everything that can go, except Slack and Teams in Add mode (two
+/// devices on one session may sign one out) and Google Messages (moving it ends texts here), which
+/// the person opts into, and Tiny servers the new device already has. A caveat alone (Telegram's
+/// two-step password) does not untick an account.
 pub(super) fn seed_selection(state: &DeviceTransferState, mode: DeviceTransferMode) -> DeviceTransferSelection {
     DeviceTransferSelection {
         settings: true,
@@ -138,8 +140,17 @@ pub(super) fn seed_selection(state: &DeviceTransferState, mode: DeviceTransferMo
         shell_prefs: true,
         tiny: state.tiny.iter().filter(|tiny| !tiny.already_on_new).map(|tiny| tiny.origin.clone()).collect(),
         history: DeviceTransferHistoryScope::All,
-        networks: state.networks.iter().filter(|item| eligible(item, mode) && item.caveat.is_none()).map(|item| item.account.clone()).collect(),
+        networks: state.networks.iter().filter(|item| eligible(item, mode) && !opt_in(item.account.network, mode)).map(|item| item.account.clone()).collect(),
         curation: true,
+    }
+}
+
+/// Accounts the person ticks themselves rather than finding ticked.
+fn opt_in(network: Network, mode: DeviceTransferMode) -> bool {
+    match network {
+        Network::Slack | Network::Teams => mode == DeviceTransferMode::Add,
+        Network::Messages => true,
+        _ => false,
     }
 }
 
@@ -1297,7 +1308,7 @@ impl Sheet {
             .child(
                 segmented()
                     .child(segment("transfer-mode-add", "Add a device", self.mode == DeviceTransferMode::Add).on_click(cx.listener(|this, _, _, cx| this.set_mode(DeviceTransferMode::Add, cx))))
-                    .child(segment("transfer-mode-move", "Move to this device", self.mode == DeviceTransferMode::Move).on_click(cx.listener(|this, _, _, cx| this.set_mode(DeviceTransferMode::Move, cx)))),
+                    .child(segment("transfer-mode-move", "Move to the new device", self.mode == DeviceTransferMode::Move).on_click(cx.listener(|this, _, _, cx| this.set_mode(DeviceTransferMode::Move, cx)))),
             )
             .child(div().type_small().whitespace_normal().text_color(theme::text_soft()).child(note))
     }
@@ -1377,10 +1388,13 @@ impl Sheet {
                 let account = item.account.clone();
                 let allowed = eligible(item, self.mode);
                 let name = network_label(&item.account, &item.label);
+                // Greyed out: the network's own reason (Signal links from the phone), else the mode's.
                 let detail = if !allowed {
-                    Some(match self.mode {
-                        DeviceTransferMode::Add => "Only moves; the new device offers a sign-in".to_owned(),
-                        DeviceTransferMode::Move => "Can't be moved; the new device offers a sign-in".to_owned(),
+                    item.caveat.clone().or_else(|| {
+                        Some(match self.mode {
+                            DeviceTransferMode::Add => "Only moves; the new device offers a sign-in".to_owned(),
+                            DeviceTransferMode::Move => "Can't be moved; the new device offers a sign-in".to_owned(),
+                        })
                     })
                 } else {
                     item.caveat.clone()
@@ -1507,9 +1521,9 @@ impl Sheet {
         let lead = if export {
             "The transfer file is saved. Move it to the new device and import it there with the same passphrase.".to_owned()
         } else if old && self.state.mode == DeviceTransferMode::Move {
-            "Your new device is set up. This device signed out of what moved.".to_owned()
+            "Your new device is set up. This device signed out of what arrived there and kept the rest:".to_owned()
         } else if old {
-            "Your new device is set up. Both devices stay signed in.".to_owned()
+            "Your new device is set up. Both devices stay signed in. Here's what the new device took in:".to_owned()
         } else {
             "This device is set up. Here's what came across:".to_owned()
         };
@@ -1518,12 +1532,15 @@ impl Sheet {
                 .child("The connection dropped before the new device confirmed. Nothing was signed out here. Confirm the transfer finished on your new device before signing out here.")
         });
         let mut list = div().mt(px(12.)).flex().flex_col().gap(px(6.));
-        let rows = if old && !export { Vec::new() } else { checklist(&self.outcomes) };
+        // The old device lists what arrived too: what did not is what still needs the new one.
+        let rows = checklist(&self.outcomes);
         for (ix, row) in rows.into_iter().enumerate() {
             let network = row.network;
             let action = row.action.map(|words| {
                 button(("transfer-follow", ix), ButtonKind::Secondary, words).on_click(cx.listener(move |this, _, _, cx| this.follow_up(network, cx)))
             });
+            // Only the new device can act on a follow-up; the old one just reads the list.
+            let action = action.filter(|_| !old || export);
             list = list.child(
                 div()
                     .px(px(10.))
@@ -1531,6 +1548,7 @@ impl Sheet {
                     .rounded(px(theme::R_CONTROL))
                     .bg(theme::raised())
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(10.))
                     .child(if row.ok { glyph("icons/check.svg", 18., theme::positive()) } else { glyph("icons/circle-alert.svg", 18., theme::warning()) })
@@ -1540,10 +1558,12 @@ impl Sheet {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().truncate().child(row.label))
+                            // Two workspaces of one network differ only past the network's name.
+                            .child(div().whitespace_normal().child(row.label))
                             .child(div().type_small().whitespace_normal().text_color(theme::text_soft()).child(row.detail)),
                     )
-                    .children(action),
+                    // A phone puts the button under the words, full width, a thumb's height.
+                    .children(action.map(|action| if phone::active() { div().w_full().min_h(px(44.)).flex().child(action.w_full().min_h(px(44.))) } else { div().child(action) })),
             );
         }
         div()
@@ -1739,6 +1759,7 @@ fn check_row(
         .id(id)
         .px(px(8.))
         .py(px(6.))
+        .when(phone::active(), |row| row.min_h(px(44.)))
         .rounded(px(theme::R_CONTROL))
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
@@ -1752,7 +1773,7 @@ fn check_row(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(div().truncate().child(title.into()))
+                .child(div().when(phone::active(), |title| title.whitespace_normal()).when(!phone::active(), |title| title.truncate()).child(title.into()))
                 .children(detail.map(|detail| div().type_small().whitespace_normal().text_color(theme::text_soft()).child(detail))),
         )
         .on_click(act)
@@ -2002,6 +2023,7 @@ pub fn prove_device_transfer() -> Result<(), String> {
     let discord = AccountKey { network: Network::Discord, account: "1".into() };
     let slack = AccountKey { network: Network::Slack, account: "T1".into() };
     let messages = AccountKey { network: Network::Messages, account: "m".into() };
+    let telegram = AccountKey { network: Network::Telegram, account: "t".into() };
     let state = DeviceTransferState {
         phase: DeviceTransferPhase::Confirm,
         role: Some(DeviceTransferRole::Old),
@@ -2014,6 +2036,7 @@ pub fn prove_device_transfer() -> Result<(), String> {
             DeviceTransferNetworkItem { account: discord.clone(), label: String::new(), add: true, move_: true, caveat: None },
             DeviceTransferNetworkItem { account: slack.clone(), label: String::new(), add: true, move_: true, caveat: Some("Slack may sign out one device".into()) },
             DeviceTransferNetworkItem { account: messages.clone(), label: String::new(), add: false, move_: true, caveat: None },
+            DeviceTransferNetworkItem { account: telegram.clone(), label: String::new(), add: true, move_: true, caveat: Some("it may ask for your two-step password".into()) },
         ],
         settings: 40,
         custom_sounds: 2,
@@ -2023,7 +2046,8 @@ pub fn prove_device_transfer() -> Result<(), String> {
         return Err("the confirm phase did not draw the approval on the old device and the digits on the new".into());
     }
     let mut selection = seed_selection(&state, DeviceTransferMode::Add);
-    if selection.tiny != ["https://a.example"] || selection.networks != [discord.clone()] || selection.history != DeviceTransferHistoryScope::All || !selection.settings {
+    // Telegram's caveat is a heads-up, not an opt-in: it starts ticked. Slack in Add mode does not.
+    if selection.tiny != ["https://a.example"] || selection.networks != [discord.clone(), telegram.clone()] || selection.history != DeviceTransferHistoryScope::All || !selection.settings {
         return Err(format!("the approval did not start with what can go: {selection:?}"));
     }
     toggle(&mut selection.networks, &slack);
@@ -2031,7 +2055,7 @@ pub fn prove_device_transfer() -> Result<(), String> {
     let mut moving = selection.clone();
     toggle(&mut moving.networks, &messages);
     keep_eligible(&mut moving, &state, DeviceTransferMode::Move);
-    if moving.networks.len() != 3 {
+    if moving.networks.len() != 4 {
         return Err("Move mode dropped an account that can move".into());
     }
     keep_eligible(&mut moving, &state, DeviceTransferMode::Add);

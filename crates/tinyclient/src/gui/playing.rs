@@ -286,6 +286,10 @@ impl Shell {
     }
 
     fn play_ask(&mut self, request: PlayRequest, file: Option<String>, cx: &mut Context<Self>) {
+        // A failed Start has no following Playback event. Match the optimistic
+        // player, so a delayed rejection cannot stop another clip or a retry.
+        let starting = file.as_ref().and_then(|_| self.playing_state.playback.as_ref())
+            .map(|p| (p.account.clone(), p.since));
         let request = Request::Play(request);
         cx.spawn(async move |this, cx| {
             let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
@@ -295,6 +299,13 @@ impl Shell {
                 Err(err) => Some(crate::client::trouble_words("play", &err)),
             };
             let _ = this.update(cx, |this, cx| {
+                if let (Some((account, since)), Some(file), Some(detail)) = (&starting, &file, &refused) {
+                    let Some(current) = this.playing_state.playback.as_mut().filter(|p| {
+                        &p.account == account && &p.file == file && p.since == *since && p.state == PlayState::Loading
+                    }) else { return };
+                    current.state = PlayState::Failed { detail: detail.clone() };
+                    this.conversation_redraw(cx);
+                }
                 this.playing_state.refused = refused.map(|words| (file.unwrap_or_default(), words));
                 cx.notify();
             });

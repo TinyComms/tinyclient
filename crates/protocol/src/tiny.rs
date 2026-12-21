@@ -356,6 +356,9 @@ pub struct TinyCommunity {
     /// what it knows (no request): the page says "New device added" with a way to revoke it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_devices: Vec<crate::E2eeDevice>,
+    /// Lists that could not be refreshed. Empty lists outside this set are authoritative.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<String>,
 }
 
 impl TinyCommunity {
