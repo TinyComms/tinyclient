@@ -294,7 +294,7 @@ pub(crate) fn run_old(session: &Arc<Session>, link: &mut dyn Link, channel: &mut
                 return Err(why);
             }
         };
-        finish(host.as_ref(), session, mode, built.moved, &committed);
+        finish(host.as_ref(), session, mode, built.moved, &committed, &catalog);
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&out);
@@ -302,7 +302,7 @@ pub(crate) fn run_old(session: &Arc<Session>, link: &mut dyn Link, channel: &mut
 }
 
 /// The new device committed: the outcomes, the siblings, and in Move mode letting go.
-fn finish(host: &dyn Host, session: &Session, mode: DeviceTransferMode, moved: Vec<Moved>, committed: &CommittedSummary) {
+fn finish(host: &dyn Host, session: &Session, mode: DeviceTransferMode, moved: Vec<Moved>, committed: &CommittedSummary, catalog: &Catalog) {
     let ok = |network: &str, account: &str| committed.results.iter().any(|result| result.ok && result.network == network && result.account == account);
     for item in &moved {
         if let Moved::Tiny { account, .. } = item {
@@ -335,10 +335,21 @@ fn finish(host: &dyn Host, session: &Session, mode: DeviceTransferMode, moved: V
         .iter()
         .take(256)
         .filter_map(|result| {
+            let network = super::network_of(&result.network)?;
+            let label = if network == Network::Tiny {
+                host_of(&result.account)
+            } else {
+                catalog
+                    .networks
+                    .iter()
+                    .find(|account| account.account.network == network && account.account.account == result.account)
+                    .map(|account| account.label.clone())
+                    .unwrap_or_default()
+            };
             Some(DeviceTransferOutcome {
-                network: super::network_of(&result.network)?,
+                network,
                 account: result.account.chars().take(200).collect(),
-                label: String::new(),
+                label,
                 ok: result.ok,
                 follow_up: None,
                 detail: result.detail.clone().unwrap_or_default().chars().filter(|c| !c.is_control()).take(300).collect(),
@@ -395,6 +406,38 @@ fn build(
         starred: Vec::new(),
         collapsed: Vec::new(),
     };
+
+    // Telegram first: the new device's login tokens last about thirty seconds, and the Tiny servers
+    // below ask the network and pack history. Accepted on this device's own sessions.
+    let telegram: Vec<&NetworkAccount> = catalog
+        .networks
+        .iter()
+        .filter(|account| account.account.network == Network::Telegram && selection.networks.contains(&account.account))
+        .collect();
+    for request in ready.telegram_tokens.iter().take(4) {
+        // A new device from before it named the account sends none: then the only one.
+        let named = telegram.iter().find(|account| account.account.account == request.account_id);
+        let Some(account) = named.or(telegram.first().filter(|_| request.account_id.is_empty() && telegram.len() == 1)) else {
+            tracing::warn!("chatd: transfer: a Telegram login token named no account here");
+            continue;
+        };
+        let outcome = match unb64(request.login_token.expose()) {
+            Some(token) if !token.is_empty() && token.len() <= 512 => {
+                host.telegram_accept_token(&account.account, &token).unwrap_or_else(|why| {
+                    tracing::warn!("chatd: transfer: Telegram did not take the new device's login token: {why}");
+                    TelegramHandoffOutcome::Fallback
+                })
+            }
+            _ => {
+                tracing::warn!("chatd: transfer: the new device's Telegram login token could not be read");
+                TelegramHandoffOutcome::Fallback
+            }
+        };
+        if outcome == TelegramHandoffOutcome::Accepted {
+            moved.push(Moved::Telegram(account.account.clone()));
+        }
+        payload.telegram_results.push(TelegramHandoffResult { account_id: account.account.account.clone(), outcome });
+    }
 
     // Tiny servers.
     for (account, caps, _) in &catalog.tiny {
@@ -457,28 +500,6 @@ fn build(
             moved.push(Moved::Tiny { account: account.clone(), legacy: result.legacy_token.is_some() });
         }
         payload.tiny_handoffs.push(result);
-    }
-
-    // Telegram: the new device's login tokens, accepted on this device's own sessions.
-    let telegram: Vec<&NetworkAccount> = catalog
-        .networks
-        .iter()
-        .filter(|account| account.account.network == Network::Telegram && selection.networks.contains(&account.account))
-        .collect();
-    for request in ready.telegram_tokens.iter().take(4) {
-        let Some(account) = telegram.iter().find(|account| account.account.account == request.account_id).or(telegram.first()) else {
-            continue;
-        };
-        let outcome = match unb64(request.login_token.expose()) {
-            Some(token) if !token.is_empty() && token.len() <= 512 => {
-                host.telegram_accept_token(&account.account, &token).unwrap_or(TelegramHandoffOutcome::Fallback)
-            }
-            _ => TelegramHandoffOutcome::Fallback,
-        };
-        if outcome == TelegramHandoffOutcome::Accepted {
-            moved.push(Moved::Telegram(account.account.clone()));
-        }
-        payload.telegram_results.push(TelegramHandoffResult { account_id: account.account.account.clone(), outcome });
     }
 
     // The other networks, as the matrix allows in this mode.

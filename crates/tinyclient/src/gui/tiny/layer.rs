@@ -117,10 +117,42 @@ impl Shell {
         let rail = if crate::gui::phone::active() { 64. } else { RAIL_WIDTH };
         let live_off = if self.live_location_state.all_shares().is_empty() { 0. } else { crate::gui::theme::BANNER };
         let mut out = Vec::new();
+        let popup = &self.tiny_state.menu_popup;
+        if let Float::Channel { at, .. } | Float::TextChannel { at, .. } | Float::Category { at, .. } | Float::Person { at, .. } = float {
+            if popup.show(*at, window, cx, |this, window, cx| {
+                let page = this.tiny_page_facts()?;
+                let float = this.tiny_state.float.as_ref()?;
+                let children = this.tiny_float(&page, float, window, cx);
+                (!children.is_empty()).then(|| div().size_full().children(children).into_any_element())
+            }, Self::tiny_close_float) {
+                return out;
+            }
+        }
         let menu_events = |menu: gpui::Div, cx: &mut Context<Self>| {
             menu.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.call_track(event, cx)))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.call_slide_end(cx)))
         };
+        // On a phone a menu is a bottom sheet of the menu's own rows, not a float at a point.
+        if crate::gui::phone::active() && !matches!(float, Float::Stats) {
+            let rows = match float {
+                Float::Header => Some(menu_events(self.tiny_header_menu(page, cx), cx)),
+                Float::Person { user_id, .. } => Some(menu_events(self.tiny_person_menu(page, user_id, cx), cx)),
+                Float::Channel { room_id, .. } => Some(self.tiny_channel_menu(page, room_id, cx)),
+                Float::TextChannel { id, .. } => self.tiny_text_channel_menu(page, id, cx),
+                Float::Category { key, .. } => Some(self.tiny_category_menu(page, key, cx)),
+                Float::Stats => None,
+            };
+            if let Some(rows) = rows {
+                let rows = rows.w_full().max_w_full().p_0().border_0().rounded_none().shadow_none();
+                let body = div().w_full().flex().flex_col().when(matches!(float, Float::Header), |col| col.child(crate::gui::phone::sheet_title(page.name.clone()))).child(rows);
+                let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.tiny_close_float(cx));
+                out.push(crate::gui::phone::sheet("tiny-menu-sheet", tall, body, close).into_any_element());
+            }
+            if let (Float::Person { user_id, .. }, Some(sub), Some(bounds)) = (float, self.tiny_state.sub, self.tiny_state.sub_anchor.get()) {
+                out.push(placed("tiny-person-sub", Place::Submenu(bounds), Layer::Submenu, window, self.tiny_person_sub(page, user_id, sub, cx)));
+            }
+            return out;
+        }
         match float {
             Float::Header => {
                 let at = HEADER_BOUNDS
@@ -132,7 +164,7 @@ impl Shell {
             }
             Float::Person { user_id, at } => {
                 let menu = menu_events(self.tiny_person_menu(page, user_id, cx), cx);
-                out.push(placed("tiny-person-menu", Place::Pointer(*at), Layer::Menu, window, fade_in("tiny-person-fade", 120, menu)));
+                out.push(popup.placed("tiny-person-menu", Place::Pointer(*at), Layer::Menu, window, fade_in("tiny-person-fade", 120, menu)));
                 if let (Some(sub), Some(bounds)) = (self.tiny_state.sub, self.tiny_state.sub_anchor.get()) {
                     let menu = self.tiny_person_sub(page, user_id, sub, cx);
                     out.push(placed("tiny-person-sub", Place::Submenu(bounds), Layer::Submenu, window, menu));
@@ -140,16 +172,16 @@ impl Shell {
             }
             Float::Channel { room_id, at } => {
                 let menu = self.tiny_channel_menu(page, room_id, cx);
-                out.push(placed("tiny-channel-menu", Place::Pointer(*at), Layer::Menu, window, fade_in("tiny-channel-fade", 120, menu)));
+                out.push(popup.placed("tiny-channel-menu", Place::Pointer(*at), Layer::Menu, window, fade_in("tiny-channel-fade", 120, menu)));
             }
             Float::TextChannel { id, at } => {
                 if let Some(menu) = self.tiny_text_channel_menu(page, id, cx) {
-                    out.push(placed("tiny-text-channel-menu", Place::Pointer(*at), Layer::Menu, window, fade_in("tiny-text-channel-fade", 120, menu)));
+                    out.push(popup.placed("tiny-text-channel-menu", Place::Pointer(*at), Layer::Menu, window, fade_in("tiny-text-channel-fade", 120, menu)));
                 }
             }
             Float::Category { key, at } => {
                 let menu = self.tiny_category_menu(page, key, cx);
-                out.push(placed("tiny-category-menu", Place::Pointer(*at), Layer::Menu, window, fade_in("tiny-category-fade", 120, menu)));
+                out.push(popup.placed("tiny-category-menu", Place::Pointer(*at), Layer::Menu, window, fade_in("tiny-category-fade", 120, menu)));
             }
             Float::Stats => {
                 // Clear the compact call dock when a Tiny voice call is active above the user panel.

@@ -27,8 +27,8 @@ $g.Clear([Drawing.Color]::White)
 $font=New-Object Drawing.Font 'Segoe UI',26
 $g.DrawString('opened-history-cache-commit-fern-clover',$font,[Drawing.Brushes]::Black,20,60)
 $g.DrawString('Bea',$font,[Drawing.Brushes]::Black,20,120)
-$g.DrawString('Bea',$font,[Drawing.Brushes]::Black,500,120)
-$g.DrawString('This is the start of your conversation with Bea.',$font,[Drawing.Brushes]::Black,400,160)
+$g.DrawString('Bea',$font,[Drawing.Brushes]::Black,500,20)
+$g.DrawString('Today',$font,[Drawing.Brushes]::Black,810,150)
 $bmp.Save('{path}',[Drawing.Imaging.ImageFormat]::Png)
 $g.DrawString('opened-history-cache-commit-fern-clover',$font,[Drawing.Brushes]::Black,400,210)
 $bmp.Save('{body_path}',[Drawing.Imaging.ImageFormat]::Png)
@@ -42,9 +42,9 @@ $font.Dispose(); $g.Dispose(); $bmp.Dispose()
             self.assertIs(native_windows.png_mentions_marker(str(image),
                           "opened-history-cache-commit-wrong-marker"), False)
             self.assertIs(native_windows.conversation_mentions_marker(str(image),
-                          "opened-history-cache-commit-fern-clover"), False)
+                          "opened-history-cache-commit-fern-clover", "Bea"), False)
             self.assertIs(native_windows.conversation_mentions_marker(str(body),
-                          "opened-history-cache-commit-fern-clover"), True)
+                          "opened-history-cache-commit-fern-clover", "Bea"), True)
 
 
 if __name__ == "__main__":

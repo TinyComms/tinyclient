@@ -332,6 +332,8 @@ impl Render for ConversationWindow {
         if crate::gui::lock::held() {
             return crate::gui::layout::locked_window(window);
         }
+        let input = shell.read(cx).people_state.hub();
+        let pointer = input.clone();
         let thread_key = self.thread.as_ref().and_then(|pane| pane.read(cx).key().cloned());
         let (title, service, thread_has_draft) = {
             let shell = shell.read(cx);
@@ -406,8 +408,14 @@ impl Render for ConversationWindow {
             .flex_row()
             .bg(theme::canvas())
             // Reading or typing here is use of the app, the same as in the main window.
-            .on_mouse_move(|_, _, _| crate::gui::lock::touch())
-            .on_key_down(|_, _, _| crate::gui::lock::touch())
+            .on_mouse_move(move |_, _, cx| {
+                crate::gui::lock::touch();
+                pointer.watch_input(cx);
+            })
+            .on_key_down(move |_, _, cx| {
+                crate::gui::lock::touch();
+                input.watch_input(cx);
+            })
             .when(!thread_replaces, |root| {
                 root.child(
                     div()
@@ -742,8 +750,7 @@ impl Shell {
         let (pane, typing) = (live.pane.clone(), live.composer.is_some());
         let me = self.me(key);
         let can = self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&key.account())).map(|status| status.can).unwrap_or_default();
-        let picture = self.conversation_picture(&row, cx);
-        pane.update(cx, |pane, cx| pane.show(&row, &me, can, picture, typing, false, cx));
+        pane.update(cx, |pane, cx| pane.show(&row, &me, can, typing, false, cx));
         self.sync_one_composer(key, cx);
     }
 
@@ -795,10 +802,9 @@ impl Shell {
             let row = row.clone()?;
             let me = self.me(&key);
             let can = self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&key.account())).map(|status| status.can).unwrap_or_default();
-            let picture = self.conversation_picture(&row, cx);
             cx.new(move |cx| {
                 let mut pane = Pane::new(Metrics::FULL, false, shell, cx);
-                pane.show(&row, &me, can, picture, owns, false, cx);
+                pane.show(&row, &me, can, owns, false, cx);
                 pane
             })
         };

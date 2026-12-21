@@ -1971,6 +1971,7 @@ impl Message {
             std::iter::once(&attachment.file)
                 .chain(&attachment.thumb)
                 .chain(&attachment.preview)
+                .chain(&attachment.variants)
                 .chain(attachment.transcript.as_ref().and_then(|t| t.file.as_ref()))
         });
         let emoji = self.spans.iter().filter_map(|span| match &span.style {
@@ -1997,6 +1998,7 @@ impl Message {
             std::iter::once(&mut attachment.file)
                 .chain(&mut attachment.thumb)
                 .chain(&mut attachment.preview)
+                .chain(&mut attachment.variants)
                 .chain(attachment.transcript.as_mut().and_then(|t| t.file.as_mut()))
         });
         let emoji = self.spans.iter_mut().filter_map(|span| match &mut span.style {
@@ -2024,6 +2026,16 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alternate_video_quality_receives_download_changes() {
+        let mut message = Message::plain("1", "sender", "clip", 10, false);
+        let mut video = Attachment::new("clip", MediaFile::new("d1", MediaKind::Video));
+        video.variants.push(MediaFile::new("d2", MediaKind::Video));
+        message.attachments.push(video);
+        message.files_mut().find(|file| file.id == "d2").unwrap().failed = Some("Offline".into());
+        assert_eq!(message.files().find(|file| file.id == "d2").unwrap().failed.as_deref(), Some("Offline"));
+    }
 
     /// An older frame without `who` still reads, an empty list stays off the wire, and `bound`
     /// holds the list to its cap.

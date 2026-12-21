@@ -20,6 +20,48 @@ pub trait Pull: Send {
     fn pull(&mut self) -> Option<[i16; FRAME_SAMPLES]>;
 }
 
+/// Each Apply publishes a fresh selection. An absent selection is muted, while an
+/// enabled selection with no explicit screen uses the primary display.
+pub(crate) type Source = Arc<Option<String>>;
+
+#[derive(Default)]
+pub(crate) struct Capture {
+    selected: Option<Source>,
+    device: Option<Box<dyn Pull>>,
+}
+
+impl Capture {
+    pub(crate) fn select(
+        &mut self,
+        next: Option<Source>,
+        start: impl FnOnce(Option<&str>) -> Result<Box<dyn Pull>, String>,
+    ) -> Result<(), String> {
+        if self.current(next.as_ref()) {
+            return Ok(());
+        }
+        // Close the old loopback before opening its replacement. Remember failures
+        // until the next selection, instead of retrying every audio frame.
+        self.device = None;
+        self.selected = next;
+        if let Some(source) = &self.selected {
+            self.device = Some(start(source.as_ref().as_deref())?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn current(&self, now: Option<&Source>) -> bool {
+        match (&self.selected, now) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn pull(&mut self) -> Option<[i16; FRAME_SAMPLES]> {
+        self.device.as_mut()?.pull()
+    }
+}
+
 /// Desktop loopback exists. A phone has no system mix to share. The tone harness counts too,
 /// so a test can ask for sound without a device.
 pub fn supported() -> bool {
@@ -317,6 +359,29 @@ fn on_glitch(err: cpal::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_rebinds_on_source_change_and_never_reuses_a_failed_source() {
+        struct Mock(i16);
+        impl Pull for Mock {
+            fn pull(&mut self) -> Option<[i16; FRAME_SAMPLES]> { Some([self.0; FRAME_SAMPLES]) }
+        }
+        let mut cap = Capture::default();
+        let a = Arc::new(Some("window:1".into()));
+        let b = Arc::new(Some("window:2".into()));
+        cap.select(Some(a.clone()), |_| Ok(Box::new(Mock(1)))).unwrap();
+        assert_eq!(cap.pull().unwrap()[0], 1);
+        cap.select(Some(a), |_| panic!("unchanged source")).unwrap();
+        cap.select(Some(b.clone()), |_| Ok(Box::new(Mock(2)))).unwrap();
+        assert_eq!(cap.pull().unwrap()[0], 2);
+        let failed = Arc::new(Some("window:3".into()));
+        assert!(cap.select(Some(failed.clone()), |_| Err("failed".into())).is_err());
+        cap.select(Some(failed), |_| panic!("do not retry every frame")).unwrap();
+        assert!(cap.pull().is_none());
+        cap.select(Some(b), |_| Ok(Box::new(Mock(2)))).unwrap();
+        cap.select(None, |_| panic!("sound off")).unwrap();
+        assert!(cap.pull().is_none());
+    }
 
     fn sine(hz: f64, at: usize) -> [i16; FRAME_SAMPLES] {
         let mut frame = [0i16; FRAME_SAMPLES];

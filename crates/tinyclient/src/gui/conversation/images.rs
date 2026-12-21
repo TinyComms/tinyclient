@@ -274,19 +274,14 @@ const MOST_READ: u64 = 32 << 20;
 /// Reads the picture at `path` for the window: its frames, at most `limits`, when it moves and
 /// they are wanted and fit in the budget; else its first frame.
 pub fn load(path: &Path, edge: u32, crop: Option<f32>, frames: Option<Limits>) -> Option<(Arc<RenderImage>, Moves)> {
-    // An MP4 or WebM that is a GIF: mediad turns it into frames, and it is nothing without them.
     if frames::is_video_file(path) {
-        let limits = frames?;
-        // The tile's own size gate trusts the network's byte count, which may be 0 (unknown).
-        if std::fs::metadata(path).ok()?.len() > super::media::GIF_VIDEO_MOST {
-            return None;
-        }
-        let image = frames::decode_video(path, edge, limits).filter(|found| anim::MESSAGES.take(found.bytes())).and_then(anim::render_image)?;
-        return Some((image, Moves::Playing));
+        return video_strip(path, edge, frames?, frames::decode_video);
     }
-    let moving = std::fs::metadata(path)
-        .ok()
-        .filter(|meta| meta.len() <= MOST_READ && might_move(path))
+    let candidate = std::fs::metadata(path).is_ok_and(|meta| meta.len() <= MOST_READ && might_move(path));
+    // A poster request only needs the format header. Don't also read the entire file
+    // to sniff animation frames when they will not be decoded.
+    let moving = frames
+        .filter(|_| candidate)
         .and_then(|_| std::fs::read(path).ok())
         .filter(|bytes| frames::sniff(bytes).is_some());
     if let (Some(bytes), Some(limits)) = (&moving, frames) {
@@ -296,7 +291,22 @@ pub fn load(path: &Path, edge: u32, crop: Option<f32>, frames: Option<Limits>) -
     }
     // The first frame, by the same reader a still picture uses.
     let still = decode(path, edge, crop).and_then(render_image)?;
-    Some((still, if moving.is_some() { Moves::Still } else { Moves::No }))
+    let movable = moving.is_some() || (candidate && frames.is_none());
+    Some((still, if movable { Moves::Still } else { Moves::No }))
+}
+
+/// Both frame decoders check the actual file size and share the window's memory budget.
+fn video_strip(
+    path: &Path,
+    edge: u32,
+    limits: Limits,
+    decode: fn(&Path, u32, Limits) -> Option<frames::Animation>,
+) -> Option<(Arc<RenderImage>, Moves)> {
+    if std::fs::metadata(path).ok()?.len() > super::media::GIF_VIDEO_MOST {
+        return None;
+    }
+    let image = decode(path, edge, limits).filter(|found| anim::MESSAGES.take(found.bytes())).and_then(anim::render_image)?;
+    Some((image, Moves::Playing))
 }
 
 /// Whether the start of a file says it may move: a GIF, a WebP marked animated, a PNG with an
@@ -317,6 +327,8 @@ fn might_move(path: &Path) -> bool {
 struct Slot {
     path: Arc<str>,
     edge: u32,
+    /// A short initial clip is never interchangeable with a normal animation of the same size.
+    video_preview: bool,
     /// Height kept per thousand of width; 0 keeps it all.
     crop: u32,
 }
@@ -325,19 +337,52 @@ impl Slot {
     fn new(path: &str, edge: u32, crop: Option<f32>) -> Slot {
         // A few sizes rather than every size: a box that differs by a pixel reuses the decode.
         let edge = edge.div_ceil(32) * 32;
-        Slot { path: path.into(), edge, crop: crop.map_or(0, |ratio| (ratio * 1000.) as u32) }
+        Slot { path: path.into(), edge, video_preview: false, crop: crop.map_or(0, |ratio| (ratio * 1000.) as u32) }
+    }
+
+    fn video_preview(path: &str, edge: u32) -> Self {
+        let mut slot = Self::new(path, edge, None);
+        slot.edge = slot.edge.min(frames::PREVIEW_EDGE);
+        slot.video_preview = true;
+        slot
+    }
+
+    fn decode(&self, limits: Option<Limits>) -> Option<(Arc<RenderImage>, Moves)> {
+        let path = Path::new(&*self.path);
+        if self.video_preview {
+            let limits = limits?;
+            if !frames::is_video_file(path) {
+                return None;
+            }
+            return video_strip(path, self.edge, limits, frames::decode_video_preview);
+        }
+        let crop = (self.crop > 0).then(|| self.crop as f32 / 1000.);
+        load(path, self.edge, crop, limits)
     }
 }
 
 /// What a decode produced, to hand back to [`Images::store`].
 pub struct Loaded {
     slot: Slot,
+    wanted_frames: bool,
     image: Option<(Arc<RenderImage>, Moves)>,
 }
 
+/// A decode can finish after its view has closed, before anyone can store the result.
+/// The cache takes ownership of the reservation only when it takes the image.
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        if let Some((image, Moves::Playing)) = &self.image {
+            anim::MESSAGES.give(anim::bytes_of(image));
+            anim::forget(image);
+        }
+    }
+}
+
 enum Held {
-    /// Asked for; `asked` is the last draw that wanted it.
-    Loading { asked: u64 },
+    /// The last draw asking for a picture, and the last one asking for motion.
+    /// A poster request on a later draw can downgrade work still in the queue.
+    Loading { asked: u64, motion: Option<u64> },
     Failed,
     Ready {
         image: Arc<RenderImage>,
@@ -358,8 +403,8 @@ pub struct Images {
     bytes: usize,
     /// Counts draws, to tell what is on screen now from what was.
     frame: u64,
-    /// Waiting for a turn to be decoded, oldest ask first, and whether its frames are wanted.
-    queue: VecDeque<(Slot, bool)>,
+    /// Waiting for a turn to be decoded, oldest ask first.
+    queue: VecDeque<Slot>,
     decoding: usize,
     /// What one moving picture here may hold.
     limits: Limits,
@@ -432,6 +477,17 @@ impl Images {
             || self.held.values().any(|held| matches!(held, Held::Ready { image: held, moves: Moves::Still, .. } if held.id == image.id))
     }
 
+    /// Discord proxies can supply an animation as the thumbnail. Wait for the first
+    /// decode before requesting a second copy of the same animation.
+    pub(super) fn static_poster(&self, path: &str, edge: u32, crop: Option<f32>) -> bool {
+        matches!(self.held.get(&Slot::new(path, edge, crop)), Some(Held::Ready { moves: Moves::No, .. } | Held::Failed))
+    }
+
+    /// A deliberate play should only say "Loading" while the poster is being upgraded.
+    pub(super) fn upgrading(&self, image: &RenderImage) -> bool {
+        self.held.values().any(|held| matches!(held, Held::Ready { image: held, upgrading: Some(_), .. } if held.id == image.id))
+    }
+
     /// The picture at `path`, `edge` pixels on its longer side, playing as messages do. The
     /// first ask queues the decode for a background thread; `landed` is told when it is done,
     /// and must hand the result to [`Images::store`] and call [`Images::pump`].
@@ -456,27 +512,53 @@ impl Images {
         cx: &mut Context<T>,
         landed: fn(&mut T, Loaded, &mut Context<T>),
     ) -> Picture {
-        let slot = Slot::new(path, edge, crop);
+        self.lookup(Slot::new(path, edge, crop), play, cx, landed)
+    }
+
+    pub(super) fn video_preview<T: 'static>(
+        &mut self,
+        path: &str,
+        edge: u32,
+        cx: &mut Context<T>,
+        landed: fn(&mut T, Loaded, &mut Context<T>),
+    ) -> Picture {
+        self.lookup(Slot::video_preview(path, edge), Play::Asked, cx, landed)
+    }
+
+    fn lookup<T: 'static>(
+        &mut self,
+        slot: Slot,
+        play: Play,
+        cx: &mut Context<T>,
+        landed: fn(&mut T, Loaded, &mut Context<T>),
+    ) -> Picture {
         let frame = self.frame;
         let wants = anim::wants_frames(play);
         match self.held.get_mut(&slot) {
             Some(Held::Ready { image, used, moves, upgrading, retry, .. }) => {
-                *used = frame;
+                // The list measures rows beyond the viewport. A poster in one of those
+                // rows must not pin a whole animation after it scrolls away.
+                if *moves != Moves::Playing || play != Play::Poster {
+                    *used = frame;
+                }
                 let image = image.clone();
                 // Back on screen, or room again: its frames are read once more, and its
                 // first frame stands in meanwhile.
                 let due = retry.is_none_or(|at| at <= Instant::now());
                 if *moves == Moves::Still && wants && due && anim::MESSAGES.room(image.as_bytes(0).map_or(0, <[u8]>::len) * 2) {
                     if upgrading.is_none() {
-                        self.queue.push_back((slot, true));
+                        self.queue.push_back(slot);
                     }
                     *upgrading = Some(frame);
                     self.pump(cx, landed);
                 }
                 return Picture::Ready(image);
             }
-            Some(Held::Loading { asked }) => {
+            Some(Held::Loading { asked, motion }) => {
                 *asked = frame;
+                if wants {
+                    *motion = Some(frame);
+                }
                 // It may be waiting behind pictures nobody wants any more, with nothing being
                 // decoded to move the queue on.
                 self.pump(cx, landed);
@@ -485,8 +567,8 @@ impl Images {
             Some(Held::Failed) => return Picture::Failed,
             None => {}
         }
-        self.held.insert(slot.clone(), Held::Loading { asked: frame });
-        self.queue.push_back((slot, wants));
+        self.held.insert(slot.clone(), Held::Loading { asked: frame, motion: wants.then_some(frame) });
+        self.queue.push_back(slot);
         self.pump(cx, landed);
         Picture::Loading
     }
@@ -495,7 +577,7 @@ impl Images {
     /// while the size wanted now is being read.
     pub fn largest(&mut self, path: &str) -> Option<Arc<RenderImage>> {
         let frame = self.frame;
-        let held = self.held.iter_mut().filter(|(slot, _)| &*slot.path == path && slot.crop == 0);
+        let held = self.held.iter_mut().filter(|(slot, _)| &*slot.path == path && slot.crop == 0 && !slot.video_preview);
         let (_, held) = held.filter(|(_, held)| matches!(held, Held::Ready { .. })).max_by_key(|(slot, _)| slot.edge)?;
         match held {
             Held::Ready { image, used, .. } => {
@@ -506,15 +588,13 @@ impl Images {
         }
     }
 
-    /// Starts decodes while there is room for them. A picture nobody has drawn since it was
-    /// queued is skipped: its row scrolled away, and asking again queues it again.
-    pub fn pump<T: 'static>(&mut self, cx: &mut Context<T>, landed: fn(&mut T, Loaded, &mut Context<T>)) {
-        while self.decoding < DECODES {
-            let Some((slot, wants)) = self.queue.pop_front() else {
-                return;
-            };
-            match self.held.get_mut(&slot) {
-                Some(Held::Loading { asked } | Held::Ready { upgrading: Some(asked), .. }) if *asked + 1 >= self.frame => {}
+    /// Recheck the latest draw when a worker becomes free. A tile can leave the
+    /// viewport while its decoder is queued, or a second copy may now need frames.
+    fn next_decode(&mut self) -> Option<(Slot, bool)> {
+        while let Some(slot) = self.queue.pop_front() {
+            let wants = match self.held.get_mut(&slot) {
+                Some(Held::Loading { asked, motion }) if *asked + 1 >= self.frame => *motion == Some(*asked),
+                Some(Held::Ready { upgrading: Some(asked), .. }) if *asked + 1 >= self.frame => true,
                 Some(Held::Loading { .. }) => {
                     self.held.remove(&slot);
                     continue;
@@ -524,36 +604,40 @@ impl Images {
                     continue;
                 }
                 _ => continue,
-            }
+            };
+            return Some((slot, wants));
+        }
+        None
+    }
+
+    pub fn pump<T: 'static>(&mut self, cx: &mut Context<T>, landed: fn(&mut T, Loaded, &mut Context<T>)) {
+        while self.decoding < DECODES {
+            let Some((slot, wants)) = self.next_decode() else { return };
             self.decoding += 1;
             let limits = self.limits;
             cx.spawn(async move |this, cx| {
-                let (file, edge) = (slot.path.clone(), slot.edge);
-                let crop = (slot.crop > 0).then(|| slot.crop as f32 / 1000.);
                 let frames = wants.then_some(limits);
-                let image = cx.background_executor().spawn(async move { load(Path::new(&*file), edge, crop, frames) }).await;
-                let _ = this.update(cx, |this, cx| landed(this, Loaded { slot, image }, cx));
+                let loaded = cx.background_executor().spawn(async move {
+                    let image = slot.decode(frames);
+                    Loaded { slot, image, wanted_frames: wants }
+                }).await;
+                let _ = this.update(cx, |this, cx| landed(this, loaded, cx));
             })
             .detach();
         }
     }
 
     /// Stores what a decode produced. False when nobody is waiting for it any more.
-    pub fn store(&mut self, loaded: Loaded) -> bool {
-        let Loaded { slot, image } = loaded;
+    pub fn store(&mut self, mut loaded: Loaded) -> bool {
         self.decoding = self.decoding.saturating_sub(1);
-        let upgrade = match self.held.get(&slot) {
+        let upgrade = match self.held.get(&loaded.slot) {
             Some(Held::Loading { .. }) => false,
             Some(Held::Ready { upgrading: Some(_), .. }) => true,
-            _ => {
-                // Nobody waits for it: its frames go back.
-                if let Some((image, Moves::Playing)) = &image {
-                    anim::MESSAGES.give(anim::bytes_of(image));
-                    anim::forget(image);
-                }
-                return false;
-            }
+            _ => return false,
         };
+        let slot = loaded.slot.clone();
+        let wanted_frames = loaded.wanted_frames;
+        let image = loaded.image.take();
         if upgrade {
             match image {
                 Some((image, Moves::Playing)) => {
@@ -563,6 +647,23 @@ impl Images {
                         self.dropped.push(old);
                     }
                     self.held.insert(slot, Held::Ready { image, bytes: 0, used: self.frame, moves: Moves::Playing, upgrading: None, retry: None });
+                }
+                None if slot.video_preview => {
+                    // Reopening a clip after eviction can fail. Keep the full viewer
+                    // reachable without repeatedly decoding a broken preview.
+                    if let Some(Held::Ready { image: old, bytes, .. }) = self.held.insert(slot, Held::Failed) {
+                        self.bytes -= bytes;
+                        self.dropped.push(old);
+                    }
+                }
+                Some((_, Moves::No)) => {
+                    // A GIF header may describe just one frame. Having inspected the
+                    // full file, keep the poster and stop scheduling upgrades.
+                    if let Some(Held::Ready { upgrading, moves, retry, .. }) = self.held.get_mut(&slot) {
+                        *upgrading = None;
+                        *moves = Moves::No;
+                        *retry = None;
+                    }
                 }
                 _ => {
                     if let Some(Held::Ready { upgrading, retry, .. }) = self.held.get_mut(&slot) {
@@ -579,7 +680,8 @@ impl Images {
                 self.bytes += bytes;
                 self.peak = self.peak.max(self.bytes);
                 // A moving picture that found no room tries again a little later.
-                let retry = (moves == Moves::Still).then(|| Instant::now() + RETRY);
+                // A deliberate poster can upgrade immediately on hover or explicit play.
+                let retry = (wanted_frames && moves == Moves::Still).then(|| Instant::now() + RETRY);
                 Held::Ready { image, bytes, used: self.frame, moves, upgrading: None, retry }
             }
             None => Held::Failed,
@@ -747,6 +849,82 @@ mod tests {
         assert_eq!((still.frame_count(), moves), (1, Moves::Still));
         let (plain, moves) = load(&fixture("still.webp"), 16, None, Some(frames::SMALL)).unwrap();
         assert_eq!((plain.frame_count(), moves), (1, Moves::No));
+    }
+
+    #[test]
+    fn a_short_video_preview_has_its_own_cache_entry_and_cannot_replace_a_gif() {
+        let path = fixture("forever.gif");
+        let path = path.to_str().unwrap();
+        let preview = Slot::video_preview(path, 160);
+        let animation = Slot::new(path, 160, None);
+        assert_eq!(preview.edge, animation.edge);
+        assert!(preview != animation);
+        assert!(Slot::video_preview(path, 320) == Slot::video_preview(path, 960));
+        assert!(preview.decode(Some(frames::MESSAGE)).is_none());
+        assert!(animation.decode(None).is_some());
+    }
+
+    #[test]
+    fn a_failed_original_only_video_preview_finishes_without_a_pending_decode() {
+        let mut cache = Images::default();
+        let slot = Slot::video_preview("missing.mp4", 320);
+        cache.held.insert(slot.clone(), Held::Loading { asked: 0, motion: Some(0) });
+        cache.decoding = 1;
+        let image = slot.decode(Some(frames::MESSAGE));
+        assert!(cache.store(Loaded { slot: slot.clone(), image, wanted_frames: true }));
+        assert!(matches!(cache.held[&slot], Held::Failed));
+        assert!(cache.settled());
+    }
+
+    #[test]
+    fn a_queued_decode_uses_the_last_visible_request_and_skips_stale_rows() {
+        let mut cache = Images::default();
+        cache.frame = 5;
+        for (id, asked, motion) in [("gone", 2, Some(2)), ("poster", 5, Some(4)), ("visible", 5, Some(5))] {
+            let slot = Slot::new(id, 64, None);
+            cache.held.insert(slot.clone(), Held::Loading { asked, motion });
+            cache.queue.push_back(slot);
+        }
+        let (slot, moving) = cache.next_decode().unwrap();
+        assert_eq!((&*slot.path, moving), ("poster", false));
+        let (slot, moving) = cache.next_decode().unwrap();
+        assert_eq!((&*slot.path, moving), ("visible", true));
+        assert!(cache.next_decode().is_none());
+        assert!(!cache.held.contains_key(&Slot::new("gone", 64, None)));
+    }
+
+    #[test]
+    fn deliberate_posters_upgrade_without_the_failed_decode_backoff() {
+        let path = fixture("forever.gif");
+        for wanted_frames in [false, true] {
+            let mut cache = Images::default();
+            let slot = Slot::new(path.to_str().unwrap(), 16, None);
+            cache.held.insert(slot.clone(), Held::Loading { asked: 0, motion: None });
+            let image = load(&path, 16, None, None);
+            assert!(cache.store(Loaded { slot: slot.clone(), image, wanted_frames }));
+            let Held::Ready { moves: Moves::Still, retry, .. } = &cache.held[&slot] else { panic!("missing poster") };
+            assert_eq!(retry.is_some(), wanted_frames);
+            assert!(!cache.static_poster(path.to_str().unwrap(), 16, None));
+        }
+    }
+
+    #[test]
+    fn a_static_candidate_does_not_queue_forever_after_inspection() {
+        let path = fixture("still.webp");
+        let mut cache = Images::default();
+        let slot = Slot::new(path.to_str().unwrap(), 16, None);
+        cache.held.insert(slot.clone(), Held::Loading { asked: 0, motion: None });
+        let (poster, _) = load(&path, 16, None, None).unwrap();
+        let image = Some((poster.clone(), Moves::Still));
+        assert!(cache.store(Loaded { slot: slot.clone(), image, wanted_frames: false }));
+        if let Some(Held::Ready { upgrading, .. }) = cache.held.get_mut(&slot) {
+            *upgrading = Some(1);
+        }
+        let image = load(&path, 16, None, Some(frames::SMALL));
+        assert!(cache.store(Loaded { slot, image, wanted_frames: true }));
+        assert!(!cache.moves(&poster));
+        assert!(!cache.upgrading(&poster));
+        assert!(cache.static_poster(path.to_str().unwrap(), 16, None));
     }
 
     #[test]

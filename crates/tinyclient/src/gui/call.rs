@@ -348,8 +348,6 @@ pub(super) struct Confirm {
 /// What the call views keep between frames, beyond the call itself (`Snapshot::call`).
 #[derive(Default)]
 pub struct State {
-    /// The frames of the picture being watched.
-    pub(in crate::gui) feed: super::tiny::feed::Feed<std::sync::Arc<gpui::RenderImage>>,
     /// Per-source frames for multi-stream video receive, keyed by `(user_id, kind)`.
     pub(in crate::gui) feeds: HashMap<(String, protocol::PictureKind), super::tiny::feed::Feed<std::sync::Arc<gpui::RenderImage>>>,
     /// The frames of my own camera, for my tile.
@@ -436,9 +434,11 @@ pub struct State {
     pub(in crate::gui) sliding: Option<(AccountKey, String)>,
     /// Whether the Discord focused-stream volume popover is expanded.
     pub(in crate::gui) stream_volume_open: bool,
-    /// `(conversation, peer_id)` that `call_auto_watch` already asked to watch, so we ask once
-    /// per start and respect a manual "Stop watching" until the peer stops and starts again.
-    pub(in crate::gui) auto_watch: Option<(Key, String)>,
+    /// A screen subscription survives switching between the grid and a pinned face. Clearing
+    /// it stops only that screen, even if the presenter also has a live camera.
+    pub(in crate::gui) tiny_watched_share: Option<String>,
+    /// Magnification is local to the focused presentation, never the outgoing screen.
+    zoom_share: bool,
     /// The Discord participant whose camera we last asked mediad to paint (`MediaRequest::Speaker`),
     /// and when we switched to them (for 800 ms speaker debounce).
     pub(in crate::gui) discord_speaker: Option<(String, Instant)>,
@@ -451,8 +451,7 @@ pub struct State {
     /// The call whose stage the user closed. It stays closed until a new call starts or they
     /// choose Show call, and goes when the call ends or moves to another conversation.
     pub(super) stage_dismissed_for: Option<Key>,
-    /// The 1:1 direct video call where the user explicitly chose the duo grid over automatic
-    /// full-stage peer video. Cleared when the call ends or changes.
+    /// Explicit grid choice for this call. A new share must not steal the stage.
     pub(in crate::gui) grid_choice_for: Option<Key>,
     /// The person drawn large, or the stream filling the stage, pinned by a click on its tile.
     pub(in crate::gui) focus: Option<stage::Focus>,
@@ -477,8 +476,7 @@ pub struct State {
     watch_pending: Option<Vec<protocol::WatchSource>>,
     /// Bumped when the call changes, so a late answer cannot apply.
     watch_epoch: u64,
-    /// True once `MediaRequest::Watch` has been sent on this call. ShareWatch is then not the
-    /// Tiny subscription.
+    /// Distinguishes the initial automatic SFU slot from an acknowledged empty subscription.
     watch_sent: bool,
     /// A refused list, and when the next picture frame may ask for it again. A click clears it.
     watch_again: Option<(Vec<protocol::WatchSource>, Instant)>,
@@ -571,6 +569,21 @@ pub(super) fn video_frame(
     frame: std::sync::Arc<gpui::RenderImage>,
     fit: gpui::ObjectFit,
 ) -> AnyElement {
+    paint_video(frame, fit, false)
+}
+
+/// Pan the overflowing axis from edge to edge as the pointer crosses the viewport.
+/// A letterboxed axis that still fits after magnification stays centered.
+fn zoom_origin(room: f32, drawn: f32, pointer: f32) -> f32 {
+    let free = room - drawn;
+    if free >= 0. || room <= 0. {
+        free / 2.
+    } else {
+        free * (pointer / room).clamp(0., 1.)
+    }
+}
+
+fn paint_video(frame: std::sync::Arc<gpui::RenderImage>, fit: gpui::ObjectFit, zoom: bool) -> AnyElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -580,7 +593,18 @@ pub(super) fn video_frame(
             {
                 return;
             }
-            let fitted = fit.get_bounds(bounds, frame.size(0));
+            let mut fitted = fit.get_bounds(bounds, frame.size(0));
+            if zoom {
+                let at = window.mouse_position();
+                let anchor = if bounds.contains(&at) { at } else { bounds.center() };
+                let axis = |start: gpui::Pixels, room: gpui::Pixels, drawn: gpui::Pixels, pointer: gpui::Pixels| {
+                    start + px(zoom_origin(room.into(), drawn.into(), (pointer - start).into()))
+                };
+                fitted.size.width = fitted.size.width * 2.;
+                fitted.size.height = fitted.size.height * 2.;
+                fitted.origin.x = axis(bounds.origin.x, bounds.size.width, fitted.size.width, anchor.x);
+                fitted.origin.y = axis(bounds.origin.y, bounds.size.height, fitted.size.height, anchor.y);
+            }
             let _ = window.paint_image(
                 bounds,
                 fitted,
@@ -647,12 +671,6 @@ fn picture_circle_btn(
         .child(glyph(icon, 13., color))
 }
 
-/// ShareWatch replaces mediad's source list with one share. On Tiny, once `call.watch` has been
-/// sent, that list is the subscription.
-fn share_watch_superseded(network: Network, watch_sent: bool) -> bool {
-    network == Network::Tiny && watch_sent
-}
-
 /// Pure camera-speaker selection for Discord calls (where the shell names whose camera to paint).
 /// Returns `Some(Some(id))` to switch camera speaker, `Some(None)` to clear, or `None` for no change.
 fn discord_speaker_step(
@@ -689,83 +707,95 @@ fn discord_speaker_step(
     }
 }
 
-/// A decode of this person was asked for, or their picture is on screen.
+/// Tiny allows one screen per call. Offer the active screen instead of opening a picker
+/// which would fail with share_taken after the user had already chosen a window.
+fn tiny_presenter(call: &Call) -> Option<&protocol::Participant> {
+    if call.conversation.network != Network::Tiny || stage::sending(call, protocol::Content::Share) {
+        return None;
+    }
+    call.participants.iter().find(|p| !p.ringing && p.sharing)
+}
+
+/// A camera from the same presenter is never evidence that their screen has arrived.
+fn has_picture(call: &Call, user_id: &str, kind: protocol::PictureKind) -> bool {
+    call.pictures.iter().chain(&call.picture).any(|picture| {
+        !picture.path.is_empty() && picture.user_id == user_id && picture.kind == kind
+    })
+}
+
 pub(in crate::gui) fn watching(call: &Call, user_id: &str) -> bool {
     call.video.iter().any(|stream| {
         stream.direction == protocol::Direction::Decode
             && stream.content == protocol::Content::Share
             && stream.source == user_id
-    }) || call
-        .pictures
-        .iter()
-        .any(|picture| !picture.path.is_empty() && picture.user_id == user_id)
-        || call
-            .picture
-            .as_ref()
-            .is_some_and(|picture| !picture.path.is_empty() && picture.user_id == user_id)
+    }) || has_picture(call, user_id, protocol::PictureKind::Share)
 }
 
-/// Derives the desired multi-stream watch list from the joined Tiny call and current stage focus:
-/// focused stream or person is `Large`, and visible remote cameras up to `budget_small` are `Small`.
+/// The first slot has the largest picture. Fill the remaining slots in a stable order so
+/// moving between grid, presentation and pinned camera doesn't churn unrelated decoders.
 fn desired_watch_sources(
     call: &Call,
     focus: Option<&stage::Focus>,
+    watched_share: Option<&str>,
     budget_small: usize,
 ) -> Vec<protocol::WatchSource> {
     use protocol::{PictureKind, WatchSize, WatchSource};
-    if call.state != CallState::Joined
-        || call.deafened
-        || !matches!(call.conversation.network, Network::Tiny | Network::Telegram)
-    {
+    if call.state != CallState::Joined || call.deafened || call.conversation.network != Network::Tiny {
         return Vec::new();
     }
-    let mut out: Vec<WatchSource> = Vec::new();
-    fn push(out: &mut Vec<WatchSource>, user_id: &str, kind: PictureKind, size: WatchSize) {
-        if !out.iter().any(|s| s.user_id == user_id && s.kind == kind) {
-            out.push(WatchSource { user_id: user_id.to_owned(), kind, size });
+    let live = call.participants.iter().filter(|p| !p.ringing);
+    let screen = live.clone().find(|p| p.sharing && Some(p.id.as_str()) == watched_share);
+    let cameras = live.filter(|p| p.camera);
+    let pin = match focus {
+        Some(stage::Focus::Person(id)) => cameras.clone().find(|p| p.id == *id),
+        _ => None,
+    };
+    let mut sources = Vec::new();
+    let mut push = |p: &protocol::Participant, kind| {
+        if sources.len() <= budget_small {
+            let size = if sources.is_empty() { WatchSize::Large } else { WatchSize::Small };
+            sources.push(WatchSource { user_id: p.id.clone(), kind, size });
+        }
+    };
+    if let Some(person) = pin {
+        push(person, PictureKind::Camera);
+    }
+    if let Some(presenter) = screen {
+        push(presenter, PictureKind::Share);
+        // Keep the presenter in view even if they joined after the decoder budget was full.
+        if presenter.camera && pin.is_none_or(|p| p.id != presenter.id) {
+            push(presenter, PictureKind::Camera);
         }
     }
-    match focus {
-        Some(stage::Focus::Stream(uid)) => {
-            if let Some(p) = call.participants.iter().find(|p| !p.ringing && p.id == *uid) {
-                if p.sharing {
-                    push(&mut out, &p.id, PictureKind::Share, WatchSize::Large);
-                } else if p.camera {
-                    push(&mut out, &p.id, PictureKind::Camera, WatchSize::Large);
-                }
-            }
-        }
-        Some(stage::Focus::Person(uid)) => {
-            if let Some(p) = call.participants.iter().find(|p| !p.ringing && p.id == *uid && p.camera) {
-                push(&mut out, &p.id, PictureKind::Camera, WatchSize::Large);
-            }
-        }
-        None => {
-            // In a 1:1 call, give the peer's screen or camera the primary Large slot.
-            if call.participants.len() == 1 {
-                let p = &call.participants[0];
-                if !p.ringing {
-                    if p.sharing {
-                        push(&mut out, &p.id, PictureKind::Share, WatchSize::Large);
-                    } else if p.camera {
-                        push(&mut out, &p.id, PictureKind::Camera, WatchSize::Large);
-                    }
-                }
-            }
+    for person in cameras {
+        if pin.is_none_or(|p| p.id != person.id) && screen.is_none_or(|p| p.id != person.id) {
+            push(person, PictureKind::Camera);
         }
     }
-    let mut small = 0usize;
-    for p in call.participants.iter().filter(|p| !p.ringing && p.camera) {
-        if small >= budget_small {
-            break;
+    sources
+}
+
+/// Chat, the dock and the floating player follow the same track as the stage. The legacy
+/// primary picture can still point at the previous slot while the new keyframe is in flight.
+fn tiny_primary<'a>(
+    call: &'a Call,
+    focus: Option<&stage::Focus>,
+    watched: Option<&str>,
+) -> Option<(&'a str, bool)> {
+    let live = call.participants.iter().filter(|p| !p.ringing);
+    if let Some(stage::Focus::Person(id)) = focus {
+        if let Some(pin) = live.clone().find(|p| p.camera && p.id == *id) {
+            return Some((&pin.id, false));
         }
-        if out.iter().any(|s| s.user_id == p.id && s.kind == PictureKind::Camera) {
-            continue;
-        }
-        push(&mut out, &p.id, PictureKind::Camera, WatchSize::Small);
-        small += 1;
     }
-    out
+    if let Some(presenter) = live.clone().find(|p| p.sharing && Some(p.id.as_str()) == watched) {
+        return Some((&presenter.id, true));
+    }
+    let mut cameras = live.clone().filter(|p| p.camera);
+    cameras.clone().find(|p| has_picture(call, &p.id, protocol::PictureKind::Camera))
+        .or_else(|| cameras.next())
+        .map(|p| (p.id.as_str(), false))
+        .or_else(|| live.into_iter().find(|p| p.sharing).map(|p| (p.id.as_str(), true)))
 }
 
 /// Derives the desired multi-stream watch list for a joined Discord call: every explicitly
@@ -841,42 +871,6 @@ fn desired_discord_watch_sources(
     }
 
     out
-}
-
-/// Pure auto-watch decision for a 1:1 Tiny direct call.
-/// Returns `Some(Some(peer_id))` to start watching, `Some(None)` to stop watching, or `None` for no-op.
-fn auto_watch_step(
-    call: &Call,
-    is_room: bool,
-    prev: &mut Option<(Key, String)>,
-) -> Option<Option<String>> {
-    if call.state != CallState::Joined
-        || call.conversation.network != Network::Tiny
-        || is_room
-        || call.participants.len() != 1
-    {
-        if prev.as_ref().is_some_and(|(k, _)| k == &call.conversation) {
-            *prev = None;
-            return Some(None);
-        }
-        return None;
-    }
-    let peer = &call.participants[0];
-    if peer.sharing || peer.camera {
-        let target = (call.conversation.clone(), peer.id.clone());
-        if prev.as_ref() == Some(&target) {
-            return None;
-        }
-        *prev = Some(target);
-        if !watching(call, &peer.id) {
-            return Some(Some(peer.id.clone()));
-        }
-        return None;
-    }
-    if prev.take().is_some() {
-        return Some(None);
-    }
-    None
 }
 
 /// Diffs remote screen sharing in a joined call.
@@ -1394,6 +1388,16 @@ impl Shell {
             self.call_state.grid_choice_for = None;
         }
         let last = call.as_ref().map(|call| (call.conversation.clone(), discriminant(&call.state)));
+        if self.call_state.last.as_ref().map(|(k, _)| k) != last.as_ref().map(|(k, _)| k) {
+            self.reset_share_picker(cx);
+            self.call_state.zoom_share = false;
+            self.call_state.focus = None;
+            self.call_state.sharer = None;
+            self.call_state.share_prompt = None;
+            self.call_state.tiny_watched_share = None;
+            self.call_state.watch_asked = None;
+            self.call_state.watch_timer = None;
+        }
         if self.call_state.last != last {
             self.call_state.phone.state_changed(call.as_ref(), self.call_state.last.as_ref().map(|(key, _)| key));
             self.call_state.last = last;
@@ -1424,7 +1428,6 @@ impl Shell {
                 state.metering = None;
                 state.telegram_noise_suppression = None;
                 state.cued = None;
-                state.auto_watch = None;
                 state.discord_speaker = None;
                 state.grid_choice_for = None;
                 state.stream_volume_open = false;
@@ -1476,12 +1479,11 @@ impl Shell {
                 self.call_cue_join(call, cx);
                 self.call_share_notice(call, cx);
                 self.call_sync_watch(call, cx);
-                self.call_auto_watch(call, cx);
                 self.call_discord_speaker(call, cx);
                 self.call_refresh_popout(cx);
                 self.call_sync_share_hud(call, cx);
                 if let Some((asked_id, _)) = &self.call_state.watch_asked {
-                    if call.picture.as_ref().is_some_and(|p| !p.path.is_empty() && p.user_id == *asked_id) {
+                    if has_picture(call, asked_id, protocol::PictureKind::Share) {
                         self.call_state.watch_asked = None;
                         self.call_state.watch_timer = None;
                     }
@@ -2676,6 +2678,7 @@ impl Shell {
         }));
         if let Some(call) = self.call_now() {
             if call.conversation.network == Network::Tiny {
+                self.call_state.tiny_watched_share = Some(user_id);
                 return;
             }
             if call.conversation.network == Network::Discord {
@@ -2693,18 +2696,41 @@ impl Shell {
 
     /// One-click watch from a picture box or a phone tile. Tiny and Discord subscribe via `Watch`.
     pub(in crate::gui) fn call_watch_user(&mut self, user_id: String, cx: &mut Context<Self>) {
-        if self.call_now().is_some_and(|call| matches!(call.conversation.network, Network::Tiny | Network::Discord)) {
-            self.call_state.focus = Some(stage::Focus::Stream(user_id.clone()));
-            self.call_watch(user_id, cx);
+        if let Some(call) = self.call_now().filter(|c| matches!(c.conversation.network, Network::Tiny | Network::Discord)) {
+            if call.conversation.network == Network::Tiny && !call.participants.iter().any(|p| p.id == user_id && p.sharing) {
+                self.call_state.focus = Some(stage::Focus::Person(user_id));
+            } else {
+                self.call_state.focus = Some(stage::Focus::Stream(user_id.clone()));
+                self.call_watch(user_id, cx);
+            }
             self.call_sync_watch_now(cx);
+            cx.notify();
             return;
         }
         self.call_ask(Request::Media(protocol::MediaRequest::ShareWatch { source: Some(user_id) }), cx);
     }
 
-    /// Stop the picture-box or phone watch. On Tiny and Discord that updates focus and `Watch`.
+    /// A layout change leaves subscriptions intact, including the live screen thumbnail.
+    pub(in crate::gui) fn call_show_grid(&mut self, cx: &mut Context<Self>) {
+        self.call_state.zoom_share = false;
+        self.call_state.grid_choice_for = self.call_now().map(|call| call.conversation.clone());
+        self.call_state.focus = None;
+        self.call_sync_watch_now(cx);
+        cx.notify();
+    }
+
+    /// Stop the picture-box or phone watch. Keep an independent camera pin in place.
     pub(in crate::gui) fn call_stop_watch_user(&mut self, cx: &mut Context<Self>) {
-        if self.call_now().is_some_and(|call| matches!(call.conversation.network, Network::Tiny | Network::Discord)) {
+        if self.call_now().is_some_and(|call| call.conversation.network == Network::Tiny) {
+            if matches!(self.call_state.focus, Some(stage::Focus::Stream(_))) {
+                self.call_state.focus = None;
+            }
+            self.call_unwatch(cx);
+            self.call_sync_watch_now(cx);
+            cx.notify();
+            return;
+        }
+        if self.call_now().is_some_and(|call| call.conversation.network == Network::Discord) {
             if let Some(stage::Focus::Stream(uid)) = self.call_state.focus.take() {
                 self.call_state.discord_watched_shares.retain(|id| id != &uid);
             } else {
@@ -2728,7 +2754,7 @@ impl Shell {
     ) {
         self.call_state.share_prompt = None;
         self.call_state.focus = Some(stage::Focus::Stream(user_id.clone()));
-        if !watching(call, &user_id) {
+        if call.conversation.network == Network::Tiny || !watching(call, &user_id) {
             self.call_watch(user_id, cx);
         }
         self.call_go(call.conversation.clone(), title, cx);
@@ -2756,15 +2782,59 @@ impl Shell {
     /// Watch on the dock card, and optionally auto-watches when the user is already looking at the
     /// call.
     fn call_share_notice(&mut self, call: &Call, cx: &mut Context<Self>) {
+        let tiny = call.conversation.network == Network::Tiny;
+        if tiny && call.state == CallState::Reconnecting {
+            // A transient disconnect is not a new share. Keep both Watch and Stop choices.
+            return;
+        }
         let started = share_notice_step(call, &mut self.call_state.sharer, &mut self.call_state.share_prompt);
-        if self.call_state.share_prompt.as_deref().is_some_and(|id| watching(call, id)) {
+        if tiny && call.state == CallState::Joined {
+            let state = &mut self.call_state;
+            if state.tiny_watched_share.as_ref().is_some_and(|id| {
+                !call.participants.iter().any(|p| !p.ringing && p.sharing && p.id == *id)
+            }) {
+                state.zoom_share = false;
+                state.tiny_watched_share = None;
+                state.watch_asked = None;
+                state.watch_timer = None;
+            }
+            match state.focus.clone() {
+                Some(stage::Focus::Stream(id)) if state.tiny_watched_share.as_ref() != Some(&id)
+                    && !stage::sending(call, protocol::Content::Share) => state.focus = None,
+                Some(stage::Focus::Person(id)) if !call.participants.iter().any(|p| p.id == id) => {
+                    // The local tile is not among the remote participants.
+                    if let Some(snapshot) = self.snapshot.as_ref() {
+                        if self.call_me(snapshot, call).0 != id && id != "me" {
+                            self.call_state.focus = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Legacy servers can offer an automatic screen while only cameras are requested.
+        // On Tiny, only call_watch should dismiss the notice on behalf of the viewer.
+        if !tiny && self.call_state.share_prompt.as_deref().is_some_and(|id| watching(call, id)) {
             self.call_state.share_prompt = None;
         }
         let Some(id) = started else {
             return;
         };
         let auto_watch = super::app::prefs::values().on(protocol::settings::AUTO_WATCH_SHARE);
-        if should_auto_watch_share(auto_watch, self.call_looking_at(call), self.call_state.focus.is_some()) {
+        let visible = if tiny && super::phone::active() {
+            !self.call_state.phone.minimised && !self.call_state.phone.chat
+        } else {
+            self.call_looking_at(call)
+        };
+        let preserve_layout = self.call_state.focus.is_some()
+            || self.call_state.grid_choice_for.as_ref() == Some(&call.conversation);
+        if tiny && auto_watch && visible && self.call_state.tiny_watched_share.is_none() {
+            // Pin and Grid control presentation, independent of watching the thumbnail.
+            self.call_watch(id.clone(), cx);
+            if !preserve_layout {
+                self.call_state.focus = Some(stage::Focus::Stream(id));
+            }
+        } else if !tiny && should_auto_watch_share(auto_watch, visible, preserve_layout) {
             self.call_state.share_prompt = None;
             self.call_state.focus = Some(stage::Focus::Stream(id.clone()));
             if !watching(call, &id) {
@@ -2776,10 +2846,10 @@ impl Shell {
     /// Reset the decoder and ask for a fresh keyframe for `user_id`.
     pub(in crate::gui) fn call_retry_watch(&mut self, user_id: String, cx: &mut Context<Self>) {
         if self.call_now().is_some_and(|call| matches!(call.conversation.network, Network::Tiny | Network::Discord)) {
+            // Preserve an in-flight watch. Its reply re-evaluates the latest selection,
+            // so retry cannot race a Stop or a switch to a different publisher.
             self.call_state.watched.clear();
-            self.call_state.watch_pending = None;
             self.call_state.watch_again = None;
-            self.call_state.watch_epoch = self.call_state.watch_epoch.wrapping_add(1);
             self.call_state.focus = Some(stage::Focus::Stream(user_id.clone()));
             self.call_watch(user_id, cx);
             self.call_sync_watch_now(cx);
@@ -2791,10 +2861,13 @@ impl Shell {
 
     /// Stop watching the current stream and clear any pending connecting timer.
     pub(in crate::gui) fn call_unwatch(&mut self, cx: &mut Context<Self>) {
+        self.call_state.zoom_share = false;
         self.call_state.watch_asked = None;
         self.call_state.watch_timer = None;
         if let Some(call) = self.call_now() {
-            if share_watch_superseded(call.conversation.network, self.call_state.watch_sent) {
+            if call.conversation.network == Network::Tiny {
+                self.call_state.tiny_watched_share = None;
+                self.call_state.share_prompt = None;
                 return;
             }
             if call.conversation.network == Network::Discord {
@@ -2804,19 +2877,6 @@ impl Shell {
             }
         }
         self.call_ask(Request::Media(protocol::MediaRequest::ShareWatch { source: None }), cx);
-    }
-
-    /// In a 1:1 Tiny direct call, automatically watch the peer's screen share or camera as soon
-    /// as they start sending, and stop decoding when they stop. Once `call.watch` is the
-    /// subscription, ShareWatch would replace that list with one share.
-    fn call_auto_watch(&mut self, call: &Call, cx: &mut Context<Self>) {
-        let is_room = self.tiny_room(&call.conversation).is_some();
-        if let Some(source) = auto_watch_step(call, is_room, &mut self.call_state.auto_watch) {
-            if share_watch_superseded(call.conversation.network, self.call_state.watch_sent) {
-                return;
-            }
-            self.call_ask(Request::Media(protocol::MediaRequest::ShareWatch { source }), cx);
-        }
     }
 
     /// For a joined Discord call, tell mediad whose camera to paint (`MediaRequest::Speaker`),
@@ -2846,7 +2906,7 @@ impl Shell {
     /// visible cameras, watched Go Live streams, or focused tile change. The list counts only
     /// after chatd says ok. A refusal is shown and asked again, but not on every picture frame.
     pub(in crate::gui) fn call_sync_watch(&mut self, call: &Call, cx: &mut Context<Self>) {
-        if !matches!(call.conversation.network, Network::Tiny | Network::Discord) {
+        if call.state != CallState::Joined || !matches!(call.conversation.network, Network::Tiny | Network::Discord) {
             return;
         }
         let budget_small = if super::phone::active() { 2 } else { 4 };
@@ -2861,9 +2921,13 @@ impl Shell {
                 budget_small,
             )
         } else {
-            desired_watch_sources(call, self.call_state.focus.as_ref(), budget_small)
+            desired_watch_sources(call, self.call_state.focus.as_ref(), self.call_state.tiny_watched_share.as_deref(), budget_small)
         };
-        if self.call_state.watch_pending.as_ref() == Some(&next) || self.call_state.watched == next {
+        // Serialize changes. In particular, A -> B -> A while B is in flight must restore A
+        // after B is acknowledged. An initially empty list turns off the SFU's automatic slot.
+        if self.call_state.watch_pending.is_some()
+            || (self.call_state.watched == next && (self.call_state.watch_sent || call.conversation.network == Network::Discord))
+        {
             return;
         }
         if self.call_state.watch_again.as_ref().is_some_and(|(sources, until)| sources == &next && Instant::now() < *until) {
@@ -2872,7 +2936,6 @@ impl Shell {
         self.call_state.watch_epoch = self.call_state.watch_epoch.wrapping_add(1);
         let epoch = self.call_state.watch_epoch;
         self.call_state.watch_pending = Some(next.clone());
-        self.call_state.watch_sent = true;
         let request = Request::Media(protocol::MediaRequest::Watch { sources: next.clone() });
         cx.spawn(async move |this, cx| {
             let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
@@ -2892,8 +2955,12 @@ impl Shell {
                     this.refused = Some(detail);
                 } else {
                     this.call_state.watched = next;
+                    this.call_state.watch_sent = true;
                     this.call_state.watch_again = None;
                     this.call_state.error = None;
+                }
+                if let Some(call) = this.call_now().cloned() {
+                    this.call_sync_watch(&call, cx);
                 }
                 cx.notify();
             });
@@ -2918,24 +2985,15 @@ impl Shell {
         kind: protocol::PictureKind,
     ) -> Option<std::sync::Arc<gpui::RenderImage>> {
         let call = call?;
-        if call
-            .pictures
-            .iter()
-            .any(|p| !p.path.is_empty() && p.user_id == user_id && p.kind == kind)
+        if call.conversation.network == Network::Tiny && kind == protocol::PictureKind::Share
+            && self.call_state.tiny_watched_share.as_deref() != Some(user_id)
         {
-            if let Some(img) = self
-                .call_state
-                .feeds
-                .get(&(user_id.to_owned(), kind))
-                .and_then(|feed| feed.shown().cloned())
-            {
-                return Some(img);
-            }
+            return None;
         }
-        call.picture
-            .as_ref()
-            .filter(|picture| !picture.path.is_empty() && picture.user_id == user_id && picture.kind == kind)?;
-        self.call_state.feed.shown().cloned()
+        if !has_picture(call, user_id, kind) {
+            return None;
+        }
+        self.call_state.feeds.get(&(user_id.to_owned(), kind))?.shown().cloned()
     }
 
     /// My own camera, or with `share` my own screen, as it is sent, while it is on.
@@ -2979,7 +3037,9 @@ impl Shell {
         call: &Call,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if call.state != CallState::Joined || self.tiny_room(&call.conversation).is_some() {
+        if call.state != CallState::Joined || self.tiny_room(&call.conversation).is_some()
+            || self.call_view_active(snapshot) || self.call_popout_open()
+        {
             return None;
         }
         if snapshot.open.as_ref().is_some_and(|open| open.key == call.conversation) {
@@ -2991,17 +3051,25 @@ impl Shell {
     fn call_picture_box(&self, call: &Call, compact: bool, viewport_h: f32, cx: &mut Context<Self>) -> Option<Div> {
         let peer_picture = call.picture.as_ref().filter(|p| !p.path.is_empty());
         let peer_sender = call.participants.iter().find(|p| p.sharing || p.camera);
-        let peer_id = peer_picture
-            .map(|p| p.user_id.as_str())
-            .or_else(|| peer_sender.map(|p| p.id.as_str()));
+        let primary = if call.conversation.network == Network::Tiny {
+            tiny_primary(call, self.call_state.focus.as_ref(), self.call_state.tiny_watched_share.as_deref())
+        } else {
+            peer_picture.map(|p| (p.user_id.as_str(), p.kind == protocol::PictureKind::Share))
+                .or_else(|| peer_sender.map(|p| (p.id.as_str(), p.sharing)))
+        };
+        let peer_id = primary.map(|(id, _)| id);
         let peer_name = peer_id
             .and_then(|id| call.participants.iter().find(|p| p.id == id))
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Peer".to_owned());
-        let peer_is_share = peer_picture
-            .map(|p| p.kind == protocol::PictureKind::Share)
-            .or_else(|| peer_sender.map(|p| p.sharing))
-            .unwrap_or(false);
+        let peer_is_share = primary.is_some_and(|(_, share)| share);
+        let subscribed = peer_is_share && peer_id.is_some_and(|id| {
+            if call.conversation.network == Network::Tiny {
+                self.call_state.tiny_watched_share.as_deref() == Some(id)
+            } else {
+                watching(call, id)
+            }
+        });
         let peer_kind = if peer_is_share { protocol::PictureKind::Share } else { protocol::PictureKind::Camera };
         let peer_frame = peer_id.and_then(|id| self.call_frame(Some(call), id, peer_kind));
         let my_share = self.call_self_frame(Some(call), true);
@@ -3009,7 +3077,7 @@ impl Shell {
         let self_frame = my_share.clone().or_else(|| my_camera.clone());
         let self_is_share = my_share.is_some();
 
-        let has_peer = peer_frame.is_some() || peer_sender.is_some();
+        let has_peer = primary.is_some();
         if !has_peer && self_frame.is_none() {
             return None;
         }
@@ -3145,7 +3213,7 @@ impl Shell {
         });
 
         let call_key = call.conversation.clone();
-        let is_watching_peer = main_is_peer && peer_id.is_some_and(|id| watching(call, id));
+        let is_watching_peer = main_is_peer && subscribed;
 
         // Collapsed compact bar for the in-chat video pane.
         if !compact && self.call_state.picture_collapsed {
@@ -3340,7 +3408,7 @@ impl Shell {
             video_frame(frame, gpui::ObjectFit::Contain)
         } else {
             let id = peer_id.unwrap_or_default().to_owned();
-            let is_watching = watching(call, &id);
+            let is_watching = subscribed;
             let label = if is_watching {
                 "Connecting…"
             } else if peer_is_share {
@@ -3381,7 +3449,7 @@ impl Shell {
                 .into_any_element()
         };
 
-        let action_btn = if main_is_peer && peer_id.is_some_and(|id| watching(call, id)) {
+        let action_btn = if is_watching_peer {
             Some(
                 div()
                     .id(if compact { "call-picture-stop-watch-compact" } else { "call-picture-stop-watch" })
@@ -3861,6 +3929,7 @@ impl Shell {
             main_active,
             self.call_state.popout.is_some(),
             call.as_ref(),
+            self.call_state.tiny_watched_share.as_deref(),
         ) {
             self.call_open_popout(cx);
         }
@@ -3875,7 +3944,12 @@ impl Shell {
             Some(stage::Focus::Stream(id)) | Some(stage::Focus::Person(id)) => Some(id.as_str()),
             None => None,
         };
-        let owner = popout::preferred_frame_owner(&call, focused);
+        let owner = if call.conversation.network == Network::Tiny {
+            tiny_primary(&call, self.call_state.focus.as_ref(), self.call_state.tiny_watched_share.as_deref())
+                .map(|(id, share)| (id.to_owned(), share))
+        } else {
+            popout::preferred_frame_owner(&call, focused)
+        };
         let remote_frame = owner.as_ref().and_then(|(id, share)| {
             let kind = if *share { protocol::PictureKind::Share } else { protocol::PictureKind::Camera };
             self.call_frame(Some(&call), id, kind)
@@ -4596,7 +4670,9 @@ impl Shell {
             self.call_state.stage_dismissed_for = Some(key);
         }
         self.call_state.view = None;
-        self.call_state.focus = None;
+        if !self.call_now().is_some_and(|c| c.conversation.network == Network::Tiny) {
+            self.call_state.focus = None;
+        }
         cx.notify();
     }
 
@@ -5187,28 +5263,49 @@ mod tests {
     }
 
     #[test]
-    fn auto_watch_starts_once_for_direct_peer_ignores_rooms_and_respects_manual_stop() {
-        let mut call: Call = serde_json::from_value(serde_json::json!({
-            "conversation": { "network": "tiny", "account": "srv", "id": "dm-1" },
-            "state": "joined",
-            "participants": [{ "id": "peer-1", "name": "Bea", "sharing": true, "camera": false }],
-            "muted": false, "deafened": false, "joined": 1, "engine_linked": true, "video": []
-        })).unwrap();
-        let mut prev = None;
-        // Room call never auto-watches.
-        assert_eq!(auto_watch_step(&call, true, &mut prev), None);
-        assert_eq!(prev, None);
-        // Direct call auto-watches once.
-        assert_eq!(auto_watch_step(&call, false, &mut prev), Some(Some("peer-1".into())));
-        // Subsequent Call changes (including after a manual Stop watching) do not re-ask.
-        assert_eq!(auto_watch_step(&call, false, &mut prev), None);
-        // When peer stops sharing, decoder stops and prev clears.
+    fn stop_watching_keeps_the_presenters_camera_in_direct_and_group_calls() {
+        use protocol::{Participant, PictureKind, WatchSize};
+        let mut call = bare_call(key("dm"), CallState::Joined, false, false);
+        call.participants.push(Participant {
+            id: "ada".into(), camera: true, sharing: true, ..Default::default()
+        });
+        for _ in 0..2 {
+            let grid = desired_watch_sources(&call, None, Some("ada"), 4);
+            assert_eq!(tiny_primary(&call, None, Some("ada")), Some(("ada", true)));
+            assert_eq!(tiny_primary(&call, Some(&stage::Focus::Person("ada".into())), Some("ada")), Some(("ada", false)));
+            assert_eq!(tiny_primary(&call, None, None), Some(("ada", false)));
+            assert_eq!(grid[0].kind, PictureKind::Share);
+            assert_eq!(grid[1].kind, PictureKind::Camera);
+            assert_eq!(grid[1].user_id, "ada");
+            let stopped = desired_watch_sources(&call, None, None, 4);
+            assert_eq!(stopped[0].size, WatchSize::Large);
+            assert!(stopped.iter().all(|s| s.kind == PictureKind::Camera));
+            call.participants.push(Participant { id: "bea".into(), camera: true, ..Default::default() });
+        }
         call.participants[0].sharing = false;
-        assert_eq!(auto_watch_step(&call, false, &mut prev), Some(None));
-        assert_eq!(prev, None);
-        // When peer turns on camera, auto-watch triggers again.
-        call.participants[0].camera = true;
-        assert_eq!(auto_watch_step(&call, false, &mut prev), Some(Some("peer-1".into())));
+        assert!(desired_watch_sources(&call, None, Some("ada"), 4).iter().all(|s| s.kind == PictureKind::Camera));
+        assert!(tiny_presenter(&call).is_none());
+        call.participants[0].sharing = true;
+        assert_eq!(tiny_presenter(&call).unwrap().id, "ada");
+        call.participants[0].ringing = true;
+        assert!(tiny_presenter(&call).is_none());
+    }
+
+    #[test]
+    fn pin_keeps_the_screen_and_presenter_within_the_phone_budget() {
+        use protocol::{Participant, PictureKind, WatchSize};
+        let mut call = bare_call(key("group"), CallState::Joined, false, false);
+        call.participants = ["ada", "bea", "cam", "dan", "eva"].map(|id| Participant {
+            id: id.into(), camera: true, sharing: id == "eva", ..Default::default()
+        }).into();
+        let pin = stage::Focus::Person("dan".into());
+        let sources = desired_watch_sources(&call, Some(&pin), Some("eva"), 2);
+        assert_eq!(sources.len(), 3);
+        assert_eq!((&*sources[0].user_id, sources[0].kind, sources[0].size), ("dan", PictureKind::Camera, WatchSize::Large));
+        assert_eq!((&*sources[1].user_id, sources[1].kind), ("eva", PictureKind::Share));
+        assert_eq!((&*sources[2].user_id, sources[2].kind), ("eva", PictureKind::Camera));
+        call.participants[4].ringing = true;
+        assert!(desired_watch_sources(&call, Some(&pin), Some("eva"), 2).iter().all(|s| s.user_id != "eva"));
     }
 
     #[test]
@@ -5306,19 +5403,37 @@ mod tests {
     }
 
     #[test]
-    fn share_watch_is_not_the_tiny_subscription_once_watch_was_sent() {
-        assert!(!share_watch_superseded(Network::Discord, true));
-        assert!(!share_watch_superseded(Network::Discord, false));
-        assert!(!share_watch_superseded(Network::Tiny, false));
-        assert!(share_watch_superseded(Network::Tiny, true));
-    }
-
-    #[test]
     fn auto_watch_share_requires_pref_active_view_and_no_existing_focus() {
         assert!(should_auto_watch_share(true, true, false));
         assert!(!should_auto_watch_share(false, true, false));
         assert!(!should_auto_watch_share(true, false, false));
         assert!(!should_auto_watch_share(true, true, true));
+    }
+
+    #[test]
+    fn magnifying_a_screen_reaches_both_edges_and_centers_letterboxing() {
+        assert_eq!(zoom_origin(800., 1600., -2.), 0.);
+        assert_eq!(zoom_origin(800., 1600., 400.), -400.);
+        assert_eq!(zoom_origin(800., 1600., 803.), -800.);
+        assert_eq!(zoom_origin(800., 600., 780.), 100.);
+    }
+
+    #[test]
+    fn camera_frames_are_not_evidence_of_watching_a_screen() {
+        let mut call = bare_call(key("dm"), CallState::Joined, false, false);
+        call.pictures.push(protocol::CallPicture {
+            user_id: "ada".into(),
+            kind: protocol::PictureKind::Camera,
+            path: "camera.jpg".into(),
+            width: 640,
+            height: 360,
+            generation: 1,
+        });
+        assert!(!watching(&call, "ada"));
+        call.picture = call.pictures.pop();
+        assert!(!watching(&call, "ada"));
+        call.picture.as_mut().unwrap().kind = protocol::PictureKind::Share;
+        assert!(watching(&call, "ada"));
     }
 
     #[test]
@@ -5332,17 +5447,17 @@ mod tests {
             protocol::Participant { id: "eli".into(), name: "Eli".into(), camera: true, ..Default::default() },
         ];
         // Focused on Ada's share -> Large share + 4 small cameras (Ada's camera + Bea, Cy, Dev).
-        let sources = desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), 4);
+        let sources = desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), Some("ada"), 4);
         assert_eq!(sources.len(), 5);
         assert_eq!(sources[0], protocol::WatchSource { user_id: "ada".into(), kind: protocol::PictureKind::Share, size: protocol::WatchSize::Large });
         assert_eq!(sources[1], protocol::WatchSource { user_id: "ada".into(), kind: protocol::PictureKind::Camera, size: protocol::WatchSize::Small });
         assert_eq!(sources[4].user_id, "dev");
         // Phone budget: 2 small cameras beside focused share.
-        let phone = desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), 2);
+        let phone = desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), Some("ada"), 2);
         assert_eq!(phone.len(), 3);
         // Deafened -> nothing watched.
         call.deafened = true;
-        assert!(desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), 4).is_empty());
+        assert!(desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), Some("ada"), 4).is_empty());
     }
 
     #[test]

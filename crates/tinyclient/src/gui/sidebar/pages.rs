@@ -14,11 +14,13 @@ pub struct Pages<T> {
     epoch: u64,
     /// Nothing has been answered yet, so the list cannot say it is empty.
     pub fresh: bool,
+    /// The first read for this filter failed. A refresh never displaces usable rows.
+    pub failed: bool,
 }
 
 impl<T> Default for Pages<T> {
     fn default() -> Self {
-        Pages { total: 0, held: Vec::new(), epoch: 0, fresh: true }
+        Pages { total: 0, held: Vec::new(), epoch: 0, fresh: true, failed: false }
     }
 }
 
@@ -64,6 +66,15 @@ impl<T> Pages<T> {
         self.held.clear();
         self.total = 0;
         self.fresh = true;
+        self.failed = false;
+    }
+
+    pub fn fail(&mut self, epoch: u64) -> bool {
+        if epoch != self.epoch || !self.fresh {
+            return false;
+        }
+        self.failed = true;
+        true
     }
 
     /// The whole list from chatd. False when it was asked before the list last went stale.
@@ -74,6 +85,7 @@ impl<T> Pages<T> {
         self.total = total.min(rows.len() as u32);
         self.held = rows;
         self.fresh = false;
+        self.failed = false;
         true
     }
 }
@@ -81,6 +93,20 @@ impl<T> Pages<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failed_first_read_needs_a_retry_screen() {
+        let mut list = Pages::default();
+        assert!(list.fail(0));
+        assert!(list.failed);
+        list.reset();
+        assert!(!list.failed);
+        assert!(!list.fail(0), "failure from a previous filter");
+        assert!(list.fill(list.epoch(), vec![42], 1));
+        list.stale();
+        assert!(!list.fail(list.epoch()), "do not cover a usable list");
+        assert_eq!(list.all(), &[42]);
+    }
 
     #[test]
     fn a_stale_list_keeps_its_rows_until_the_new_ones_land_and_drops_late_answers() {

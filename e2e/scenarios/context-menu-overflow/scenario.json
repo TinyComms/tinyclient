@@ -1,0 +1,14 @@
+{
+  "id": "context-menu-overflow",
+  "title": "Open an oversized message menu outside a short window and dismiss it with Escape",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "This test uses Windows window handles and right-button messages.",
+    "linux": "This test uses Windows window handles and right-button messages.",
+    "android": "Touch devices use long-press sheets.",
+    "ios": "Touch devices use long-press sheets."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

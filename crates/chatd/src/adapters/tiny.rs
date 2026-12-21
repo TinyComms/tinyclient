@@ -1053,39 +1053,45 @@ pub(crate) fn community(hub: &Hub, account: AccountKey) -> Response {
         Ok(saved) => saved,
         Err(error) => return error,
     };
-    let mut members = match members_of(&saved) {
+    // Don't serialize the directory behind every avatar. Bound fan-out to
+    // three independent streams and never hold the store over a network call.
+    let (members, known, invites, audit, rooms, channels) = std::thread::scope(|scope| {
+        let people = scope.spawn(|| {
+            let mut members = members_of(&saved)?;
+            manage::remember_avatars(&saved, &account, &mut members);
+            Ok::<_, &'static str>(members)
+        });
+        let directory = scope.spawn(|| (rooms_of(&saved), manage::channels_of(&saved)));
+        let known = manage::learn(&saved);
+        let may = |id| tiny_allowed(known.access.as_ref(), &saved.role, id);
+        let invites = if may("community.invites.read") { invites_of(&saved) } else { Listed::Empty };
+        let audit = if may("community.audit.read") { audit_of(&saved) } else { Listed::Empty };
+        let (rooms, channels) = directory.join().expect("directory read");
+        (people.join().expect("member read"), known, invites, audit, rooms, channels)
+    });
+    let members = match members {
         Ok(members) => members,
         Err(detail) => return refused(detail),
     };
-    manage::remember_avatars(&saved, &account, &mut members);
-    {
-        let mut store = hub.store();
-        manage::sync_member_avatars_in_store(&mut store, &account, &saved, &members);
-    }
-    // What the server can do and what this account may, read afresh with each load. An older
-    // server has no features and no access; the saved legacy role then decides, as it did.
-    let known = manage::learn(&saved);
-    let may = |id| tiny_allowed(known.access.as_ref(), &saved.role, id);
-    // A 403 on invites or the audit is an empty list. Any other failure fails the load.
-    let invites = if may("community.invites.read") {
-        match invites_of(&saved) {
-            Listed::Rows(rows) => rows,
-            Listed::Empty => Vec::new(),
-            Listed::Failed(detail) => return refused(detail),
+    manage::sync_member_avatars_in_store(&mut hub.store(), &account, &saved, &members);
+    let mut unavailable = Vec::new();
+    let invites = match invites {
+        Listed::Rows(rows) => rows,
+        Listed::Empty => Vec::new(),
+        Listed::Failed(_) => {
+            unavailable.push("invites".to_owned());
+            Vec::new()
         }
-    } else {
-        Vec::new()
     };
-    let audit = if may("community.audit.read") {
-        match audit_of(&saved) {
-            Listed::Rows(rows) => rows,
-            Listed::Empty => Vec::new(),
-            Listed::Failed(detail) => return refused(detail),
+    let audit = match audit {
+        Listed::Rows(rows) => rows,
+        Listed::Empty => Vec::new(),
+        Listed::Failed(_) => {
+            unavailable.push("audit".to_owned());
+            Vec::new()
         }
-    } else {
-        Vec::new()
     };
-    let mut rooms = match rooms_of(&saved) {
+    let mut rooms = match rooms {
         Listed::Rows(rows) => rows,
         Listed::Empty => Vec::new(),
         Listed::Failed(detail) => return refused(detail),
@@ -1146,7 +1152,13 @@ pub(crate) fn community(hub: &Hub, account: AccountKey) -> Response {
         Some(extras) => (extras.server, extras.roles, extras.categories, extras.bans),
         None => (None, Vec::new(), Vec::new(), Vec::new()),
     };
-    let channels = manage::channels_of(&saved);
+    let channels = match channels {
+        Ok(channels) => channels,
+        Err(_) => {
+            unavailable.push("channels".to_owned());
+            Vec::new()
+        }
+    };
     // "New device added", from what this device knows: no request.
     let new_devices = e2ee::added(&saved);
     Response::TinyCommunity {
@@ -1169,6 +1181,7 @@ pub(crate) fn community(hub: &Hub, account: AccountKey) -> Response {
             bans,
             provider,
             new_devices,
+            unavailable,
         },
     }
 }

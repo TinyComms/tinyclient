@@ -171,6 +171,8 @@ pub fn set_values(values: Values) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
     pub sidebar: f32,
+    pub sidebar_hidden: bool,
+    pub overview_hidden: bool,
     /// The one right-pane width.
     pub right: f32,
     pub pins: Vec<Key>,
@@ -212,6 +214,8 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             sidebar: layout::SIDEBAR_WIDTH,
+            sidebar_hidden: false,
+            overview_hidden: false,
             right: layout::RIGHT_WIDTH,
             pins: Vec::new(),
             frame: None,
@@ -328,6 +332,8 @@ pub fn parse(text: &str) -> Prefs {
         let mut fields = line.split('\t');
         let Some(name) = fields.next() else { continue };
         match name {
+            "sidebar_hidden" => prefs.sidebar_hidden = fields.next() == Some("on"),
+            "overview_hidden" => prefs.overview_hidden = fields.next() == Some("on"),
             "sidebar" => {
                 prefs.sidebar = width(fields.next().unwrap_or(""), layout::SIDEBAR_RANGE, prefs.sidebar);
             }
@@ -336,7 +342,7 @@ pub fn parse(text: &str) -> Prefs {
             "frame" => {
                 let numbers: Vec<f32> = fields.filter_map(|n| n.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
                 if let [x, y, w, h] = numbers[..] {
-                    let (min_w, min_h) = layout::WINDOW_MIN;
+                    let (min_w, min_h) = layout::MAIN_MIN;
                     prefs.frame = Some((x, y, w.max(min_w), h.max(min_h)));
                 }
             }
@@ -436,6 +442,12 @@ pub fn parse(text: &str) -> Prefs {
 
 pub fn write(prefs: &Prefs) -> String {
     let mut text = format!("sidebar\t{}\nright\t{}\n", prefs.sidebar, prefs.right);
+    if prefs.sidebar_hidden {
+        text.push_str("sidebar_hidden\ton\n");
+    }
+    if prefs.overview_hidden {
+        text.push_str("overview_hidden\ton\n");
+    }
     let key = |key: &Key| format!("{}\t{}\t{}", network_word(key.network), clean(&key.account), clean(&key.id));
     for pin in &prefs.pins {
         text.push_str(&format!("pin\t{}\n", key(pin)));
@@ -587,6 +599,8 @@ mod tests {
     fn everything_the_window_remembers_survives_a_round_trip() {
         let saved = Prefs {
             sidebar: 300.,
+            sidebar_hidden: true,
+            overview_hidden: true,
             right: 380.,
             pins: vec![key(Network::Slack, "T1"), key(Network::Discord, "9")],
             frame: Some((120., 80., 1300., 800.)),
@@ -637,7 +651,7 @@ mod tests {
         assert_eq!(odd.right, layout::RIGHT_WIDTH);
         assert_eq!(odd.pins, vec![key(Network::Slack, "T1")]);
         // A frame below the minimum grows to it; the text step stops at +3.
-        assert_eq!(odd.frame, Some((1., 2., layout::WINDOW_MIN.0, layout::WINDOW_MIN.1)));
+        assert_eq!(odd.frame, Some((1., 2., layout::MAIN_MIN.0, layout::MAIN_MIN.1)));
         let tiny = parse("conversation_window\ttelegram\tT1\tdm\t10\t10\t10\t10\n");
         assert_eq!(tiny.conversation_windows, vec![(key(Network::Telegram, "dm"), (10., 10., layout::WINDOW_MIN.0, layout::WINDOW_MIN.1))]);
         assert_eq!((odd.text_step, odd.mode, odd.autoplay), (3, Mode::Inbox, Autoplay::Always));

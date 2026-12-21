@@ -44,8 +44,8 @@ must observe the exact server-assigned message ID in a scoped messages page;
 an empty page while asynchronous backfill is running is never history-loss RED.
 The peer is opened through the normal Ctrl+K Jump command, with literal query text
 observed before Enter and foreground-PID guards. There are no guessed coordinates.
-Message pixels are checked below the fresh-conversation intro in the opened pane;
-a matching sidebar preview cannot pass that assertion.
+Both pixel readers locate the peer in the conversation header and look below the
+fresh message's day divider or sender. A matching sidebar preview cannot pass that assertion.
 Use a single-word synthetic display name per peer (for example Ada and Bea);
 preflight rejects unsupported names before any profile is changed.
 

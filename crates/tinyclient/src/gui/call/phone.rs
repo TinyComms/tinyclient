@@ -89,12 +89,15 @@ pub(in crate::gui) struct State {
     pub chat: bool,
     /// The soundboard grid, in place of the stage.
     pub soundboard: bool,
+    /// An expanded feed belongs to one specific presenter and kind of picture.
+    pub expanded: Option<(String, protocol::PictureKind)>,
 }
 
 impl State {
     /// The call changed state or place. A new call, a ring and a failure come up full-screen;
     /// a call that is over takes its page and sheets with it.
     pub(in crate::gui) fn state_changed(&mut self, call: Option<&Call>, before: Option<&Key>) {
+        self.expanded = None;
         match call {
             None => {
                 self.people = false;
@@ -351,6 +354,7 @@ impl Shell {
     /// Down to the bar: the screen's chevron, the back gesture.
     pub(in crate::gui) fn call_phone_minimise(&mut self, cx: &mut Context<Self>) {
         self.call_phone_close_sheet(cx);
+        self.call_state.phone.expanded = None;
         self.call_state.phone.people = false;
         self.call_state.phone.minimised = true;
         cx.notify();
@@ -385,6 +389,16 @@ impl Shell {
         } else if self.call_state.phone.people {
             self.call_state.phone.people = false;
             cx.notify();
+        } else if self.call_state.phone.expanded.take().is_some() {
+            cx.notify();
+        } else if self.call_state.phone.chat || self.call_state.phone.soundboard {
+            self.call_state.phone.chat = false;
+            self.call_state.phone.soundboard = false;
+            cx.notify();
+        } else if self.call_state.focus.is_some() && self.call_shown(snapshot)
+            .is_some_and(|call| call.conversation.network == Network::Tiny && in_call(&call))
+        {
+            self.call_show_grid(cx);
         } else if self.call_shown(snapshot).is_some_and(|call| matches!(call.state, CallState::RingingIn { .. })) {
             // A ring stays until it is answered or declined.
             return true;
@@ -485,7 +499,8 @@ impl Shell {
     /// A call that is ringing out, connecting, up or reconnecting: header, stage, controls,
     /// then whatever sheet or page is over them.
     fn call_phone_live(&self, call: &Call, subject: &Subject, wide: f32, tall: f32, cx: &mut Context<Self>) -> Div {
-        let rows = self.call_phone_control_rows(call, subject);
+        let safe_width = wide - tokens::safe_left() - tokens::safe_right();
+        let rows = self.call_phone_control_rows(call, safe_width);
         let chatting = self.call_state.phone.chat && in_call(call);
         let hide_controls = super::discord_ux::phone_chat_hides_controls(chatting, tokens::keyboard());
         let discord = in_call(call) && call.conversation.network == Network::Discord && !chatting;
@@ -497,9 +512,21 @@ impl Shell {
         };
         let header_extra = call_phone_header_extra(call);
         let discord_h = if discord { 72. } else { 0. };
-        let stage_h = (tall - tokens::safe_top() - HEADER - header_extra - controls_h - discord_h - 16.).max(120.);
-        let stage_w = wide - 20.;
+        let notice = self.call_phone_notice(call);
+        let notice_h = if notice.is_some() { 54. } else { 0. };
+        let stage_h = (tall - tokens::safe_top() - HEADER - header_extra - controls_h - discord_h - notice_h - 16.).max(0.);
+        let stage_w = (safe_width - 20.).max(0.);
         let layout = self.call_phone_layout(call, subject);
+        if let Some(expanded) = self.call_phone_expanded(call, layout, cx) {
+            return expanded;
+        }
+        let video_tools = if stage::inline_tools(call, layout, stage_w, stage_h) {
+            None
+        } else {
+            self.call_phone_video_tools(call, layout, cx)
+        };
+        let tools_h = if video_tools.is_some() { tokens::TOUCH + stage::GAP } else { 0. };
+        let stage_h = (stage_h - tools_h).max(0.);
         let hero = matches!(layout, stage::Layout::Hero);
         let sheet = self.call_phone_sheet().filter(|_| in_call(call) || matches!(self.call_phone_sheet(), Some(Sheet::Devices)));
         let body = if chatting {
@@ -509,7 +536,9 @@ impl Shell {
                 div().id("call-phone-soundboard").size_full().overflow_y_scroll().px(px(10.)).child(self.call_soundboard_body(call, cx)),
             )
         } else {
-            div().flex_1().min_h_0().px(px(10.)).pt(px(4.)).pb(px(12.)).child(self.call_phone_stage(call, subject, layout, stage_w, stage_h, cx))
+            div().flex_1().min_h_0().px(px(10.)).pt(px(4.)).pb(px(12.)).flex().flex_col()
+                .child(div().flex_1().min_h_0().overflow_hidden().child(self.call_phone_stage(call, subject, layout, stage_w, stage_h, cx)))
+                .children(video_tools)
         };
         div()
             .size_full()
@@ -520,11 +549,11 @@ impl Shell {
             .flex_col()
             .child(div().flex_none().h(px(tokens::safe_top())))
             .child(self.call_phone_header(call, subject, hero, cx))
-            .children(self.call_phone_notice(call))
+            .children(notice)
             .when(discord, |column| column.child(self.call_phone_discord_row(call, cx)))
             .child(body)
-            .when(!hide_controls, |column| column.child(self.call_phone_controls(call, subject, cx)))
-            .children((!chatting).then(|| self.call_phone_pip(call, layout, wide, tall, controls_h, cx)).flatten())
+            .when(!hide_controls, |column| column.child(self.call_phone_controls(call, subject, rows, cx)))
+            .children((!chatting && !sound_open && stage_h >= 160.).then(|| self.call_phone_pip(call, layout, wide, tall, controls_h + tools_h, cx)).flatten())
             .children(self.call_phone_people_open().then(|| self.call_phone_people(call, subject, cx)))
             .children(sheet.map(|sheet| self.call_phone_sheet_view(sheet, call, subject, tall, cx)))
     }
@@ -680,11 +709,17 @@ impl Shell {
         let chat = offered.then(|| {
             let key = call.conversation.clone();
             let title = subject.title.clone();
+            let chatting = self.call_state.phone.chat;
             div()
                 .relative()
-                .child(strip_button("call-phone-chat", "icons/message-square.svg").on_click(cx.listener(move |this, _, _, cx| {
-                    this.select(key.clone(), &title, cx);
-                    this.call_state.phone.chat = true;
+                .child(strip_button("call-phone-chat", if chatting { "icons/video.svg" } else { "icons/message-square.svg" })
+                    .role(gpui::Role::Button)
+                    .aria_label(if chatting { "Return to call" } else { "Open call chat" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                    if !chatting {
+                        this.select(key.clone(), &title, cx);
+                    }
+                    this.call_state.phone.chat = !chatting;
                     this.call_state.phone.soundboard = false;
                     cx.notify();
                 })))

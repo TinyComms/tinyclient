@@ -253,6 +253,10 @@ fn expects_image(kind: MediaKind) -> bool {
     matches!(kind, MediaKind::Avatar | MediaKind::Icon | MediaKind::Emoji | MediaKind::Image)
 }
 
+fn binary_picture(head: &[u8]) -> bool {
+    matches!(sniff(head), Sniffed::Png | Sniffed::Jpeg | Sniffed::Webp | Sniffed::Gif)
+}
+
 /// Redirects followed for one file. Each one must lead to a host of the same network.
 const REDIRECTS: usize = 3;
 
@@ -324,7 +328,9 @@ fn get(hosts: &Hosts, agent: &ureq::Agent, want: &Want, from: &Download, buffer:
     let mime = body.mime_type().unwrap_or("").to_ascii_lowercase();
     // A sign-in page where a file should be is the usual way a session shows it has ended. A
     // sealed file is opaque bytes on the wire whatever it is; its type is checked once opened.
-    if mime == "text/html" || (expects_image(want.file.kind) && from.sealed.is_none() && !mime.starts_with("image/")) {
+    let image = expects_image(want.file.kind) && from.sealed.is_none();
+    let binary = image && want.network == Network::Tiny && mime == "application/octet-stream" && want.span.is_none();
+    if mime == "text/html" || (image && !binary && !mime.starts_with("image/")) {
         return Err(Failed::Other(format!("The server sent {mime:?}, not the file.")));
     }
     let too_large = || Failed::Other(format!("The file is larger than {} MB.", want.cap.div_ceil(MB)));
@@ -340,6 +346,20 @@ fn get(hosts: &Hosts, agent: &ureq::Agent, want: &Want, from: &Download, buffer:
     let mut out = protocol::private::create(want.part).map_err(broken)?;
     let mut reader = response.body_mut().as_reader();
     let mut total = 0u64;
+    if binary {
+        // Some Tiny media routes return the generic type even for avatars.
+        // Verify the signature across short reads before caching any bytes.
+        let mut head = [0u8; 12];
+        let len = stop.unwrap_or(want.cap).min(want.cap).min(head.len() as u64) as usize;
+        let mut prefix = &mut head[..len];
+        std::io::copy(&mut reader.by_ref().take(len as u64), &mut prefix).map_err(broken)?;
+        total = (len - prefix.len()) as u64;
+        let bytes = &head[..total as usize];
+        if !binary_picture(bytes) {
+            return Err(Failed::Other("The server did not send a recognizable picture.".into()));
+        }
+        out.write_all(bytes).map_err(broken)?;
+    }
     loop {
         let chunk = match stop {
             Some(limit) => {
@@ -539,6 +559,47 @@ fn fetch(hosts: &Hosts, agent: &ureq::Agent, want: &Want, buffer: &mut [u8]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_binary_picture_keeps_the_prefix_and_rejects_a_disguised_login_page() {
+        use std::io::{BufRead, BufReader};
+        let hosts = Hosts { local: vec![("127.0.0.1".to_owned(), Trust::Open)] };
+        let part = std::env::temp_dir().join(format!("tinyclient-{}-binary-picture.part", std::process::id()));
+        let file = MediaFile::new("profile", MediaKind::Avatar);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/picture", listener.local_addr().unwrap());
+        let image = b"\x89PNG\r\n\x1a\nmore than twelve bytes";
+        let server = std::thread::spawn(move || {
+            for body in [image.as_slice(), b"<html>login</html>"] {
+                let mut client = BufReader::new(listener.accept().unwrap().0);
+                let mut line = String::new();
+                while client.read_line(&mut line).unwrap() > 2 { line.clear(); }
+                let mut out = client.into_inner();
+                write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                out.write_all(body).unwrap();
+            }
+        });
+        let (sender, _requests) = adapter(url.clone());
+        let want = Want {
+            account: None, network: Network::Tiny, file: &file, url: &url, adapter: Some(&sender),
+            part: &part, cap: 128, also: &Vec::new, max_bytes: None, renew_id: None, span: None,
+        };
+        assert_eq!(download(&hosts, &agent(), &want, &mut [0; 5]).unwrap().0, image.len() as u64);
+        assert_eq!(std::fs::read(&part).unwrap(), image);
+        std::fs::remove_file(&part).unwrap();
+        assert!(download(&hosts, &agent(), &want, &mut [0; 5]).is_err());
+        assert!(!part.exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn binary_image_responses_need_a_known_picture_signature() {
+        assert!(binary_picture(b"GIF89a..."));
+        assert!(binary_picture(b"\x89PNG\r\n\x1a\n"));
+        assert!(!binary_picture(b"<html>sign in"));
+        assert!(!binary_picture(b""));
+        assert!(!binary_picture(b"MZ"));
+    }
 
     #[test]
     fn an_opened_sealed_file_must_be_what_its_message_says() {

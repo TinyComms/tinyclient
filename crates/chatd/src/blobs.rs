@@ -286,6 +286,45 @@ fn kept_by_adapter(address: &str) -> bool {
         || address.starts_with("signal://sticker/")
 }
 
+/// Telegram and Messages can hold a file in memory before its first download
+/// creates a cache row. Other adapters require a registered address.
+fn held_before_registration(network: Network, id: &str) -> bool {
+    network == Network::Telegram || (network == Network::Messages && id.starts_with("messages:"))
+}
+
+/// A queued file has neither path nor error yet. Never leave the viewer waiting for
+/// a change that cannot arrive because the adapter is gone.
+fn handoff(
+    files: &mut Vec<MediaFile>,
+    ids: Vec<String>,
+    adapter: Option<&Sender<Command>>,
+    span: Option<(u64, u64)>,
+    retry: bool,
+    conversation: Option<&protocol::Key>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let sent = adapter.is_some_and(|adapter| {
+        adapter.send(match span {
+            Some(span) => Command::WantedSpan { ids: ids.clone(), span, conversation: conversation.cloned() },
+            None => Command::Wanted { ids: ids.clone(), retry, conversation: conversation.cloned() },
+        }).is_ok()
+    });
+    for id in ids {
+        let file = match files.iter().position(|file| file.id == id) {
+            Some(index) => &mut files[index],
+            None => {
+                files.push(MediaFile::new(id, protocol::MediaKind::File));
+                files.last_mut().unwrap()
+            }
+        };
+        if !sent {
+            file.failed = Some("The account is offline. Reconnect and retry the download.".into());
+        }
+    }
+}
+
 /// A test's override. Read only in a scratch directory, like the sessions in `session::load`.
 fn scratch(name: &str) -> Option<String> {
     if session::enabled() {
@@ -355,7 +394,8 @@ impl Blobs {
     }
 
     /// The shell has these files on screen. Answers at once with what is known, paths included
-    /// for those on disk, and marks them used. Ids nobody registered are left out. A file that
+    /// for those on disk, and marks them used. Unknown ids are omitted unless the
+    /// adapter can hold them before registration. A file that
     /// failed is answered with why and left alone. The rest are queued; each lands, or fails,
     /// as a `Change::Media`.
     ///
@@ -366,8 +406,9 @@ impl Blobs {
         account: &AccountKey,
         ids: &[String],
         adapter: Option<Sender<Command>>,
+        retry: bool,
     ) -> rusqlite::Result<Vec<MediaFile>> {
-        self.cache.request(account, ids, None, adapter, None)
+        self.cache.request(account, ids, None, adapter, None, retry)
     }
 
     /// Requests ranged head previews (at most `max_bytes`, clamped to [`protocol::TEXT_PREVIEW_MAX_BYTES`])
@@ -398,7 +439,7 @@ impl Blobs {
         adapter: Option<Sender<Command>>,
         span: (u64, u64),
     ) -> rusqlite::Result<Vec<MediaFile>> {
-        self.cache.request(account, ids, None, adapter, Some(span))
+        self.cache.request(account, ids, None, adapter, Some(span), false)
     }
 
     /// The user asked for these again (`Fetch` with `retry`): whatever rest they were taking
@@ -526,7 +567,7 @@ impl Cache {
             self.hub.store().register_media(account, &to_register)?;
         }
         if !head_ids.is_empty() {
-            ready.extend(self.request(account, &head_ids, Some(limit), adapter, None)?);
+            ready.extend(self.request(account, &head_ids, Some(limit), adapter, None, false)?);
         }
         Ok(ready)
     }
@@ -539,6 +580,7 @@ impl Cache {
         max_bytes: Option<u64>,
         adapter: Option<Sender<Command>>,
         span: Option<(u64, u64)>,
+        retry: bool,
     ) -> rusqlite::Result<Vec<MediaFile>> {
         let mut files: Vec<(MediaFile, String)> = {
             let mut store = self.hub.store();
@@ -621,13 +663,15 @@ impl Cache {
         if picking {
             self.picks.notify_all();
         }
-        if let (false, Some(adapter)) = (theirs.is_empty(), &adapter) {
-            let command = match span {
-                Some(span) => Command::WantedSpan { ids: theirs, span },
-                None => Command::Wanted(theirs),
-            };
-            let _ = adapter.send(command);
+        let mut result: Vec<_> = files.into_iter().map(|(file, _)| file).collect();
+        // Session downloads may only get a cache row once the first download lands.
+        if max_bytes.is_none() {
+            theirs.extend(ids.iter().filter(|id| {
+                held_before_registration(account.network, id) && !result.iter().any(|file| file.id == **id)
+            }).cloned());
         }
+        let origin = screen.watching.conversation.as_ref().filter(|chat| chat.account() == *account);
+        handoff(&mut result, theirs, adapter.as_ref(), span, retry, origin);
         // Whoever asked for what gave way is told it did not arrive, so nothing waits on it.
         for (account, id) in dropped {
             let known = self.hub.store().media(&account, &[id])?;
@@ -635,7 +679,7 @@ impl Cache {
                 self.announce(&account, file);
             }
         }
-        Ok(files.into_iter().map(|(file, _)| file).collect())
+        Ok(result)
     }
 
     /// What is on screen now, as files. Worked out again only when `Watching` changed; then the
@@ -803,7 +847,7 @@ impl Cache {
                 if url.is_none_or(|url| self.hosts.trust_for(Some(account), account.network, &url) != Some(fetch::Trust::Open)) {
                     continue;
                 }
-                if let Err(err) = self.request(account, &[avatar.id], None, None, None) {
+                if let Err(err) = self.request(account, &[avatar.id], None, None, None, false) {
                     tracing::warn!("chatd: {}: own picture: {err}", account.network.label());
                 }
             }
@@ -1191,6 +1235,40 @@ fn stale(picked: &HashMap<AccountKey, Picker>, at: Instant, idle: Duration) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_session_files_can_be_requested_before_registration() {
+        assert!(held_before_registration(Network::Telegram, "d11"));
+        assert!(held_before_registration(Network::Messages, "messages:42:0"));
+        assert!(!held_before_registration(Network::Messages, "avatar-1"));
+        assert!(!held_before_registration(Network::Discord, "https://example.org/from-a-message.png"));
+        assert!(!held_before_registration(Network::Tiny, "avatar-1"));
+    }
+
+    #[test]
+    fn a_missing_or_closed_adapter_returns_a_failure_for_each_requested_file() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        for adapter in [None, Some(&tx)] {
+            let mut files = vec![MediaFile::new("known", protocol::MediaKind::Video)];
+            handoff(&mut files, vec!["known".into(), "unknown".into()], adapter, None, false, None);
+            assert_eq!(files.len(), 2);
+            assert!(files.iter().all(|file| file.failed.is_some()));
+            assert_eq!(files[0].kind, protocol::MediaKind::Video);
+        }
+    }
+
+    #[test]
+    fn a_queued_file_has_a_pending_answer_and_keeps_the_users_retry() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut files = Vec::new();
+        let chat = protocol::Key { network: Network::Telegram, account: "one".into(), id: "u2".into() };
+        handoff(&mut files, vec!["d11".into()], Some(&tx), None, true, Some(&chat));
+        assert_eq!(files.len(), 1);
+        assert!(files[0].path.is_none() && files[0].failed.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Command::Wanted { ids, retry: true, conversation: Some(origin) })
+            if ids == ["d11"] && origin == chat));
+    }
 
     #[test]
     fn only_a_file_kept_by_an_adapter_is_left_to_the_adapter() {

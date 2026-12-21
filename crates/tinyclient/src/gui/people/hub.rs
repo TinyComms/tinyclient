@@ -112,15 +112,15 @@ impl WatchSet {
 
     /// Whether the window has focus: what arrives in the open conversation then is read.
     pub fn focused(&mut self, focused: bool, now: Instant) -> bool {
-        let next_active = focused;
-        if focused {
-            self.last_input = Some(now);
-        }
-        if self.focused == focused && self.active == next_active {
+        // A status refresh repeats the current focus. Only a real transition is input.
+        if self.focused == focused {
             return false;
         }
         self.focused = focused;
-        self.active = next_active;
+        self.active = focused;
+        if focused {
+            self.last_input = Some(now);
+        }
         self.touched(now);
         true
     }
@@ -951,6 +951,17 @@ mod tests {
 
     fn keys(ids: &[&str]) -> Vec<Key> {
         ids.iter().map(|id| key(id)).collect()
+    }
+
+    #[test]
+    fn status_refresh_does_not_keep_a_focused_window_active() {
+        let start = Instant::now();
+        let mut watch = WatchSet::default();
+        assert!(watch.focused(true, start));
+        assert!(!watch.focused(true, start + IDLE_AFTER / 2));
+        assert!(watch.check_idle(start + IDLE_AFTER));
+        assert!(!watch.focused(true, start + IDLE_AFTER));
+        assert!(watch.touch_input(start + IDLE_AFTER));
     }
 
     #[test]
