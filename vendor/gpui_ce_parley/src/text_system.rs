@@ -1489,6 +1489,12 @@ impl ParleyTextSystem {
         &'a self,
         descriptor: &'a Font,
     ) -> impl Iterator<Item = FontFamilyName<'a>> {
+        // tinyclient patch: Windows 11's "Segoe UI Variable Text" (SystemUi) has no italic face,
+        // so italic/oblique runs try the named fallback ("Segoe UI") first to keep real italics.
+        let prefer_fallback = matches!(
+            descriptor.style,
+            gpui::FontStyle::Italic | gpui::FontStyle::Oblique
+        );
         std::iter::once(descriptor.family.as_ref())
             .chain(
                 descriptor
@@ -1496,16 +1502,22 @@ impl ParleyTextSystem {
                     .iter()
                     .flat_map(|fallbacks| fallbacks.fallback_list().iter().map(String::as_str)),
             )
-            .flat_map(|name| face_families(name, &self.system_font_fallback))
+            .flat_map(move |name| {
+                face_families(name, &self.system_font_fallback, prefer_fallback)
+            })
     }
 
     fn resolve_canonical_font(&self, descriptor: &Font) -> Result<FontId> {
+        let prefer_fallback = matches!(
+            descriptor.style,
+            gpui::FontStyle::Italic | gpui::FontStyle::Oblique
+        );
         let families = self
             .font_families(descriptor)
             .chain(
                 self.additional_fallbacks
                     .iter()
-                    .flat_map(|name| face_families(name, &self.system_font_fallback)),
+                    .flat_map(|name| face_families(name, &self.system_font_fallback, prefer_fallback)),
             )
             .collect::<Vec<_>>();
 
@@ -2307,6 +2319,7 @@ fn run_ranges(runs: &[TextRun]) -> Vec<Range<usize>> {
 fn face_families<'a>(
     name: &'a str,
     system_font_fallback: &'a str,
+    prefer_fallback_for_system: bool,
 ) -> impl Iterator<Item = FontFamilyName<'a>> {
     let is_system_font = name == ".SystemUIFont";
     let family = if is_system_font {
@@ -2314,13 +2327,14 @@ fn face_families<'a>(
     } else {
         name
     };
-
-    is_system_font
-        .then_some(FontFamilyName::Generic(GenericFamily::SystemUi))
-        .into_iter()
-        .chain(std::iter::once(FontFamilyName::Named(Cow::Borrowed(
-            family,
-        ))))
+    let generic = is_system_font.then_some(FontFamilyName::Generic(GenericFamily::SystemUi));
+    let named = Some(FontFamilyName::Named(Cow::Borrowed(family)));
+    let (first, second) = if is_system_font && prefer_fallback_for_system {
+        (named, generic)
+    } else {
+        (generic, named)
+    };
+    first.into_iter().chain(second)
 }
 
 impl PlatformTextSystem for ParleyTextSystem {
