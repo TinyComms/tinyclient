@@ -49,6 +49,8 @@ shows, and writes `steps.jsonl`; the three desktop drivers are one line each tha
 - `release`: `true` puts it in the release suite (gate 3). Keep that suite small. Every scenario
   in it runs on the five-platform plan before every cut. A native-only probe lists explicit
   `not_applicable` reasons for phones.
+- `build`: `"gui-shot"` builds the desktop app in debug with the `gui-shot` feature (the `--shot`
+  harness) instead of the shipped release profile. The lab says so in the run's note.
 
 A driver talks to the app the way a person does and nothing else. Desktop: window input and
 pixels (`scripts/e2e/win-window.ps1`, `TINYCLIENT_DEBUG_JOIN`). Phones: the debug launch extras

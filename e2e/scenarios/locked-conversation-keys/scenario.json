@@ -1,0 +1,12 @@
+{
+  "id": "locked-conversation-keys",
+  "title": "After opening a read-only conversation, the quick switcher still opens on its chord",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "Desktop keyboard chord and desktop window; mobile uses native touch input.",
+    "ios": "Desktop keyboard chord and desktop window; mobile uses native touch input."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

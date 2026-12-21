@@ -73,6 +73,8 @@ def run(ctx):
     started = time.time()
     sabotage = os.environ.get("E2E_SABOTAGE") == "1"
     headless = ctx.scenario["id"] in ("tiny-video-received", "gpu-codecs-wave18")
+    gui_shot = ctx.scenario.get("build") == "gui-shot"
+    bin_id = sha + "-gui-shot" if gui_shot else sha
     driver_timeout = BUILD_TIMEOUT if headless else DRIVER_TIMEOUT
     os.makedirs(ctx.out_dir, exist_ok=True)
     notes = []
@@ -102,7 +104,7 @@ def run(ctx):
                     "powershell -NoProfile -ExecutionPolicy Bypass -File %s -Work %s; "
                     "if ((Test-Path %s) -and (Test-Path %s)) { 'BUILT=yes' } else { 'BUILT=no' }" % (
                         w("in", "scenario-" + rid), w("in", "bundle-%s.tar" % rid), work, w("in", "bundle-%s.tar" % rid),
-                        w("host", "tools.ps1"), work, w("bin", sha, "tinyclient.exe"), w("src", sha, ".unpacked")), timeout=900)
+                        w("host", "tools.ps1"), work, w("bin", bin_id, "tinyclient.exe"), w("src", sha, ".unpacked")), timeout=900)
         ffmpeg = marker(step1.stdout, "ffmpeg")
         if not ffmpeg or ffmpeg.lower() != tools_ffmpeg.lower():
             raise RuntimeError("tools.ps1 did not report ffmpeg: " + step1.stdout[-400:])
@@ -113,12 +115,13 @@ def run(ctx):
         if have != "built":
             tar_remote = w("in", "src-%s.tar" % sha)
             scp_to(host, ctx.source_tar, tar_remote)
-            log("building %s on %s (release, gui; cargo target shared)" % (sha, host))
+            log("building %s on %s (%s; cargo target shared)" % (sha, host, "debug gui-shot" if gui_shot else "release, gui"))
         else:
             tar_remote = w("in", "none.tar")
-            log("binaries for %s are already built" % sha)
+            log("binaries for %s are already built" % bin_id)
         t_build = time.time()
-        built = ps(host, w("host", "build.ps1"), "-Tar %s -Id %s -Work %s" % (tar_remote, sha, work), timeout=BUILD_TIMEOUT, check=False)
+        flavor = "gui-shot" if gui_shot else "release"
+        built = ps(host, w("host", "build.ps1"), "-Tar %s -Id %s -Work %s -Flavor %s" % (tar_remote, sha, work, flavor), timeout=BUILD_TIMEOUT, check=False)
         build_log = os.path.join(ctx.out_dir, "build.log")
         with open(build_log, "w", encoding="utf-8") as f:
             f.write(built.stdout + built.stderr)
@@ -130,7 +133,7 @@ def run(ctx):
         log("build: %s (%.0fs), tinyclient.exe sha256 %s" % ("reused" if have == "built" else "done", time.time() - t_build, binary_sha[:12]))
 
         # 3. Recorder, app and driver in the console session; wait for the one-shot task to finish.
-        session = ps(host, w("host", "run-session.ps1"), "-Id %s -Sha %s -Work %s -Timeout %d" % (rid, sha, work, driver_timeout + 120),
+        session = ps(host, w("host", "run-session.ps1"), "-Id %s -Sha %s -Work %s -Timeout %d" % (rid, bin_id, work, driver_timeout + 120),
                      timeout=driver_timeout + 300, check=False)
         raw = marker(session.stdout, "SESSION")
         if not raw or raw == "timeout":
@@ -159,6 +162,8 @@ def run(ctx):
         if driver_exit not in (0, None):
             notes.append("driver exited %s" % driver_exit)
         passed = driver_exit == 0 and bool(info.get("recorder_started")) and os.path.isfile(steps)
+        if gui_shot:
+            notes.insert(0, "a debug gui-shot build (the --shot harness), not the shipped binary")
         return common.Outcome(passed=passed, recording=recording if os.path.isfile(recording) else "",
                               steps=steps if os.path.isfile(steps) else "", seconds=float(info.get("seconds") or 0),
                               logs=logs, binary_sha256=binary_sha, note="; ".join(notes))

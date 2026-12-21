@@ -1,0 +1,13 @@
+{
+  "id": "inbox-thread-activity",
+  "title": "Clicking a thread reply in the Inbox Activity feed opens the thread beside its channel",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build does not run the desktop window or chatd.",
+    "ios": "The lab's phone demo build does not run the desktop window or chatd."
+  },
+  "needs": [],
+  "release": false,
+  "build": "gui-shot",
+  "max_still_seconds": 40
+}
