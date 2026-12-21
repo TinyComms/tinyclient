@@ -1804,8 +1804,10 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
             // (`packaging/linux/dev.tinyclient.app.desktop`). The Windows list is written under
             // the identity the installer's shortcuts carry, so it groups with them
             // (`packaging/windows/tinyclient.iss`). A shot run leaves the user's own list alone.
+            let app_id = protocol::app_id(APP_ID);
+            let app_title = protocol::app_title();
             if !cfg!(feature = "gui-shot") {
-                cx.set_app_identity(APP_ID, "tinyclient");
+                cx.set_app_identity(&app_id, &app_title);
                 cx.set_dock_menu(vec![
                     MenuItem::action("New Message", NewMessage),
                     MenuItem::action("Inbox", Place1),
@@ -1820,14 +1822,14 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                 window_min_size: (!phone::HANDHELD && !cfg!(feature = "gui-shot"))
                     .then_some(size(px(layout::MAIN_MIN.0), px(layout::MAIN_MIN.1))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("tinyclient".into()),
+                    title: Some(app_title.into()),
                     appears_transparent: true,
                     // Centered on the 52 pt strips, inside the rail.
                     traffic_light_position: Some(point(px(10.), px(20.))),
                 }),
                 // A compositor's own title bar where it draws one; `chrome` draws the rest.
                 window_decorations: Some(WindowDecorations::Server),
-                app_id: Some(APP_ID.into()),
+                app_id: Some(app_id),
                 ..Default::default()
             };
             #[cfg(windows)]

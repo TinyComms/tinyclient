@@ -53,6 +53,19 @@ adapter with no network behind it (`crates/chatd/src/demo/adapter.rs`). Variants
 knobs (`TINYCLIENT_DEMO_ANSWER_MS`, `TINYCLIENT_DEMO_UPLOAD_MS`, ...) are listed under "The demo"
 in [`docs/architecture.md`](docs/architecture.md).
 
+## Run side-by-side with real accounts (named profiles)
+
+To test a branch against real Slack, Discord, or Tiny server accounts without colliding with your
+installed app, pass `--profile dev` (or set `TINYCLIENT_PROFILE=dev`):
+
+```sh
+cargo run -p tinyclient --features gui -- --profile dev
+```
+
+A named profile uses its own data directory (`tinyclient-dev`), IPC socket, browser login cache,
+window title (`tinyclient [dev]`), and OS credential-store service (`tinyclient-dev`). Unlike
+`TINYCLIENT_DIR`, real sign-in works and persists across restarts, and the in-app updater stays off.
+
 ## Test
 
 ```sh
