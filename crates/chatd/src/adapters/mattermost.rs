@@ -32,7 +32,7 @@ use protocol::{AccountKey, Capabilities, CatalogItem, CatalogKind, EmojiScope, G
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +48,10 @@ const EMOJI_ASKS: u32 = 30;
 const EMOJI_PAGES: u32 = 30;
 /// Posts to ask for in one page.
 const PAGE: &str = "60";
+/// Most root posts probed in the background per silent channel page (newest first).
+const THREAD_PROBE_PER_PAGE: usize = 20;
+/// Maximum queued background thread probes across channels at once.
+const THREAD_PROBE_QUEUE: usize = 64;
 /// Most people and channels held in memory. A server with more is read as it is used.
 const KEEP: usize = 5000;
 /// The pause after a history fetch, to stay inside the server's rate limit.
@@ -226,7 +230,16 @@ struct State {
     catalog: Option<HashMap<String, String>>,
     /// Replies already counted on their roots: our own arrives twice, as the answer to the post and
     /// again on the socket, and a thread read whole is counted by the server.
-    counted: std::collections::HashSet<String>,
+    counted: HashSet<String>,
+    /// Root posts on a server without page reply counts already confirmed to have no replies.
+    /// Invalidated when a reply arrives or a thread reloads with replies.
+    empty_threads: HashSet<String>,
+    /// Root posts currently queued or in-flight for background thread probing.
+    probing_threads: HashSet<String>,
+    /// Bounded queue of `(channel, root)` pairs waiting for background thread probing.
+    probe_queue: VecDeque<(String, String)>,
+    /// Whether the single background thread-probe worker is running.
+    probe_running: bool,
 }
 
 struct Mattermost {
@@ -602,7 +615,7 @@ impl Mattermost {
     }
 
     /// A page of history for `conversation`, stored as it arrives.
-    fn page(&self, conversation: &str, query: &[(&str, &str)]) -> Result<usize, Fault> {
+    fn page(self: &Arc<Self>, conversation: &str, query: &[(&str, &str)]) -> Result<usize, Fault> {
         if !safe_id(conversation) {
             return Err(Fault::Failed("That channel id is not valid.".to_owned()));
         }
@@ -612,37 +625,138 @@ impl Mattermost {
         // Replies are in their threads, not in the channel's list.
         let posts: Vec<&Post> = page.oldest_first().into_iter().filter(|post| !post.is_reply()).collect();
         let mut messages = self.messages(conversation, &posts);
-        // A server that does not count replies on its page keeps what the store knows and
-        // learns the rest from the threads themselves, once.
-        self.keep_threads(conversation, &mut messages, posts.iter().all(|post| post.reply_count == 0));
+        let silent = posts.iter().all(|post| post.reply_count == 0);
+        // A server that does not count replies on its page keeps what the store knows right away
+        // and queues a bounded background probe for the rest so history returns without blocking.
+        let to_probe = if silent {
+            self.preserve_stored_threads(conversation, &mut messages)
+        } else {
+            let mut state = self.state();
+            for post in &posts {
+                if post.reply_count > 0 {
+                    state.empty_threads.remove(&post.id);
+                }
+            }
+            Vec::new()
+        };
         self.ctx.history(conversation, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
+        if !to_probe.is_empty() {
+            self.enqueue_thread_probes(conversation, to_probe);
+        }
         Ok(messages.len())
     }
 
-    /// A server that does not count replies on its page keeps what the store already knows,
-    /// and learns the rest from the threads themselves: the thread answers on any server.
-    fn keep_threads(&self, conversation: &str, messages: &mut [Message], silent: bool) {
-        if !silent {
-            return;
-        }
+    /// Preserves any thread summary already kept in the store for a silent page, and returns up to
+    /// [`THREAD_PROBE_PER_PAGE`] newest uncached root ids that still need background probing.
+    fn preserve_stored_threads(&self, conversation: &str, messages: &mut [Message]) -> Vec<String> {
+        let mut candidates = Vec::new();
         for message in messages.iter_mut() {
-            let had = message.thread.is_some();
-            if had {
+            if message.thread.is_some() {
                 continue;
             }
             if let Ok(Some(stored)) = self.ctx.stored_message(conversation, &message.id) {
                 message.thread = stored.thread;
             }
-            if message.thread.is_some() {
+        }
+        // Probe newest roots first, capped per page, skipping roots already confirmed empty or in flight.
+        let state = self.state();
+        for message in messages.iter().rev() {
+            if candidates.len() >= THREAD_PROBE_PER_PAGE {
+                break;
+            }
+            if message.thread.is_some()
+                || !safe_id(&message.id)
+                || state.empty_threads.contains(&message.id)
+                || state.probing_threads.contains(&message.id)
+            {
                 continue;
             }
-            if let Ok(page) = self.get::<Page>(&format!("/posts/{}/thread", message.id), &[]) {
-                let replies: Vec<&Post> = page.posts.values().filter(|post| post.delete_at == 0 && post.is_reply()).collect();
-                message.thread = replies_thread(&self.ctx.account, conversation, &message.id, &replies);
+            candidates.push(message.id.clone());
+        }
+        candidates
+    }
+
+    /// Enqueues bounded background `/posts/{root}/thread` probes for a silent server, running at
+    /// most one worker thread at a time so history never blocks on N+1 serial thread requests.
+    fn enqueue_thread_probes(self: &Arc<Self>, conversation: &str, roots: Vec<String>) {
+        let start_worker = {
+            let mut state = self.state();
+            for root in roots {
+                if state.probe_queue.len() >= THREAD_PROBE_QUEUE {
+                    break;
+                }
+                if state.empty_threads.contains(&root) || state.probing_threads.contains(&root) {
+                    continue;
+                }
+                state.probing_threads.insert(root.clone());
+                state.probe_queue.push_back((conversation.to_owned(), root));
             }
-            if let Some(thread) = message.thread.as_ref() {
-                tracing::info!("chatd: Mattermost: a thread the page did not count: {} holds {} replies", thread.id, thread.replies);
+            if !state.probe_running && !state.probe_queue.is_empty() {
+                state.probe_running = true;
+                true
+            } else {
+                false
             }
+        };
+        if !start_worker {
+            return;
+        }
+        let mm = self.clone();
+        if let Err(err) = std::thread::Builder::new().name("mattermost-threads".into()).spawn(move || mm.run_thread_probes()) {
+            tracing::warn!("chatd: Mattermost: could not start thread probe worker: {err}");
+            let mut state = self.state();
+            state.probe_running = false;
+            state.probe_queue.clear();
+            state.probing_threads.clear();
+        }
+    }
+
+    fn run_thread_probes(self: Arc<Self>) {
+        loop {
+            if self.ctx.stopped() {
+                let mut state = self.state();
+                state.probe_running = false;
+                state.probe_queue.clear();
+                state.probing_threads.clear();
+                return;
+            }
+            let next = {
+                let mut state = self.state();
+                match state.probe_queue.pop_front() {
+                    Some(item) => item,
+                    None => {
+                        state.probe_running = false;
+                        return;
+                    }
+                }
+            };
+            let (channel, root) = next;
+            let already_has_thread = self.ctx.stored_message(&channel, &root).ok().flatten().is_some_and(|m| m.thread.is_some());
+            if !already_has_thread {
+                if let Ok(page) = self.get::<Page>(&format!("/posts/{root}/thread"), &[]) {
+                    let replies: Vec<&Post> = page.posts.values().filter(|post| post.delete_at == 0 && post.is_reply()).collect();
+                    let summary = replies_thread(&self.ctx.account, &channel, &root, &replies);
+                    if let Some(thread) = summary {
+                        self.state().empty_threads.remove(&root);
+                        if let Ok(Some(mut stored)) = self.ctx.stored_message(&channel, &root) {
+                            if stored.thread.as_ref().is_none_or(|had| had.replies < thread.replies) {
+                                stored.thread = Some(thread.clone());
+                                if let Err(err) = self.ctx.message(&channel, &stored) {
+                                    tracing::warn!("chatd: Mattermost: a probed thread could not be kept: {err}");
+                                }
+                            }
+                        }
+                        tracing::info!("chatd: Mattermost: a thread the page did not count: {} holds {} replies", thread.id, thread.replies);
+                    } else {
+                        let mut state = self.state();
+                        if state.empty_threads.len() >= KEEP {
+                            state.empty_threads.clear();
+                        }
+                        state.empty_threads.insert(root.clone());
+                    }
+                }
+            }
+            self.state().probing_threads.remove(&root);
         }
     }
 
@@ -671,8 +785,18 @@ impl Mattermost {
         }
         if let Some(copy) = messages.iter_mut().find(|message| message.id == root) {
             let replies: Vec<&Post> = posts.iter().copied().filter(|post| post.is_reply()).collect();
-            copy.thread = replies_thread(&self.ctx.account, channel, root, &replies)
-                .or_else(|| self.ctx.stored_message(channel, root).ok().flatten().and_then(|stored| stored.thread));
+            copy.thread = replies_thread(&self.ctx.account, channel, root, &replies);
+            {
+                let mut state = self.state();
+                if copy.thread.is_some() {
+                    state.empty_threads.remove(root);
+                } else {
+                    if state.empty_threads.len() >= KEEP {
+                        state.empty_threads.clear();
+                    }
+                    state.empty_threads.insert(root.to_owned());
+                }
+            }
             self.ctx.history(channel, std::slice::from_ref(copy)).map_err(|err| Fault::Failed(err.to_string()))?;
         }
         Ok(messages.len())
@@ -704,6 +828,7 @@ impl Mattermost {
     pub(super) fn reply_arrived(&self, post: &Post, sent: i64) {
         let fresh = {
             let mut state = self.state();
+            state.empty_threads.remove(&post.root_id);
             if state.counted.len() > KEEP {
                 state.counted.clear();
             }
@@ -719,6 +844,17 @@ impl Mattermost {
         let Ok(Some(mut stored)) = self.ctx.stored_message(channel, root) else { return };
         let was = stored.thread.as_ref().map_or(0, |thread| thread.replies);
         let replies = (i64::from(was) + i64::from(change)).max(0) as u32;
+        {
+            let mut state = self.state();
+            if replies > 0 {
+                state.empty_threads.remove(root);
+            } else {
+                if state.empty_threads.len() >= KEEP {
+                    state.empty_threads.clear();
+                }
+                state.empty_threads.insert(root.to_owned());
+            }
+        }
         stored.thread = (replies > 0).then(|| protocol::ThreadSummary {
             id: thread_id(channel, root),
             replies,
@@ -731,7 +867,7 @@ impl Mattermost {
         }
     }
 
-    fn backfill(&self, conversation: &str) {
+    fn backfill(self: &Arc<Self>, conversation: &str) {
         let done = match thread_of(conversation) {
             Some((channel, root)) => self.thread(channel, root),
             None => self.page(conversation, &[]),
@@ -741,7 +877,7 @@ impl Mattermost {
         }
     }
 
-    fn serve(&self, command: Command) {
+    fn serve(self: &Arc<Self>, command: Command) {
         match command {
             // A thread is read whole, so there is nothing before or after it to ask for.
             Command::History { conversation_id, .. } | Command::HistoryAfter { conversation_id, .. } | Command::HistoryAround { conversation_id, .. }
@@ -811,7 +947,7 @@ impl Mattermost {
     }
 
     /// The page before a post, the post itself and the page after it.
-    fn around(&self, conversation: &str, around: &str) -> Result<usize, Fault> {
+    fn around(self: &Arc<Self>, conversation: &str, around: &str) -> Result<usize, Fault> {
         if !safe_id(conversation) || !safe_id(around) {
             return Err(Fault::Failed("That message id is not valid.".to_owned()));
         }

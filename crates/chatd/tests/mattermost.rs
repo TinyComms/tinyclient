@@ -11,12 +11,12 @@ use protocol::{
     MessageKind, Network, Page, Request, Response, SignInInput, SignInProblem, SignInStep, Style, Watching,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
@@ -51,6 +51,10 @@ struct Fake {
     read: Mutex<Vec<String>>,
     /// Emoji made after chatd connected.
     fresh: Mutex<Vec<Value>>,
+    /// Strip `reply_count` from channel pages (simulating servers that omit page reply counts).
+    omit_reply_counts: AtomicBool,
+    /// Reply post ids removed from `/posts/{root}/thread` answers.
+    deleted_replies: Mutex<HashSet<String>>,
 }
 
 impl Fake {
@@ -63,6 +67,8 @@ impl Fake {
             shakes: Mutex::new(Vec::new()),
             read: Mutex::new(Vec::new()),
             fresh: Mutex::new(Vec::new()),
+            omit_reply_counts: AtomicBool::new(false),
+            deleted_replies: Mutex::new(HashSet::new()),
         });
         let serving = fake.clone();
         std::thread::spawn(move || {
@@ -187,7 +193,14 @@ impl Fake {
             // A thread: the root and what answers it, from the channel's fixture.
             ("GET", ["posts", root, "thread"]) => {
                 let all = fixture("posts_c_town");
-                let posts: serde_json::Map<String, Value> = all["posts"].as_object().unwrap().iter().filter(|(id, post)| id.as_str() == *root || post["root_id"] == *root).map(|(id, post)| (id.clone(), post.clone())).collect();
+                let deleted = self.deleted_replies.lock().unwrap();
+                let posts: serde_json::Map<String, Value> = all["posts"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(id, post)| !deleted.contains(id.as_str()) && (id.as_str() == *root || post["root_id"] == *root))
+                    .map(|(id, post)| (id.clone(), post.clone()))
+                    .collect();
                 let order: Vec<&String> = posts.keys().collect();
                 ok(json!({"order": order, "posts": posts}))
             }
@@ -200,10 +213,22 @@ impl Fake {
                 let wanted: Vec<&str> = call.body.as_array().map(|ids| ids.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
                 ok(Value::Array(self.users().into_iter().filter(|user| wanted.contains(&user["id"].as_str().unwrap())).collect()))
             }
-            ("GET", ["channels", channel, "posts"]) => match call.query.get("before") {
-                Some(before) => ok(fixture(&format!("posts_{channel}_before_{before}"))),
-                None => ok(fixture(&format!("posts_{channel}"))),
-            },
+            ("GET", ["channels", channel, "posts"]) => {
+                let mut body = match call.query.get("before") {
+                    Some(before) => fixture(&format!("posts_{channel}_before_{before}")),
+                    None => fixture(&format!("posts_{channel}")),
+                };
+                if self.omit_reply_counts.load(Ordering::Relaxed) {
+                    if let Some(posts) = body.get_mut("posts").and_then(Value::as_object_mut) {
+                        for post in posts.values_mut() {
+                            if let Some(obj) = post.as_object_mut() {
+                                obj.remove("reply_count");
+                            }
+                        }
+                    }
+                }
+                ok(body)
+            }
             ("GET", ["channels", channel, "members", "me"]) => {
                 let all = fixture("members_t_harbor");
                 let mut member = all.as_array().unwrap().iter().find(|member| member["channel_id"] == *channel).cloned().unwrap_or(json!({"channel_id": channel, "msg_count": 5, "mention_count": 0, "notify_props": {}}));
@@ -339,8 +364,13 @@ impl World {
     }
 
     fn spawn(signed_in: bool) -> World {
+        World::spawn_with(signed_in, |_| {})
+    }
+
+    fn spawn_with(signed_in: bool, setup: impl FnOnce(&Fake)) -> World {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let fake = Fake::start();
+        setup(&fake);
         let dir = std::env::temp_dir().join(format!("tinyclient-mm-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).unwrap();
         let log = if std::env::var_os("TINYCLIENT_TEST_LOG").is_some() { Stdio::inherit() } else { Stdio::null() };
@@ -908,6 +938,72 @@ fn sending_editing_deleting_reacting_and_reading_go_to_the_server() {
     assert_eq!(world.ask(Request::MarkRead { conversation: town, message_id: "p5".into() }), Response::Ok);
     let viewed = world.until("the channel to be marked read", || world.fake.calls("POST", "/channels/members/u_me/view").pop());
     assert_eq!(viewed.body["channel_id"], "c_town");
+}
+
+#[test]
+fn silent_pages_cache_empty_thread_probes_and_clear_removed_last_replies() {
+    let world = World::spawn_with(true, |fake| {
+        fake.omit_reply_counts.store(true, Ordering::Relaxed);
+    });
+    world.ready();
+
+    // First load of a silent page: history arrives and background probing discovers p1's reply
+    // while caching empty roots (p2, p3, p5, p6).
+    let town = world.key("c_town");
+    world.until("p1 thread discovered in background", || {
+        world.message("c_town", "p1")?.thread.filter(|summary| summary.replies == 1)
+    });
+    world.until("empty root p3 probed once", || {
+        (world.fake.calls("GET", "/posts/p3/thread").len() == 1).then_some(())
+    });
+    assert!(world.message("c_town", "p3").unwrap().thread.is_none());
+
+    // Second load of the same silent page must not re-probe roots already confirmed empty.
+    let pages_before = world.fake.calls("GET", "/channels/c_town/posts").len();
+    let _ = world.ask(Request::Messages { conversation: town.clone(), page: Page::After { id: "p6".into() }, limit: 50 });
+    world.until("second page load", || {
+        (world.fake.calls("GET", "/channels/c_town/posts").len() > pages_before).then_some(())
+    });
+    sleep(Duration::from_millis(400));
+    assert_eq!(world.fake.calls("GET", "/posts/p3/thread").len(), 1, "empty root p3 must not be re-probed on a second page load");
+    assert_eq!(world.fake.calls("GET", "/posts/p5/thread").len(), 1, "empty root p5 must not be re-probed on a second page load");
+    assert_eq!(world.message("c_town", "p1").unwrap().thread.unwrap().replies, 1, "p1 keeps its thread chip");
+
+    // A new live reply on a cached-empty root invalidates its empty cache and gives it a chip;
+    // deleting that last reply clears the chip back to None.
+    let new_reply = json!({
+        "id": "live_p3_1", "create_at": 1_760_000_090_000_i64, "user_id": "u_ines",
+        "channel_id": "c_town", "root_id": "p3", "message": "first reply on p3", "metadata": {}
+    });
+    world.fake.push("posted", json!({"post": new_reply.to_string()}), "c_town");
+    world.until("p3 gets a thread chip from the new reply", || {
+        world.message("c_town", "p3")?.thread.filter(|summary| summary.replies == 1)
+    });
+    world.fake.push("post_deleted", json!({"post": new_reply.to_string()}), "c_town");
+    world.until("removing the last reply clears p3's thread chip", || {
+        world.message("c_town", "p3").filter(|m| m.thread.is_none()).map(|_| ())
+    });
+
+    // Reloading a visible thread whose last reply was removed on the server also clears the root's chip
+    // instead of keeping the stale stored summary.
+    world.fake.deleted_replies.lock().unwrap().insert("p4".into());
+    let _ = world.ask(Request::Messages { conversation: world.key("c_town:p1"), page: Page::Before { id: "p1".into() }, limit: 50 });
+    world.until("reloading empty thread clears p1's thread chip", || {
+        world.message("c_town", "p1").filter(|m| m.thread.is_none()).map(|_| ())
+    });
+
+    // Another silent page load does not resurrect either cleared thread or re-probe them.
+    let p1_probes = world.fake.calls("GET", "/posts/p1/thread").len();
+    let pages_before = world.fake.calls("GET", "/channels/c_town/posts").len();
+    let _ = world.ask(Request::Messages { conversation: town, page: Page::After { id: "p6".into() }, limit: 50 });
+    world.until("third page load", || {
+        (world.fake.calls("GET", "/channels/c_town/posts").len() > pages_before).then_some(())
+    });
+    sleep(Duration::from_millis(400));
+    assert!(world.message("c_town", "p1").unwrap().thread.is_none());
+    assert!(world.message("c_town", "p3").unwrap().thread.is_none());
+    assert_eq!(world.fake.calls("GET", "/posts/p1/thread").len(), p1_probes, "cleared p1 thread is cached empty");
+    assert_eq!(world.fake.calls("GET", "/posts/p3/thread").len(), 1, "cleared p3 thread stays cached empty");
 }
 
 #[test]
