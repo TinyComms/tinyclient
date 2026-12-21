@@ -83,7 +83,7 @@ def main():
 
         def scripted():
             marker = data / "slack-fake.json"
-            if not marker.is_file() or not (data / "chat.sock").exists():
+            if not marker.is_file() or (not WINDOWS and not (data / "chat.sock").exists()):
                 return False
             try:
                 address = json.loads(marker.read_text(encoding="utf-8"))

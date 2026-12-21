@@ -1643,8 +1643,9 @@ impl Shell {
             .unwrap_or_else(|| item.conversation.id.clone());
         // Activity that happened in a thread belongs in the thread pane beside its channel: the
         // reply itself is not in the channel's own history, so opening the channel on it found
-        // nothing.
-        if let Some(thread) = item.thread_id.clone().filter(|id| !id.is_empty()) {
+        // nothing. When the conversation already is that thread chain (e.g. Teams), open it
+        // directly on `message_id`.
+        if let Some(thread) = item.thread_id.clone().filter(|id| !id.is_empty() && *id != item.conversation.id) {
             self.open_activity_thread(item.conversation, thread, &title, cx);
             cx.notify();
             return;
