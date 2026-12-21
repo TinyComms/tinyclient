@@ -267,6 +267,9 @@ pub struct State {
     /// A read of Spaces is on its way, coalesced the same way.
     pub spaces_pending: bool,
     pub switcher: Option<switcher::Switcher>,
+    /// The asks the picker made of chatd about how a Messages group will be sent. It outlives the
+    /// sheets, so an answer to a sheet that was closed is never taken for one opened after it.
+    transport_asks: switcher::TransportAsks,
     pub create_channel: Option<CreateChannelModal>,
     pub create_invite: Option<CreateInviteModal>,
     /// Rename of a Discord server folder.
@@ -576,6 +579,7 @@ impl State {
             inbox_pending: false,
             spaces_pending: false,
             switcher: None,
+            transport_asks: switcher::TransportAsks::default(),
             create_channel: None,
             create_invite: None,
             folder_edit: None,

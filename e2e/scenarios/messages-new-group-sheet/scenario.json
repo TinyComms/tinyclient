@@ -1,0 +1,12 @@
+{
+  "id": "messages-new-group-sheet",
+  "title": "A Google Messages group is started from the window's picker, chatd says beforehand whether it goes as RCS or MMS, and the new group arrives",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build bypasses chatd and cannot run the scripted Messages phone.",
+    "ios": "The lab's phone demo build bypasses chatd and cannot run the scripted Messages phone."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}
