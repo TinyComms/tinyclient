@@ -178,7 +178,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
     $env:DATABASE_URL_MIGRATE = $MigrateUrl
     $env:DATABASE_URL = $RuntimeUrl
-    $env:TINY_E2E_BASE_URL = "http://127.0.0.1:$HttpPort"
+    $env:TINY_E2E_BASE_URL = "http://localhost:$HttpPort"
     $seedJson = & (Join-Path $seedDir 'target\debug\tiny-seed.exe')
     if ($LASTEXITCODE) { throw 'seed failed' }
     $seedJson | Set-Content (Join-Path $State 'seed.json')
@@ -205,7 +205,8 @@ function Start-TinyServer {
     $tailnet = (tailscale ip -4 2>$null | Select-Object -First 1)
     $lan = (Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias 'Ethernet', 'Wi-Fi' -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
     $env:BIND = "0.0.0.0:$HttpPort"
-    $env:TINYSERVER_PUBLIC_URL = "http://127.0.0.1:$HttpPort"
+    # Passkeys bind to a hostname, so tinyserver refuses a bare IP in TINYSERVER_PUBLIC_URL.
+    $env:TINYSERVER_PUBLIC_URL = "http://localhost:$HttpPort"
     # The advertised media address. The tailnet address is reachable from this PC, the Android
     # emulator (through its NAT) and a Mac on the tailnet. LAN_IP adds the home network address.
     $env:TINYSERVER_PUBLIC_IP = if ($tailnet) { $tailnet } else { $lan }
