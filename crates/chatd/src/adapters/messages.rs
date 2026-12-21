@@ -4413,15 +4413,8 @@ fn resolve_number(account: &Account, person_id: &str) -> Option<String> {
             .chats
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for chat in chats.values() {
-            for p in &chat.participants {
-                // A one-to-one chat whose other side has no participant id is named by the
-                // chat's own id, as its row's `peer` is.
-                let named = p.id == person_id || (!chat.group && chat.id == person_id && !p.is_me);
-                if named && !p.number.is_empty() {
-                    return Some(p.number.clone());
-                }
-            }
+        if let Some(number) = number_in_chats(chats.values(), person_id) {
+            return Some(number);
         }
     }
     let contacts = ensure_contacts(account);
@@ -4434,6 +4427,32 @@ fn resolve_number(account: &Account, person_id: &str) -> Option<String> {
         }
     }
     Some(person_id.to_owned())
+}
+
+/// The number of the person `person_id` names among these chats. A participant id is one person,
+/// whichever chat it was read in, so every participant is looked at before any chat is named by
+/// its id. Else a chat whose id is another person's participant id would stand in for that person
+/// when the map hands it out first, and not when it comes later.
+fn number_in_chats<'a>(chats: impl IntoIterator<Item = &'a Chat>, person_id: &str) -> Option<String> {
+    let chats: Vec<&Chat> = chats.into_iter().collect();
+    for p in chats.iter().flat_map(|chat| &chat.participants) {
+        if p.id == person_id && !p.number.is_empty() {
+            return Some(p.number.clone());
+        }
+    }
+    for chat in &chats {
+        if chat.group || chat.id != person_id {
+            continue;
+        }
+        for p in &chat.participants {
+            // A one-to-one chat whose other side has no participant id is named by the chat's
+            // own id, as its row's `peer` is. A side that has an id is named by that id.
+            if !p.is_me && p.id.is_empty() && !p.number.is_empty() {
+                return Some(p.number.clone());
+            }
+        }
+    }
+    None
 }
 
 fn record_started_chat(account: &Account, chat: Chat) -> String {
@@ -5114,5 +5133,59 @@ mod tests {
         assert_eq!(resolve_number(&account, "phone-new-15550100005").as_deref(), Some("+15550100005"));
         // A chat nobody read still comes back as typed, for the refusal that follows.
         assert_eq!(resolve_number(&account, "phone-new-15550100006").as_deref(), Some("phone-new-15550100006"));
+    }
+
+    #[test]
+    fn a_participant_id_is_one_person_whatever_chat_carries_it_as_an_id_in_either_order() {
+        let hub = Arc::new(crate::hub::Hub::new(
+            crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store"),
+        ));
+        let account_key = protocol::AccountKey { network: protocol::Network::Messages, account: "phone-twin".into() };
+        let (_adapter, ctx, _inbox) = crate::adapters::local(account_key, hub);
+        let account = stub_account(&ctx);
+        let person = |id: &str, number: &str, is_me: bool| bugle::Participant {
+            id: id.into(),
+            number: number.into(),
+            is_me,
+            ..bugle::Participant::default()
+        };
+        let me = person("me-1", "+15550100001", true);
+        let direct = |id: &str, other: &str, number: &str, carrier: u64| Chat {
+            id: id.into(),
+            peer: other.to_owned(),
+            carrier,
+            participants: vec![me.clone(), person(other, number, false)],
+            ..Chat::default()
+        };
+        // Grace's chat has the id `twin`, and she has a participant id of her own. Lin's
+        // participant id is `twin` too: the phone does not keep the two kinds of id apart.
+        let grace = direct("twin", "p-grace", "+15550100002", 2);
+        let lin = direct("lin", "twin", "+15550100004", 1);
+        // Whichever chat is read first, `twin` is Lin. A participant id is one person, and a chat
+        // is named by its id only for a side that has no id of its own.
+        for (first, second) in [(&grace, &lin), (&lin, &grace)] {
+            let order = format!("{} read before {}", first.id, second.id);
+            assert_eq!(number_in_chats([first, second], "twin").as_deref(), Some("+15550100004"), "{order}");
+            assert_eq!(number_in_chats([first, second], "p-grace").as_deref(), Some("+15550100002"), "{order}");
+        }
+        let alan = direct("alan", "p-alan", "+15550100003", 2);
+        {
+            let mut chats = account.chats.lock().unwrap();
+            chats.insert("twin".into(), grace);
+            chats.insert("lin".into(), lin);
+            chats.insert("alan".into(), alan);
+        }
+        // The same through the account's own map, whose order is not ours to choose.
+        assert_eq!(resolve_number(&account, "twin").as_deref(), Some("+15550100004"));
+        assert_eq!(resolve_number(&account, "p-grace").as_deref(), Some("+15550100002"), "Grace is still reached by her own id");
+        assert_eq!(
+            group_numbers(&account, &["twin".to_owned(), "p-grace".to_owned()]),
+            Ok(vec!["+15550100004".to_owned(), "+15550100002".to_owned()]),
+            "the group is asked for with Lin and Grace"
+        );
+        // Lin gets texts, so the group is MMS. Had `twin` been taken for Grace's chat, her RCS
+        // chat and Alan's would have called the same group RCS.
+        let transport = |members: &[&str]| group_transport(&account, &members.iter().map(|member| (*member).to_owned()).collect::<Vec<_>>());
+        assert_eq!(transport(&["twin", "p-alan"]), Ok(GroupTransport::Mms));
     }
 }

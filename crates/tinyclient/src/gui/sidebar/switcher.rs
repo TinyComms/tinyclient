@@ -148,9 +148,8 @@ pub struct Switcher {
     /// Optional title for the staged group conversation.
     group_title: Entity<TextInput>,
     /// What chatd says a staged Messages group will be sent over (`Request::GroupTransport`).
+    /// It is said of the people picked now; whose answer may be kept is `TransportAsks`.
     group_transport: GroupTransport,
-    /// Which ask of that answer is the current one: one that comes back for older picks is dropped.
-    transport_asked: u64,
     /// Recent places, newest first, as rows.
     recent: Vec<Rc<Conversation>>,
     pub hits: Vec<Hit>,
@@ -541,6 +540,39 @@ pub fn group_transport_ask(picked: &[Person]) -> Option<Request> {
     })
 }
 
+/// The picker's asks of chatd about how a Messages group will be sent ([`group_transport_ask`]).
+/// It is kept beside the sheets, not in one, so its count does not start over when the picker is
+/// reopened: an answer to the sheet before is then never taken for the sheet on show.
+#[derive(Debug, Default)]
+pub struct TransportAsks {
+    /// The newest ask, counted over every sheet so far.
+    newest: u64,
+}
+
+/// One ask of chatd: its number among all asks, and what was asked.
+#[derive(Debug)]
+pub struct TransportAsk {
+    number: u64,
+    request: Request,
+}
+
+impl TransportAsks {
+    /// The ask for the people picked now, `None` until there are enough for a group. Every pick
+    /// is a new ask, so an answer to the picks before is no longer the sheet's.
+    pub fn ask(&mut self, picked: &[Person]) -> Option<TransportAsk> {
+        self.newest += 1;
+        group_transport_ask(picked).map(|request| TransportAsk { number: self.newest, request })
+    }
+
+    /// chatd's answer to `ask`, once it is still the sheet's: no pick came after the ask, and the
+    /// ask named exactly who is picked now. Anything else comes back `None`, and is dropped.
+    pub fn answered(&self, ask: &TransportAsk, picked: &[Person], transport: GroupTransport) -> Option<GroupTransport> {
+        let Request::GroupTransport { members, .. } = &ask.request else { return None };
+        let named = picked.iter().map(|person| person.key.id.as_str()).eq(members.iter().map(String::as_str));
+        (self.newest == ask.number && named).then_some(transport)
+    }
+}
+
 /// Who a row offers to pick for a new group: a person on their own row and, on Messages, a
 /// contact you already text with, who is listed as that chat. A chat that cannot be replied to,
 /// and a group, offer no one.
@@ -752,7 +784,6 @@ impl Shell {
             group_people: Vec::new(),
             group_title,
             group_transport: GroupTransport::default(),
-            transport_asked: 0,
             recent,
             hits: Vec::new(),
             selected: 0,
@@ -1278,20 +1309,25 @@ impl Shell {
     }
 
     /// Asks chatd what a Messages group of the picked people will be sent over, so the sheet can
-    /// say it before anything is made. Only the newest answer is kept.
+    /// say it before anything is made. Only an answer that is still the sheet's is kept
+    /// (`TransportAsks::answered`).
     fn ask_group_transport(&mut self, cx: &mut Context<Self>) {
-        let (asked, request) = {
-            let Some(switcher) = self.sidebar_state.switcher.as_mut() else { return };
-            switcher.transport_asked += 1;
+        let question = {
+            let state = &mut self.sidebar_state;
+            let Some(switcher) = state.switcher.as_mut() else { return };
             switcher.group_transport = GroupTransport::default();
-            let Some(request) = group_transport_ask(&switcher.group_people) else { return };
-            (switcher.transport_asked, request)
+            state.transport_asks.ask(&switcher.group_people)
         };
+        let Some(question) = question else { return };
+        let request = question.request.clone();
         self.off_thread(cx, move || ask(&request), move |this, answer, cx| {
             let Ok(Response::GroupTransport { transport }) = answer else { return };
-            let Some(switcher) = this.sidebar_state.switcher.as_mut().filter(|switcher| switcher.transport_asked == asked) else { return };
-            switcher.group_transport = transport;
-            cx.notify();
+            let state = &mut this.sidebar_state;
+            let Some(switcher) = state.switcher.as_mut() else { return };
+            if let Some(said) = state.transport_asks.answered(&question, &switcher.group_people, transport) {
+                switcher.group_transport = said;
+                cx.notify();
+            }
         });
     }
 
@@ -2001,6 +2037,49 @@ mod tests {
         let asked = group_transport_ask(&[on(Network::Messages, "participant-grace"), on(Network::Messages, "participant-linnea")]).expect("the ask");
         assert_eq!(asked, Request::GroupTransport { account: account.clone(), members: vec!["participant-grace".into(), "participant-linnea".into()] });
         assert!(group_transport_ask(&[on(Network::Telegram, "u1"), on(Network::Telegram, "u2")]).is_none(), "other networks have no such line");
+    }
+
+    #[test]
+    fn chatds_answer_is_kept_only_by_the_sheet_and_the_people_it_was_asked_for() {
+        let account = AccountKey { network: Network::Messages, account: "phone-ada".into() };
+        let on = |id: &str| Person::new(Key { network: Network::Messages, account: account.account.clone(), id: id.into() }, id);
+        let grace_alan = [on("participant-grace"), on("participant-alan")];
+        let linnea_mara = [on("participant-linnea"), on("participant-mara")];
+        let mut asks = TransportAsks::default();
+
+        // The first sheet asks about Grace and Alan, and chatd is slow to answer.
+        let slow = asks.ask(&grace_alan).expect("the first sheet's ask");
+        // The sheet is closed and opened again, and two other people are picked. The count went
+        // on while no sheet was open, so this ask does not carry the first one's number.
+        let quick = asks.ask(&linnea_mara).expect("the second sheet's ask");
+        assert_ne!(quick.number, slow.number, "a reopened sheet must not reuse an earlier ask's number");
+
+        // chatd's answer to the first sheet arrives now, with Linnea and Mara on show: it is
+        // dropped, and cannot say their group is MMS. The answer to their own ask is kept.
+        assert_eq!(asks.answered(&slow, &linnea_mara, GroupTransport::Mms), None, "an answer about Grace and Alan labelled a group of Linnea and Mara");
+        assert_eq!(asks.answered(&quick, &linnea_mara, GroupTransport::Rcs), Some(GroupTransport::Rcs));
+
+        // In one sheet too: a pick after an ask makes its answer late.
+        let three = [on("participant-linnea"), on("participant-mara"), on("participant-noor")];
+        let wider = asks.ask(&three).expect("the ask for three");
+        assert_eq!(asks.answered(&quick, &three, GroupTransport::Rcs), None, "an ask from before the third was picked is not the newest");
+        assert_eq!(asks.answered(&wider, &three, GroupTransport::Unknown), Some(GroupTransport::Unknown));
+
+        // The same people picked again in the sheet opened later are a new ask: the answer to the
+        // sheet before is not theirs, even though it names the same people.
+        let again = asks.ask(&grace_alan).expect("Grace and Alan, picked again");
+        assert_eq!(asks.answered(&slow, &grace_alan, GroupTransport::Mms), None, "the first sheet's answer came for the second");
+        assert_eq!(asks.answered(&again, &grace_alan, GroupTransport::Mms), Some(GroupTransport::Mms));
+
+        // A sheet opened again has asked nothing yet, so the count is still the closed sheet's:
+        // only who was asked for tells that the answer is not this sheet's.
+        let mut asks = TransportAsks::default();
+        let slow = asks.ask(&grace_alan).expect("the ask");
+        assert_eq!(asks.answered(&slow, &[], GroupTransport::Mms), None, "nothing is picked in the sheet on show");
+        assert_eq!(asks.answered(&slow, &[on("participant-grace")], GroupTransport::Mms), None, "one of the two asked for is not both");
+        // One person is nothing to ask about, and still moves past the closed sheet's ask.
+        assert!(asks.ask(&[on("participant-grace")]).is_none(), "one person is not a group yet");
+        assert_eq!(asks.answered(&slow, &[on("participant-grace")], GroupTransport::Mms), None, "the closed sheet's ask is no longer the newest");
     }
 
     #[test]
