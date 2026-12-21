@@ -522,9 +522,10 @@ impl Mattermost {
     }
 
     /// The picker's list of the server's emoji, by name, matching `query`, a page at a time.
-    /// `refresh` drops the kept list so it is asked of the server again.
+    /// `refresh` on the first page (`cursor.is_none()`) drops the kept list so it is asked of the
+    /// server once; later pages paginate the refreshed snapshot.
     fn emoji_catalog(&self, query: &str, cursor: Option<&str>, refresh: bool) -> Result<CatalogPage, Fault> {
-        if refresh {
+        if refresh && cursor.is_none() {
             self.state().catalog = None;
         }
         if self.state().catalog.is_none() {

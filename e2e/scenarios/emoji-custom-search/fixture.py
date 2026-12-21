@@ -64,7 +64,7 @@ PEOPLE = [
     {"id": "U0ANA", "name": "ana", "real_name": "Ana", "team_id": TEAM},
 ]
 ROOM = {"id": CHANNEL, "name": "emoji-fixture", "is_channel": True, "is_member": True, "created": [1735689600]}
-MESSAGE = {"type": "message", "user": "U0ANA", "text": "Custom emoji: :party_parrot:", "ts": LATEST}
+MESSAGE = {"type": "message", "user": "U0ANA", "text": "Custom emoji: :tada:", "ts": LATEST}
 
 
 def payload(method, params, port):

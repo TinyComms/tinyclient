@@ -556,14 +556,27 @@ impl Picker {
         }
     }
 
-    /// One `Catalog` request. A GIF answer for a query no longer typed is dropped. `refresh`
-    /// asks the network again instead of the kept list (the Emoji tab's button, first page).
+/// Refresh only asks the adapter to refetch on the first page; later pages paginate that snapshot.
+fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
+    refresh && cursor.is_none()
+}
+
+/// One `Catalog` request. A GIF answer for a query no longer typed is dropped. `refresh`
+    /// asks the network again on the first page (`cursor.is_none()`); later pages paginate the
+    /// refreshed snapshot without re-invalidating the adapter's source cache.
     fn ask(&mut self, tab: Tab, query: String, cursor: Option<String>, refresh: bool, cx: &mut Context<Self>) {
         let Some(account) = self.setup.account.clone() else {
             return;
         };
         let space = if tab == Tab::Emoji { self.setup.space.clone() } else { None };
-        let request = Request::Catalog { account, kind: tab.kind(), space, query: query.clone(), cursor: cursor.clone(), refresh };
+        let request = Request::Catalog {
+            account,
+            kind: tab.kind(),
+            space,
+            query: query.clone(),
+            cursor: cursor.clone(),
+            refresh: Self::catalog_request_refresh(refresh, cursor.as_deref()),
+        };
         let revision = if tab == Tab::Emoji { 0 } else { self.catalog(tab).begin() };
         let this = cx.weak_entity();
         ask_later(cx, request, move |answer, cx| {
@@ -2203,6 +2216,14 @@ mod tests {
         assert_eq!(customs.len(), 3);
         emoji_page(&mut customs, vec![custom(":only:")], false);
         assert_eq!((customs.len(), customs[0].name.as_str()), (1, ":only:"));
+    }
+
+    #[test]
+    fn catalog_refresh_only_invalidates_the_first_page() {
+        assert!(Picker::catalog_request_refresh(true, None));
+        assert!(!Picker::catalog_request_refresh(true, Some("200")));
+        assert!(!Picker::catalog_request_refresh(false, None));
+        assert!(!Picker::catalog_request_refresh(false, Some("200")));
     }
 
     #[test]

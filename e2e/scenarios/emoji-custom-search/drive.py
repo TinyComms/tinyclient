@@ -187,7 +187,7 @@ def main():
             try:
                 (OUT / "app.pid").write_text(str(app.pid), encoding="utf-8")
                 open_message(app, "emoji-fixture")
-                expect("03-message-text", ["Custom emoji"])
+                expect("03-message-text", ["Custom emoji"], absent=["party_parrot"])
                 # The composer's picker key (secondary-e) opens the emoji picker on its
                 # search field; its placeholder proves the picker is up and focused.
                 key("cmd-e", "command" if PLATFORM == "macos" else "ctrl", "e")

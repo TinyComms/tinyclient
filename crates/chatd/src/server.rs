@@ -3650,6 +3650,13 @@ impl Chat {
                 && kind == CatalogKind::Stickers
                 && query.is_empty()
                 && cursor.is_none());
+        if refresh && cursor.is_none() {
+            // A first-page refresh invalidates every cached page for this catalog so subsequent
+            // pages read the refreshed snapshot instead of stale cached pages.
+            self.hub.catalogs.forget_where(|(acct, cached_kind, cached_space, ..)| {
+                acct == &account && *cached_kind == kind && cached_space == &space
+            });
+        }
         if !refetch {
             if let Some((items, cursor)) = self.hub.catalogs.get(&asked) {
                 return Response::Catalog { items, cursor };
@@ -3659,7 +3666,8 @@ impl Chat {
             return *refused;
         }
         let space_id = space.filter(|space| space.account() == account).map(|space| space.id);
-        match self.ask(&account, |reply| Command::Catalog { kind, space_id, query, cursor, refresh, reply }) {
+        let refresh_source = refresh && cursor.is_none();
+        match self.ask(&account, |reply| Command::Catalog { kind, space_id, query, cursor, refresh: refresh_source, reply }) {
             Ok(mut page) => {
                 page.items.truncate(protocol::CATALOG_LIMIT);
                 for item in &mut page.items {

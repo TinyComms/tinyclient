@@ -982,6 +982,9 @@ pub struct Composer {
     /// The account's custom emoji for `:`, asked once per account and Space.
     customs: Vec<Custom>,
     customs_for: Option<(AccountKey, Option<Key>)>,
+    /// Monotonic generation for in-flight custom emoji catalog paging so late pages from an
+    /// earlier request or another space on the same account cannot overwrite active results.
+    customs_generation: u64,
     // Niceties.
     /// The link chip's ×: the network is asked not to unfurl this message's links.
     no_preview: bool,
@@ -1252,6 +1255,7 @@ impl Composer {
             colon_dismissed: None,
             customs: Vec::new(),
             customs_for: None,
+            customs_generation: 0,
             no_preview: false,
             ping_off: HashSet::new(),
             armed: None,
@@ -4405,6 +4409,7 @@ impl Composer {
                 }
                 // The picker's list was refetched: ours is stale, to be asked again on next use.
                 PickerEvent::Refreshed => {
+                    this.customs_generation = this.customs_generation.wrapping_add(1);
                     this.customs_for = None;
                     this.customs.clear();
                 }
@@ -5129,10 +5134,13 @@ impl Composer {
             EmojiScope::Space => target.space_key(),
             EmojiScope::All => None,
         };
-        let wanted = Some((account.clone(), space.clone()));
+        let scope = (account.clone(), space.clone());
+        let wanted = Some(scope.clone());
         if self.customs_for == wanted {
             return;
         }
+        self.customs_generation = self.customs_generation.wrapping_add(1);
+        let generation = self.customs_generation;
         self.customs_for = wanted;
         self.customs.clear();
         let this = cx.weak_entity();
@@ -5154,21 +5162,26 @@ impl Composer {
                     animated: item.animated,
                 }));
                 let shown = customs.clone();
+                let mut stale = false;
                 let _ = this.update(cx, |this, cx| {
-                    if this.customs_for.as_ref().map(|(held, _)| held) != Some(&account) {
+                    if !customs_answer_is_current(this.customs_for.as_ref(), this.customs_generation, &scope, generation) {
+                        stale = true;
                         return;
                     }
                     this.customs = shown;
                     this.look_up(cx);
                     cx.notify();
                 });
+                if stale {
+                    return;
+                }
                 cursor = next;
                 if cursor.is_none() {
                     break;
                 }
             }
             let _ = this.update(cx, |this, cx| {
-                if this.customs_for.as_ref().map(|(held, _)| held) != Some(&account) {
+                if !customs_answer_is_current(this.customs_for.as_ref(), this.customs_generation, &scope, generation) {
                     return;
                 }
                 let missing: Vec<String> = this.customs.iter().filter_map(|custom| custom.file.as_ref()).filter(|file| file.path.is_none()).map(|file| file.id.clone()).collect();
@@ -9467,4 +9480,32 @@ mod tests {
         assert!(discord < 550., "discord single toolbar should fit normal desktop panes: {discord}");
         assert!(signal < 360., "signal single toolbar should stay compact: {signal}");
     }
+
+    #[test]
+    fn late_custom_emoji_results_from_another_discord_space_or_older_generation_are_discarded() {
+        let account = AccountKey { network: Network::Discord, account: "u1".into() };
+        let guild_a = Key::new(&account, "guild-a");
+        let guild_b = Key::new(&account, "guild-b");
+        let scope_a = (account.clone(), Some(guild_a));
+        let scope_b = (account, Some(guild_b));
+
+        // Switching to another space on the same account discards the earlier space's late page.
+        assert!(!customs_answer_is_current(Some(&scope_b), 2, &scope_a, 1));
+        assert!(!customs_answer_is_current(Some(&scope_b), 1, &scope_a, 1));
+        // Returning to the original space or refreshing bumps the generation so stale pages drop.
+        assert!(!customs_answer_is_current(Some(&scope_a), 3, &scope_a, 1));
+        assert!(!customs_answer_is_current(None, 2, &scope_a, 1));
+        // Only the active scope and current generation are accepted.
+        assert!(customs_answer_is_current(Some(&scope_b), 2, &scope_b, 2));
+    }
+}
+
+/// Whether an in-flight custom emoji catalog answer still matches the active account, space and request.
+fn customs_answer_is_current(
+    active_scope: Option<&(AccountKey, Option<Key>)>,
+    active_generation: u64,
+    expected_scope: &(AccountKey, Option<Key>),
+    generation: u64,
+) -> bool {
+    active_generation == generation && active_scope == Some(expected_scope)
 }
