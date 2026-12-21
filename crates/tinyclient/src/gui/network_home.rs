@@ -28,6 +28,7 @@ const ATTENTION_SHOWN: usize = 6;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimelineFilter {
     #[default]
+    Personalized,
     All,
     Mentions,
     Unread,
@@ -38,6 +39,7 @@ pub enum TimelineFilter {
 impl TimelineFilter {
     fn label(self) -> &'static str {
         match self {
+            TimelineFilter::Personalized => "Personalized",
             TimelineFilter::All => "All",
             TimelineFilter::Mentions => "Mentions",
             TimelineFilter::Unread => "Unread",
@@ -81,17 +83,35 @@ fn scoped(sources: &[&[Rc<Conversation>]], network: Network, space: Option<&Key>
     rows
 }
 
-/// What belongs in the timeline: a place that has had a message. Voice rooms and threads are
-/// not conversations in time; they are in "Happening now" and under their channel.
-fn in_timeline(c: &Conversation) -> bool {
-    c.updated > 0 && !matches!(c.kind, ConversationKind::Voice | ConversationKind::Thread)
+/// What belongs in the timeline: a place that has had a message within the window. Voice rooms
+/// and threads are not conversations in time; they are in "Happening now" and under their channel.
+/// Older is history: search and the sidebar still hold it.
+const WINDOW: i64 = 14 * 86_400;
+
+/// Header unread and mention counts across all non-voice/non-thread conversations in scope,
+/// matching what "Mark all read" clears — including older unread mentions outside the 14-day
+/// timeline window and mentions inside muted channels.
+fn header_counts(rows: &[Rc<Conversation>]) -> (u32, u32) {
+    let countable = rows.iter().filter(|c| !matches!(c.kind, ConversationKind::Voice | ConversationKind::Thread));
+    let unread = countable.clone().filter(|c| !c.muted).map(|c| c.unread.max(c.mentions)).sum();
+    let mentions = countable.map(|c| c.mentions).sum();
+    (unread, mentions)
+}
+
+fn in_timeline(c: &Conversation, now: i64) -> bool {
+    c.updated > 0
+        && c.updated >= now - WINDOW
+        && !matches!(c.kind, ConversationKind::Voice | ConversationKind::Thread)
 }
 
 fn matches(filter: TimelineFilter, c: &Conversation) -> bool {
     match filter {
         TimelineFilter::All => true,
+        // All without the muted; a mention still shows, as on Unread.
+        TimelineFilter::Personalized => !c.muted || c.mentions > 0,
         TimelineFilter::Mentions => c.mentions > 0,
-        TimelineFilter::Unread => c.unread > 0 || c.mentions > 0,
+        // A muted channel is quiet here; a mention still shows, because someone waits on me.
+        TimelineFilter::Unread => (!c.muted && c.unread > 0) || c.mentions > 0,
         TimelineFilter::Channels => !c.kind.is_direct(),
         TimelineFilter::Directs => c.kind.is_direct(),
     }
@@ -200,14 +220,13 @@ impl Shell {
             .flat_map(|tree| tree.conversations.iter().cloned())
             .collect();
         let rows = scoped(&[home.chats.as_slice(), home.in_voice.as_slice(), tree_rows.as_slice(), self.sidebar_state.inbox.all()], network, space.as_ref());
-        let timeline: Vec<Rc<Conversation>> = rows.iter().filter(|c| in_timeline(c)).cloned().collect();
+        let timeline: Vec<Rc<Conversation>> = rows.iter().filter(|c| in_timeline(c, now)).cloned().collect();
 
         let title: String = space
             .as_ref()
             .and_then(|space| rows.iter().find(|c| !c.space_title.is_empty() && c.space.as_deref() == Some(space.id.as_str())).map(|c| c.space_title.clone()))
             .unwrap_or_else(|| network.label().to_owned());
-        let unread: u32 = timeline.iter().filter(|c| !c.muted).map(|c| c.unread.max(c.mentions)).sum();
-        let mentions: u32 = timeline.iter().map(|c| c.mentions).sum();
+        let (unread, mentions) = header_counts(&rows);
         let accounts: Vec<_> = snapshot
             .accounts
             .iter()
@@ -263,7 +282,7 @@ impl Shell {
                             button_with_icon("nh-new-message", ButtonKind::Primary, "icons/square-pen.svg", "New message")
                                 .on_click(cx.listener(|this, _, window, cx| this.open_switcher("", window, cx))),
                         )
-                        .when(unread > 0, |actions| {
+                        .when(unread > 0 || mentions > 0, |actions| {
                             let space = space.clone();
                             actions.child(
                                 button_with_icon("nh-mark-read", ButtonKind::Secondary, "icons/check-check.svg", "Mark all read")
@@ -388,7 +407,7 @@ impl Shell {
             other => other,
         };
         let mut chips = div().flex().flex_wrap().gap(px(6.));
-        for candidate in [TimelineFilter::All, TimelineFilter::Mentions, TimelineFilter::Unread, TimelineFilter::Channels, TimelineFilter::Directs] {
+        for candidate in [TimelineFilter::Personalized, TimelineFilter::All, TimelineFilter::Mentions, TimelineFilter::Unread, TimelineFilter::Channels, TimelineFilter::Directs] {
             if candidate == TimelineFilter::Channels && !has_channels {
                 continue;
             }
@@ -418,6 +437,7 @@ impl Shell {
         let seen = Some((network, !timeline.is_empty()));
         if self.network_home_state.logged.replace(seen) != seen {
             tracing::info!("tinyclient: network home: {} with {} in its timeline", network.word(), timeline.len());
+            tracing::info!("tinyclient: network home: {} under {} shows {} of {} in its timeline", network.word(), filter.label().to_lowercase(), shown.len(), timeline.len());
         }
         let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Activity", Some(shown.len()))).child(chips);
         if shown.is_empty() {
@@ -654,13 +674,19 @@ mod tests {
         let direct = with(&row("d", ConversationKind::Direct, 1), |c| c.unread = 2);
         let channel = with(&row("c", ConversationKind::Channel, 1), |c| c.mentions = 1);
         let quiet = row("q", ConversationKind::Channel, 1);
-        let all = [direct.clone(), channel.clone(), quiet.clone()];
+        // A muted channel is quiet on the Unread filter; a mention still waits on me there.
+        let muted = with(&row("m", ConversationKind::Channel, 1), |c| (c.unread, c.muted) = (3, true));
+        let muted_ping = with(&row("n", ConversationKind::Channel, 1), |c| (c.unread, c.mentions, c.muted) = (3, 1, true));
+        let all = [direct.clone(), channel.clone(), quiet.clone(), muted.clone(), muted_ping.clone()];
         let pick = |f| all.iter().filter(|c| matches(f, c)).map(|c| c.key.id.as_str()).collect::<Vec<_>>();
-        assert_eq!(pick(TimelineFilter::All), ["d", "c", "q"]);
-        assert_eq!(pick(TimelineFilter::Mentions), ["c"]);
-        assert_eq!(pick(TimelineFilter::Unread), ["d", "c"]);
-        assert_eq!(pick(TimelineFilter::Channels), ["c", "q"]);
+        assert_eq!(pick(TimelineFilter::All), ["d", "c", "q", "m", "n"]);
+        assert_eq!(pick(TimelineFilter::Mentions), ["c", "n"]);
+        assert_eq!(pick(TimelineFilter::Unread), ["d", "c", "n"]);
+        assert_eq!(pick(TimelineFilter::Channels), ["c", "q", "m", "n"]);
         assert_eq!(pick(TimelineFilter::Directs), ["d"]);
+        assert_eq!(pick(TimelineFilter::Personalized), ["d", "c", "q", "n"]);
+        // The home opens on it: everything that is not muted, plus mentions anywhere.
+        assert_eq!(TimelineFilter::default(), TimelineFilter::Personalized);
     }
 
     #[test]
@@ -672,10 +698,14 @@ mod tests {
 
     #[test]
     fn voice_rooms_and_threads_are_not_in_the_timeline() {
-        assert!(in_timeline(&row("c", ConversationKind::Channel, 1)));
-        assert!(!in_timeline(&row("v", ConversationKind::Voice, 1)));
-        assert!(!in_timeline(&row("t", ConversationKind::Thread, 1)));
-        assert!(!in_timeline(&row("never", ConversationKind::Channel, 0)));
+        let now = 2_000_000;
+        assert!(in_timeline(&row("c", ConversationKind::Channel, now - 10), now));
+        assert!(!in_timeline(&row("v", ConversationKind::Voice, now - 10), now));
+        assert!(!in_timeline(&row("t", ConversationKind::Thread, now - 10), now));
+        assert!(!in_timeline(&row("never", ConversationKind::Channel, 0), now));
+        // The window keeps two weeks: the boundary day is kept, the day before it is history.
+        assert!(in_timeline(&row("edge", ConversationKind::Channel, now - WINDOW), now));
+        assert!(!in_timeline(&row("old", ConversationKind::Channel, now - WINDOW - 1), now));
     }
 
     #[test]
@@ -697,5 +727,22 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].action, LiveAction::Handoff(huddle.key.clone()));
         assert_eq!(live[0].detail, "Huddle · 2 in it");
+    }
+
+    #[test]
+    fn older_unread_mentions_still_count_for_header_and_mark_all_read() {
+        let now = 2_000_000;
+        // Older than the 14-day timeline window, with an unread mention in a muted channel.
+        let old_mention = with(&row("old", ConversationKind::Channel, now - WINDOW - 10), |c| {
+            c.unread = 2;
+            c.mentions = 1;
+            c.muted = true;
+        });
+        assert!(!in_timeline(&old_mention, now));
+        let (unread, mentions) = header_counts(&[old_mention]);
+        assert_eq!(unread, 0);
+        assert_eq!(mentions, 1);
+        // Header shows Mark all read whenever unread > 0 || mentions > 0.
+        assert!(unread > 0 || mentions > 0);
     }
 }
