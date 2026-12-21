@@ -267,6 +267,9 @@ pub struct State {
     /// A read of Spaces is on its way, coalesced the same way.
     pub spaces_pending: bool,
     pub switcher: Option<switcher::Switcher>,
+    /// The asks the picker made of chatd about how a Messages group will be sent. It outlives the
+    /// sheets, so an answer to a sheet that was closed is never taken for one opened after it.
+    transport_asks: switcher::TransportAsks,
     pub create_channel: Option<CreateChannelModal>,
     pub create_invite: Option<CreateInviteModal>,
     /// Rename of a Discord server folder.
@@ -576,6 +579,7 @@ impl State {
             inbox_pending: false,
             spaces_pending: false,
             switcher: None,
+            transport_asks: switcher::TransportAsks::default(),
             create_channel: None,
             create_invite: None,
             folder_edit: None,
@@ -1029,11 +1033,31 @@ impl Shell {
                 self.load_space_events(space.clone(), cx);
             }
         }
+        // Keep the local Tiny directories warm while visiting other networks.
+        // The daemon supplies these from the store, independently of the
+        // remote community page. Drop them as soon as their space disappears.
+        let mut wanted = wanted;
+        if !matches!(self.sidebar_state.mode, Mode::Network(Network::Tiny)) {
+            for space in self.spaces.iter().filter(|s| s.key.network == Network::Tiny) {
+                if !wanted.contains(&space.key) {
+                    wanted.push(space.key.clone());
+                }
+            }
+        }
         self.trees.retain(|space, _| wanted.contains(space));
         for space in wanted {
-            if !self.trees.contains_key(&space) {
-                self.load_tree(space, cx);
+            let tiny = space.network == Network::Tiny;
+            let visible = matches!(self.sidebar_state.mode, Mode::Network(Network::Tiny))
+                || matches!(&self.sidebar_state.mode, Mode::Space(key) if key == &space);
+            if let Some(tree) = self.trees.get_mut(&space) {
+                if !tiny { continue; }
+                if !visible {
+                    tree.opened = false;
+                    continue;
+                }
+                if tree.opened { continue; }
             }
+            self.load_tree(space, cx);
         }
         self.rebuild_rows(cx);
     }
@@ -1840,6 +1864,11 @@ impl Shell {
         )
     }
 
+    pub(in crate::gui) fn click_chat(&mut self, row: &Conversation, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_row(row, cx);
+        self.focus_picked_chat(&row.key, window, cx);
+    }
+
     pub(in crate::gui) fn pick_row(&mut self, row: &Conversation, cx: &mut Context<Self>) {
         self.sidebar_state.walked.clear();
         if row.key.network == Network::Discord && row.kind.is_direct() && matches!(&self.sidebar_state.mode, Mode::Space(space) if space.network == Network::Discord) {
@@ -2248,22 +2277,19 @@ impl Shell {
                     .aria_expanded(!*collapsed)
                     .map(|row| self.tap(row, super::phone::token(&["tree", &ix.to_string()]), None, move |this, _, cx| this.activate(ix, cx), cx))
                     .when(discord, |row| {
+                        let menu = Rc::new(move |at| Menu::Group { space: menu_space.clone(), id: menu_id.clone(), name: menu_name.clone(), muted: menu_muted, at });
+                        let held = menu.clone();
                         row.on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.open_menu(
-                                    Menu::Group {
-                                        space: menu_space.clone(),
-                                        id: menu_id.clone(),
-                                        name: menu_name.clone(),
-                                        muted: menu_muted,
-                                        at: event.position,
-                                    },
-                                    cx,
-                                );
-                            }),
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| { cx.stop_propagation(); this.open_menu(menu(event.position), cx); }),
                         )
+                        // `tap` made a phone's row relative; a finger's long press is its right click.
+                        .when(super::phone::active(), |row| {
+                            row.child(super::phone::long_press(cx.listener(move |this, event: &gpui::LongPressEvent, _, cx| {
+                                this.phone_state.press_cancel();
+                                this.open_menu(held(event.start_position), cx);
+                            })))
+                        })
                     })
                     .when(slack, |row| row
                         .on_drag(moved_section, |dragged, _, _, cx| cx.new(|_| home_view::MoveGhost(SharedString::from(dragged.name.clone()))))
@@ -2479,7 +2505,7 @@ impl Shell {
                 row.on_mouse_down(
                     MouseButton::Left,
                     // A voice row joins on a double-click; a single click only opens its chat.
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         if crate::gui::conversation::modifier_click(event.click_count, event.modifiers) {
                             this.pop_out_conversation(picked.key.clone(), cx);
                             return;
@@ -2491,7 +2517,7 @@ impl Shell {
                         if voice_join && event.click_count == 2 {
                             this.call_start(picked.key.clone(), cx);
                         } else {
-                            this.pick_row(&picked, cx);
+                            this.click_chat(&picked, window, cx);
                         }
                     }),
                 )
@@ -2798,7 +2824,16 @@ impl Shell {
             Mode::Network(Network::Mattermost) => self.mattermost_title(strip, effective_width, cx),
             // A Tiny server's strip is its header: its icon and name, which open its menu.
             Mode::Network(Network::Tiny) if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.link(Network::Tiny) == Link::Connected) => {
-                strip.child(self.tiny_header(cx))
+                let strip = strip.child(self.tiny_header(cx));
+                // A phone's server page is its channel list: People opens from here.
+                strip.when(crate::gui::phone::active(), |strip| {
+                    strip.child(
+                        icon_button("tiny-strip-people", "icons/users.svg", false)
+                            .size(px(crate::gui::phone::tokens::TOUCH))
+                            .tooltip(tip("People", None))
+                            .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx))),
+                    )
+                })
             }
             Mode::Network(network) => {
                 let network = *network;
@@ -3502,7 +3537,9 @@ impl Shell {
             // Channels, direct messages, rooms, and people. The pane is the invite, a person, or a room.
             Mode::Network(Network::Tiny) => match snapshot.link(Network::Tiny) {
                 Link::Connected => self.tiny_directory(cx),
-                Link::Offline => empty("icons/wifi-off.svg", "Tiny server is offline", "It shows up here once it connects."),
+                Link::Offline => self.tiny_cached_rows(false, cx).unwrap_or_else(|| {
+                    empty("icons/wifi-off.svg", "Tiny server is offline", "It shows up here once it connects.")
+                }),
                 _ => empty("icons/users.svg", "Tiny server", "Sign in to see who's here."),
             },
             _ if state.listed() => self.home_list(snapshot, window, cx),

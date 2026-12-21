@@ -442,7 +442,11 @@ impl Picker {
     }
 
     fn grid(&self) -> Grid {
-        Grid::new(self.width, phone::active())
+        Grid::new(self.grid_width(), phone::active())
+    }
+
+    fn grid_width(&self) -> f32 {
+        self.width - crate::gui::components::scroll::gutter()
     }
 
     /// Shows another tab; its catalog is asked the first time it opens.
@@ -528,10 +532,10 @@ impl Picker {
                     }
                 }
                 let sectioned = wanted.is_empty() || self.gifs.items.iter().any(|item| !item.pack.is_empty());
-                self.set_lines(gif_lines(&self.gifs.items, self.width - 2. * PAD, sectioned, &self.favorites));
+                self.set_lines(gif_lines(&self.gifs.items, self.grid_width() - 2. * PAD, sectioned, &self.favorites));
             }
             Tab::Stickers => {
-                let lines = sticker_lines(sticker_columns(self.width), &self.stickers.items, &query, self.pack.as_deref(), &self.favorites, &self.recent_stickers);
+                let lines = sticker_lines(sticker_columns(self.grid_width()), &self.stickers.items, &query, self.pack.as_deref(), &self.favorites, &self.recent_stickers);
                 self.set_lines(lines);
             }
         }
@@ -1655,8 +1659,8 @@ impl Picker {
         let gap = if gifs { GIF_GAP } else { STICKER_GAP };
         let mut row = div().h(px(height + gap)).pb(px(gap)).flex().gap(px(gap));
         if !gifs {
-            let used = sticker_columns(self.width) as f32 * (STICKER + STICKER_GAP) - STICKER_GAP;
-            row = row.pl(px(((self.width - 2. * PAD - used) / 2.).floor().max(0.)));
+            let used = sticker_columns(self.grid_width()) as f32 * (STICKER + STICKER_GAP) - STICKER_GAP;
+            row = row.pl(px(((self.grid_width() - 2. * PAD - used) / 2.).floor().max(0.)));
         }
         for (column, (at, width)) in line.items.iter().copied().enumerate() {
             let items = if gifs { &self.gifs.items } else { &self.stickers.items };

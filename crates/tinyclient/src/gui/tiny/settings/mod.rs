@@ -82,6 +82,11 @@ pub(in crate::gui) enum Page {
 }
 
 impl Page {
+    /// Desktop navigation and the phone list always use the same permission checks.
+    fn permitted<'a>(facts: &'a Facts<'a>) -> impl Iterator<Item = Page> + 'a {
+        Self::ALL.into_iter().filter(move |page| page.visible(facts))
+    }
+
     pub const ALL: [Page; 15] = [
         Page::Overview,
         Page::Roles,
@@ -99,6 +104,16 @@ impl Page {
         Page::Encryption,
         Page::Danger,
     ];
+
+    fn unavailable(self, community: &protocol::TinyCommunity) -> bool {
+        let list = match self {
+            Page::Invites => "invites",
+            // Newer servers query the filtered log independently.
+            Page::Audit if !community.has(protocol::TINY_FEATURE_AUDIT_QUERY) => "audit",
+            _ => return false,
+        };
+        community.unavailable.iter().any(|name| name == list)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -183,6 +198,8 @@ impl Page {
 /// Server Settings while it is open: the page on show and each page's draft.
 pub(in crate::gui) struct Overlay {
     pub page: Page,
+    /// On a phone the navigation column is its own page.
+    phone_list: bool,
     /// The channel the Channels page opens on, when it was opened from one.
     pub channel: Option<String>,
     pub overview: overview::Draft,
@@ -209,6 +226,7 @@ impl Overlay {
     fn new(page: Page, channel: Option<String>) -> Overlay {
         Overlay {
             page,
+            phone_list: page == Page::Overview && crate::gui::phone::active(),
             channel,
             overview: Default::default(),
             roles: Default::default(),
@@ -350,6 +368,19 @@ fn unsaved_bar(saving: bool, error: Option<String>, save: (SharedString, ButtonK
         .child(save)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PhoneBack { Stay, List, Close }
+
+fn phone_back(list: bool, dirty: bool, saving: bool) -> PhoneBack {
+    if list {
+        PhoneBack::Close
+    } else if saving || dirty {
+        PhoneBack::Stay
+    } else {
+        PhoneBack::List
+    }
+}
+
 impl Shell {
     /// Opens Server Settings at `page`, from the header menu or a channel's Edit.
     pub(in crate::gui) fn tiny_open_settings(&mut self, page: Page, channel: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -409,12 +440,35 @@ impl Shell {
     }
 
     pub(in crate::gui) fn tiny_close_settings(&mut self, cx: &mut Context<Self>) {
+        if crate::gui::phone::active() {
+            let Some(overlay) = self.tiny_state.settings.as_ref() else { return };
+            let saving = overlay.saving;
+            match phone_back(overlay.phone_list, self.tiny_settings_dirty(cx), saving) {
+                PhoneBack::Stay => {
+                    self.toast(None, if saving { "Saving changes…" } else { "Save or reset your changes before leaving." }, cx);
+                    return;
+                }
+                PhoneBack::List => {
+                    if let Some(overlay) = self.tiny_state.settings.as_mut() {
+                        overlay.encryption.invalidate_reads();
+                        overlay.page = Page::Overview;
+                        overlay.phone_list = true;
+                        overlay.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                        overlay.error = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                PhoneBack::Close => {}
+            }
+        }
         self.tiny_state.settings = None;
         cx.notify();
     }
 
     fn tiny_settings_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if let Some(overlay) = self.tiny_state.settings.as_mut() {
+            overlay.phone_list = false;
             if overlay.page != page {
                 overlay.encryption.invalidate_reads();
             }
@@ -567,7 +621,7 @@ impl Shell {
                 .flex_wrap()
                 .items_center()
                 .gap(px(4.));
-            for page in Page::ALL.into_iter().filter(|page| page.visible(facts)) {
+            for page in Page::permitted(facts) {
                 let on = page == shown;
                 let danger = page == Page::Danger;
                 pills = pills.child(
@@ -615,7 +669,7 @@ impl Shell {
                         .child(div().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(facts.name.clone())),
                 );
             let mut group = "";
-            for page in Page::ALL.into_iter().filter(|page| page.visible(facts)) {
+            for page in Page::permitted(facts) {
                 if page.group() != group {
                     group = page.group();
                     nav_items = nav_items.child(div().h(px(28.)).px(px(8.)).pb(px(4.)).flex().items_end().type_micro().text_color(theme::text_faint()).child(group.to_uppercase()));
@@ -749,6 +803,24 @@ impl Shell {
 
     /// One page's body, as the desktop overlay and the phone's pushed page both show it.
     fn tiny_settings_body(&self, shown: Page, facts: &Facts, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if shown.unavailable(facts.community) {
+            let account = facts.account.clone();
+            let retry = if self.tiny_state.reads.active {
+                button_disabled("Refreshing…").into_any_element()
+            } else {
+                button("tiny-settings-refresh", ButtonKind::Secondary, "Retry")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tiny_state.retry_count = 0;
+                        this.fetch(account.clone(), None, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
+            return div().flex().flex_col().items_start().gap(px(12.))
+                .child(page_head(shown.label(), "This list couldn't be refreshed."))
+                .child(retry)
+                .into_any_element();
+        }
         match shown {
             Page::Overview => overview::overview(self, facts, window, cx),
             Page::Roles => roles::roles(self, facts, window, cx),
@@ -768,17 +840,49 @@ impl Shell {
         }
     }
 
-    /// Server Settings on a phone: the page that was opened (Encryption from a conversation's
-    /// strip, where the safety numbers are), pushed full-screen as the phone's other pages are.
-    /// Back where the desktop has its column of pages and its close button; the unsaved-changes
-    /// bar over the home indicator. None when no page is open.
+    /// A phone pushes a settings page over the same permitted destinations as the desktop.
+    fn tiny_settings_phone_list(&self, facts: &Facts, cx: &mut Context<Self>) -> AnyElement {
+        use crate::gui::phone::tokens;
+        let mut list = div().flex().flex_col().w_full().gap(px(4.));
+        let mut group = "";
+        for page in Page::permitted(facts) {
+            if page.group() != group {
+                group = page.group();
+                list = list.child(div().py(px(6.)).type_micro().text_color(theme::text_faint()).child(group.to_uppercase()));
+            }
+            let color = if page == Page::Danger { theme::danger() } else { theme::text() };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("tiny-settings-nav-{}", page.label())))
+                    .role(gpui::Role::Button)
+                    .aria_label(page.label())
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring()))
+                    .min_h(px(tokens::TOUCH))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(theme::R_CONTROL))
+                    .bg(theme::raised())
+                    .flex().items_center().gap(px(12.))
+                    .cursor_pointer()
+                    .active(|row| row.bg(theme::pressed()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.tiny_settings_page(page, cx)))
+                    .child(glyph(page.icon(), 18., color))
+                    .child(div().flex_1().min_w_0().whitespace_normal().type_ui().text_color(color).child(page.label()))
+                    .child(glyph("icons/chevron-right.svg", 16., theme::text_soft())),
+            );
+        }
+        list.into_any_element()
+    }
+
     pub(in crate::gui) fn tiny_settings_phone_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::gui::phone::tokens::{self, PhoneType};
         let overlay = self.tiny_state.settings.as_ref()?;
         let facts = self.tiny_page_facts()?;
         let shown = if overlay.page.visible(&facts) { overlay.page } else { Page::Overview };
-        let body = self.tiny_settings_body(shown, &facts, window, cx);
-        let dirty = self.tiny_settings_dirty(cx);
+        let list = overlay.phone_list;
+        let body = if list { self.tiny_settings_phone_list(&facts, cx) } else { self.tiny_settings_body(shown, &facts, window, cx) };
+        let dirty = !list && self.tiny_settings_dirty(cx);
         let strip = div()
             .flex_none()
             .h(px(tokens::NAV))
@@ -791,11 +895,12 @@ impl Shell {
             .border_color(theme::hairline())
             .child(
                 crate::gui::components::icon_button("phone-tiny-settings-back", "icons/chevron-left.svg", false)
+                    .aria_label(if list { "Close server settings" } else { "Back to server settings" })
                     .size(px(tokens::TOUCH))
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.tiny_close_settings(cx))),
             )
-            .child(div().flex_1().min_w_0().truncate().phone_title().child(shown.label()));
+            .child(div().flex_1().min_w_0().truncate().phone_title().child(if list { "Server settings" } else { shown.label() }));
         let page = div()
             .id("phone-tiny-settings")
             .relative()
@@ -819,7 +924,7 @@ impl Shell {
                             .child(div().w_full().px(px(tokens::GUTTER)).pt(px(16.)).pb(px(96. + tokens::safe_bottom())).child(body)),
                     ),
             )
-            .when(dirty || overlay.error.is_some(), |page| {
+            .when(!list && (dirty || overlay.error.is_some()), |page| {
                 page.child(
                     div()
                         .absolute()
@@ -833,18 +938,43 @@ impl Shell {
             // The back swipe from the left edge, as every pushed page has.
             .child(self.phone_edge(cx));
         Some(page.into_any_element())
-    }}
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::Page;
+    #[test]
+    fn phone_settings_back_preserves_changes_then_returns_to_the_page_list() {
+        use super::PhoneBack::*;
+        assert_eq!(super::phone_back(false, true, false), Stay);
+        assert_eq!(super::phone_back(false, false, true), Stay);
+        assert_eq!(super::phone_back(false, false, false), List);
+        assert_eq!(super::phone_back(true, false, false), Close);
+    }
     use crate::gui::tiny::{model, Page as Facts};
     use protocol::{AccountKey, Network, TinyAccess, TinyCommunity, TINY_ALL, TINY_KICK_MEMBERS, TINY_VIEW_AUDIT_LOG};
 
     fn shown(community: &TinyCommunity) -> Vec<&'static str> {
         let account = AccountKey { network: Network::Tiny, account: "me".into() };
         let facts = Facts { community, account: &account, may: model::may(community), live: true, me: "me", mine: None, audio: false, name: String::new() };
-        Page::ALL.into_iter().filter(|page| page.visible(&facts)).map(Page::label).collect()
+        Page::permitted(&facts).map(Page::label).collect()
+    }
+
+    #[test]
+    fn unavailable_lists_are_distinct_from_empty_lists_and_independent_audit_queries() {
+        let mut community = model::blank_community();
+        assert!(!Page::Invites.unavailable(&community));
+        assert!(!Page::Audit.unavailable(&community));
+        community.unavailable.push("invites".into());
+        assert!(Page::Invites.unavailable(&community));
+        assert!(!Page::Audit.unavailable(&community));
+        community.unavailable.push("audit".into());
+        assert!(Page::Audit.unavailable(&community));
+        community.capabilities.features.push(protocol::TINY_FEATURE_AUDIT_QUERY.into());
+        assert!(!Page::Audit.unavailable(&community));
+        community.unavailable.clear();
+        assert!(!Page::Invites.unavailable(&community));
     }
 
     #[test]
@@ -862,6 +992,7 @@ mod tests {
         modern.capabilities.features.push("first_run_setup".to_owned());
         assert_eq!(shown(&modern), ["Overview", "Members", "Audit log", "Privacy", "Sign-in & account", "Encryption"]);
         modern.access = Some(TinyAccess { permissions: TINY_ALL, rank: 3, ..TinyAccess::default() });
+        assert!(shown(&modern).contains(&"Roles") && shown(&modern).contains(&"Bans"));
         assert!(!shown(&modern).contains(&"Reports"), "reports needs the abuse_reports server feature");
         modern.capabilities.features.push("abuse_reports".to_owned());
         modern.capabilities.features.push("custom_emoji".to_owned());

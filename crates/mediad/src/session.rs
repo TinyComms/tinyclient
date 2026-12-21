@@ -123,7 +123,7 @@ pub struct Controls {
     /// The camera and the share the user asked for, and whether the one picture is watched.
     share: AtomicBool,
     /// The share's sound, on the Go Live audio SSRC. Off until a share asks for it.
-    share_sound: AtomicBool,
+    share_sound: Mutex<Option<crate::share_audio::Source>>,
     camera: AtomicBool,
     camera_preview: AtomicBool,
     watch: AtomicBool,
@@ -226,12 +226,12 @@ impl Controls {
         self.share.load(Ordering::Relaxed)
     }
 
-    pub fn set_share_sound(&self, on: bool) {
-        self.share_sound.store(on, Ordering::Relaxed);
+    pub(crate) fn set_share_sound(&self, source: Option<crate::share_audio::Source>) {
+        *lock(&self.share_sound) = source;
     }
 
-    pub fn share_sound(&self) -> bool {
-        self.share_sound.load(Ordering::Relaxed)
+    pub(crate) fn share_sound(&self) -> Option<crate::share_audio::Source> {
+        lock(&self.share_sound).clone()
     }
 
     pub fn set_camera(&self, on: bool) {

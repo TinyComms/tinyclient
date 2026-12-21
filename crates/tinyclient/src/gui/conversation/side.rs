@@ -987,13 +987,22 @@ impl Shell {
         }
         let open = self.open_with_space();
         let home = scope == Scope::Home;
-        let home_account = home.then(|| discord_home_target(self)).flatten();
+        // A disconnected account can still search its cached DMs. Keep the
+        // network request's connected-account policy separate.
+        let home_account = home.then(|| {
+            discord_home_target(self).or_else(|| {
+                self.snapshot.as_ref()?.accounts.iter()
+                    .find(|account| account.key.network == Network::Discord && account.link != Link::SignedOut)
+                    .map(|account| account.key.clone())
+            })
+        }).flatten();
         let (conversation, space) = if home {
             (None, None)
         } else {
             scope_filters(scope, open.as_ref().map(|(key, space)| (key, space.as_deref())))
         };
         let request = Request::SearchMessages {
+            home: home_account.clone(),
             conversation,
             network: home.then_some(Network::Discord),
             space,

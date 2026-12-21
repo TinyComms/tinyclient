@@ -697,6 +697,12 @@ pub enum Command {
         title: Option<String>,
         reply: Reply<String>,
     },
+    /// What a new group of these members (person ids or phone numbers) will be sent over, from
+    /// the chats the adapter has read with each of them. Nothing is created.
+    GroupTransport {
+        members: Vec<String>,
+        reply: Reply<protocol::GroupTransport>,
+    },
     /// Create a channel in a Space; record it and answer with its id.
     CreateChannel {
         space_id: String,
@@ -1908,12 +1914,13 @@ pub enum Command {
     /// the original a picture's viewer opened, and records each as the cache would. Telegram
     /// also takes it as what is on screen: a picture a message shows goes ahead of those that
     /// are not, even one no page has named yet. Others ignore it.
-    Wanted(Vec<String>),
+    Wanted { ids: Vec<String>, retry: bool, conversation: Option<Key> },
     /// A byte range `[start, end)` of files the player asked for (`Fetch { span }`), for
     /// progressive/ranged playback without downloading the entire file first.
     WantedSpan {
         ids: Vec<String>,
         span: (u64, u64),
+        conversation: Option<Key>,
     },
     /// The user stopped the download of this file (`Request::CancelDownload`). An adapter that
     /// fetches files over its own session stops at the piece on its way and keeps nothing of
@@ -2086,8 +2093,9 @@ pub enum Command {
     TelegramCallSignal { conversation_id: String, data: String },
     /// A device transfer: another device's login token (`auth.exportLoginToken` there), accepted
     /// on this account's own session (`auth.acceptLoginToken`), so the other device gets a
-    /// session of its own. Telegram only.
-    TelegramAcceptLoginToken { token: Vec<u8>, reply: Reply<()> },
+    /// session of its own. Answers whether the account has a two-step password, which the other
+    /// device must then be given before its sign-in finishes. Telegram only.
+    TelegramAcceptLoginToken { token: Vec<u8>, reply: Reply<bool> },
     /// Local speaking state changed in a Telegram group call (`speakingInGroupCallAction`).
     TelegramCallSpeaking { conversation_id: String, speaking: bool },
     /// Raises or lowers our hand in the active group call.
@@ -2260,6 +2268,7 @@ impl Command {
     pub fn unsupported(self, ctx: &Context) {
         match self {
             Command::Members { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
+            Command::GroupTransport { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::ResolveUsername { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
             Command::MembersAdd { reply, .. }
             | Command::MembersRemove { reply, .. }
@@ -4614,6 +4623,19 @@ pub fn accounts(network: Network, session: &str) -> Result<Vec<Signed>, String> 
     match found.iter().find(|signed| !safe(&signed.account)) {
         Some(bad) => Err(format!("{}: unusable account id {:?}", network.label(), bad.account)),
         None => Ok(found),
+    }
+}
+
+/// Two stored sessions of one network as one, for a device transfer that brings them one by one.
+/// `Err` when the network keeps one account per item (Signal, Google Messages, Telegram).
+pub fn fold(network: Network, existing: &str, fresh: &str) -> Result<String, String> {
+    match network {
+        Network::Slack => slack::combine(existing, fresh),
+        Network::Discord => discord::combine(existing, fresh),
+        Network::Teams => teams::combine(existing, fresh),
+        Network::Mattermost => mattermost::combine(existing, fresh),
+        Network::Tiny => tiny::combine(existing, fresh),
+        Network::Signal | Network::Messages | Network::Telegram => Err(format!("{} keeps one account per device.", network.label())),
     }
 }
 

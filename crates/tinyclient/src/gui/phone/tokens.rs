@@ -14,6 +14,16 @@ pub const SLOP: f32 = 10.;
 /// The strip that heads a pushed page, and the smallest thing a thumb is asked to hit.
 pub const NAV: f32 = 52.;
 pub const TOUCH: f32 = 44.;
+
+/// A word-sized control (Retry, Dismiss) on a phone: at least [`TOUCH`] wide, and `v` pt of
+/// padding above and below that a negative margin gives back, so a thumb reaches it while the
+/// line around it keeps its height. Unchanged on the desktop.
+pub fn reach<E: Styled>(el: E, v: f32) -> E {
+    if !super::active() {
+        return el;
+    }
+    el.min_w(px(TOUCH)).py(px(v)).my(px(-v)).flex().items_center().justify_center()
+}
 /// The gutter every list row, header and message shares.
 pub const GUTTER: f32 = 16.;
 

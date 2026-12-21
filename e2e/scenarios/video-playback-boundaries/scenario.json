@@ -1,0 +1,16 @@
+{
+  "id": "video-playback-boundaries",
+  "title": "Play a muxed WebM and continue through a short MP4 audio track",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The desktop player uses a separate mediad process.",
+    "ios": "The desktop player uses a separate mediad process."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

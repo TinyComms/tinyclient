@@ -439,17 +439,19 @@ pub(crate) fn categories_of(saved: &Saved) -> Vec<TinyCategory> {
     categories
 }
 
-/// Text channels from `GET /v1/channels`. A 403, 404 or unreadable answer leaves it empty and
-/// does not fail the page: an older server has no such route.
-pub(crate) fn channels_of(saved: &Saved) -> Vec<protocol::TinyChannel> {
+/// An older server has no channels route. A failed or partial refresh must
+/// never look like an authoritative deletion to the open conversation.
+pub(crate) fn channels_of(saved: &Saved) -> Result<Vec<protocol::TinyChannel>, &'static str> {
     match asked("GET", saved, "/v1/channels", None) {
         Ok((200, body)) => {
             let value = body.get("channels").cloned().unwrap_or(body);
-            let mut read: Vec<protocol::TinyChannel> = rows(value, "channels").unwrap_or_default();
-            read.truncate(LIST_MAX);
-            read
+            let (read, skipped) = protocol::tiny_rows(value).ok_or(UNREADABLE)?;
+            if skipped != 0 || read.len() > LIST_MAX { return Err(UNREADABLE); }
+            Ok(read)
         }
-        _ => Vec::new(),
+        Ok((403 | 404, _)) => Ok(Vec::new()),
+        Err(detail) => Err(detail),
+        _ => Err(UNREACHABLE),
     }
 }
 
@@ -1265,7 +1267,10 @@ pub(crate) fn channel_create(account: AccountKey, channel: protocol::TinyChannel
     // category (older servers default to 0, which ties and sorts by name).
     if channel.position.is_none() {
         let target_cat = channel.category_id.as_deref().filter(|id| !id.is_empty());
-        let existing = channels_of(&saved);
+        let existing = match channels_of(&saved) {
+            Ok(rows) => rows,
+            Err(detail) => return refused(detail),
+        };
         let next_pos = existing
             .iter()
             .filter(|ch| ch.category_id.as_deref() == target_cat)

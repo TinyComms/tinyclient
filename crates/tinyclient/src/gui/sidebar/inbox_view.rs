@@ -243,7 +243,7 @@ impl Shell {
             .children(super::super::components::row_badge(app));
         let picked = app.clone();
         list_row(("app", ix), theme::row_height(theme::ROW_ONE), selected, focused, content)
-            .map(|row| self.tap(row, crate::gui::phone::token(&["row", picked.key.network.label(), &picked.key.account, &picked.key.id]), Some(picked.clone()), move |this, _, cx| this.pick_row(&picked, cx), cx))
+            .map(|row| self.tap(row, crate::gui::phone::token(&["row", picked.key.network.label(), &picked.key.account, &picked.key.id]), Some(picked.clone()), move |this, window, cx| this.click_chat(&picked, window, cx), cx))
     }
 
     /// "Older conversations are in Discord · Slack": each opens that network's home.

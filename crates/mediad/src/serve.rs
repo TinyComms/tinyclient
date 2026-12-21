@@ -125,19 +125,22 @@ impl Call {
                 // What the share captures, chosen before the probe so the probe tries that one,
                 // and what it spends. Before a call is up the request is only noted: the voice
                 // tests ask then, and a headless run must not open a screen to answer them.
-                // Sound is stored before the share flag, so the stream thread that sees the
-                // share also sees whether its sound goes with it. Nothing here opens a loopback.
+                // Mute the old source before changing the picture. Publish sound only
+                // after a successful probe, together with the source it belongs to.
+                self.controls.set_share_sound(None);
                 if on {
-                    picture::choose_screen(screen);
+                    picture::choose_screen(screen.clone());
                     picture::choose_share_config(quality, resolution, fps);
                     picture::choose_cursor(show_cursor);
                 }
-                self.controls.set_share_sound(on && sound == Some(true));
                 let headless_tg = self.tg_group_active && out::var_os("TINYCLIENT_MEDIAD_AUDIO").is_some();
                 if on && (self.voice.is_some() || self.tiny.is_some()) && !headless_tg {
                     if let Err(words) = picture::probe_screen() {
                         return MediaResponse::Refused { detail: words };
                     }
+                }
+                if on && sound == Some(true) {
+                    self.controls.set_share_sound(Some(std::sync::Arc::new(screen)));
                 }
                 let was = self.video.share_encode;
                 self.video.share_encode = on;

@@ -122,8 +122,11 @@ impl Shell {
                         .items_center()
                         .gap(px(8.))
                         .when(!crate::gui::phone::active(), |bar| bar.child(self.strip_controls(window, cx)))
-                        .child(pane_title("Tiny server")),
+                        .child(pane_title(self.tiny_cached_name())),
                 );
+            if let Some(rows) = self.tiny_cached_rows(beside, cx) {
+                return strip.child(div().flex_1().min_h_0().child(rows));
+            }
             let Some(detail) = self.tiny_state.error.clone() else {
                 return strip.child(self.tiny_loading_pane(beside));
             };

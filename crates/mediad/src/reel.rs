@@ -876,7 +876,8 @@ fn read_vint_size(data: &[u8], at: &mut usize) -> Option<Option<u64>> {
     if width > 8 || *at + width > data.len() {
         return None;
     }
-    let mask = 0xFFu8 >> width;
+    // An eight-byte size has no payload bits in the first byte.
+    let mask = (0xFFu16 >> width) as u8;
     let mut val = u64::from(first & mask);
     let mut all_ones = (first & mask) == mask;
     for &b in &data[*at + 1..*at + width] {
@@ -1611,6 +1612,19 @@ pub fn frames_command(args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_eight_byte_sizes_strip_the_marker_and_recognize_unknown_lengths() {
+        for (encoded, expected) in [
+            ([1, 0, 0, 0, 0, 0, 0, 79], Some(79)),
+            ([1, 255, 255, 255, 255, 255, 255, 255], None),
+        ] {
+            let mut at = 0;
+            assert_eq!(read_vint_size(&encoded, &mut at), Some(expected));
+            assert_eq!(at, 8);
+        }
+        assert_eq!(read_vint_size(&[1, 0, 0], &mut 0), None);
+    }
 
     #[test]
     fn a_box_with_an_impossible_size_ends_the_walk() {

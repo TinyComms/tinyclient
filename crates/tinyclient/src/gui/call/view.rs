@@ -967,6 +967,7 @@ impl Shell {
                 }
                 let (grid_seats, roster_seats) =
                     stage::partition_stage(&stage.seats, &streams, me, stage::STAGE_GRID_CAP);
+                let avail_w = avail_w - crate::gui::components::scroll::gutter();
                 let size = if stage.key.network == Network::Tiny && !streams.is_empty() {
                     let count = grid_seats.len() + streams.iter().filter(|s| s.share).count();
                     let (w, h) = gallery_size(avail_w, avail_h, count);
@@ -1099,6 +1100,7 @@ impl Shell {
             }
             Some(Focus::Person(focus)) if stage.key.network != Network::Tiny
                 || !stage.seats.iter().any(|seat| seat.id == *focus && seat.camera) => {
+                let avail_w = avail_w - crate::gui::components::scroll::gutter();
                 let big_size = Size::Big((avail_w - 2. * STAGE_PAD).clamp(160., FOCUS_W));
                 let big = stage
                     .seats

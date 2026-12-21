@@ -1,0 +1,16 @@
+{
+  "id": "tiny-phone-channels",
+  "title": "Keep a narrow desktop window in the desktop layout when opening a Tiny channel",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "Android uses the handheld layout and has no desktop window minimum.",
+    "ios": "iOS uses the handheld layout and has no desktop window minimum."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

@@ -1096,8 +1096,7 @@ impl Pane {
             None if self.window.messages.is_empty() => row.child("Loading messages…"),
             None => row.child("Loading earlier messages…"),
             Some(_) => row.child(if self.window.messages.is_empty() { "Couldn't load messages ·" } else { "Couldn't load earlier messages ·" }).child(
-                div()
-                    .id("older-retry")
+                tokens_phone::reach(div().id("older-retry"), 14.)
                     .text_color(theme::accent_text())
                     .cursor_pointer()
                     .child("Retry")
@@ -1139,8 +1138,7 @@ impl Pane {
                         .child(words),
                 )
                 .child(
-                    div()
-                        .id("history-retry")
+                    tokens_phone::reach(div().id("history-retry"), 14.)
                         .flex_none()
                         .type_small()
                         .text_color(theme::accent_text())
@@ -2838,7 +2836,7 @@ impl Pane {
                             })),
                     ),
             )
-            .child(crate::gui::components::scroll::scroll_content(("code-scroll-frame", block), body.pb(px(10.)).child(
+            .child(crate::gui::components::scroll::scroll_content(("code-scroll-frame", block), body.pb(px(if phone { 10. } else { 0. })).child(
                 div()
                     .type_code()
                     .when(phone, |code| code.text_size(px(tokens_phone::scaled(14.))).line_height(px(tokens_phone::scaled(20.))))
@@ -3769,7 +3767,7 @@ impl Pane {
                 )
                 .child(crate::gui::components::scroll::scroll_content(
                     ("tp-scroll-frame", block_id),
-                    body.pb(px(14.)).child(
+                    body.pb(px(if crate::gui::phone::active() { 14. } else { 0. })).child(
                         div()
                             .type_code()
                             .when(phone, |code| code.text_size(px(tokens_phone::scaled(14.))).line_height(px(tokens_phone::scaled(20.))))
@@ -5728,6 +5726,13 @@ impl Pane {
                     this.open_reactors(open, ix, is_burst, at, window, cx);
                 })
             });
+            // A finger's right click is its long press.
+            let held = (phone && (named || can_reactors)).then(|| {
+                let open = message.clone();
+                cx.listener(move |this: &mut Pane, event: &gpui::LongPressEvent, window, cx| {
+                    this.open_reactors(open.clone(), ix, is_burst, event.start_position, window, cx);
+                })
+            });
             let built = if is_burst {
                 let (base_chip, accent) = burst_chip(("chip", chip_ix).into(), mine, &reaction.burst_colors);
                 let count = div()
@@ -5778,6 +5783,7 @@ impl Pane {
                         }))
                     })
                     .when_some(list, |chip, list| chip.on_mouse_down(MouseButton::Right, list))
+                    .when_some(held, |chip, held| chip.relative().child(crate::gui::phone::long_press(held)))
                     .when(!clickable, |chip| chip.cursor_default()),
             );
         }
@@ -6091,8 +6097,7 @@ impl Pane {
         let (again, drop) = ((key.clone(), client_id.clone()), (key, client_id));
         let actions = div().min_w_0().max_w(px(MEASURE)).flex().flex_wrap().items_center().gap(px(10.))
             .child(
-                div()
-                    .id("retry")
+                tokens_phone::reach(div().id("retry"), 14.)
                     .flex_none()
                     .ml(px(19.))
                     .font_weight(theme::SEMIBOLD)
@@ -6106,8 +6111,7 @@ impl Pane {
                     })),
             )
             .child(
-                div()
-                    .id("discard")
+                tokens_phone::reach(div().id("discard"), 14.)
                     .flex_none()
                     .text_color(theme::text_soft())
                     .cursor_pointer()
@@ -6135,8 +6139,7 @@ impl Pane {
         }
         let conversation = self.key()?.clone();
         let message_id = message.id.clone();
-        let dismiss = div()
-            .id(name_id("dismiss", &message.id))
+        let dismiss = tokens_phone::reach(div().id(name_id("dismiss", &message.id)), 14.)
             .flex_none()
             .cursor_pointer()
             .text_color(tokens::link())

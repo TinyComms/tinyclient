@@ -616,8 +616,7 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
     let mut sending_share = false;
     let mut share_noted = false;
     let mut camera_noted = false;
-    let mut share_audio_cap: Option<Box<dyn share_audio::Pull>> = None;
-    let mut share_audio_wanted = false;
+    let mut share_audio_cap = share_audio::Capture::default();
     let mut cam_reasm = VideoReassembler::default();
     let mut share_reasm = VideoReassembler::default();
     let mut video_frame_id = 1u32;
@@ -786,21 +785,10 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
         }
 
         // Shared screen/window loopback audio capture (`#448`, WASAPI / ScreenCaptureKit / PipeWire + echo subtraction).
-        let want_share_sound = sending_share && controls.share_sound();
-        if want_share_sound != share_audio_wanted {
-            share_audio_wanted = want_share_sound;
-            if want_share_sound {
-                match share_audio::open(crate::picture::chosen_screen().as_deref()) {
-                    Ok(cap) => share_audio_cap = Some(cap),
-                    Err(detail) => {
-                        tracing::warn!("mediad: telegram share audio unavailable: {detail}");
-                        share_audio_cap = None;
-                        out::send(&MediaResponse::Notice { detail });
-                    }
-                }
-            } else {
-                share_audio_cap = None;
-            }
+        let source = if sending_share { controls.share_sound() } else { None };
+        if let Err(detail) = share_audio_cap.select(source, share_audio::open) {
+            tracing::warn!("mediad: telegram share audio unavailable: {detail}");
+            out::send(&MediaResponse::Notice { detail });
         }
 
         let preview_camera = !want_camera && controls.camera_preview();
@@ -854,7 +842,7 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
                     if !share_noted {
                         share_noted = true;
                         controls.set_share(false);
-                        controls.set_share_sound(false);
+                        controls.set_share_sound(None);
                         out::send(&MediaResponse::Notice { detail: words });
                         out::send(&MediaResponse::Sending { share: false, camera: sending_camera });
                     }
@@ -878,7 +866,7 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
         if let Some(speaking) = step.speaking {
             out::send(&MediaResponse::Speaking { user_id: join.user_id.clone(), speaking });
         }
-        let share_pcm = share_audio_cap.as_mut().and_then(|cap| cap.pull());
+        let share_pcm = share_audio_cap.pull().filter(|_| share_audio_cap.current(controls.share_sound().as_ref()));
         if let Some(addr) = remote_addr {
             for early in step.early {
                 if let Some(len) = encoder.encode(&early, &mut opus_buf) {
