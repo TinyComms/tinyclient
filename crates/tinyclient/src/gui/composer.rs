@@ -79,7 +79,7 @@ use protocol::{
     Message, MessageKind, Network, OutgoingFile, Page, Person, Pick, RecordRequest, RecordState, ReplyKeyboard, Request, Response,
     SendState, DRAFT_LIMIT,
 };
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -924,6 +924,8 @@ pub struct Composer {
     typing: Entity<TypingRow>,
     shell: WeakEntity<Shell>,
     hub: Hub,
+    /// Networks whose formatting toolbar has been logged once, for the lab's drivers.
+    toolbar_said: RefCell<HashSet<Network>>,
     media_seen: u64,
     thread: bool,
     target: Option<Target>,
@@ -1214,6 +1216,7 @@ impl Composer {
             shell,
             media_seen: hub.media_rev(),
             hub,
+            toolbar_said: RefCell::new(HashSet::new()),
             thread,
             target: None,
             drafts: HashMap::new(),
@@ -5634,6 +5637,21 @@ impl Composer {
             format::active(input.text(), input.selection())
         };
         let groups = format::toolbar_groups(network);
+        if !groups.is_empty() {
+            if let Some(card) = self.anchors.card.get().filter(|b| f32::from(b.size.width) > 0.) {
+                if self.toolbar_said.borrow_mut().insert(network) {
+                    let controls: usize = groups.iter().map(Vec::len).sum();
+                    tracing::info!(
+                        "tinyclient: {} composer: formatting toolbar with {controls} controls at {},{},{},{}",
+                        network.word(),
+                        f32::from(card.origin.x),
+                        f32::from(card.origin.y),
+                        f32::from(card.size.width),
+                        f32::from(card.size.height),
+                    );
+                }
+            }
+        }
         let btn_size = card_control();
         let icon_size = if phone { 18. } else { 15. };
         let mut bar = div()

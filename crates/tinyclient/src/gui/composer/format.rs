@@ -63,11 +63,14 @@ impl Active {
 /// Whether `network` supports formatting `kind` in its outgoing messages.
 pub(in crate::gui) fn supports(network: Network, kind: Kind) -> bool {
     match network {
-        Network::Messages | Network::Mattermost => false,
+        Network::Messages => false,
         Network::Discord | Network::Tiny => true,
         Network::Slack => !matches!(kind, Kind::Spoiler),
         Network::Telegram => !matches!(kind, Kind::BulletList | Kind::OrderedList),
         Network::Teams => !matches!(kind, Kind::Underline | Kind::Spoiler),
+        // Mattermost writes markdown, and in its dialect `__x__` is bold and `||` is nothing,
+        // so underline and spoiler have no markers to bind to.
+        Network::Mattermost => !matches!(kind, Kind::Underline | Kind::Spoiler),
         Network::Signal => matches!(
             kind,
             Kind::Bold | Kind::Italic | Kind::Strike | Kind::Code | Kind::Spoiler
@@ -77,7 +80,7 @@ pub(in crate::gui) fn supports(network: Network, kind: Kind) -> bool {
 
 /// Whether `network` supports any composer formatting at all.
 pub(in crate::gui) fn supports_any(network: Network) -> bool {
-    !matches!(network, Network::Messages | Network::Mattermost)
+    !matches!(network, Network::Messages)
 }
 
 /// Toolbar button metadata for one formatting action.
@@ -424,6 +427,13 @@ pub(in crate::gui) fn prove_toolbar() -> Result<(), &'static str> {
     }
     if supports(Network::Teams, Kind::Underline) || supports(Network::Teams, Kind::Spoiler) {
         return Err("Teams toolbar did not filter out unsupported styles");
+    }
+    if supports(Network::Mattermost, Kind::Underline) || supports(Network::Mattermost, Kind::Spoiler) {
+        return Err("Mattermost toolbar did not filter out unsupported styles");
+    }
+    let mattermost_count: usize = toolbar_groups(Network::Mattermost).iter().map(Vec::len).sum();
+    if mattermost_count != 9 {
+        return Err("Mattermost toolbar did not filter to its 9 supported styles");
     }
     let signal_count: usize = toolbar_groups(Network::Signal).iter().map(Vec::len).sum();
     if signal_count != 5 {
@@ -1608,6 +1618,19 @@ mod tests {
         assert!(!supports(Network::Teams, Kind::Underline));
         assert!(!supports(Network::Teams, Kind::Spoiler));
         assert!(supports(Network::Teams, Kind::BulletList));
+
+        // Mattermost's markdown is the composer's dialect minus underline and spoiler:
+        // `__x__` is bold there and `||` is nothing.
+        assert!(!supports(Network::Mattermost, Kind::Underline));
+        assert!(!supports(Network::Mattermost, Kind::Spoiler));
+        assert!(supports(Network::Mattermost, Kind::Bold));
+        assert!(supports(Network::Mattermost, Kind::BulletList));
+        let mattermost: Vec<Kind> = toolbar_groups(Network::Mattermost)
+            .into_iter()
+            .flatten()
+            .map(|b| b.kind)
+            .collect();
+        assert_eq!(mattermost.len(), 9);
 
         let signal: Vec<Kind> = toolbar_groups(Network::Signal)
             .into_iter()

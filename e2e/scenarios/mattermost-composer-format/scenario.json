@@ -1,0 +1,16 @@
+{
+  "id": "mattermost-composer-format",
+  "title": "A Mattermost conversation's composer shows the formatting toolbar",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "Phone drivers are a later pass; the desktop composer carries the proof.",
+    "ios": "Phone drivers are a later pass; the desktop composer carries the proof."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}
