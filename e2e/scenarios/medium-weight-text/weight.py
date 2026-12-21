@@ -9,8 +9,10 @@ run into each other.
 
 `stroke` is the mean width of one stroke crossing, in pixels: along each pixel row through the
 middle of a line, a run of inked pixels is one crossing of a stem or a bowl, and its width is the
-sum of the coverage of its pixels. Strokes that run into each other make one wide crossing. Coverage is measured against the line's own background and
-darkest pixel, so the color and the theme do not change it.
+sum of the coverage of its pixels. Strokes that run into each other make one wide crossing.
+Coverage is measured against the line's own background and darkest pixel, so the exact text
+color does not change it. The text must be darker than the card, though: the driver opens the
+profile in the Light (Paper) theme whatever the host's Windows theme.
 
     python weight.py capture.png         prints what it found and the Medium/Semibold ratio
     python weight.py --json capture.png  the same as one JSON object, for the driver
@@ -53,7 +55,7 @@ def card_columns(cap):
         if best and best[1] - best[0] > cap.width // 5:
             spans[best] = spans.get(best, 0) + 1
     if not spans:
-        raise ValueError("no sign-in card found")
+        raise ValueError("no light sign-in card found: is the window in the Light theme?")
     # Rows through text break the run; the most common span is the card's empty background.
     (left, right), _ = max(spans.items(), key=lambda item: (item[1], item[0][1] - item[0][0]))
     return left, right
@@ -69,6 +71,11 @@ def card_rows(cap, left, right):
         if statistics.median(line) < statistics.median(above) - 4 and max(line) - min(line) < 6:
             dividers.append(y)
     rows = [(a + 1, b) for a, b in zip(dividers, dividers[1:]) if b - a > 20]
+    # The card's bottom edge is not found as a divider, so the last band can run on past the card
+    # to the next line below it, or to the window's edge: only bands as tall as a row are rows.
+    if rows:
+        usual = statistics.median(b - a for a, b in rows)
+        rows = [(a, b) for a, b in rows if b - a < 1.5 * usual]
     if len(rows) < 3:
         raise ValueError(f"expected the card's network rows, found {rows}")
     return rows

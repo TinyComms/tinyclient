@@ -40,11 +40,35 @@ function Answers {
 function Stop-Mine {
     foreach ($id in $script:started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
 }
+# What the app takes from Windows and draws differently: High Contrast (the app turns its own on,
+# and no preference turns it off) and font smoothing (ClearType or grayscale).
+function Host-Rendering {
+    Add-Type -Namespace E2E -Name Spi -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SystemParametersInfoW(uint action, uint param, ref int value, uint ini);
+[DllImport("user32.dll")] public static extern bool SystemParametersInfoW(uint action, uint param, int[] value, uint ini);
+'@
+    $smoothing = 0; $type = 0
+    [void][E2E.Spi]::SystemParametersInfoW(0x004A, 0, [ref]$smoothing, 0)   # SPI_GETFONTSMOOTHING
+    [void][E2E.Spi]::SystemParametersInfoW(0x200A, 0, [ref]$type, 0)        # SPI_GETFONTSMOOTHINGTYPE
+    $hc = [int[]]@(16, 0, 0, 0)                                             # HIGHCONTRASTW, 64-bit layout
+    [void][E2E.Spi]::SystemParametersInfoW(0x0042, 16, $hc, 0)              # SPI_GETHIGHCONTRAST
+    [pscustomobject]@{
+        smoothing     = if ($smoothing -eq 0) { 'off' } elseif ($type -eq 2) { 'ClearType' } else { 'grayscale' }
+        high_contrast = ($hc[1] -band 1) -ne 0
+    }
+}
 
 try {
     Remove-Item -Recurse -Force $Data -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $Data | Out-Null
     $env:TINYCLIENT_DIR = $Data
+    # weight.py reads dark text on the light card, so the profile is Light (Paper) whatever the
+    # host's Windows theme, as shell.prefs holds it (tab separated), before the window opens.
+    [IO.File]::WriteAllText((Join-Path $Data 'shell.prefs'), "appearance`tlight`nlight_theme`tpaper`n", $utf8)
+    $hostDraw = Host-Rendering
+    Step ("the host draws with font smoothing {0} and Windows High Contrast {1}" -f $hostDraw.smoothing,
+        $(if ($hostDraw.high_contrast) { 'on: the app follows it, so the Paper theme cannot be measured' } else { 'off' })) (-not $hostDraw.high_contrast)
+    if ($hostDraw.high_contrast) { throw 'Windows High Contrast is on' }
     $chatd = Start-Process -PassThru -WindowStyle Hidden -FilePath (Join-Path $AppDir 'chatd.exe') -WorkingDirectory $Data `
         -RedirectStandardOutput (Join-Path $Out 'chatd.out.log') -RedirectStandardError (Join-Path $Out 'chatd.err.log')
     $started += $chatd.Id
@@ -68,12 +92,13 @@ try {
     Step 'the sign-in page is on screen' $shown $shot
     if (-not $shown) { throw 'no window' }
 
-    $read = & python (Join-Path $PSScriptRoot 'weight.py') --json (Join-Path $Out $shot) 2>&1 | Out-String
+    # Through cmd, so that under 'Stop' Python's traceback is read as text and not thrown at its first line.
+    $read = & cmd /c "python `"$(Join-Path $PSScriptRoot 'weight.py')`" --json `"$(Join-Path $Out $shot)`" 2>&1" | Out-String
     Write-Host $read.Trim()
     $weights = $null
     try { $weights = $read | ConvertFrom-Json } catch { }
     Step 'the network names and their Sign in labels are found' ($null -ne $weights) $shot
-    if ($null -eq $weights) { throw 'weight.py could not read the window' }
+    if ($null -eq $weights) { throw "weight.py could not read the window: $(($read.Trim() -split "`n")[-1].Trim())" }
     $ratio = [double]$weights.ratio
     $words = [string]::Format([Globalization.CultureInfo]::InvariantCulture,
         'Medium Sign in labels draw {0:N2}x as heavy as the Semibold names, under {1:N2}', $ratio, $Limit)
