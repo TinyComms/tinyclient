@@ -7800,13 +7800,46 @@ impl Focusable for Composer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusAction {
+    Focus,
+    Blur,
+    Keep,
+}
+
+/// Decides what the composer's render pass should do to window focus.
+/// The input is in the tree only when `drawn` is true (`can_type()`): the locked bar replaces the
+/// card otherwise. Keeping focus on an element outside the tree swallows window shortcuts, so any
+/// render where the input is not drawn blurs it — even when `focus_next` is false (for example,
+/// when a late `SendRules` response locks a conversation that already held focus).
+fn focus_action(blur_next: bool, focus_next: bool, drawn: bool, input_focused: bool) -> FocusAction {
+    if blur_next {
+        FocusAction::Blur
+    } else if focus_next {
+        if drawn {
+            FocusAction::Focus
+        } else if input_focused {
+            FocusAction::Blur
+        } else {
+            FocusAction::Keep
+        }
+    } else if !drawn && input_focused {
+        FocusAction::Blur
+    } else {
+        FocusAction::Keep
+    }
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.input.focus_handle(cx);
-        if std::mem::take(&mut self.blur_next) {
-            window.blur(cx);
-        } else if std::mem::take(&mut self.focus_next) {
-            window.focus(&focus, cx);
+        let blur_next = std::mem::take(&mut self.blur_next);
+        let focus_next = std::mem::take(&mut self.focus_next);
+        let drawn = self.can_type();
+        match focus_action(blur_next, focus_next, drawn, focus.is_focused(window)) {
+            FocusAction::Focus => window.focus(&focus, cx),
+            FocusAction::Blur => window.blur(cx),
+            FocusAction::Keep => {}
         }
         let conversation = self.target.as_ref().filter(|target| self.locked_for(target).is_none()).map(|target| target.key.clone());
         let active = window.is_window_active();
@@ -9442,5 +9475,23 @@ mod tests {
         assert!(discord > signal, "discord ({discord}) should need more room than signal ({signal})");
         assert!(discord < 550., "discord single toolbar should fit normal desktop panes: {discord}");
         assert!(signal < 360., "signal single toolbar should stay compact: {signal}");
+    }
+
+    #[test]
+    fn late_lock_while_focused_blurs_input_so_shortcuts_keep_working() {
+        // Explicit blur always blurs.
+        assert_eq!(focus_action(true, false, true, true), FocusAction::Blur);
+        // Opening a writable conversation focuses the input.
+        assert_eq!(focus_action(false, true, true, false), FocusAction::Focus);
+        // Opening a locked conversation blurs an already-focused input, and leaves other focus alone.
+        assert_eq!(focus_action(false, true, false, true), FocusAction::Blur);
+        assert_eq!(focus_action(false, true, false, false), FocusAction::Keep);
+        // A late SendRules lock arrives after focus_next was already consumed: the focused input
+        // disappears from the tree and must be blurred so window shortcuts are not swallowed.
+        assert_eq!(focus_action(false, false, false, true), FocusAction::Blur);
+        // When focus is elsewhere (e.g. search or sidebar), locking the composer leaves it alone.
+        assert_eq!(focus_action(false, false, false, false), FocusAction::Keep);
+        // Normal focused render while writable stays focused.
+        assert_eq!(focus_action(false, false, true, true), FocusAction::Keep);
     }
 }
