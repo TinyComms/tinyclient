@@ -267,6 +267,21 @@ fn aimed_at<T>(mut fields: impl Iterator<Item = (Option<Key>, T)>, key: &Key) ->
     fields.find(|(target, _)| target.as_ref() == Some(key)).map(|(_, field)| field)
 }
 
+/// While switching chats, the shell, snapshot and input can still refer to
+/// different rows. Never route a press to the previous draft.
+fn picked_chat<'a>(
+    picked: &Key,
+    selected: Option<&Key>,
+    open: Option<&'a Conversation>,
+    phone: bool,
+    gated: bool,
+) -> Option<&'a Conversation> {
+    open.filter(|row| {
+        !phone && !gated && selected == Some(picked) && &row.key == picked
+            && row.special != protocol::Special::Service && row.kind != ConversationKind::Forum
+    })
+}
+
 /// Slack has no reply outside a thread, so its composer has no reply mode.
 fn replies_inline(network: Network) -> bool {
     network != Network::Slack
@@ -366,6 +381,7 @@ pub(crate) fn format_ban_until(until: i64, now: i64) -> String {
 /// Where the composer writes to.
 #[derive(Clone, PartialEq)]
 struct Target {
+    topic: String,
     key: Key,
     title: String,
     kind: ConversationKind,
@@ -413,6 +429,12 @@ enum Locked {
 }
 
 impl Target {
+    fn can_edit(&self, message: &Message, at: i64) -> bool {
+        editable(message) && super::conversation::message_edit_allowed(
+            message, self.key.network, &self.can, self.kind, self.special, &self.topic, at,
+        )
+    }
+
     fn locked(&self) -> Option<Locked> {
         match (self.link, self.kind) {
             (Link::SignedOut, _) => Some(Locked::SignedOut),
@@ -443,7 +465,7 @@ impl Target {
 }
 
 /// What was typed, the mentions in it, and the files staged with it.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Draft {
     text: String,
     subject: String,
@@ -455,7 +477,31 @@ struct Draft {
     reply: Option<Reply>,
 }
 
+// A handoff can put two different composers' files in the same tray.
+fn next_chip_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn finish_conversion(files: &mut [Staged], id: u64, jpeg: &Option<PathBuf>) -> bool {
+    let Some(chip) = files.iter_mut().find(|chip| chip.id == id) else { return false };
+    chip.converting = false;
+    chip.converted.clone_from(jpeg);
+    true
+}
+
 impl Draft {
+    /// An earlier visit can have identical contents. Only the same submission
+    /// can release its send lock, and only unchanged contents can be acted on.
+    fn finish_action(pending: &mut Option<Rc<Draft>>, sending: &mut bool, sent: &Rc<Draft>, current: &Draft) -> bool {
+        if pending.take_if(|request| Rc::ptr_eq(request, sent)).is_none() {
+            return false;
+        }
+        *sending = false;
+        sent.as_ref() == current
+    }
+
     /// A send went while this draft was parked. The reply it carried went with it; one chosen
     /// since is the next message's and stays.
     fn reply_went(&mut self, sent: Option<&str>) {
@@ -598,10 +644,22 @@ struct ThreadSettings {
     confirm_delete: bool,
 }
 
+/// What Save actually submitted. Its identity also distinguishes a canceled edit
+/// from a second edit of the same message while the first answer is in flight.
+#[derive(Clone)]
+struct EditSave {
+    text: String,
+    tokens: Vec<Token>,
+    files: Vec<Staged>,
+    attachments: Vec<(String, String)>,
+}
+
 struct Editing {
-    id: String,
+    message: Box<Message>,
+    pending: Option<Rc<EditSave>>,
     /// The message as it was put in the field: saving this unchanged is a cancel.
     original: String,
+    original_tokens: Vec<Token>,
     /// Removable attachments present when edit mode started: `(file_id, display_name)`.
     original_attachments: Vec<(String, String)>,
     /// Remaining attachments kept by the user during this edit.
@@ -612,6 +670,66 @@ struct Editing {
     /// What was in the field before, and the reply it was for. Back on save or cancel.
     stash: Draft,
     reply: Option<Reply>,
+}
+
+/// The ordinary draft and its optional unfinished edit have one owner. Move the
+/// pending save identity with them, even when the old window is about to close.
+struct Handoff {
+    draft: Draft,
+    edit: Option<(Editing, Draft)>,
+    pending_file: Option<String>,
+    scans: Vec<Outgoing>,
+}
+
+impl Handoff {
+    fn take(key: &Key, draft: Draft, parked: &mut HashMap<Key, (Editing, Draft)>) -> Self {
+        Self { draft, edit: parked.remove(key), pending_file: None, scans: Vec::new() }
+    }
+
+    fn install(self, key: &Key, parked: &mut HashMap<Key, (Editing, Draft)>) -> Draft {
+        if let Some(edit) = self.edit {
+            parked.insert(key.clone(), edit);
+        }
+        self.draft
+    }
+
+    fn resume(mut self) -> (Draft, Option<Editing>) {
+        if let Some((mut edit, revision)) = self.edit {
+            edit.reply = self.draft.reply.take();
+            edit.stash = self.draft;
+            (revision, Some(edit))
+        } else {
+            (self.draft, None)
+        }
+    }
+}
+
+impl Editing {
+    fn original_matches(&self, text: &str, tokens: &[Token]) -> bool {
+        text == self.original && tokens == self.original_tokens
+    }
+
+    fn awaiting(&self, save: &Rc<EditSave>) -> bool {
+        self.pending.as_ref().is_some_and(|pending| Rc::ptr_eq(pending, save))
+    }
+
+    fn answer_away(&mut self, save: &EditSave, revision: &mut Draft, refused: Option<(String, Tone)>) -> bool {
+        revision.note = refused;
+        if revision.note.is_some() {
+            self.pending = None;
+            return false;
+        }
+        self.accept(save, &revision.text, &revision.tokens, &revision.files)
+    }
+
+    /// A newer revision stays in the editor, based on the now-saved revision.
+    fn accept(&mut self, save: &EditSave, text: &str, tokens: &[Token], files: &[Staged]) -> bool {
+        self.pending = None;
+        self.original.clone_from(&save.text);
+        self.original_tokens.clone_from(&save.tokens);
+        self.original_attachments.clone_from(&save.attachments);
+        text == save.text && tokens == save.tokens && files == save.files && self.attachments == save.attachments
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -744,8 +862,42 @@ fn supports_formatting(network: Network) -> bool {
     format::supports_any(network)
 }
 
-/// Minimum composer dock width (in pt) required to lay out the leading action, all formatting
-/// button groups, and the right-hand send controls on a single unified bottom toolbar row.
+/// Keep a long SIM or channel label from pushing Send out of the card.
+const SEND_AS_WIDTH: f32 = 76.;
+
+/// Two SIMs can have the same carrier. Keep the last digits of the already masked
+/// number visible even when neither carrier name would fit in the control.
+fn sender_label(network: Network, sender: &protocol::SendAs) -> String {
+    if network == Network::Messages {
+        if let Some((_, masked)) = sender.detail.rsplit_once('·') {
+            // Messages preserves the country code and only the final two digits.
+            let mut digits = masked.chars().rev().take_while(|&c| c != '•').filter(char::is_ascii_digit);
+            if let (Some(last), Some(previous)) = (digits.next(), digits.next()) {
+                return format!("••{previous}{last}");
+            }
+        }
+    }
+    sender.label.clone()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormatLayout {
+    Inline,
+    Separate,
+    Hidden,
+}
+
+fn format_layout(phone: bool, thread: bool, expanded: bool, card_width: f32, inline_width: f32) -> FormatLayout {
+    if phone && !expanded {
+        FormatLayout::Hidden
+    } else if !phone && !thread && card_width >= inline_width {
+        FormatLayout::Inline
+    } else {
+        FormatLayout::Separate
+    }
+}
+
+/// Minimum card width including its border, toolbar padding, and the spacer before Send.
 pub(super) fn unified_toolbar_min_width(
     network: Network,
     has_leading: bool,
@@ -756,13 +908,14 @@ pub(super) fn unified_toolbar_min_width(
     let groups = format::toolbar_groups(network);
     let buttons: usize = groups.iter().map(Vec::len).sum();
     let dividers = groups.len().saturating_sub(1);
-    let inner_gaps = buttons.saturating_sub(groups.len());
-    let fmt_w = buttons as f32 * theme::CONTROL + inner_gaps as f32 * 1. + dividers as f32 * 7.;
+    // Dividers are children of the flex row too, with a 1 pt gap on each side.
+    let gaps = (buttons + dividers).saturating_sub(1);
+    let fmt_w = buttons as f32 * theme::CONTROL + gaps as f32 + dividers as f32 * 7.;
     let left_w = if has_leading { theme::CONTROL + 9. } else { 0. };
-    let right_count = usize::from(has_smile) + usize::from(has_mic) + 1;
-    let right_w = right_count as f32 * (theme::CONTROL + 4.) + if has_sim { 76. } else { 0. };
-    // Horizontal padding (12) + breathing room between format groups and right actions (12).
-    left_w + fmt_w + right_w + 24.
+    let sim_w = if has_sim { SEND_AS_WIDTH + 4. } else { 0. };
+    let smile_w = if has_smile { theme::CONTROL + if has_mic { 2. } else { 4. } } else { 0. };
+    let mic_w = if has_mic { theme::CONTROL + 4. } else { 0. };
+    2. + 12. + left_w + fmt_w + 6. + sim_w + smile_w + mic_w + theme::CONTROL
 }
 
 pub struct Composer {
@@ -779,7 +932,7 @@ pub struct Composer {
     drafts: HashMap<Key, Draft>,
     /// A draft handed over by the composer that owned this conversation. The
     /// next aim at that key shows it, ahead of what this composer remembered.
-    incoming: Option<(Key, Draft)>,
+    incoming: Option<Key>,
     draft_order: VecDeque<Key>,
     /// The draft chatd holds for this conversation, as far as this window knows.
     saved: String,
@@ -794,9 +947,13 @@ pub struct Composer {
     seen: String,
     reply: Option<Reply>,
     editing: Option<Editing>,
+    /// An edit belongs to its conversation, separate from its ordinary draft.
+    parked_edits: HashMap<Key, (Editing, Draft)>,
     /// One line under the card, until the text changes: why something did not happen.
     caption: Option<(String, Tone)>,
     sending: bool,
+    /// A broadcast count or slash command tied to this visit to the dock.
+    pending_action: Option<Rc<Draft>>,
     /// A join is already on its way. Another click does not send a second one.
     joining: bool,
     /// Which click `joining` belongs to. A late answer for an older click does not clear a newer one.
@@ -814,11 +971,11 @@ pub struct Composer {
     blur_next: bool,
     // Files.
     tray: Vec<Staged>,
-    next_chip: u64,
     chip_menu: Option<u64>,
     /// The chip whose description is being typed, and the field.
     alt_for: Option<(u64, Entity<TextInput>)>,
     thumbs: Images,
+    video_posters: tray::VideoPosters,
     drag: Option<DragOver>,
     // The picker and `:`.
     picking: Option<Picking>,
@@ -838,6 +995,7 @@ pub struct Composer {
     counts: HashMap<Key, (Option<u32>, Option<u32>)>,
     send_menu: bool,
     actions_menu: bool,
+    phone_format_open: bool,
     mic_menu: bool,
     subject_open: bool,
     /// The day whose hours are open in the send menu. None: the presets and the days.
@@ -871,7 +1029,7 @@ pub struct Composer {
     held_files: crate::tiny_attach::Holds<Outgoing>,
     /// A Tiny file client id whose verdict may arrive before the send ack. Cleared once that
     /// ack opens the hold (the id is in flight from then) or the send does not hold.
-    pending_file: Option<(Key, String)>,
+    pending_files: HashMap<Key, String>,
     /// Inline poll creation form when the user clicks "Create poll".
     poll_composer: Option<PollComposer>,
     /// Inline location / live-location sharing panel on Telegram (#452).
@@ -1072,8 +1230,10 @@ impl Composer {
             seen: String::new(),
             reply: None,
             editing: None,
+            parked_edits: HashMap::new(),
             caption: None,
             sending: false,
+            pending_action: None,
             joining: false,
             join_epoch: 0,
             undo_join: None,
@@ -1084,11 +1244,11 @@ impl Composer {
             focus_next: false,
             blur_next: false,
             tray: Vec::new(),
-            next_chip: 1,
             chip_menu: None,
             alt_for: None,
             // Chips and the `:` list are small: each moving one holds little.
             thumbs: Images::with_limits(crate::frames::SMALL),
+            video_posters: tray::VideoPosters::default(),
             drag: None,
             picking: None,
             colon: None,
@@ -1101,6 +1261,7 @@ impl Composer {
             counts: HashMap::new(),
             send_menu: false,
             actions_menu: false,
+            phone_format_open: false,
             mic_menu: false,
             subject_open: false,
             schedule_day: None,
@@ -1115,7 +1276,7 @@ impl Composer {
             note: None,
             held_voice: None,
             held_files: crate::tiny_attach::Holds::default(),
-            pending_file: None,
+            pending_files: HashMap::new(),
             poll_composer: None,
             location_composer: None,
             thread_composer: None,
@@ -1263,14 +1424,15 @@ impl Composer {
             let handed = self.take_incoming(&target.key);
             let draft = draft_on_open(handed, self.drafts.get(&target.key).cloned(), stored);
             self.saved = draft_text(&draft.text);
-            self.set_field(&draft, cx);
-            let note = draft.note.clone();
-            self.tray = draft.files;
             self.offered = stored.to_owned();
             self.touched = false;
+            let (draft, edit) = Handoff::take(&target.key, draft, &mut self.parked_edits).resume();
+            self.sending = edit.as_ref().is_some_and(|edit| edit.pending.is_some());
+            self.editing = edit;
+            self.set_field(&draft, cx);
+            self.tray = draft.files;
             self.reply = draft.reply;
-            self.caption = self.scan_caption_for(&target.key).or(note);
-            self.sending = false;
+            self.caption = self.scan_caption_for(&target.key).or(draft.note);
             self.joining = false;
             self.undo_join = None;
             self.no_preview = false;
@@ -1747,13 +1909,31 @@ impl Composer {
         any.then(|| column.mt(px(8.)).into_any_element())
     }
 
-    /// Leaving a conversation: an edit ends, and the draft is saved and kept for the way back,
-    /// its chips and the message it answers with it.
+    /// Keep an unfinished edit apart from the normal draft. A refusal may arrive
+    /// while this composer is already sending something in a different chat.
     fn leave(&mut self, cx: &mut Context<Self>) {
-        self.end_edit(cx);
+        self.pending_action = None;
+        if let Some(mut edit) = self.editing.take() {
+            self.follow_text(cx);
+            let revision = Draft {
+                text: self.input.read(cx).text().to_owned(),
+                tokens: self.tokens.clone(),
+                files: std::mem::take(&mut self.tray),
+                note: self.caption.take(),
+                ..Draft::default()
+            };
+            self.set_field(&edit.stash, cx);
+            self.tray = std::mem::take(&mut edit.stash.files);
+            self.reply = edit.reply.take();
+            edit.stash = Draft::default();
+            if let Some(target) = &self.target {
+                self.parked_edits.insert(target.key.clone(), (edit, revision));
+            }
+        }
         self.save_draft(cx);
         self.send_menu = false;
         self.actions_menu = false;
+        self.phone_format_open = false;
         self.mic_menu = false;
         self.subject_open = false;
         self.schedule_day = None;
@@ -1807,34 +1987,41 @@ impl Composer {
     }
 
     fn take_incoming(&mut self, key: &Key) -> Option<Draft> {
-        match self.incoming.take() {
-            Some((incoming, draft)) if incoming == *key => Some(draft),
-            other => {
-                self.incoming = other;
-                None
-            }
-        }
+        // Keep one copy while parked so conversion and scan results survive the next aim.
+        self.incoming.take_if(|incoming| incoming == key)?;
+        self.drafts.get(key).cloned()
     }
 
     /// Parks `draft` as what the next aim shows. A draft this composer
     /// remembered when it left loses.
     fn offer_draft(&mut self, key: Key, draft: Draft) {
-        self.remember(key.clone(), draft.clone());
-        self.incoming = Some((key, draft));
+        self.incoming = Some(key.clone());
+        self.remember(key, draft);
     }
 
     /// The composer that owns `key` now shows `draft`, in the field when it
     /// is already aimed there.
-    fn accept_draft(&mut self, key: Key, draft: Draft, cx: &mut Context<Self>) {
-        let showing = self.editing.is_none() && self.target.as_ref().is_some_and(|target| target.key == key);
+    fn accept_draft(&mut self, key: Key, mut handoff: Handoff, cx: &mut Context<Self>) {
+        if let Some(id) = handoff.pending_file.take() {
+            self.pending_files.insert(key.clone(), id);
+        }
+        for out in handoff.scans.drain(..) {
+            self.held_files.insert(out.client_id.clone(), out);
+        }
+        let showing = self.editing.is_none() && self.aimed_at(&key);
         if !showing {
+            let draft = handoff.install(&key, &mut self.parked_edits);
             self.offer_draft(key, draft);
             return;
         }
-        self.remember(key, draft.clone());
+        self.remember(key, handoff.draft.clone());
+        self.pending_action = None;
         self.incoming = None;
-        self.saved = draft_text(&draft.text);
+        self.saved = draft_text(&handoff.draft.text);
         self.offered = self.saved.clone();
+        let (draft, edit) = handoff.resume();
+        self.sending = edit.as_ref().is_some_and(|edit| edit.pending.is_some());
+        self.editing = edit;
         self.set_field(&draft, cx);
         self.tray = draft.files;
         self.reply = draft.reply;
@@ -1846,10 +2033,27 @@ impl Composer {
 
     /// Saves the field and returns the draft, files and reply included, so
     /// another composer can show it after this one is dropped.
-    fn release_draft(&mut self, cx: &mut Context<Self>) -> Option<(Key, Draft)> {
-        let key = self.target.as_ref().map(|target| target.key.clone())?;
-        self.leave(cx);
-        self.drafts.get(&key).cloned().map(|draft| (key, draft))
+    fn release_draft(&mut self, key: &Key, cx: &mut Context<Self>) -> Option<Handoff> {
+        if self.aimed_at(key) && self.pending_action.take().is_some() {
+            self.sending = false;
+            self.schedule_at = None;
+        }
+        if self.aimed_at(key) && self.editing.is_some() {
+            self.leave(cx);
+            self.target = None;
+            self.sending = false;
+        } else {
+            self.flush_aimed(key, cx);
+        }
+        let draft = self.held_draft(key, cx)?;
+        let mut handoff = Handoff::take(key, draft, &mut self.parked_edits);
+        handoff.pending_file = self.pending_files.remove(key);
+        for id in self.held_scan_ids(key) {
+            if let Some(out) = self.held_files.remove(&id) {
+                handoff.scans.push(out);
+            }
+        }
+        Some(handoff)
     }
 
     fn remember(&mut self, key: Key, draft: Draft) {
@@ -1857,6 +2061,9 @@ impl Composer {
             self.draft_order.push_back(key);
             if self.draft_order.len() > DRAFTS {
                 if let Some(oldest) = self.draft_order.pop_front() {
+                    if let Some((_, revision)) = self.parked_edits.remove(&oldest) {
+                        delete_later(revision.files.iter().flat_map(Staged::made).collect());
+                    }
                     // A draft dropped takes the files made for it.
                     if let Some(dropped) = self.drafts.remove(&oldest) {
                         delete_later(dropped.files.iter().flat_map(Staged::made).collect());
@@ -1984,6 +2191,8 @@ impl Composer {
             self.actions_menu = false;
             self.mic_menu = false;
             self.schedule_day = None;
+        } else if self.phone_format_open && crate::gui::phone::active() {
+            self.phone_format_open = false;
         } else if self.poll_composer.take().is_some()
             || self.location_composer.take().is_some()
             || self.thread_composer.take().is_some()
@@ -2035,6 +2244,14 @@ impl Composer {
             self.schedule_at = None;
             return;
         }
+        // An unavailable replacement must not silently become a caption-only edit.
+        // The caption below the card follows the live tray, including conversions.
+        if attach::blocking_chip(&self.tray).is_some() {
+            self.schedule_at = None;
+            self.send_menu = false;
+            cx.notify();
+            return;
+        }
         if self.editing.is_some() {
             self.schedule_at = None;
             self.save_edit(&target, cx);
@@ -2066,12 +2283,6 @@ impl Composer {
                 self.caption = Some(("Write a message to schedule.".to_owned(), Tone::Refused));
                 cx.notify();
             }
-            return;
-        }
-        if let Some(why) = attach::blocker(&self.tray) {
-            self.schedule_at = None;
-            self.caption = Some((why, Tone::Refused));
-            cx.notify();
             return;
         }
         if !live() {
@@ -2201,6 +2412,7 @@ impl Composer {
         self.importance = protocol::Importance::Normal;
         self.broadcast = false;
         self.effect = None;
+        self.phone_format_open = false;
         let (shown, wire) = match as_file {
             true => (String::new(), String::new()),
             false => {
@@ -2232,7 +2444,7 @@ impl Composer {
             target.key == out.key && crate::tiny_attach::hold_chips(target.key.network, files, &target.can)
         });
         if scan {
-            self.pending_file = Some((out.key.clone(), out.client_id.clone()));
+            self.pending_files.insert(out.key.clone(), out.client_id.clone());
         }
         if with.silent {
             SILENT.with_borrow_mut(|silent| silent.insert(out.client_id.clone()));
@@ -2250,8 +2462,20 @@ impl Composer {
         self.told_typing = None;
         cx.notify();
         let this = cx.weak_entity();
+        let shell = self.shell.clone();
         ask_later(cx, request, move |answer, cx| {
-            let _ = this.update(cx, |this, cx| this.sent(out, kept, files, scan, answer, cx));
+            let owner = if scan {
+                shell.upgrade().and_then(|shell| {
+                    shell.read(cx).composers().into_iter().find(|composer| {
+                        composer.read(cx).pending_files.get(&out.key) == Some(&out.client_id)
+                    })
+                })
+            } else {
+                this.upgrade()
+            };
+            if let Some(owner) = owner {
+                owner.update(cx, |this, cx| this.sent(out, kept, files, scan, answer, cx));
+            }
         });
     }
 
@@ -2298,9 +2522,42 @@ impl Composer {
         self.dispatch(out, protocol::Outgoing { pick: Some(pick), ping, ..protocol::Outgoing::default() }, cx);
     }
 
+    fn action_draft(&self, cx: &App) -> Draft {
+        Draft {
+            text: self.input.read(cx).text().to_owned(),
+            subject: self.subject.read(cx).text().to_owned(),
+            tokens: self.tokens.clone(),
+            files: self.tray.clone(),
+            reply: self.reply.clone(),
+            note: None,
+        }
+    }
+
+    fn begin_action(&mut self, cx: &App) -> Rc<Draft> {
+        let sent = Rc::new(self.action_draft(cx));
+        self.pending_action = Some(sent.clone());
+        self.sending = true;
+        sent
+    }
+
+    fn action_answered(&mut self, key: &Key, sent: &Rc<Draft>, cx: &mut Context<Self>) -> bool {
+        if !self.aimed_at(key) || self.editing.is_some() || self.pending_action.is_none() {
+            return false;
+        }
+        let current = self.action_draft(cx);
+        let unchanged = Draft::finish_action(&mut self.pending_action, &mut self.sending, sent, &current);
+        if self.pending_action.is_none() {
+            if !unchanged {
+                self.schedule_at = None;
+            }
+            cx.notify();
+        }
+        unchanged
+    }
+
     /// The first Return on a broadcast: how many it would reach is asked once.
     fn count_members(&mut self, key: &Key, silent: bool, cx: &mut Context<Self>) {
-        self.sending = true;
+        let sent = self.begin_action(cx);
         let key = key.clone();
         let this = cx.weak_entity();
         ask_later(cx, Request::ConversationInfo { conversation: key.clone() }, move |answer, cx| {
@@ -2309,15 +2566,9 @@ impl Composer {
                 _ => (None, None),
             };
             let _ = this.update(cx, |this, cx| {
-                this.sending = false;
-                // The user may have moved on while the count was asked. What is in the field now
-                // belongs to wherever they are: it is never sent on this answer's behalf.
-                let still_here = this.target.as_ref().is_some_and(|target| target.key == key);
-                this.counts.insert(key, counts);
-                if still_here {
+                if this.action_answered(&key, &sent, cx) {
+                    this.counts.insert(key, counts);
                     this.send(silent, cx);
-                } else {
-                    this.schedule_at = None;
                 }
             });
         });
@@ -2371,8 +2622,7 @@ impl Composer {
         if std::fs::write(&path, text.as_bytes()).is_err() {
             return None;
         }
-        let id = self.next_chip;
-        self.next_chip += 1;
+        let id = next_chip_id();
         let mut chip = Staged::new(id, path.clone(), Found::File(text.len() as u64), can, network);
         chip.owned = true;
         if chip.refused.is_some() {
@@ -2387,8 +2637,8 @@ impl Composer {
         if self.target.as_ref().is_some_and(|now| now.key == out.key) {
         self.sending = false;
         }
-        if self.pending_file.as_ref().is_some_and(|(_, id)| id == &out.client_id) {
-            self.pending_file = None;
+        if scan {
+            self.pending_files.remove(&out.key);
         }
         let refused = match answer {
             Ok(Response::Sent { message }) => {
@@ -2525,7 +2775,7 @@ impl Composer {
     }
 
     fn scan_blocks(&self, key: &Key) -> bool {
-        crate::tiny_attach::scan_blocks_send(self.open_scan(key).as_ref(), key)
+        self.pending_files.contains_key(key) || crate::tiny_attach::scan_blocks_send(self.open_scan(key).as_ref(), key)
     }
 
     fn scan_blocks_current(&self) -> bool {
@@ -2762,8 +3012,7 @@ impl Composer {
         let incoming: Vec<Staged> = found
             .into_iter()
             .map(|(path, found)| {
-                let id = self.next_chip;
-                self.next_chip += 1;
+                let id = next_chip_id();
                 let mut chip = Staged::new(id, path, found, &can, network);
                 chip.owned = owned;
                 chip
@@ -2828,40 +3077,36 @@ impl Composer {
                 .is_some_and(|draft| draft.files.iter().any(|chip| chip.id == id))
     }
 
-    /// Applies `change` to the chip in the open tray or in the draft it was parked with.
-    fn with_chip(&mut self, key: &Key, id: u64, change: impl FnOnce(&mut Staged)) -> bool {
-        if self.target.as_ref().is_some_and(|now| &now.key == key) {
-            if let Some(chip) =
-            self.tray.iter_mut().find(|chip| chip.id == id) {
-                change(chip);
-                return true;
+    /// A chip can have moved to another window or be hidden behind an edit.
+    fn finish_conversion(&mut self, key: &Key, id: u64, jpeg: &Option<PathBuf>) -> bool {
+        if self.aimed_at(key) {
+            return finish_conversion(&mut self.tray, id, jpeg)
+                || self.editing.as_mut().is_some_and(|edit| finish_conversion(&mut edit.stash.files, id, jpeg));
         }
-        }
-        if let Some(chip) =
-        self.drafts
-            .get_mut(key)
-            .and_then(|draft| draft.files.iter_mut().find(|chip| chip.id == id))
-        {
-            change(chip);
+        if self.parked_edits.get_mut(key).is_some_and(|(_, revision)| finish_conversion(&mut revision.files, id, jpeg)) {
             return true;
         }
-        false
+        self.drafts.get_mut(key).is_some_and(|draft| finish_conversion(&mut draft.files, id, jpeg))
     }
 
-    /// A HEIC becomes a JPEG off the main thread; the chip sends that unless asked for the
-    /// original.
     fn convert(&mut self, key: Key, id: u64, heic: PathBuf, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+        let shell = self.shell.clone();
+        cx.spawn(async move |_, cx| {
             let jpeg = cx.background_executor().spawn(async move { attach::heic_to_jpeg(&attach::outbox(), &heic) }).await;
-            let _ = this.update(cx, |this, cx| {
-                let applied = this.with_chip(&key, id, |chip| {
-                        chip.converting = false;
-                        chip.converted = jpeg.clone();
+            let mut applied = false;
+            let _ = shell.update(cx, |shell, cx| {
+                for composer in shell.composers() {
+                    composer.update(cx, |this, cx| {
+                        if this.finish_conversion(&key, id, &jpeg) {
+                            applied = true;
+                            cx.notify();
+                        }
                     });
-                if !applied { delete_later(jpeg.into_iter().collect());
                 }
-                cx.notify();
             });
+            if !applied {
+                delete_later(jpeg.into_iter().collect());
+            }
         })
         .detach();
     }
@@ -4211,7 +4456,7 @@ impl Composer {
     }
 
     fn can_type(&self) -> bool {
-        self.target.as_ref().is_some_and(|target| target.locked().is_none())
+        self.target.as_ref().is_some_and(|target| self.locked_for(target).is_none())
     }
 
     fn refresh_placeholder(&mut self, cx: &mut Context<Self>) {
@@ -4243,29 +4488,25 @@ impl Composer {
     /// Puts one of my messages in the field to be changed. What was being typed is set aside,
     /// its chips with it: an edit is text only.
     fn edit(&mut self, message: &Message, cx: &mut Context<Self>) {
-        if !editable(message) || self.target.as_ref().is_none_or(|target| target.locked().is_some()) {
+        // An existing revision owns its tray. A scan must settle against the
+        // ordinary draft before an edit can take its place.
+        if self.sending || self.editing.is_some() || self.scan_blocks_current()
+            || self.target.as_ref().is_none_or(|target| target.locked().is_some() || !target.can_edit(message, now()))
+        {
             return;
         }
-        let (stash, reply) = match self.editing.take() {
-            Some(already) => (already.stash, already.reply),
-            None => {
-                self.save_draft(cx);
-                self.draft_timer = None;
-                self.follow_text(cx);
-                let files = std::mem::take(&mut self.tray);
-                (
-                    Draft {
-                        text: self.input.read(cx).text().to_owned(),
-                        subject: self.subject.read(cx).text().trim().to_owned(),
-                        tokens: self.tokens.clone(),
-                        files,
-                        note: self.caption.clone(),
-                        reply: None,
-                    },
-                    self.reply.take(),
-                )
-            }
+        self.save_draft(cx);
+        self.draft_timer = None;
+        self.follow_text(cx);
+        let stash = Draft {
+            text: self.input.read(cx).text().to_owned(),
+            subject: self.subject.read(cx).text().trim().to_owned(),
+            tokens: self.tokens.clone(),
+            files: std::mem::take(&mut self.tray),
+            note: self.caption.clone(),
+            reply: None,
         };
+        let reply = self.reply.take();
         let (text, tokens) = mention::source(message);
         let has_media = !message.attachments.is_empty();
         let removable: Vec<(String, String)> = message
@@ -4278,8 +4519,10 @@ impl Composer {
             })
             .collect();
         self.editing = Some(Editing {
-            id: message.id.clone(),
+            message: Box::new(message.clone()),
+            pending: None,
             original: text.clone(),
+            original_tokens: tokens.clone(),
             original_attachments: removable.clone(),
             attachments: removable,
             has_media,
@@ -4303,11 +4546,14 @@ impl Composer {
                     };
                     let _ = this.update(cx, |this, cx| {
                         let same_target = this.target.as_ref().is_some_and(|t| t.key == key);
-                        let unchanged = this.editing.as_ref().is_some_and(|e| e.id == id && this.input.read(cx).text() == e.original);
+                        let unchanged = this.editing.as_ref().is_some_and(|e| {
+                            e.message.id == id && e.pending.is_none() && e.original_matches(this.input.read(cx).text(), &this.tokens)
+                        });
                         if same_target && unchanged {
                             let (field, tokens) = mention::from_source(&raw, &msg);
                             if let Some(editing) = this.editing.as_mut() {
                                 editing.original = field.clone();
+                                editing.original_tokens.clone_from(&tokens);
                             }
                             this.set_field(&Draft { text: field, subject: String::new(), tokens, files: Vec::new(), note: None, reply: None }, cx);
                             cx.notify();
@@ -4324,6 +4570,9 @@ impl Composer {
         let Some(editing) = self.editing.take() else {
             return;
         };
+        if editing.pending.is_some() {
+            self.sending = false;
+        }
         self.set_field(&editing.stash, cx);
         let replaced = std::mem::replace(&mut self.tray, editing.stash.files);
         delete_later(replaced.into_iter().filter(|chip| chip.owned).map(|chip| chip.path).collect());
@@ -4348,33 +4597,39 @@ impl Composer {
             let Ok(Response::Messages { messages, .. }) = answer else {
                 return;
             };
-            let Some(mine) = messages.iter().rev().find(|message| editable(message)) else {
-                return;
-            };
             let _ = this.update(cx, |this, cx| {
-                // The answer is for the field as it was: still here, still empty.
-                let same = this.target.as_ref().is_some_and(|target| target.key == key);
-                if same && this.editing.is_none() && this.input.read(cx).text().is_empty() {
-                    this.edit(mine, cx);
+                let Some(target) = this.target.as_ref().filter(|target| target.key == key) else {
+                    return;
+                };
+                if this.editing.is_none() && this.tray.is_empty() && this.input.read(cx).text().is_empty() {
+                    let at = now();
+                    if let Some(mine) = messages.iter().rev().find(|message| target.can_edit(message, at)) {
+                        this.edit(mine, cx);
+                    }
                 }
             });
         });
     }
 
     fn save_edit(&mut self, target: &Target, cx: &mut Context<Self>) {
-        let Some((id, original, attachments_changed, kept_ids, has_media)) = self.editing.as_ref().map(|editing| {
+        if self.editing.as_ref().is_some_and(|edit| !target.can_edit(&edit.message, now())) {
+            self.caption = Some(("This message can no longer be edited.".into(), Tone::Refused));
+            cx.notify();
+            return;
+        }
+        self.follow_text(cx);
+        let field = self.input.read(cx).text().to_owned();
+        let Some((id, unchanged, attachments_changed, kept_ids, has_media)) = self.editing.as_ref().map(|editing| {
             let changed = editing.attachments != editing.original_attachments;
             let ids: Vec<String> = editing.attachments.iter().map(|(id, _)| id.clone()).collect();
             // Media this pane cannot take off the message still keeps it from being empty.
             let has_media = editing.has_media && editing.original_attachments.is_empty();
-            (editing.id.clone(), editing.original.clone(), changed, ids, has_media)
+            (editing.message.id.clone(), editing.original_matches(&field, &self.tokens), changed, ids, has_media)
         }) else {
             return;
         };
-        self.follow_text(cx);
-        let field = self.input.read(cx).text().to_owned();
         let replacement = self.tray.iter().filter_map(Staged::outgoing).next();
-        if replacement.is_none() && field.trim() == original.trim() && !attachments_changed {
+        if replacement.is_none() && unchanged && !attachments_changed {
             self.end_edit(cx);
             return;
         }
@@ -4389,7 +4644,7 @@ impl Composer {
             return;
         }
         let key = target.key.clone();
-        let (wire, spans) = length::wire_with_spans(&field, &self.tokens, &target.can, false);
+        let (wire, spans) = length::edit_with_spans(&field, &self.tokens, &target.can);
         let limit = if has_media || replacement.is_some() { target.can.caption_limit } else { target.can.text_limit };
         if let Some(words) = length::edit_refusal(wire.chars().count(), limit) {
             self.caption = Some((words, Tone::Refused));
@@ -4414,28 +4669,56 @@ impl Composer {
                 keep_attachments: attachments_changed.then_some(kept_ids),
             },
         };
+        let Some(edit) = self.editing.as_mut() else { return };
+        let save = Rc::new(EditSave {
+            text: field,
+            tokens: self.tokens.clone(),
+            files: self.tray.clone(),
+            attachments: edit.attachments.clone(),
+        });
+        edit.pending = Some(save.clone());
         self.sending = true;
         cx.notify();
-        let this = cx.weak_entity();
+        // The originating window may close or hand the draft to another field
+        // before the answer. Find the current owner of this exact submission.
+        let shell = self.shell.clone();
         ask_later(cx, request, move |answer, cx| {
-            let _ = this.update(cx, |this, cx| this.edit_answered(&key, &id, answer, cx));
+            let Some(shell) = shell.upgrade() else { return };
+            let owner = shell.read(cx).composers().into_iter().find(|composer| {
+                let composer = composer.read(cx);
+                composer.editing.as_ref().is_some_and(|edit| edit.awaiting(&save))
+                    || composer.parked_edits.get(&key).is_some_and(|(edit, _)| edit.awaiting(&save))
+            });
+            if let Some(owner) = owner {
+                owner.update(cx, |this, cx| this.edit_answered(&key, &save, answer, cx));
+            }
         });
     }
 
-    fn edit_answered(&mut self, key: &Key, id: &str, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
-        self.sending = false;
-        cx.notify();
-        let here = self.target.as_ref().is_some_and(|target| target.key == *key);
-        if !here || self.editing.as_ref().is_none_or(|editing| editing.id != id) {
+    fn edit_answered(&mut self, key: &Key, save: &Rc<EditSave>, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
+        let refused = match answer {
+            Ok(Response::Ok) => None,
+            Ok(Response::Error { detail, .. }) => Some((format!("Not saved. {detail}"), Tone::Refused)),
+            Ok(_) => Some(("Not saved. tinyclient's background process answered something it should not have.".to_owned(), Tone::Refused)),
+            Err(_) => Some((format!("{NOT_ANSWERING} Not saved."), Tone::Refused)),
+        };
+        if let Some((edit, revision)) = self.parked_edits.get_mut(key).filter(|(edit, _)| edit.awaiting(save)) {
+            if edit.answer_away(save, revision, refused) {
+                let files = revision.files.iter().flat_map(Staged::made).collect();
+                self.parked_edits.remove(key);
+                delete_later(files);
+            }
             return;
         }
-        match answer {
-            // The row changes when the network's own word arrives; the field is free again.
-            Ok(Response::Ok) => self.end_edit(cx),
-            Ok(Response::Error { detail, .. }) => self.caption = Some((format!("Not saved. {detail}"), Tone::Refused)),
-            Ok(_) => self.caption = Some(("Not saved. tinyclient's background process answered something it should not have.".to_owned(), Tone::Refused)),
-            Err(_) => self.caption = Some((format!("{NOT_ANSWERING} Not saved."), Tone::Refused)),
+        let Some(edit) = self.editing.as_mut().filter(|edit| edit.awaiting(save)) else { return };
+        self.sending = false;
+        self.caption = refused;
+        if self.caption.is_some() {
+            edit.pending = None;
+        } else if edit.accept(save, self.input.read(cx).text(), &self.tokens, &self.tray) {
+            self.end_edit(cx);
         }
+        cx.notify();
     }
 
     // Completion.
@@ -4480,25 +4763,25 @@ impl Composer {
             target_id: None,
             files,
         };
-        self.sending = true;
+        let sent = self.begin_action(cx);
         self.close_list(cx);
         self.app_slash_dismissed = false;
         cx.notify();
         let this = cx.weak_entity();
         ask_later(cx, request, move |answer, cx| {
             let _ = this.update(cx, |this, cx| {
-                this.sending = false;
+                if !this.action_answered(&conversation, &sent, cx) {
+                    return;
+                }
                 match answer {
                     Ok(Response::Ok) => {
-                        if this.target.as_ref().is_some_and(|t| t.key == conversation) {
-                            this.input.update(cx, |input, cx| input.clear(cx));
-                            this.tokens.clear();
-                            this.seen.clear();
-                            this.tray.clear();
-                            this.reply = None;
-                            this.caption = None;
-                            this.store_draft(conversation, String::new(), cx);
-                        }
+                        this.input.update(cx, |input, cx| input.clear(cx));
+                        this.tokens.clear();
+                        this.seen.clear();
+                        this.tray.clear();
+                        this.reply = None;
+                        this.caption = None;
+                        this.store_draft(conversation, String::new(), cx);
                     }
                     Ok(Response::Error { detail, .. }) => {
                         this.caption = Some((detail, Tone::Refused));
@@ -5310,8 +5593,43 @@ impl Composer {
             }))
     }
 
-    /// Grouped formatting buttons for the current network, always visible with live active states.
-    /// A click does not steal focus from the field: the card's own press would, so the button stops it.
+    /// Keep the phone's formatting tools out of the way until requested, including in a thread.
+    fn phone_format_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let open = self.phone_format_open;
+        div()
+            .id("phone-format-toggle")
+            .role(gpui::Role::Button)
+            .aria_label("Text formatting")
+            .aria_expanded(open)
+            .tab_index(0)
+            .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+            .size(px(card_control()))
+            .flex_none()
+            .rounded(px(theme::R_CONTROL))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(16.))
+            .line_height(px(20.))
+            .font_weight(theme::SEMIBOLD)
+            .text_color(if open { theme::accent_text() } else { theme::text_soft() })
+            .when(open, |button| button.bg(theme::accent_soft()))
+            .when(!open, |button| button.hover(|style| style.bg(theme::hover())))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.actions_menu = false;
+                this.send_menu = false;
+                this.mic_menu = false;
+                this.close_picker(cx);
+                this.phone_format_open = !this.phone_format_open;
+                cx.notify();
+            }))
+            .child("Aa")
+    }
+
+    /// Grouped formatting buttons for the current network. Stop the card's own press to
+    /// preserve the selection while applying a style.
     fn format_controls(&self, network: Network, wrap: bool, cx: &mut Context<Self>) -> Div {
         let phone = crate::gui::phone::active();
         let active = {
@@ -5319,23 +5637,36 @@ impl Composer {
             format::active(input.text(), input.selection())
         };
         let groups = format::toolbar_groups(network);
-        if !groups.is_empty() && self.toolbar_said.borrow_mut().insert(network) {
-            let controls: usize = groups.iter().map(Vec::len).sum();
-            tracing::info!("tinyclient: {} composer: formatting toolbar with {controls} controls", network.word());
+        if !groups.is_empty() {
+            if let Some(card) = self.anchors.card.get().filter(|b| f32::from(b.size.width) > 0.) {
+                if self.toolbar_said.borrow_mut().insert(network) {
+                    let controls: usize = groups.iter().map(Vec::len).sum();
+                    tracing::info!(
+                        "tinyclient: {} composer: formatting toolbar with {controls} controls at {},{},{},{}",
+                        network.word(),
+                        f32::from(card.origin.x),
+                        f32::from(card.origin.y),
+                        f32::from(card.size.width),
+                        f32::from(card.size.height),
+                    );
+                }
+            }
         }
-        let btn_size = if phone { 32. } else { theme::CONTROL };
-        let icon_size = if phone { 16. } else { 15. };
+        let btn_size = card_control();
+        let icon_size = if phone { 18. } else { 15. };
         let mut bar = div()
             .flex()
             .items_center()
             .when(wrap, |bar| bar.flex_wrap().gap(px(2.)))
             .when(!wrap, |bar| bar.flex_none().gap(px(1.)));
         for (group_ix, group) in groups.into_iter().enumerate() {
-            if group_ix > 0 {
+            // Keep separators on the single-line toolbar. In a compact row a trailing
+            // divider can push just one control onto a line by itself.
+            if group_ix > 0 && !wrap {
                 bar = bar.child(
                     div()
                         .w(px(1.))
-                        .h(px(if phone { 16. } else { 14. }))
+                        .h(px(14.))
                         .mx(px(3.))
                         .flex_none()
                         .bg(theme::hairline()),
@@ -5350,6 +5681,8 @@ impl Composer {
                         .id(spec.id)
                         .role(gpui::Role::Button)
                         .aria_label(spec.name)
+                        .tab_index(0)
+                        .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                         .size(px(btn_size))
                         .flex_none()
                         .rounded(px(theme::R_CONTROL))
@@ -5495,7 +5828,7 @@ impl Composer {
         let faint = |words: String| div().flex_1().min_w_0().truncate().text_color(theme::text_faint()).child(words);
         let close = div()
             .id("mode-close")
-            .size(px(if phone { 36. } else { 24. }))
+            .size(px(if phone { crate::gui::phone::tokens::TOUCH } else { 24. }))
             .flex_none()
             .rounded(px(theme::R_CONTROL))
             .flex()
@@ -5663,16 +5996,11 @@ impl Composer {
                 false => button,
             })
             .when(can_video && !hot, |button| {
-                button.on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.mic_menu = !this.mic_menu;
-                        this.actions_menu = false;
-                        this.send_menu = false;
-                        this.close_picker(cx);
-                        cx.notify();
-                    }),
-                )
+                button
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| this.toggle_mic_menu(cx)))
+                    .when(crate::gui::phone::active(), |button| {
+                        button.child(crate::gui::phone::long_press(cx.listener(|this, _: &gpui::LongPressEvent, _, cx| this.toggle_mic_menu(cx))))
+                    })
             });
         // Push-to-talk listens on the press and on the release, in or out of the button: a hold
         // ends wherever the finger lets go. A release with no hold behind it does nothing. A
@@ -5821,6 +6149,27 @@ impl Composer {
         }
     }
 
+    /// The mic's voice/video switch: a right click, or a long press on a phone.
+    fn toggle_mic_menu(&mut self, cx: &mut Context<Self>) {
+        self.mic_menu = !self.mic_menu;
+        self.actions_menu = false;
+        self.send_menu = false;
+        self.close_picker(cx);
+        cx.notify();
+    }
+
+    /// Send's menu (silent, scheduled, importance, effects): a right click, or a long press on a phone.
+    fn open_send_menu(&mut self, cx: &mut Context<Self>) {
+        let controls = self.controls();
+        self.schedule_day = None;
+        self.scheduled = None;
+        self.actions_menu = false;
+        self.mic_menu = false;
+        self.close_picker(cx);
+        self.send_menu = self.has_send_menu(&controls);
+        cx.notify();
+    }
+
     fn card_button(&self, id: &'static str, icon: &'static str, toggled: bool, slot: Option<Trigger>) -> gpui::Stateful<Div> {
         let anchors = self.anchors.clone();
         let content = glyph(icon, if crate::gui::phone::active() { 18. } else { 16. }, if toggled { theme::text() } else { theme::text_soft() });
@@ -5856,10 +6205,13 @@ impl Composer {
         if editing.attachments.is_empty() {
             return None;
         }
+        let phone = crate::gui::phone::active();
+        let action = if phone { crate::gui::phone::tokens::TOUCH } else { 28. };
         let chips = editing.attachments.iter().enumerate().map(|(ix, (id, name))| {
             let remove_id = id.clone();
             div()
-                .h(px(24.))
+                .flex_none()
+                .h(px(action + 2.))
                 .pl(px(8.))
                 .pr(px(4.))
                 .rounded(px(theme::R_CHIP))
@@ -5872,11 +6224,15 @@ impl Composer {
                 .type_small()
                 .text_color(theme::text())
                 .child(glyph("icons/paperclip.svg", 12., theme::text_soft()))
-                .child(div().max_w(px(180.)).truncate().child(name.clone()))
+                .child(div().max_w(px(if phone { 132. } else { 180. })).truncate().child(tray::middle(name, if phone { 15 } else { 22 })))
                 .child(
                     div()
                         .id(("edit-att-remove", ix))
-                        .size(px(18.))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("Remove {name}"))
+                        .tab_index(0)
+                        .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                        .size(px(action))
                         .rounded(px(theme::R_CONTROL))
                         .flex()
                         .items_center()
@@ -5891,28 +6247,21 @@ impl Composer {
                                 cx.notify();
                             }
                         }))
-                        .child(glyph("icons/x.svg", 12., theme::text_soft())),
+                        .child(glyph("icons/x.svg", 16., theme::text_soft())),
                 )
         });
-        Some(
-            div()
-                .px(px(12.))
-                .py(px(6.))
-                .border_b_1()
-                .border_color(theme::hairline())
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.))
-                .children(chips),
-        )
+        let row = div().id("edit-attachments").px(px(8.)).py(px(6.)).flex().gap(px(6.)).overflow_x_scroll().children(chips);
+        Some(div().flex_none().border_b_1().border_color(theme::hairline())
+            .child(crate::gui::components::scroll::scroll_content("edit-attachments-scroll", row)))
     }
 
     fn card(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let controls = self.controls();
         let editing_media = self.editing.as_ref().is_some_and(|e| e.has_media);
         let slowmode_wait = self.slowmode_wait();
+        let blocked = attach::blocker(&self.tray);
         let ready = !self.sending
+            && blocked.is_none()
             && slowmode_wait == 0
             && !self.scan_blocks_current()
             && (self.editing.is_some() || !self.slowmode_blocks())
@@ -5920,7 +6269,9 @@ impl Composer {
         let focus = self.input.focus_handle(cx);
         let open_tab = self.picking.as_ref().map(|picking| picking.picker.read(cx).tab());
         let send_icon = if self.editing.is_some() { "icons/check.svg" } else { "icons/send-horizontal.svg" };
-        let send_tip = if slowmode_wait > 0 {
+        let send_tip = if let Some(why) = blocked {
+            why
+        } else if slowmode_wait > 0 {
             format!("Slow mode: wait {}", format_countdown(slowmode_wait))
         } else {
             let mut tip_text = match (self.editing.is_some(), controls.silent) {
@@ -5991,16 +6342,22 @@ impl Composer {
                     .unwrap_or(0);
                 let active = &options[idx];
                 let next_id = options[(idx + 1) % options.len()].id.clone();
-                let tip_text = if active.detail.is_empty() {
-                    format!("Sending via {} (click to switch)", active.label)
+                let identity = if active.detail.is_empty() {
+                    active.label.clone()
                 } else {
-                    format!("Sending via {} · {} (click to switch)", active.label, active.detail)
+                    format!("{} · {}", active.label, active.detail)
                 };
                 div()
                     .id("send-as")
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Sending via {identity}. Switch sender"))
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                     .h(px(card_control()))
+                    .max_w(px(SEND_AS_WIDTH))
+                    .min_w_0()
                     .px(px(8.))
-                    .flex_none()
+                    .flex_initial()
                     .rounded(px(theme::R_CONTROL))
                     .bg(theme::canvas())
                     .border_1()
@@ -6010,14 +6367,15 @@ impl Composer {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .tooltip(tip(tip_text, None))
+                    .tooltip(tip(format!("Sending via {identity} (click to switch)"), None))
                     .children(active.color.map(|rgb| {
                         div()
+                            .flex_none()
                             .size(px(7.))
                             .rounded_full()
                             .bg(gpui::rgb(rgb))
                     }))
-                    .child(div().type_small().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(active.label.clone()))
+                    .child(div().min_w_0().truncate().type_small().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(sender_label(key.network, active)))
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.send_as.insert(key.clone(), next_id.clone());
@@ -6042,7 +6400,14 @@ impl Composer {
         let send = div()
             .id("send")
             .role(gpui::Role::Button)
-            .aria_label(if self.editing.is_some() { "Save edited message" } else { "Send message" })
+            .aria_label(match (self.editing.is_some(), self.tray.len()) {
+                (true, _) if self.sending => "Saving changes".to_owned(),
+                (false, _) if self.sending => "Sending message".to_owned(),
+                (true, _) => "Save edited message".to_owned(),
+                (_, 0) => "Send message".to_owned(),
+                (_, 1) => format!("Send message with {}", self.tray[0].name),
+                (_, n) => format!("Send message with {n} attachments"),
+            })
             .aria_disabled(!ready)
             .when(ready, |send| send.tab_index(0))
             .focus_visible(|style| style.shadow(theme::focus_ring_gap(theme::canvas())))
@@ -6073,21 +6438,10 @@ impl Composer {
             })
             .tooltip(tip(send_tip, None))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    let controls = this.controls();
-                    this.schedule_day = None;
-                    this.scheduled = None;
-                    this.actions_menu = false;
-                    this.mic_menu = false;
-                    this.close_picker(cx);
-                    this.send_menu = this.has_send_menu(&controls);
-                    cx.notify();
-                }),
-            )
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| this.open_send_menu(cx)))
             .on_click(cx.listener(|this, _, _, cx| this.send(false, cx)))
             .child(send_body)
+            .when(phone, |send| send.child(crate::gui::phone::long_press(cx.listener(|this, _: &gpui::LongPressEvent, _, cx| this.open_send_menu(cx)))))
             .child(canvas(move |bounds, _, _| anchors.send.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
         let fmt_network = self
             .target
@@ -6122,10 +6476,11 @@ impl Composer {
         let has_sim = sim_btn.is_some();
         let has_smile = smile.is_some();
         let has_mic = mic.is_some();
-        let dock_w = self.anchors.dock.get().map(|b| f32::from(b.size.width)).unwrap_or(0.);
+        // The dock includes both outside gutters. Only the card is available to the controls.
+        let card_w = self.anchors.card.get().map(|b| f32::from(b.size.width)).unwrap_or(0.);
         let row = if let Some(network) = fmt_network {
             let single_toolbar_w = unified_toolbar_min_width(network, has_leading, has_sim, has_smile, has_mic);
-            let unified_row = !phone && !self.thread && (dock_w == 0. || dock_w >= single_toolbar_w);
+            let layout = format_layout(phone, self.thread, self.phone_format_open, card_w, single_toolbar_w);
             let input_area = div()
                 .w_full()
                 .px(px(if phone { 10. } else { 12. }))
@@ -6137,7 +6492,7 @@ impl Composer {
                     }
                 }))
                 .child(field);
-            if unified_row {
+            if layout == FormatLayout::Inline {
                 div()
                     .flex()
                     .flex_col()
@@ -6167,15 +6522,15 @@ impl Composer {
                     .flex()
                     .flex_col()
                     .child(input_area)
-                    .child(
+                    .children((layout == FormatLayout::Separate).then(|| {
                         div()
                             .w_full()
                             .px(px(6.))
                             .py(px(4.))
                             .border_t_1()
                             .border_color(theme::hairline())
-                            .child(self.format_controls(network, true, cx)),
-                    )
+                            .child(self.format_controls(network, true, cx))
+                    }))
                     .child(
                         div()
                             .w_full()
@@ -6185,6 +6540,7 @@ impl Composer {
                             .flex()
                             .items_center()
                             .children(leading.map(|btn| btn.mr(px(2.))))
+                            .children(phone.then(|| self.phone_format_toggle(cx)))
                             .child(div().flex_1())
                             .children(sim_btn.map(|btn| btn.mr(px(4.))))
                             .children(smile.map(|smile| smile.mr(px(if has_mic { 2. } else { 4. }))))
@@ -6197,11 +6553,11 @@ impl Composer {
             // and phones with extra controls (e.g. dual-SIM selector) by stacking controls onto row 2.
             let two_row = if phone {
                 let controls_w = (usize::from(has_leading) + usize::from(has_smile) + usize::from(has_mic) + 1) as f32 * 46.
-                    + if has_sim { 76. } else { 0. }
+                    + if has_sim { SEND_AS_WIDTH } else { 0. }
                     + 24.;
-                dock_w > 0. && dock_w - controls_w < 140.
+                card_w - controls_w < 140.
             } else {
-                self.thread || (dock_w > 0. && dock_w < 340.)
+                self.thread || card_w < 340.
             };
             if two_row {
                 div()
@@ -6326,9 +6682,40 @@ impl Composer {
             (unlocked && target.kind == ConversationKind::Thread && target.archived)
                 .then(|| ("This thread is archived. Send a message to reopen it.".to_owned(), Tone::Note))
         };
+        let blocker = attach::blocking_chip(&self.tray);
+        let issue = blocker.map(|chip| {
+            let name = tray::middle(&chip.name, 22);
+            match chip.refused.as_deref() {
+                Some(reason) => (format!("{name} · {reason}"), Tone::Refused),
+                None => (format!("Preparing {name} as a JPEG…"), Tone::Note),
+            }
+        });
+        // A failed file can be beyond the visible end of a horizontal tray.
+        let remove = blocker.filter(|chip| chip.refused.is_some() && self.caption.is_none()).map(|chip| {
+            let id = chip.id;
+            div()
+                .id(("blocked-file-remove", id))
+                .role(gpui::Role::Button)
+                .aria_label(format!("Remove {}", chip.name))
+                .tab_index(0)
+                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                .h(px(card_control()))
+                .flex_none()
+                .px(px(6.))
+                .rounded(px(theme::R_CONTROL))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()))
+                .text_color(theme::text())
+                .font_weight(theme::MEDIUM)
+                .child("Remove")
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_chip(id, cx)))
+        });
         let said = self
             .caption
             .clone()
+            .or(issue)
             .or(recording)
             .or_else(length_note)
             .or_else(slowmode_active)
@@ -6376,6 +6763,7 @@ impl Composer {
         if said.is_none() && chip.is_none() {
             return None;
         }
+        let wrap = !self.tray.is_empty() && said.is_some();
         let said = said.map(|(words, tone)| {
             let (icon, color): (_, Rgba) = match tone {
                 Tone::Offline => ("icons/wifi-off.svg", theme::warning()),
@@ -6394,7 +6782,8 @@ impl Composer {
                 .gap(px(6.))
                 .text_color(words_color)
                 .child(glyph(icon, 12., color))
-                .child(div().min_w_0().truncate().child(words))
+                .child(div().min_w_0().map(|line| if wrap { line.line_clamp(2) } else { line.truncate() }).child(words))
+                .children(remove)
         });
         Some(
             div()
@@ -6404,6 +6793,7 @@ impl Composer {
                 .items_center()
                 .gap(px(10.))
                 .type_small()
+                .when(wrap && chip.is_some(), |row| row.flex_col().items_start().gap(px(4.)))
                 .children(chip)
                 .children(said),
         )
@@ -7118,8 +7508,10 @@ impl Composer {
         } else if staged("edit") {
             let original = "Sounds good. I'll keep the consumers paused until it finishes.";
             self.editing = Some(Editing {
-                id: "1".into(),
+                message: Box::new(Message::plain("1", "me", original, now(), true)),
+                pending: None,
                 original: original.into(),
+                original_tokens: Vec::new(),
                 original_attachments: Vec::new(),
                 attachments: Vec::new(),
                 has_media: false,
@@ -7183,12 +7575,20 @@ impl Composer {
             self.set_field(&field("And the thermos", Vec::new()), cx);
             self.tray = shot_chips(&target, 2);
             self.caption = Some(("Files need a connection. Your text and files are kept.".to_owned(), Tone::Offline));
+        } else if staged("video") || staged("mixed-media") {
+            self.set_field(&field("Last night on camera 2", Vec::new()), cx);
+            let clip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../chatd/src/demo/photos/camera2-clip.mp4");
+            let mut chips = vec![match clip.metadata() {
+                Ok(meta) => Staged::new(5, clip, Found::File(meta.len()), &target.can, target.key.network),
+                Err(_) => shot_chip(&target, 5, "marten-night.mp4", Found::File(4_600_000)),
+            }];
+            if staged("mixed-media") {
+                chips.extend(shot_chips(&target, 4));
+            }
+            self.tray = chips;
         } else if staged("chips") || staged("toobig") || staged("chip-menu") {
             self.set_field(&field("Last night on camera 2", Vec::new()), cx);
             self.tray = shot_chips(&target, if staged("chips") { 4 } else { 5 });
-            if staged("toobig") {
-                self.caption = attach::blocker(&self.tray).map(|why| (why, Tone::Refused));
-            }
             if staged("chip-menu") {
                 self.chip_menu = self.tray.get(1).map(|chip| chip.id);
             }
@@ -7437,6 +7837,7 @@ impl Render for Composer {
         if self.tray.is_empty() && self.colon.is_none() && self.thumbs.bytes() > 0 {
             self.thumbs.clear(window, cx);
         }
+        self.update_video_posters(window, cx);
         #[cfg(feature = "gui-shot")]
         self.stage_picker(window, cx);
         self.load_effects(cx);
@@ -7507,7 +7908,13 @@ impl Render for Composer {
                     .children(undo)
                     .child(body)
                     .child(
-                        canvas(move |bounds, _, _| card_anchors.card.set(Some(bounds)), |_, _, _, _| {})
+                        canvas(move |bounds, window, _| {
+                            // A resize can cross a toolbar breakpoint without another input event.
+                            let previous = card_anchors.card.replace(Some(bounds));
+                            if previous.map(|b| b.size.width) != Some(bounds.size.width) {
+                                window.request_animation_frame();
+                            }
+                        }, |_, _, _, _| {})
                             .absolute()
                             .top_0()
                             .left_0()
@@ -7592,6 +7999,7 @@ impl Shell {
                 rough_last_seen(&status)
             });
         Target {
+            topic: open.topic.clone(),
             key: open.key.clone(),
             title: open.title.clone(),
             kind,
@@ -7679,6 +8087,7 @@ impl Shell {
             can.max_file_bytes = can.max_file_bytes.max(bytes);
         }
         let target = Target {
+            topic: held.as_ref().map(|row| row.topic.clone()).unwrap_or_default(),
             key: key.clone(),
             title,
             kind: ConversationKind::Thread,
@@ -7754,11 +8163,10 @@ impl Shell {
         if source.entity_id() == composer.entity_id() {
             return;
         }
-        source.update(cx, |source, cx| source.flush_aimed(key, cx));
-        let Some(draft) = source.read(cx).held_draft(key, cx) else {
+        let Some(handoff) = source.update(cx, |source, cx| source.release_draft(key, cx)) else {
             return;
         };
-        composer.update(cx, |composer, _| composer.offer_draft(key.clone(), draft));
+        composer.update(cx, |composer, cx| composer.accept_draft(key.clone(), handoff, cx));
     }
 
     fn composer_made(&self, thread: bool) -> Option<Entity<Composer>> {
@@ -7787,11 +8195,14 @@ impl Shell {
             self.drop_composers(&[composer]);
             return;
         }
-        let released = composer.update(cx, |composer, cx| composer.release_draft(cx));
-        if let Some((key, draft)) = released {
+        let released = composer.update(cx, |composer, cx| {
+            let key = composer.target.as_ref()?.key.clone();
+            composer.release_draft(&key, cx).map(|handoff| (key, handoff))
+        });
+        if let Some((key, handoff)) = released {
             let dest = self.composer_in(to_side, cx);
             if dest.entity_id() != composer.entity_id() {
-                dest.update(cx, |dest, cx| dest.accept_draft(key, draft, cx));
+                dest.update(cx, |dest, cx| dest.accept_draft(key, handoff, cx));
             }
         }
         self.drop_composers(&[composer]);
@@ -7801,6 +8212,7 @@ impl Shell {
         let link = self.snapshot.as_ref().map(|snapshot| snapshot.account_link(&open.key)).unwrap_or(Link::SignedOut);
         let target = if thread {
             Target {
+                topic: open.topic.clone(),
                 key: open.key.clone(),
                 title: open.title.clone(),
                 kind: ConversationKind::Thread,
@@ -7877,7 +8289,7 @@ impl Shell {
     /// The id of the message the composer of the conversation `key` is editing.
     pub(super) fn composer_editing_in(&self, key: &Key, cx: &App) -> Option<String> {
         let composer = self.composer_aimed_at(key, cx)?;
-        let editing = composer.read(cx).editing.as_ref().map(|editing| editing.id.clone());
+        let editing = composer.read(cx).editing.as_ref().map(|editing| editing.message.id.clone());
         editing
     }
 
@@ -7890,7 +8302,30 @@ impl Shell {
 
     pub(super) fn composer_editing(&self, cx: &App) -> Option<String> {
         let composer = self.composer_state.main.get()?.read(cx);
-        composer.editing.as_ref().map(|editing| editing.id.clone())
+        composer.editing.as_ref().map(|editing| editing.message.id.clone())
+    }
+
+    /// A pointer press can select a chat that is already open. Aim before the
+    /// next render so immediate typing always goes to the row that was pressed.
+    pub(in crate::gui) fn focus_picked_chat(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.snapshot else { return };
+        let row = snapshot.open.as_ref();
+        let Some(open) = picked_chat(key, self.open.as_ref(), row, super::phone::active(), row.is_some_and(|r| self.age_gated(r))) else {
+            return;
+        };
+        let composer = self.composer_in(false, cx);
+        composer.update(cx, |composer, cx| {
+            if !composer.aimed_at(key) {
+                composer.aim(self.target_of(open, snapshot.account_link(key)), &open.draft, cx);
+            }
+            // Consume aim's request now. A later click in search or the message
+            // pane must win, even if the first frame has not been painted yet.
+            composer.focus_next = false;
+            if composer.can_type() {
+                window.prevent_default();
+                window.focus(&composer.focus_handle(cx), cx);
+            }
+        });
     }
 
     /// Focuses the open conversation's composer.
@@ -7905,7 +8340,11 @@ impl Shell {
     /// A key pressed with no field focused: the composer takes the focus and the text.
     #[allow(dead_code)]
     pub(super) fn composer_type(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(composer) = self.composer_state.main.get().filter(|composer| composer.read(cx).can_type()).cloned() else {
+        let Some(key) = self.open.as_ref() else { return };
+        let Some(composer) = self.composer_state.main.get().filter(|composer| {
+            let field = composer.read(cx);
+            field.aimed_at(key) && field.can_type()
+        }).cloned() else {
             return;
         };
         window.focus(&composer.focus_handle(cx), cx);
@@ -8094,7 +8533,7 @@ impl Shell {
     fn awaiting_tiny_files(&self, key: &Key, cx: &mut Context<Self>) -> Vec<String> {
         self.composers()
             .iter()
-            .filter_map(|composer| composer.read(cx).pending_file.as_ref().filter(|(held, _)| held == key).map(|(_, id)| id.clone()))
+            .filter_map(|composer| composer.read(cx).pending_files.get(key).cloned())
             .collect()
     }
 
@@ -8455,6 +8894,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sidebar_click_targets_only_the_selected_desktop_chat() {
+        let mut row = Conversation::new(
+            Key { network: Network::Discord, account: "a".into(), id: "selected".into() },
+            ConversationKind::Direct, "selected",
+        );
+        let old = Key { id: "old".into(), ..row.key.clone() };
+        assert!(picked_chat(&row.key, Some(&row.key), Some(&row), false, false).is_some());
+        assert!(picked_chat(&row.key, Some(&old), Some(&row), false, false).is_none());
+        assert!(picked_chat(&old, Some(&old), Some(&row), false, false).is_none());
+        assert!(picked_chat(&row.key, Some(&row.key), None, false, false).is_none());
+        assert!(picked_chat(&row.key, Some(&row.key), Some(&row), true, false).is_none());
+        assert!(picked_chat(&row.key, Some(&row.key), Some(&row), false, true).is_none());
+        row.special = protocol::Special::Service;
+        assert!(picked_chat(&row.key, Some(&row.key), Some(&row), false, false).is_none());
+    }
+
+    #[test]
     fn an_edit_goes_to_the_field_of_its_own_conversation() {
         let key = |id: &str| Key { network: Network::Discord, account: "a".into(), id: id.into() };
         // The main window shows A, a pop-out shows B: a message of B is edited in B's field.
@@ -8634,6 +9090,7 @@ mod tests {
     fn target(link: Link, kind: ConversationKind, read_only: bool) -> Target {
         let key = Key { network: Network::Slack, account: "T1".into(), id: "C1".into() };
         Target {
+            topic: String::new(),
             key,
             title: "#announcements".into(),
             kind,
@@ -8690,6 +9147,149 @@ mod tests {
             panic!("a read-only forum says why");
         };
         assert_eq!(quiet, "You can read #announcements but not post in it.");
+    }
+
+    #[test]
+    fn conversion_follows_a_parked_revision_without_touching_the_stashed_file() {
+        let target = target(Link::Connected, ConversationKind::Direct, false);
+        let chip = || Staged::new(next_chip_id(), "photo.heic".into(), Found::File(20), &target.can, target.key.network);
+        let mut ordinary = Draft { files: vec![chip()], ..Draft::default() };
+        let mut revision = Draft { files: vec![chip()], ..Draft::default() };
+        let id = revision.files[0].id;
+        let jpeg = Some(PathBuf::from("photo.jpg"));
+        assert!(!finish_conversion(&mut ordinary.files, id, &jpeg));
+        assert!(finish_conversion(&mut revision.files, id, &jpeg));
+        assert_eq!(ordinary.files[0].converted, None);
+        assert_eq!(revision.files[0].converted, jpeg);
+        assert!(!revision.files[0].converting);
+    }
+
+    #[test]
+    fn detaching_and_reattaching_keeps_the_unsaved_edit_and_its_reply_destination() {
+        let save = Rc::new(EditSave { text: "submitted".into(), tokens: vec![], files: vec![], attachments: vec![] });
+        let edit = Editing {
+            message: Box::new(Message::plain("1", "me", "old", 1, true)),
+            pending: Some(save.clone()),
+            original: "old".into(),
+            original_tokens: vec![],
+            original_attachments: vec![],
+            attachments: vec![],
+            has_media: false,
+            stash: Draft::default(),
+            reply: None,
+        };
+        let key = target(Link::Connected, ConversationKind::Direct, false).key;
+        let draft = Draft { text: "normal draft".into(), reply: reply("original"), ..Draft::default() };
+        let revision = Draft { text: "submitted and kept typing".into(), ..Draft::default() };
+        let mut popout = HashMap::from([(key.clone(), (edit, revision))]);
+        let mut dock = HashMap::new();
+        let handoff = Handoff::take(&key, draft, &mut popout);
+        assert!(popout.is_empty());
+        let draft = handoff.install(&key, &mut dock);
+        let (edit, revision) = dock.get_mut(&key).unwrap();
+        assert!(edit.awaiting(&save));
+        assert!(!edit.answer_away(&save, revision, Some(("Not saved.".into(), Tone::Refused))));
+        let (visible, edit) = Handoff::take(&key, draft, &mut dock).resume();
+        let edit = edit.unwrap();
+        assert_eq!(visible.text, "submitted and kept typing");
+        assert_eq!(visible.note, Some(("Not saved.".into(), Tone::Refused)));
+        assert_eq!(edit.stash.text, "normal draft");
+        assert!(edit.reply.is_some());
+        assert!(!edit.awaiting(&save));
+    }
+
+    #[test]
+    fn a_stale_action_cannot_unlock_a_new_submission_or_send_changed_text() {
+        let first = Rc::new(Draft { text: "@everyone hello".into(), ..Draft::default() });
+        let second = Rc::new((*first).clone());
+        let mut pending = Some(second.clone());
+        let mut sending = true;
+        assert!(!Draft::finish_action(&mut pending, &mut sending, &first, &first));
+        assert!(sending);
+        let changed = Draft { text: "a private follow-up".into(), ..Draft::default() };
+        assert!(!Draft::finish_action(&mut pending, &mut sending, &second, &changed));
+        assert!(!sending && pending.is_none());
+        sending = true;
+        pending = Some(first.clone());
+        assert!(Draft::finish_action(&mut pending, &mut sending, &first, &first));
+        assert!(!sending && pending.is_none());
+    }
+
+    #[test]
+    fn changing_which_alex_is_mentioned_survives_a_late_save() {
+        let alex = |id: &str| Token { range: 0..5, label: "@Alex".into(), kind: mention::Kind::Person, id: id.into() };
+        let mut edit = Editing {
+            message: Box::new(Message::plain("1", "me", "@Alex", 1, true)),
+            pending: None,
+            original: "@Alex".into(),
+            original_tokens: vec![alex("1")],
+            original_attachments: vec![],
+            attachments: vec![],
+            has_media: false,
+            stash: Draft::default(),
+            reply: None,
+        };
+        assert!(edit.original_matches("@Alex", &[alex("1")]));
+        assert!(!edit.original_matches("@Alex", &[alex("2")]));
+        let save = EditSave { text: "@Alex".into(), tokens: vec![alex("2")], files: vec![], attachments: vec![] };
+        assert!(!edit.accept(&save, "@Alex", &[alex("3")], &[]));
+        assert!(!edit.original_matches("@Alex", &[alex("3")]));
+        assert!(edit.original_matches("@Alex", &[alex("2")]));
+    }
+
+    #[test]
+    fn late_save_acknowledgments_do_not_discard_a_new_revision() {
+        let save = Rc::new(EditSave { text: "submitted".into(), tokens: vec![], files: vec![], attachments: vec![] });
+        let mut edit = Editing {
+            message: Box::new(Message::plain("1", "me", "old", 1, true)),
+            pending: Some(save.clone()),
+            original: "old".into(),
+            original_tokens: vec![],
+            original_attachments: vec![],
+            attachments: vec![],
+            has_media: false,
+            stash: Draft::default(),
+            reply: None,
+        };
+        assert!(edit.awaiting(&save));
+        assert!(!edit.awaiting(&Rc::new((*save).clone())));
+        let mut away = Draft { text: "submitted".into(), ..Draft::default() };
+        let refused = Some(("Not saved.".to_owned(), Tone::Refused));
+        assert!(!edit.answer_away(&save, &mut away, refused.clone()));
+        assert_eq!(away.note, refused);
+        assert_eq!(away.text, "submitted");
+        assert_eq!(edit.original, "old");
+        assert!(!edit.awaiting(&save));
+        edit.pending = Some(save.clone());
+        assert!(!edit.accept(&save, "submitted plus more", &[], &[]));
+        assert_eq!(edit.original, "submitted");
+        assert!(!edit.awaiting(&save));
+        edit.pending = Some(save.clone());
+        assert!(edit.accept(&save, "submitted", &[], &[]));
+    }
+
+    #[test]
+    fn up_and_save_obey_message_and_account_edit_rules() {
+        let mut dest = target(Link::Connected, ConversationKind::Direct, false);
+        dest.can.edit = true;
+        let mut message = Message::plain("1", "me", "ok", 100, true);
+        assert!(dest.can_edit(&message, 200));
+        message.id = "scheduled:123".into();
+        assert!(!dest.can_edit(&message, 200));
+        message.id = "1".into();
+        message.can_edit = Some(false);
+        assert!(!dest.can_edit(&message, 200));
+        message.can_edit = None;
+        message.saved_history = true;
+        assert!(!dest.can_edit(&message, 200));
+        message.saved_history = false;
+        dest.key.network = Network::Signal;
+        dest.can.edit_window = 120;
+        assert!(dest.can_edit(&message, 220));
+        assert!(!dest.can_edit(&message, 221));
+        dest.key.network = Network::Messages;
+        dest.can.edit = false;
+        assert!(!dest.can_edit(&message, 200));
     }
 
     #[test]
@@ -8816,6 +9416,41 @@ mod tests {
         assert_eq!(slack_slash_trigger("/to", 3), Some("/to"));
         assert_eq!(slack_slash_trigger("/topic hello", 12), None);
         assert_eq!(slack_slash_trigger("hello /me", 9), None);
+    }
+
+    #[test]
+    fn same_carrier_senders_keep_their_masked_number_suffix() {
+        let mut sender = protocol::SendAs {
+            id: "one".into(), label: "Example Wireless".into(), color: None, detail: "RCS · +1 ••• ••• ••13".into(),
+        };
+        assert_eq!(sender_label(Network::Messages, &sender), "••13");
+        assert_eq!(sender_label(Network::Telegram, &sender), "Example Wireless");
+        sender.detail = "SMS · +44 •••• ••••21".into();
+        assert_eq!(sender_label(Network::Messages, &sender), "••21");
+        sender.detail = "SMS".into();
+        assert_eq!(sender_label(Network::Messages, &sender), "Example Wireless");
+    }
+
+    #[test]
+    fn composer_toolbar_fits_inside_card() {
+        // Discord has eleven buttons and four dividers. Every neighboring pair has a gap.
+        let width = unified_toolbar_min_width(Network::Discord, true, false, true, true);
+        assert_eq!(width, 2. + 12. + 37. + 11. * 28. + 4. * 7. + 14. + 6. + 90.);
+        assert_eq!(unified_toolbar_min_width(Network::Discord, true, true, true, true), width + 76. + 4.);
+        // A 500 pt pane leaves a 460 pt card after the desktop gutters.
+        assert_eq!(format_layout(false, false, false, 460., width), FormatLayout::Separate);
+        assert_eq!(format_layout(false, false, false, width, width), FormatLayout::Inline);
+        assert_eq!(format_layout(false, true, false, 720., width), FormatLayout::Separate);
+    }
+
+    #[test]
+    fn composer_phone_formatting_opens_on_demand() {
+        let width = unified_toolbar_min_width(Network::Tiny, true, false, true, true);
+        for card_width in [328., 780.] {
+            assert_eq!(format_layout(true, false, false, card_width, width), FormatLayout::Hidden);
+            assert_eq!(format_layout(true, false, true, card_width, width), FormatLayout::Separate);
+            assert_eq!(format_layout(true, true, true, card_width, width), FormatLayout::Separate);
+        }
     }
 
     #[test]

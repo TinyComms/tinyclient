@@ -389,6 +389,16 @@ pub struct Store {
     db: Connection,
 }
 
+/// A channel's read state from a server snapshot. A missing newest id leaves the preview alone.
+pub(crate) struct ChannelCounts {
+    pub id: String,
+    pub unread: u32,
+    pub mentions: u32,
+    pub last_read: Option<String>,
+    pub updated: i64,
+    pub newest: Option<String>,
+}
+
 /// What an adapter knows about a conversation. Unread state, the preview and what the user did
 /// locally (starred) are not here: writing a row never disturbs them.
 #[derive(Debug, Clone)]
@@ -1116,7 +1126,7 @@ fn upsert_conversation(tx: &Transaction, account: &AccountKey, row: &Conversatio
     let mut topic = row.topic.lines().next().unwrap_or("").to_owned();
     clip(&mut topic, TOPIC);
     let filing = row.filing.clone().unwrap_or_default();
-    tx.execute(
+    let mut statement = tx.prepare_cached(
         "INSERT INTO conversation
              (network, account, id, kind, title, space, section, position, avatar, peer, call, listed,
               topic, parent, root, read_only, private, bot, meeting, special, mark, opted_out,
@@ -1152,6 +1162,8 @@ fn upsert_conversation(tx: &Transaction, account: &AccountKey, row: &Conversatio
              pin = CASE WHEN ?23 THEN excluded.pin ELSE pin END,
              hidden = CASE WHEN ?23 THEN excluded.hidden ELSE hidden END,
              followed = CASE WHEN ?23 THEN excluded.followed ELSE followed END",
+    )?;
+    statement.execute(
         params![
             word(&account.network),
             account.account,
@@ -2176,6 +2188,18 @@ impl Store {
                 conversation_from,
             )
             .optional()
+    }
+
+    /// The read marker alone. Discord checks it for every unread channel at connect.
+    pub fn read_up_to(&self, conversation: &Key) -> rusqlite::Result<Option<String>> {
+        self.db
+            .prepare_cached("SELECT last_read FROM conversation WHERE network = ?1 AND account = ?2 AND id = ?3")?
+            .query_row(
+                params![word(&conversation.network), conversation.account, conversation.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|marker| marker.and_then(some))
     }
 
     /// Known threads whose `parent` is `parent` (active or archived, in or out of the tree).
@@ -3237,6 +3261,18 @@ impl Store {
         query: &str,
         limit: u32,
     ) -> rusqlite::Result<Vec<MessageHit>> {
+        self.search_scoped(conversation, network, space, None, query, limit)
+    }
+
+    pub fn search_scoped(
+        &self,
+        conversation: Option<&Key>,
+        network: Option<Network>,
+        space: Option<&Key>,
+        home: Option<&AccountKey>,
+        query: &str,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<MessageHit>> {
         let known = known_networks_sql();
         let pattern = format!("%{}%", like_prefix(query));
         self.db
@@ -3252,6 +3288,7 @@ impl Store {
                      AND (?2 IS NULL OR (m.network = ?2 AND m.account = ?3 AND m.conversation = ?4))
                      AND (?5 IS NULL OR (c.network = ?5 AND c.account = ?6 AND c.space = ?7))
                      AND (m.expires IS NULL OR m.expires > ?10)
+                     AND (?11 IS NULL OR (c.network = ?11 AND c.account = ?12 AND c.kind IN ('direct', 'group')))
                      AND IFNULL(json_extract(m.body, '$.ephemeral'), 0) != 1
                      AND NOT c.hidden AND c.special != 'request'
                    ORDER BY m.sent DESC, length(m.id) DESC, m.id DESC LIMIT ?9",
@@ -3268,6 +3305,8 @@ impl Store {
                     pattern,
                     limit,
                     crate::hub::now(),
+                    home.map(|key| word(&key.network)),
+                    home.map(|key| key.account.as_str()),
                 ],
                 |row| {
                     let text: String = row.get(5)?;
@@ -3393,7 +3432,7 @@ impl Store {
     }
 
     pub fn set_counts(
-        &mut self,
+        &self,
         conversation: &Key,
         unread: u32,
         mentions: u32,
@@ -3402,9 +3441,11 @@ impl Store {
     ) -> rusqlite::Result<bool> {
         let current: Option<(u32, u32, String, String, i64)> = self
             .db
-            .query_row(
+            .prepare_cached(
                 "SELECT unread, mentions, last_read, preview_id, updated FROM conversation
                   WHERE network = ?1 AND account = ?2 AND id = ?3",
+            )?
+            .query_row(
                 params![word(&conversation.network), conversation.account, conversation.id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
@@ -3442,7 +3483,7 @@ impl Store {
             (unread, mentions, net_read)
         };
 
-        let changed = self.db.execute(
+        let mut statement = self.db.prepare_cached(
             "UPDATE conversation SET
                  noticed = CASE WHEN ?5 > mentions THEN CAST(strftime('%s', 'now') AS INTEGER) ELSE noticed END,
                  unread = ?4, mentions = ?5, updated = max(updated, ?7),
@@ -3450,6 +3491,8 @@ impl Store {
               WHERE network = ?1 AND account = ?2 AND id = ?3
                 AND (unread != ?4 OR mentions != ?5 OR updated < ?7
                      OR (?6 IS NOT NULL AND last_read != ?6))",
+        )?;
+        let changed = statement.execute(
             params![
                 word(&conversation.network),
                 conversation.account,
@@ -3463,12 +3506,12 @@ impl Store {
         Ok(changed == 1)
     }
 
-    fn set_flag(&mut self, conversation: &Key, column: &str, on: bool) -> rusqlite::Result<bool> {
-        let changed = self.db.execute(
-            &format!(
-                "UPDATE conversation SET {column} = ?4
-                  WHERE network = ?1 AND account = ?2 AND id = ?3 AND {column} != ?4"
-            ),
+    fn set_flag(&self, conversation: &Key, column: &str, on: bool) -> rusqlite::Result<bool> {
+        let mut statement = self.db.prepare_cached(&format!(
+            "UPDATE conversation SET {column} = ?4
+              WHERE network = ?1 AND account = ?2 AND id = ?3 AND {column} != ?4"
+        ))?;
+        let changed = statement.execute(
             params![word(&conversation.network), conversation.account, conversation.id, on],
         )?;
         Ok(changed == 1)
@@ -3476,6 +3519,39 @@ impl Store {
 
     pub fn set_muted(&mut self, conversation: &Key, muted: bool) -> rusqlite::Result<bool> {
         self.set_flag(conversation, "muted", muted)
+    }
+
+    /// Commit one server at a time. Forum posts can have counts without a mute,
+    /// and a voice channel can have a mute without unread state.
+    pub(crate) fn set_tree_state(
+        &mut self,
+        account: &AccountKey,
+        counts: &[ChannelCounts],
+        mutes: &[(&str, bool)],
+    ) -> rusqlite::Result<Vec<Key>> {
+        // The row helpers use this same connection. Keep the outer exclusive borrow
+        // while sharing the connection with them, and roll back on any row error.
+        let tx = self.db.unchecked_transaction()?;
+        let mut changes = Vec::new();
+        let mut counted = std::collections::HashSet::new();
+        for row in counts {
+            let key = Key::new(account, &row.id);
+            if let Some(id) = &row.newest {
+                self.note_newest(&key, id)?;
+            }
+            if self.set_counts(&key, row.unread, row.mentions, row.last_read.as_deref(), row.updated)? {
+                counted.insert(row.id.as_str());
+                changes.push(key);
+            }
+        }
+        for &(id, muted) in mutes {
+            let key = Key::new(account, id);
+            if self.set_flag(&key, "muted", muted)? && !counted.contains(id) {
+                changes.push(key);
+            }
+        }
+        tx.commit()?;
+        Ok(changes)
     }
 
     pub fn set_starred(&mut self, conversation: &Key, starred: bool) -> rusqlite::Result<bool> {
@@ -3785,14 +3861,16 @@ impl Store {
 
     /// The newest message id the network named, without touching the preview text. Moves only
     /// forward, so a later history page cannot replace a newer id with an older one.
-    pub fn note_newest(&mut self, conversation: &Key, message_id: &str) -> rusqlite::Result<bool> {
+    pub fn note_newest(&self, conversation: &Key, message_id: &str) -> rusqlite::Result<bool> {
         if message_id.is_empty() {
             return Ok(false);
         }
-        let changed = self.db.execute(
+        let mut statement = self.db.prepare_cached(
             "UPDATE conversation SET preview_id = ?4
               WHERE network = ?1 AND account = ?2 AND id = ?3
                 AND (preview_id = '' OR (length(preview_id), preview_id) < (length(?4), ?4))",
+        )?;
+        let changed = statement.execute(
             params![word(&conversation.network), conversation.account, conversation.id, message_id],
         )?;
         Ok(changed == 1)
@@ -5270,13 +5348,14 @@ impl Store {
     pub fn upsert_people(&mut self, account: &AccountKey, people: &[PersonRow]) -> rusqlite::Result<()> {
         let tx = self.db.transaction()?;
         for person in people {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO person (network, account, id, name, handle, avatar, bot, status, link)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT (network, account, id) DO UPDATE SET
                      name = excluded.name, handle = excluded.handle, avatar = excluded.avatar,
                      bot = excluded.bot, status = excluded.status,
                      link = CASE WHEN excluded.link = '' THEN link ELSE excluded.link END",
+            )?.execute(
                 params![
                     word(&account.network),
                     account.account,
@@ -5313,8 +5392,9 @@ impl Store {
             params![network, id],
         )?;
         for (person, relation) in relations {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE person SET relation = ?4 WHERE network = ?1 AND account = ?2 AND id = ?3",
+            )?.execute(
                 params![network, id, person, word(relation)],
             )?;
         }
@@ -5443,7 +5523,7 @@ impl Store {
     pub fn register_media(&mut self, account: &AccountKey, files: &[(MediaFile, String)]) -> rusqlite::Result<()> {
         let tx = self.db.transaction()?;
         for (file, url) in files {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO media (network, account, id, kind, width, height, bytes, url)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (network, account, id) DO UPDATE SET
@@ -5451,10 +5531,63 @@ impl Store {
                      url = CASE WHEN size = 0 THEN excluded.url ELSE url END,
                      width = max(width, excluded.width), height = max(height, excluded.height),
                      bytes = CASE WHEN path IS NULL THEN excluded.bytes ELSE bytes END",
+            )?.execute(
                 params![word(&account.network), account.account, file.id, word(&file.kind), file.width, file.height, file.bytes as i64, url],
             )?;
         }
         tx.commit()
+    }
+
+    /// The watched chat is a hint. A detached player or delayed batch may need documents
+    /// from several chats. Search the rest of the account once for unresolved documents,
+    /// avoiding account-wide scans for ordinary avatar and thumbnail requests.
+    pub(crate) fn media_owners(
+        &self,
+        account: &AccountKey,
+        watch: Option<&str>,
+        ids: &[String],
+    ) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+        let mut wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut owners: HashMap<String, Vec<String>> = HashMap::new();
+        for local in [true, false] {
+            if local && watch.is_none() {
+                continue;
+            }
+            if !local {
+                wanted.retain(|id| id.strip_prefix('d').is_some_and(|number| number.parse::<i64>().is_ok()));
+            }
+            if wanted.is_empty() {
+                break;
+            }
+            let scope = if local { "conversation = ?4" } else { "(?4 IS NULL OR conversation != ?4)" };
+            let mut query = self.db.prepare(&format!(
+                "SELECT id, text, body, conversation FROM message
+                 WHERE network = ?1 AND account = ?2 AND pending = 0
+                   AND (expires IS NULL OR expires > ?3) AND {scope}
+                   AND instr(body, '\"attachments\"') > 0"
+            ))?;
+            let mut rows = query.query(params![word(&account.network), account.account, crate::hub::now(), watch])?;
+            while let Some(row) = rows.next()? {
+                let message = message_from(row)?;
+                let before = wanted.len();
+                for attachment in &message.attachments {
+                    for file in std::iter::once(&attachment.file)
+                        .chain(&attachment.thumb)
+                        .chain(&attachment.preview)
+                        .chain(&attachment.variants)
+                    {
+                        wanted.remove(file.id.as_str());
+                    }
+                }
+                if wanted.len() < before {
+                    owners.entry(row.get(3)?).or_default().push(message.id);
+                }
+                if wanted.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(owners)
     }
 
     /// What is known about these files, and where each is fetched from. Unknown ids are left out.
@@ -5534,7 +5667,12 @@ impl Store {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut forgiven = 0;
-        for (network, account, id, why, _) in failed.iter().filter(|(.., why, url)| passing(why, url)) {
+        // Older builds refused generic Tiny responses before inspecting the
+        // image bytes. The new signature check has a different failure reason.
+        let tiny = word(&Network::Tiny);
+        for (network, account, id, why, _) in failed.iter().filter(|(network, _, _, why, url)| {
+            passing(why, url) || (network == &tiny && why == "The server sent \"application/octet-stream\", not the file.")
+        }) {
             forgiven += tx.execute(
                 "UPDATE media SET failed = NULL WHERE network = ?1 AND account = ?2 AND id = ?3 AND failed = ?4",
                 params![network, account, id, why],
@@ -6342,6 +6480,21 @@ mod tests {
     }
 
     #[test]
+    fn home_search_scopes_before_limiting_results() {
+        let (mut store, key) = store();
+        let account = key.account();
+        let mut channel = ConversationRow::new("guilded", ConversationKind::Channel, "guild");
+        channel.space = Some("guild".to_owned());
+        store.upsert_conversation(&account, &channel).unwrap();
+        store.upsert_conversation(&account, &ConversationRow::new("private", ConversationKind::Direct, "dm")).unwrap();
+        store.ingest(&Key::new(&account, "guilded"), &said("2", "needle", 20), false).unwrap();
+        store.ingest(&Key::new(&account, "private"), &said("1", "needle", 10), false).unwrap();
+        let hits = store.search_scoped(None, None, None, Some(&account), "needle", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].conversation.id, "private");
+    }
+
+    #[test]
     fn a_message_search_narrows_to_one_space() {
         let (mut store, key) = store();
         let account = key.account();
@@ -6562,6 +6715,71 @@ mod tests {
         store.ingest(&key, &echoed, true).unwrap();
         let row = store.conversation(&key).unwrap().unwrap();
         assert_eq!((row.unread, row.last_read.as_deref()), (0, Some("99")));
+    }
+
+    #[test]
+    fn tree_state_publishes_each_changed_row_once_and_preserves_a_local_read() {
+        let (mut store, key) = store();
+        let account = key.account();
+        let voice = Key::new(&account, "lounge");
+        store.upsert_conversation(&account, &ConversationRow::new("lounge", ConversationKind::Voice, "Lounge")).unwrap();
+        let counts = [ChannelCounts {
+            id: key.id.clone(),
+            unread: 1,
+            mentions: 1,
+            last_read: Some("41".into()),
+            updated: 12,
+            newest: Some("42".into()),
+        }];
+        let mutes = [("general", true), ("lounge", true)];
+        let changed = store.set_tree_state(&account, &counts, &mutes).unwrap();
+        assert_eq!(changed, [key.clone(), voice.clone()]);
+        let row = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((row.unread, row.mentions, row.muted), (1, 1, true));
+        assert_eq!(store.preview_id(&key).unwrap(), "42");
+        assert!(store.conversation(&voice).unwrap().unwrap().muted);
+        assert!(store.set_tree_state(&account, &counts, &mutes).unwrap().is_empty());
+
+        store.mark_read(&key, "42").unwrap();
+        assert!(store.set_tree_state(&account, &counts, &[]).unwrap().is_empty());
+        let row = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((row.unread, row.mentions, row.last_read.as_deref()), (0, 0, Some("42")));
+    }
+
+    #[test]
+    fn tree_state_rolls_back_the_read_and_preview_if_the_mute_fails() {
+        let (mut store, key) = store();
+        store.db.execute_batch(
+            "CREATE TRIGGER fail_mute BEFORE UPDATE OF muted ON conversation
+             BEGIN SELECT RAISE(ABORT, 'failed mute'); END;",
+        ).unwrap();
+        let counts = [ChannelCounts {
+            id: key.id.clone(),
+            unread: 1,
+            mentions: 0,
+            last_read: Some("41".into()),
+            updated: 12,
+            newest: Some("42".into()),
+        }];
+        assert!(store.set_tree_state(&key.account(), &counts, &[("general", true)]).is_err());
+        let row = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((row.unread, row.last_read, row.muted), (0, None, false));
+        assert_eq!(store.preview_id(&key).unwrap(), "");
+    }
+
+    #[test]
+    fn read_markers_follow_the_conversation_and_account_across_cached_queries() {
+        let (mut store, key) = store();
+        let mut other = key.clone();
+        other.account = "other".into();
+        assert_eq!(store.read_up_to(&key).unwrap(), None);
+        assert_eq!(store.read_up_to(&other).unwrap(), None);
+        store.set_counts(&key, 1, 0, Some("42"), 10).unwrap();
+        assert_eq!(store.read_up_to(&key).unwrap().as_deref(), Some("42"));
+        assert_eq!(store.read_up_to(&other).unwrap(), None);
+        store.set_counts(&key, 0, 0, Some("45"), 12).unwrap();
+        assert_eq!(store.read_up_to(&key).unwrap(), store.conversation(&key).unwrap().unwrap().last_read);
+        assert_eq!(store.read_up_to(&key).unwrap().as_deref(), Some("45"));
     }
 
     /// Tiny OpenSpace refresh (and any late network count) must not put the badge back after
@@ -7499,6 +7717,32 @@ mod tests {
     }
 
     #[test]
+    fn media_owners_include_video_variants_and_stay_in_the_account() {
+        let (mut store, key) = store();
+        let mut message = said("71", "movie", 10);
+        let mut video = protocol::Attachment::new("clip", MediaFile::new("d1", protocol::MediaKind::Video));
+        video.variants.push(MediaFile::new("d2", protocol::MediaKind::Video));
+        message.attachments.push(video);
+        store.ingest(&key, &message, false).unwrap();
+        let account = key.account();
+        let second = Key::new(&account, "second");
+        store.upsert_conversation(&account, &ConversationRow::new("second", ConversationKind::Channel, "Other")).unwrap();
+        let mut other = said("72", "clip", 20);
+        other.attachments.push(protocol::Attachment::new("movie", MediaFile::new("d3", protocol::MediaKind::Video)));
+        store.ingest(&second, &other, false).unwrap();
+        let ids = ["d1".to_owned(), "d2".to_owned(), "d3".to_owned(), "d4".to_owned()];
+        for watch in [Some(key.id.as_str()), Some("not-watching-this-chat"), None] {
+            let owners = store.media_owners(&account, watch, &ids).unwrap();
+            assert_eq!(owners.len(), 2);
+            assert_eq!(owners[&key.id], ["71"]);
+            assert_eq!(owners[&second.id], ["72"]);
+        }
+        let mut unrelated = account;
+        unrelated.account.push('x');
+        assert!(store.media_owners(&unrelated, None, &ids).unwrap().is_empty());
+    }
+
+    #[test]
     fn reactions_are_counted_per_emoji_and_a_file_gains_its_path_when_it_lands() {
         let (mut store, key) = store();
         let account = key.account();
@@ -7564,6 +7808,19 @@ mod tests {
         assert!(store.react(&key, "1", &by("u-cy"), false).unwrap());
         let shown = store.message(&key, "1").unwrap().unwrap();
         assert!(shown.reactions.is_empty());
+    }
+
+    #[test]
+    fn retry_old_tiny_binary_images_once_without_resetting_other_networks() {
+        let (mut store, key) = store();
+        for network in [Network::Slack, Network::Tiny] {
+            let account = AccountKey { network, ..key.account() };
+            let file = MediaFile::new("picture", protocol::MediaKind::Image);
+            store.register_media(&account, &[(file, "https://cdn.example/image".to_owned())]).unwrap();
+            store.media_failed(&account, "picture", "The server sent \"application/octet-stream\", not the file.").unwrap();
+        }
+        assert_eq!(store.media_forgive(|_, _| false).unwrap(), 1);
+        assert_eq!(store.media_forgive(|_, _| false).unwrap(), 0);
     }
 
     #[test]

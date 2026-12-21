@@ -108,7 +108,7 @@ fn print_status() -> io::Result<()> {
 
 /// The shell without a window: what a search of the cache finds, as lines.
 fn print_search(query: &str) -> io::Result<()> {
-    let request = Request::SearchMessages { conversation: None, network: None, space: None, query: query.to_owned(), limit: PAGE_LIMIT };
+    let request = Request::SearchMessages { home: None, conversation: None, network: None, space: None, query: query.to_owned(), limit: PAGE_LIMIT };
     let hits = match ask(&request)? {
         Response::MessageHits { hits, .. } => hits,
         other => return Err(unexpected(other)),
@@ -228,6 +228,16 @@ fn borrow_console() {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match protocol::extract_profile_arg(&args) {
+        Ok(Some(profile)) => std::env::set_var(protocol::PROFILE_ENV, &profile),
+        Ok(None) => {}
+        Err(why) => {
+            #[cfg(all(windows, feature = "gui"))]
+            borrow_console();
+            eprintln!("tinyclient: {why}");
+            return ExitCode::from(64);
+        }
+    }
     let query = match args.iter().position(|arg| arg == "--search") {
         Some(at) => match args.get(at + 1) {
             Some(query) => Some(query.as_str()),

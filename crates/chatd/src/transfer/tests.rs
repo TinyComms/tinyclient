@@ -7,6 +7,25 @@ fn the_device_transfer_proves_end_to_end() {
 }
 
 #[test]
+fn several_accounts_of_one_network_all_arrive() {
+    prove::prove_device_transfer_accounts().unwrap();
+}
+
+#[test]
+fn each_account_travels_in_the_stored_shape() {
+    let teams = serde_json::json!({"client_id": "c", "tenants": [{"id": "a", "refresh_token": "ra"}, {"id": "b", "refresh_token": "rb"}]}).to_string();
+    let own = own_sessions(Network::Teams, &teams);
+    assert_eq!(own.len(), 2);
+    for one in &own {
+        // Each is a `tenants` list of its own tenant, which `accounts` and `combine` read.
+        let accounts = crate::adapters::accounts(Network::Teams, one.session.expose()).unwrap();
+        assert_eq!(accounts.iter().map(|signed| signed.account.as_str()).collect::<Vec<_>>(), [one.account.account.as_str()]);
+    }
+    let folded = crate::adapters::fold(Network::Teams, own[0].session.expose(), own[1].session.expose()).unwrap();
+    assert_eq!(crate::adapters::accounts(Network::Teams, &folded).unwrap().len(), 2);
+}
+
+#[test]
 fn a_pkce_pair_is_the_servers_shape() {
     let (verifier, challenge) = pkce().unwrap();
     assert_eq!(verifier.len(), 43);

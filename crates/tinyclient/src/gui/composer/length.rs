@@ -46,6 +46,14 @@ pub fn wire_with_spans(
     (wired, spans)
 }
 
+/// Edits may deliberately change indentation or whitespace at either edge.
+pub fn edit_with_spans(field: &str, tokens: &[Token], can: &Capabilities) -> (String, Vec<protocol::Span>) {
+    let wire = mention::wire(field, tokens, can.mention_format);
+    let structured = can.mention_spans || (can.mention_format == protocol::MentionFormat::Plain && can.custom_emoji != protocol::EmojiScope::None);
+    let spans = mention::spans(&wire, tokens, structured);
+    (wire, spans)
+}
+
 pub fn over(counted: usize, limit: u32) -> bool {
     limit > 0 && counted > limit as usize
 }
@@ -84,6 +92,16 @@ mod tests {
             kind: Kind::Person,
             id: id.into(),
         }
+    }
+
+    #[test]
+    fn editing_keeps_indentation_and_mention_offsets() {
+        let input = "    @Mara hello  ";
+        let caps = Capabilities { mention_spans: true, ..Capabilities::default() };
+        let (wire, spans) = edit_with_spans(input, &[person(4..9, "@Mara", "1000")], &caps);
+        assert_eq!(wire, input);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(wire_text(input, &[], &caps, false), "@Mara hello");
     }
 
     #[test]

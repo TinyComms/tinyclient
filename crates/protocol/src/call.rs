@@ -1390,8 +1390,10 @@ pub enum MediaRequest {
     TinyAnswer { sdp: String },
     /// The server's whole map of receive slots, whenever it changes.
     TinySlots { audio: Vec<TinySlot> },
-    /// The answer to a renegotiation, or an empty SDP when the server refused it (`share_taken`).
+    /// The answer to a renegotiation. Older chatd versions use an empty SDP for a refusal.
     TinyRenegotiation { sdp: String },
+    /// A rejected or unanswered video change. The words are supplied by chatd.
+    TinyRenegotiationFailed { detail: String },
     /// Our camera, on or off. A Tiny room and a Discord call.
     Camera { on: bool },
     /// Local camera preview before turning the camera on: captures for `SelfView` without sending

@@ -1,0 +1,12 @@
+{
+  "id": "tiny-markdown",
+  "title": "A Tiny message written in markdown arrives as styled words, without its markers",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build uses demo chatd and never opens a Tiny server session, so no Tiny message can arrive there.",
+    "ios": "The phone proof build uses demo chatd and never opens a Tiny server session, so no Tiny message can arrive there."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

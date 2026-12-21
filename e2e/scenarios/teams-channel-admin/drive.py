@@ -8,7 +8,8 @@ chatd makes from that path. What the window's Details pane offers follows the ch
 `rights`, so those are read from chatd's tree. A channel of a team whose members may delete
 channels carries the right; General and a channel of a team whose members may not carry none.
 A rename reaches Teams as the channel's new topic and the tree shows the new name, while General
-keeps its name. A delete where the person may takes the channel out of the tree and the store. A
+keeps its name, and a channel of an archived team keeps its name and its description, with
+Teams asked for neither. A delete where the person may takes the channel out of the tree and the store. A
 delete where they may not is refused in words and Teams is not asked; the channel stays. What
 Teams itself refuses is said in its own words, and that channel stays too. Ben mentioned me in
 both channels, which puts them in the window's Inbox: the new name and the gone channel are read
@@ -16,7 +17,8 @@ back there as well, since that is what the camera sees.
 
 A build from before the change gives no channel the right to be deleted and answers a delete with
 "Teams cannot do this yet", so the steps that look for the right, for the delete and for its
-refusal are red there: the rename steps pass on that build too.
+refusal are red there, and so are the steps that ask Teams for nothing about the archived
+channel: the other rename steps pass on that build too.
 
 Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR. E2E_NO_WINDOW=1 skips opening the window, for
 a run with no display.
@@ -35,7 +37,7 @@ import subprocess
 import sys
 import time
 
-from fixture import DEPLOYS, LOCKED, PLANS, PLATFORM, TENANT, asked, teams_fixture
+from fixture import DEPLOYS, LOCKED, NOTES, PLANS, PLATFORM, RETIRED, TENANT, asked, teams_fixture
 
 OUT = os.environ.get("E2E_OUT", "")
 T0 = float(os.environ.get("E2E_T0") or time.time())
@@ -350,6 +352,16 @@ def drive(chat, fixture):
     answer = ask(chat, {"op": "conversation_update", "conversation": key(PLATFORM), "title": "Main"}) or {}
     step("General keeps its name", refused(answer, "refused", "General channel cannot be renamed") and listed(chat, PLATFORM, "General") is not None)
     step("nothing was sent to rename General", not asked(fixture, "PUT", "/threads/" + PLATFORM + "/properties?name=topic"))
+
+    # A channel of an archived team is read-only: its name and its description stay, and Teams is not asked.
+    notes = wait("the channel of the archived team is listed", chat, lambda: listed(chat, RETIRED, "Notes"))
+    step("the channel of an archived team carries no right to be renamed", notes is not None and not (notes.get("rights") or {}).get("rename"))
+    answer = ask(chat, {"op": "conversation_update", "conversation": key(NOTES), "title": "Old notes"}) or {}
+    step("renaming it is refused in words", refused(answer, "refused", "This channel is archived"))
+    answer = ask(chat, {"op": "conversation_update", "conversation": key(NOTES), "topic": "What was left"}) or {}
+    step("so is changing its description", refused(answer, "refused", "This channel is archived"))
+    step("nothing was sent to Teams about it", not asked(fixture, "PUT", "/threads/" + NOTES + "/properties?name=topic") and not asked(fixture, "PUT", "/threads/" + NOTES + "/properties?name=description"))
+    step("and it keeps its name", listed(chat, RETIRED, "Notes") is not None)
 
     # A delete where the person may: the middle tier is asked, and the channel is gone.
     answer = ask(chat, {"op": "delete_channel", "conversation": key(DEPLOYS)}) or {}

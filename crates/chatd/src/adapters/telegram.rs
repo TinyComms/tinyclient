@@ -816,18 +816,18 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                     // history page or its pacing on `telegram-commands`: a file the shell asks
                     // for goes in line the moment it asks. With no connection yet the ask is
                     // answered as before, by the command thread.
-                    Command::Wanted(ids) => match account() {
-                        Some(account) => drop(account.files.asked(&ids)),
+                    Command::Wanted { ids, retry, conversation } => match account() {
+                        Some(account) => drop(account.files.asked(&ids, retry, conversation)),
                         None => {
-                            if cmd_tx.send(Command::Wanted(ids)).is_err() {
+                            if cmd_tx.send(Command::Wanted { ids, retry, conversation }).is_err() {
                                 break;
                             }
                         }
                     },
-                    Command::WantedSpan { ids, span } => match account() {
-                        Some(account) => drop(account.files.asked_span(&ids, span)),
+                    Command::WantedSpan { ids, span, conversation } => match account() {
+                        Some(account) => drop(account.files.asked_span(&ids, span, conversation)),
                         None => {
-                            if cmd_tx.send(Command::WantedSpan { ids, span }).is_err() {
+                            if cmd_tx.send(Command::WantedSpan { ids, span, conversation }).is_err() {
                                 break;
                             }
                         }
@@ -1263,8 +1263,8 @@ fn serve(account: &Arc<Account>, command: Command) {
                 info::reschedule(account, &conversation_id, &scheduled_id, text.as_deref(), post_at).map_err(refused),
             );
         }
-        Command::Wanted(ids) => drop(account.files.asked(&ids)),
-        Command::WantedSpan { ids, span } => drop(account.files.asked_span(&ids, span)),
+        Command::Wanted { ids, retry, conversation } => drop(account.files.asked(&ids, retry, conversation)),
+        Command::WantedSpan { ids, span, conversation } => drop(account.files.asked_span(&ids, span, conversation)),
         Command::Previews(ids) => sync::previews(account, &ids),
         Command::MarkRead { conversation_id, message_id } => mark_read(account, &conversation_id, &message_id),
         Command::MarkUnread { conversation_id, .. } => mark_dialog_unread(account, &conversation_id, true),
@@ -1858,8 +1858,15 @@ fn serve(account: &Arc<Account>, command: Command) {
         Command::TelegramAcceptLoginToken { token, reply } => {
             // The other device's sign-in finishes on its own once this is accepted. The token
             // is used once and never logged.
-            let accepted = account.ask(&tl::functions::auth::AcceptLoginToken { token });
-            let _ = reply.send(accepted.map(drop).map_err(refused));
+            let accepted = account.ask(&tl::functions::auth::AcceptLoginToken { token }).map_err(refused);
+            // With a two-step password the other device stops at it: say so, or it waits unseen.
+            let password = accepted.map(|_| {
+                matches!(
+                    account.ask(&tl::functions::account::GetPassword {}),
+                    Ok(tl::enums::account::Password::Password(password)) if password.has_password
+                )
+            });
+            let _ = reply.send(password);
         }
         Command::TelegramCallSpeaking { speaking, .. } => {
             group_call::on_local_speaking(account, speaking);

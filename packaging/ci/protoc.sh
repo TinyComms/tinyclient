@@ -32,7 +32,12 @@ dest="${RUNNER_TEMP:-/tmp}/protoc"
 mkdir -p "$dest"
 curl -fsSL --retry 3 -o "$dest/protoc.zip" \
     "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$asset"
-unzip -qo "$dest/protoc.zip" -d "$dest"
+# Git Bash can lack unzip. Windows ships bsdtar with ZIP support, unlike Git's tar.
+if ! command -v unzip >/dev/null 2>&1 && [ -n "${SYSTEMROOT:-}" ]; then
+    "$SYSTEMROOT/System32/tar.exe" -xf "$dest/protoc.zip" -C "$dest"
+else
+    unzip -qo "$dest/protoc.zip" -d "$dest"
+fi
 
 bin="$dest/bin"
 if command -v cygpath >/dev/null 2>&1; then

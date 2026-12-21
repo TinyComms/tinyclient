@@ -133,6 +133,32 @@ fn fresh_uuid() -> String {
     )
 }
 
+/// Deterministic UUID for a named profile's `WKWebsiteDataStore`, so sign-in cookies persist
+/// within the profile while staying isolated from the default app and from other profiles.
+fn profile_store_uuid(profile: &str, personal: bool) -> String {
+    fn fnv64(seed: u64, bytes: &[u8]) -> u64 {
+        let mut h = seed;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        h
+    }
+    let kind = if personal { ":personal" } else { ":default" };
+    let input = format!("tinyclient-profile:{profile}{kind}");
+    let hi = fnv64(0xcbf2_9ce4_8422_2325, input.as_bytes());
+    let lo = fnv64(0xaf63_dc4c_8601_ec8c, input.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    )
+}
+
 pub fn run(site: Site, at: Option<(f64, f64)>, start: Option<&str>, fresh: bool, personal: bool) {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -171,10 +197,13 @@ pub fn run(site: Site, at: Option<(f64, f64)>, start: Option<&str>, fresh: bool,
         window.setFrameOrigin(NSPoint::new(x, y));
     }
 
-    // The shared store is one fixed id. `--fresh` is a new empty store. A personal Microsoft
-    // account keeps its own store, so it does not share cookies with a work sign-in.
+    // The shared store is one fixed id. `--fresh` is a new empty store. Named profiles get their
+    // own deterministic store id so cookies stay isolated from the default app. A personal
+    // Microsoft account keeps its own store, so it does not share cookies with a work sign-in.
     let uuid = if fresh {
         fresh_uuid()
+    } else if let Some(profile) = protocol::profile() {
+        profile_store_uuid(&profile, personal)
     } else if personal {
         "a13c0e7e-5b21-4d0a-9f66-2c4e8a1b7d90".to_string()
     } else {

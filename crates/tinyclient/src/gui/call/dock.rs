@@ -395,15 +395,6 @@ struct Question {
     go: &'static str,
 }
 
-/// Mirrors `layout::discord_overview_width`, which is private to that module.
-fn discord_column(window: f32, sidebar: f32, hidden: bool, right: Option<f32>, server: bool) -> f32 {
-    const OVERVIEW: f32 = 280.;
-    if server && !hidden && window >= crate::gui::layout::RAIL_WIDTH + sidebar + OVERVIEW + crate::gui::layout::CONVERSATION_MIN + right.unwrap_or(0.) {
-        OVERVIEW
-    } else {
-        0.
-    }
-}
 
 /// "General / Tiny Client Official Server". The server's own title wins over the account host.
 pub(in crate::gui) fn compact_place_label(room: &str, server_title: Option<&str>, account_name: &str) -> String {
@@ -565,7 +556,7 @@ impl Shell {
             &self.sidebar_state.mode,
             crate::gui::sidebar::Mode::Space(space) if space.network == Network::Discord
         );
-        let overview = discord_column(width, state.sidebar_width, state.sidebar_hidden, right, discord);
+        let overview = crate::gui::layout::discord_overview_width(width, state.sidebar_width, state.sidebar_hidden || state.overview_hidden, right, discord);
         let planned = crate::gui::layout::plan(width - overview, state.sidebar_width, state.sidebar_hidden, right);
         if planned.sidebar.is_some() {
             return true;
@@ -1054,7 +1045,7 @@ impl Shell {
             return None;
         }
         let sharer_id = self.call_state.share_prompt.as_deref()?;
-        if super::watching(call, sharer_id) {
+        if call.conversation.network != protocol::Network::Tiny && super::watching(call, sharer_id) {
             return None;
         }
         let sharer = call.participants.iter().find(|p| p.id == sharer_id && !p.ringing && p.sharing)?;
@@ -1900,13 +1891,16 @@ impl Shell {
         let share_on = encoding(call, Content::Share);
         let camera_on = encoding(call, Content::Camera);
         let share_limit = call.video_limit_reason(share_on);
+        let presenter = super::tiny_presenter(call);
         let share_enabled = enabled && share_limit.is_none();
         let share_tip: gpui::SharedString = match &share_limit {
             Some(reason) => reason.clone().into(),
             None if share_on => "Stop sharing".into(),
+            None if presenter.is_some() => "View shared screen".into(),
             None => "Share your screen".into(),
         };
         let share = pictures.then(|| {
+            let screen = presenter.map(|p| (p.id.clone(), subject.title.clone()));
             control(
                 "call-share",
                 "icons/monitor-up.svg",
@@ -1920,6 +1914,10 @@ impl Shell {
                     cx.stop_propagation();
                     if share_on {
                         this.tiny_stop_share(cx);
+                    } else if let Some((id, title)) = &screen {
+                        if let Some(call) = this.call_now().cloned() {
+                            this.call_watch_stream(&call, id.clone(), title, cx);
+                        }
                     } else {
                         this.tiny_share(window, cx);
                     }

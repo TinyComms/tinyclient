@@ -264,7 +264,7 @@ pub fn rollup_badge(attention: u32, unread: bool) -> Option<Div> {
     }
 }
 
-/// A list row: `height` tall (28 or 48), inset 8 from the pane, radius 6, with its fill for
+/// A list row: `height` tall (28 or 48), inset from the pane and clear of the desktop track, with its fill for
 /// hover and selection and a ring for keyboard focus. `content` is laid out in a row.
 pub fn list_row(
     id: impl Into<ElementId>,

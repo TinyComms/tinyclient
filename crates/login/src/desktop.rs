@@ -28,29 +28,9 @@ struct State {
 }
 
 fn data_dir(network: &str) -> PathBuf {
-    let root = platform_data_root();
-    let dir = root.join("tinyclient").join("login").join(network);
+    let dir = protocol::support_dir().join("login").join(network);
     let _ = std::fs::create_dir_all(&dir);
     dir
-}
-
-fn platform_data_root() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata);
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            return PathBuf::from(xdg);
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".local").join("share");
-        }
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 pub fn run(site: Site, at: Option<(f64, f64)>, network: &str, start: Option<&str>) {
