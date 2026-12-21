@@ -148,7 +148,11 @@ fn archive_suffix(name: &str) -> &str {
 }
 
 /// Where a quit may write the new copy. See [`replaceable`].
+/// Named profiles (such as `dev`) never self-update into a production release.
 pub fn install_into() -> Option<PathBuf> {
+    if protocol::profile().is_some() {
+        return None;
+    }
     archive_name()?;
     let exe = std::env::current_exe().ok()?;
     if !replaceable(&exe) {
@@ -239,6 +243,9 @@ pub fn recall() {
 /// Asks, and downloads when the policy says to. Safe to call while another check is running:
 /// the second call leaves the state as it was.
 pub fn pursue(policy: Policy) -> Shown {
+    if protocol::profile().is_some() {
+        return Shown::Quiet;
+    }
     let automatic = match policy {
         Policy::Now { automatic } => automatic,
         Policy::Install => true,

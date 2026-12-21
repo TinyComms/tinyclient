@@ -3780,10 +3780,77 @@ fn apply_mentions(message: &mut Message, saved: &Saved, mentions: &[e2ee_core::e
     }
 }
 
-/// Web addresses in the text become links, preserving any structured mention or custom-emoji spans.
+/// The markdown the composer writes is read into styles, then web addresses in the text become
+/// links, preserving any structured mention or custom-emoji spans.
 fn relink(message: &mut Message) {
     message.spans.retain(|span| !matches!(span.style, protocol::Style::Link { .. }));
+    style_markdown(message);
     protocol::link::linkify(message);
+}
+
+/// No names: a Tiny message's mentions come as ranges from the server, not as `<@id>` markup.
+struct NoNames;
+
+impl crate::adapters::discord::content::Names for NoNames {
+    fn user(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn role(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn channel(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn space(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The Tiny composer writes Discord's markdown, so Discord's reader turns it into styled text.
+/// The server's mention and emoji ranges move with the text. If the reader did more than take
+/// markers out, the text stays as typed, since those ranges could land on the wrong words.
+fn style_markdown(message: &mut Message) {
+    if message.deleted || message.kind != protocol::MessageKind::Normal {
+        return;
+    }
+    let mut rich = crate::adapters::discord::content::Rich::default();
+    crate::adapters::discord::content::markdown(&mut rich, &message.text, &NoNames);
+    // Tiny's own ranges are the mentions; the reader's `@everyone` would be a second, guessed one.
+    rich.spans.retain(|span| !matches!(span.style, protocol::Style::Mention { .. }));
+    if rich.spans.is_empty() && rich.text == message.text {
+        return;
+    }
+    let Some(at) = kept_offsets(&message.text, &rich.text) else {
+        return;
+    };
+    message.spans.retain_mut(|span| match (at.get(span.start as usize), at.get(span.end as usize)) {
+        (Some(&start), Some(&end)) if start < end => {
+            (span.start, span.end) = (start, end);
+            true
+        }
+        _ => false,
+    });
+    message.spans.extend(rich.spans);
+    message.text = rich.text;
+}
+
+/// Where each byte offset of `raw` lands in `plain`, when `plain` is `raw` with characters only
+/// taken out; `None` when it is not.
+fn kept_offsets(raw: &str, plain: &str) -> Option<Vec<u32>> {
+    let mut at = Vec::with_capacity(raw.len() + 1);
+    let mut kept = plain.char_indices().peekable();
+    for (i, c) in raw.char_indices() {
+        let here = kept.peek().map_or(plain.len(), |&(j, _)| j) as u32;
+        at.resize(i + 1, here);
+        if kept.peek().is_some_and(|&(_, k)| k == c) {
+            kept.next();
+        }
+    }
+    if kept.peek().is_some() {
+        return None;
+    }
+    at.resize(raw.len() + 1, plain.len() as u32);
+    Some(at)
 }
 
 /// An end-to-end encrypted row: what this device opened, or the words that say it could not.
@@ -5809,7 +5876,8 @@ pub(super) fn prove_linkify() -> Result<(), String> {
         if linked[1].1 != "https://www.example.org/x" || linked[0].1 != want[0] {
             return Err(format!("the {what} row opens {:?}", linked.iter().map(|(_, url)| url).collect::<Vec<_>>()));
         }
-        if message.text != text {
+        // The backticks are markdown: they become a code style, and the address in it no link.
+        if message.text != text.replace('`', "") {
             return Err(format!("the {what} row's text was changed"));
         }
     }
@@ -6548,6 +6616,36 @@ mod tests {
         message.text = "no address left".to_owned();
         super::relink(&mut message);
         assert!(message.spans.is_empty());
+    }
+
+    #[test]
+    fn markdown_becomes_styles_and_mentions_stay_on_their_words() {
+        use protocol::{MentionKind, Span, Style};
+        let raw = "**hi @bea** see _docs_ at https://a.example/x_y_z\n> quoted\n- item";
+        let mut message = Message::plain("m", "Ada", raw, 1, false);
+        let at = raw.find("@bea").unwrap() as u32;
+        message.spans.push(Span { start: at, end: at + 4, style: Style::Mention { kind: MentionKind::User, id: "b".into() } });
+        super::relink(&mut message);
+        assert_eq!(message.text, "hi @bea see docs at https://a.example/x_y_z\nquoted\nitem");
+        let words = |want: fn(&Style) -> bool| -> Vec<&str> {
+            message.spans.iter().filter(|s| want(&s.style)).map(|s| &message.text[s.start as usize..s.end as usize]).collect()
+        };
+        assert_eq!(words(|s| matches!(s, Style::Mention { .. })), ["@bea"]);
+        assert_eq!(words(|s| matches!(s, Style::Bold)), ["hi @bea"]);
+        assert_eq!(words(|s| matches!(s, Style::Italic)), ["docs"]);
+        assert_eq!(words(|s| matches!(s, Style::Link { .. })), ["https://a.example/x_y_z"]);
+        assert_eq!(words(|s| matches!(s, Style::Quote)), ["quoted"]);
+        assert_eq!(words(|s| matches!(s, Style::ListItem { .. })), ["item"]);
+
+        let mut plain = Message::plain("p", "Ada", "snake_case stays", 1, false);
+        super::relink(&mut plain);
+        assert_eq!(plain.text, "snake_case stays");
+    }
+
+    #[test]
+    fn kept_offsets_refuses_text_that_was_not_only_shortened() {
+        assert_eq!(super::kept_offsets("**a**", "a"), Some(vec![0, 0, 0, 1, 1, 1]));
+        assert_eq!(super::kept_offsets("ab", "ba"), None);
     }
 
     #[test]

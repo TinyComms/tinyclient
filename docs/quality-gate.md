@@ -170,8 +170,7 @@ platform at a time and come off if it stalls the work.
 4. Require `e2e-proof` on `main`, and set `"release_proof": "enforce"`. Not before step 3, or a
    dated waiver for macOS and iOS in its place: the plan
    for a change under `crates/` includes macOS and iOS, so the check could never go green. The
-   call scenario from `scripts/e2e/local-tiny-call.ps1` is not ported yet either; that script is
-   broken at present because the server now refuses a bare-IP `TINYSERVER_PUBLIC_URL`.
+   call scenario from `scripts/e2e/local-tiny-call.ps1` is not ported into the lab yet either.
 
 Before step 4, the required checks have to be reliable. The red runs on `main` on 2026-11-03 and
 2026-11-04 were `test (macos-latest)` never getting a hosted runner ("not acquired ... capacity

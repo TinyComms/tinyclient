@@ -123,7 +123,7 @@ pub struct Controls {
     /// The camera and the share the user asked for, and whether the one picture is watched.
     share: AtomicBool,
     /// The share's sound, on the Go Live audio SSRC. Off until a share asks for it.
-    share_sound: AtomicBool,
+    share_sound: Mutex<Option<crate::share_audio::Source>>,
     camera: AtomicBool,
     camera_preview: AtomicBool,
     watch: AtomicBool,
@@ -132,12 +132,12 @@ pub struct Controls {
     watch_leg_stops: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Whose camera to paint, when the shell named one.
     speaker: Mutex<Option<String>>,
-    /// An answer to the renegotiation offer, or an empty SDP when the server refused it.
-    picture_answer: Mutex<Option<String>>,
+    /// Either the renegotiation SDP or the reason the change failed.
+    picture_answer: Mutex<Option<Result<String, String>>>,
     /// Who each active video receive slot carries now (`call.slots.videos` or single `video`).
     picture_slots: Mutex<Option<Vec<TinyPicture>>>,
     /// Multi-stream watch list accepted by the decode budget.
-    watch_sources: Mutex<Vec<protocol::WatchSource>>,
+    watch_sources: Mutex<Arc<[protocol::WatchSource]>>,
     pub(crate) watched_audio: Mutex<HashMap<String, discord_video::WatchAudio>>,
     /// A Tiny server call's end-to-end encryption (`e2ee`), shared by chatd's requests and the
     /// call's loop.
@@ -226,12 +226,12 @@ impl Controls {
         self.share.load(Ordering::Relaxed)
     }
 
-    pub fn set_share_sound(&self, on: bool) {
-        self.share_sound.store(on, Ordering::Relaxed);
+    pub(crate) fn set_share_sound(&self, source: Option<crate::share_audio::Source>) {
+        *lock(&self.share_sound) = source;
     }
 
-    pub fn share_sound(&self) -> bool {
-        self.share_sound.load(Ordering::Relaxed)
+    pub(crate) fn share_sound(&self) -> Option<crate::share_audio::Source> {
+        lock(&self.share_sound).clone()
     }
 
     pub fn set_camera(&self, on: bool) {
@@ -316,11 +316,11 @@ impl Controls {
     }
 
     /// The answer to the last renegotiation, taken once by the call's loop.
-    pub fn picture_answer(&self, sdp: String) {
-        *lock(&self.picture_answer) = Some(sdp);
+    pub fn picture_answer(&self, answer: Result<String, String>) {
+        *lock(&self.picture_answer) = Some(answer);
     }
 
-    pub(crate) fn take_picture_answer(&self) -> Option<String> {
+    pub(crate) fn take_picture_answer(&self) -> Option<Result<String, String>> {
         lock(&self.picture_answer).take()
     }
 
@@ -338,12 +338,21 @@ impl Controls {
         lock(&self.picture_slots).take()
     }
 
-    pub fn set_watch_sources(&self, sources: Vec<protocol::WatchSource>) {
-        *lock(&self.watch_sources) = sources;
+    pub fn set_watch_sources(&self, on: bool, sources: Vec<protocol::WatchSource>) {
+        let mut current = lock(&self.watch_sources);
+        *current = sources.into();
+        self.set_watch(on);
     }
 
     pub(crate) fn watch_sources(&self) -> Vec<protocol::WatchSource> {
-        lock(&self.watch_sources).clone()
+        lock(&self.watch_sources).to_vec()
+    }
+
+    /// A coherent snapshot for the Tiny receive loop. None stops all pictures, an enabled
+    /// watch with no list follows the legacy SFU, and a list admits only those sources.
+    pub(crate) fn tiny_watch(&self) -> Option<Arc<[protocol::WatchSource]>> {
+        let sources = lock(&self.watch_sources);
+        self.watch().then(|| Arc::clone(&sources))
     }
 
     /// The devices chosen so far, for a call that opens them now. Any choice waiting for the

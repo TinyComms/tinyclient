@@ -1,0 +1,12 @@
+{
+  "id": "named-profile",
+  "title": "A named profile isolates its data directory and IPC from the default app while keeping real sign-in available",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "Named side-by-side desktop profiles do not apply inside an Android app container.",
+    "ios": "Named side-by-side desktop profiles do not apply inside an iOS app container."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

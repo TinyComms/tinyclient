@@ -1639,6 +1639,20 @@ impl DeleteScope {
     }
 }
 
+/// What a new Google Messages group will be sent over, as far as chatd has seen
+/// (`Request::GroupTransport`). The phone decides when it makes the group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupTransport {
+    /// Someone in the group has no chat this computer has read, so chatd cannot say yet.
+    #[default]
+    Unknown,
+    /// Every chat read with these people was RCS.
+    Rcs,
+    /// A chat read with someone in the group was SMS, so the group goes as MMS.
+    Mms,
+}
+
 fn default_starred_limit() -> u32 {
     50
 }
@@ -1807,6 +1821,9 @@ pub enum Request {
     /// counts. From the cache alone: what a network itself finds lands as it answers, and is a
     /// later step.
     SearchMessages {
+        /// Limit local results to this account's direct and group conversations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home: Option<AccountKey>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<Key>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2226,6 +2243,14 @@ pub enum Request {
         members: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+    },
+    /// What a new Google Messages group of these members (by person id or phone number) will be
+    /// sent over, from the chats chatd has already read with each of them. Answers
+    /// `Response::GroupTransport`. Nothing is created and the phone is not asked.
+    GroupTransport {
+        account: AccountKey,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        members: Vec<String>,
     },
     /// Start a Discord thread — attached to `message` when `Some`, or standalone from the channel
     /// when `None` (public, announcement, or private). Answers with the created thread conversation.
@@ -5015,6 +5040,10 @@ pub enum Response {
     Conversation {
         conversation: Conversation,
     },
+    /// Answers `GroupTransport`.
+    GroupTransport {
+        transport: GroupTransport,
+    },
     Group {
         group: Group,
     },
@@ -5706,7 +5735,122 @@ pub fn set_support_dir(dir: PathBuf) {
     let _ = APP_SUPPORT_DIR.set(dir);
 }
 
+/// Names an isolated desktop profile (e.g. `dev`). Unlike `TINYCLIENT_DIR`, a named profile keeps
+/// real sign-in and credential-store persistence enabled, scoped to its own data directory and
+/// keychain service (`tinyclient-<profile>`) so it can run side-by-side with the default app.
+pub const PROFILE_ENV: &str = "TINYCLIENT_PROFILE";
+
+/// Validates and normalizes a named profile. Names must be 1..=32 ASCII characters, start with
+/// a letter or digit, contain only letters, digits, `-`, or `_`, and may not be `"default"`.
+pub fn parse_profile(raw: &str) -> Result<String, String> {
+    let name = raw.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return Err("profile name cannot be empty".to_owned());
+    }
+    if name == "default" {
+        return Err("profile name cannot be \"default\"".to_owned());
+    }
+    if name.len() > 32 {
+        return Err("profile name must be at most 32 characters".to_owned());
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("profile name must start with a letter or digit".to_owned());
+    }
+    if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
+        return Err("profile name may contain only letters, digits, '-' and '_'".to_owned());
+    }
+    Ok(name)
+}
+
+/// Extracts `--profile <name>` or `--profile=<name>` from CLI arguments.
+pub fn extract_profile_arg(args: &[String]) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--profile" {
+            let Some(val) = args.get(i + 1) else {
+                return Err("--profile needs a profile name".to_owned());
+            };
+            found = Some(parse_profile(val)?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--profile=") {
+            found = Some(parse_profile(val)?);
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+/// Active named profile from `TINYCLIENT_PROFILE`, or `None` for the default profile.
+/// Ignored while `TINYCLIENT_DIR` is set (scratch/test runs stay isolated by `TINYCLIENT_DIR`).
+pub fn profile() -> Option<String> {
+    if std::env::var_os("TINYCLIENT_DIR").is_some() {
+        return None;
+    }
+    let raw = std::env::var(PROFILE_ENV).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    parse_profile(trimmed).ok()
+}
+
+/// Folder name under the OS data directory: `"tinyclient"` or `"tinyclient-<profile>"`.
+pub fn app_dir_name_for(profile: Option<&str>) -> String {
+    match profile {
+        Some(name) => format!("tinyclient-{name}"),
+        None => "tinyclient".to_owned(),
+    }
+}
+
+/// Folder name for the active profile.
+pub fn app_dir_name() -> String {
+    app_dir_name_for(profile().as_deref())
+}
+
+/// Keychain / Credential Manager service name for `profile`.
+pub fn keychain_service_for(profile: Option<&str>) -> String {
+    app_dir_name_for(profile)
+}
+
+/// Keychain / Credential Manager service name for the active profile.
+pub fn keychain_service() -> String {
+    keychain_service_for(profile().as_deref())
+}
+
+/// Window title for `profile`: `"tinyclient"` or `"tinyclient [<profile>]"`.
+pub fn app_title_for(profile: Option<&str>) -> String {
+    match profile {
+        Some(name) => format!("tinyclient [{name}]"),
+        None => "tinyclient".to_owned(),
+    }
+}
+
+/// Window title for the active profile.
+pub fn app_title() -> String {
+    app_title_for(profile().as_deref())
+}
+
+/// Application / taskbar identity for `profile` (e.g. `dev.tinyclient.app.dev`), so a named
+/// profile gets its own taskbar group and jump list instead of colliding with the installed app.
+pub fn app_id_for(base: &str, profile: Option<&str>) -> String {
+    match profile {
+        Some(name) => format!("{base}.{name}"),
+        None => base.to_owned(),
+    }
+}
+
+/// Application / taskbar identity for the active profile.
+pub fn app_id(base: &str) -> String {
+    app_id_for(base, profile().as_deref())
+}
+
 /// `TINYCLIENT_DIR` moves the socket and database, for tests and the demo seed.
+/// `TINYCLIENT_PROFILE` selects a named persistent profile (`tinyclient-<profile>`).
 pub fn support_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TINYCLIENT_DIR") {
         return PathBuf::from(dir);
@@ -5714,24 +5858,25 @@ pub fn support_dir() -> PathBuf {
     if let Some(dir) = APP_SUPPORT_DIR.get() {
         return dir.clone();
     }
+    let folder = app_dir_name();
     if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-        return home.join("Library/Application Support/tinyclient");
+        return home.join("Library/Application Support").join(folder);
     }
     if cfg!(windows) {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("tinyclient");
+            return PathBuf::from(appdata).join(folder);
         }
         if let Some(profile) = std::env::var_os("USERPROFILE") {
-            return PathBuf::from(profile).join("AppData/Roaming/tinyclient");
+            return PathBuf::from(profile).join("AppData/Roaming").join(folder);
         }
-        return PathBuf::from(r"C:\ProgramData\tinyclient");
+        return PathBuf::from(r"C:\ProgramData").join(folder);
     }
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(data_home).join("tinyclient");
+        return PathBuf::from(data_home).join(folder);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join(".local/share/tinyclient")
+    home.join(".local/share").join(folder)
 }
 
 pub fn chat_sock_path() -> PathBuf {
@@ -5981,11 +6126,12 @@ mod tests {
     #[test]
     fn a_message_search_and_its_hits_read_off_the_wire() {
         let ask: Request = serde_json::from_str(r#"{"op":"search_messages","query":"lichen","limit":20}"#).unwrap();
-        let Request::SearchMessages { conversation, network, space, query, limit } = &ask else {
+        let Request::SearchMessages { home, conversation, network, space, query, limit } = &ask else {
             panic!("not a search")
         };
-        assert!(conversation.is_none() && network.is_none() && space.is_none() && query == "lichen" && *limit == 20);
+        assert!(home.is_none() && conversation.is_none() && network.is_none() && space.is_none() && query == "lichen" && *limit == 20);
         let with_filters = Request::SearchMessages {
+            home: None,
             conversation: Some(Key { network: Network::Slack, account: "T1".into(), id: "C1".into() }),
             network: Some(Network::Slack),
             space: Some(Key { network: Network::Slack, account: "T1".into(), id: "S1".into() }),
@@ -6454,6 +6600,24 @@ mod tests {
         assert!(!wire.contains("spans"), "{wire}");
         assert_eq!(serde_json::from_str::<Response>(&wire).unwrap(), Response::TranslatedMessages { items: vec![said] });
     }
+
+    #[test]
+    fn a_groups_transport_round_trips_and_an_empty_member_list_stays_off_the_wire() {
+        let account = AccountKey { network: Network::Messages, account: "phone-ada".into() };
+        let asked = Request::GroupTransport { account: account.clone(), members: vec!["participant-grace".into()] };
+        let json = serde_json::to_string(&asked).unwrap();
+        assert!(json.contains(r#""members":["participant-grace"]"#), "{json}");
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), asked);
+        let none = Request::GroupTransport { account, members: Vec::new() };
+        let bare = serde_json::to_string(&none).unwrap();
+        assert!(!bare.contains("members"), "{bare}");
+        assert_eq!(serde_json::from_str::<Request>(&bare).unwrap(), none);
+
+        for (word, transport) in [("unknown", GroupTransport::Unknown), ("rcs", GroupTransport::Rcs), ("mms", GroupTransport::Mms)] {
+            let wire = format!(r#"{{"op":"group_transport","transport":"{word}"}}"#);
+            assert_eq!(serde_json::from_str::<Response>(&wire).unwrap(), Response::GroupTransport { transport });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6766,5 +6930,29 @@ mod sock_path_tests {
         assert!(progress.is_ephemeral());
         assert!(progress.same_scope(&progress));
         assert_eq!(serde_json::from_str::<Change>(&serde_json::to_string(&progress).unwrap()).unwrap(), progress);
+    }
+
+    #[test]
+    fn named_profile_validation_and_derived_names() {
+        assert_eq!(parse_profile("dev").unwrap(), "dev");
+        assert_eq!(parse_profile("  Dev_2-Staging ").unwrap(), "dev_2-staging");
+        for bad in ["", "   ", "default", "DEFAULT", "../etc", "-dash", "_under", "a/b", "a b", &"a".repeat(33)] {
+            assert!(parse_profile(bad).is_err(), "expected {bad:?} to be rejected");
+        }
+
+        assert_eq!(extract_profile_arg(&[]).unwrap(), None);
+        assert_eq!(extract_profile_arg(&["--profile".into(), "Dev".into()]).unwrap(), Some("dev".into()));
+        assert_eq!(extract_profile_arg(&["--text".into(), "--profile=qa-1".into()]).unwrap(), Some("qa-1".into()));
+        assert!(extract_profile_arg(&["--profile".into()]).is_err());
+        assert!(extract_profile_arg(&["--profile=../bad".into()]).is_err());
+
+        assert_eq!(app_dir_name_for(None), "tinyclient");
+        assert_eq!(app_dir_name_for(Some("dev")), "tinyclient-dev");
+        assert_eq!(keychain_service_for(None), "tinyclient");
+        assert_eq!(keychain_service_for(Some("dev")), "tinyclient-dev");
+        assert_eq!(app_title_for(None), "tinyclient");
+        assert_eq!(app_title_for(Some("dev")), "tinyclient [dev]");
+        assert_eq!(app_id_for("dev.tinyclient.app", None), "dev.tinyclient.app");
+        assert_eq!(app_id_for("dev.tinyclient.app", Some("dev")), "dev.tinyclient.app.dev");
     }
 }

@@ -774,6 +774,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
         ],
         provider: "Pocket ID".to_owned(),
         new_devices: Vec::new(),
+        unavailable: Vec::new(),
     };
     let mut community = community;
     if let Some(role) = s.mode.role {

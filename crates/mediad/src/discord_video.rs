@@ -711,37 +711,26 @@ const SOUND_BITRATE: i32 = 128_000;
 struct Sound {
     sender: AudioSender,
     encoder: Option<opus::Encoder>,
-    capture: Option<Box<dyn share_audio::Pull>>,
-    failed: bool,
+    capture: share_audio::Capture,
     speaking: bool,
     quiet: u32,
 }
 
 impl Sound {
     fn tick(&mut self, leg: &Leg) {
-        let wanted = leg.controls.share() && leg.controls.share_sound();
-        if !wanted {
-            self.capture = None;
-            self.failed = false;
+        let source = if leg.controls.share() { leg.controls.share_sound() } else { None };
+        if !self.capture.current(source.as_ref()) {
             self.quiet = 0;
             if self.speaking {
                 let _ = leg.report.send(FromMedia::Soundshare(false));
                 self.speaking = false;
             }
-            self.sender.advance(FRAME as u32);
-            return;
-        }
-        if self.capture.is_none() && !self.failed {
-            match share_audio::open(crate::picture::chosen_screen().as_deref()) {
-                Ok(pull) => self.capture = Some(pull),
-                Err(words) => {
-                    self.failed = true;
-                    tracing::warn!("mediad: share audio: {words}");
-                    out::send(&MediaResponse::Notice { detail: words });
-                }
+            if let Err(detail) = self.capture.select(source, share_audio::open) {
+                tracing::warn!("mediad: share audio: {detail}");
+                out::send(&MediaResponse::Notice { detail });
             }
         }
-        let Some(frame) = self.capture.as_mut().and_then(|capture| capture.pull()) else {
+        let Some(frame) = self.capture.pull().filter(|_| self.capture.current(leg.controls.share_sound().as_ref())) else {
             self.sender.advance(FRAME as u32);
             return;
         };
@@ -780,8 +769,7 @@ pub fn run(mut leg: Leg) {
     let mut sound = leg.audio.take().map(|sender| Sound {
         sender,
         encoder: opus::Encoder::at(SOUND_BITRATE),
-        capture: None,
-        failed: false,
+        capture: share_audio::Capture::default(),
         speaking: false,
         quiet: 0,
     });

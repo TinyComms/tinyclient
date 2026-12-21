@@ -25,6 +25,7 @@ mod hotkeys;
 mod input;
 mod keymap;
 mod layout;
+mod menu_popup;
 mod live_location;
 // `pub(crate)` so the mobile layer can read `lock::hides_switcher()`.
 pub(crate) mod lock;
@@ -986,7 +987,10 @@ impl Shell {
             .on_action(cx.listener(|this, _: &MarkUnread, _, cx| this.mark_open_unread(cx)))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| this.focus_region(true, window, cx)))
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| this.focus_region(false, window, cx)))
-            .on_key_down(cx.listener(|_, _: &gpui::KeyDownEvent, _, _| lock::touch()))
+            .on_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, cx| {
+                lock::touch();
+                this.people_state.hub().watch_input(cx);
+            }))
             .on_key_down(cx.listener(Self::typed))
             .on_key_down(cx.listener(Self::page_sidebar))
             .on_action(cx.listener(|this, _: &CloseRight, window, cx| this.close_right(Some(window), cx)))
@@ -1347,6 +1351,7 @@ mod shot {
                 match flag("--menu").as_deref() {
                     Some("add") => shell.open_menu(Menu::Add, cx),
                     Some("own" | "account") => shell.open_menu(Menu::Own, cx),
+                    Some("more") => shell.set_header_more(true, cx),
                     Some("network") => shell.open_menu(Menu::Network(shell.sidebar_state.mode.network().unwrap_or(Network::Discord)), cx),
                     Some("space") => {
                         if let Mode::Space(space) = shell.sidebar_state.mode.clone() {
@@ -1589,6 +1594,7 @@ mod shot {
                 let _ = window.update(cx, |shell, window, cx| stage(shell, step, window, cx));
                 cx.background_executor().timer(settle).await;
             }
+            let _ = window.update(cx, |shell, _, cx| shell.prepare_video_shot(cx));
             if has("--mark-all") {
                 let _ = window.update(cx, |shell, _, cx| shell.mark_all_read(cx));
                 cx.background_executor().timer(Duration::from_millis(1200)).await;
@@ -1683,7 +1689,11 @@ fn window_bounds(saved: Option<(f32, f32, f32, f32)>, cx: &App) -> Bounds<gpui::
     if let Some((x, y, w, h)) = saved.filter(|frame| !asked && app::prefs::frame_visible(*frame, &displays)) {
         return Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) };
     }
-    let (wide, tall) = window_size();
+    let (mut wide, mut tall) = window_size();
+    if !phone::HANDHELD && !cfg!(feature = "gui-shot") {
+        wide = wide.max(layout::MAIN_MIN.0);
+        tall = tall.max(layout::MAIN_MIN.1);
+    }
     let mut bounds = Bounds::centered(None, size(px(wide), px(tall)), cx);
     // Centering in a visible area of odd size lands on half a point, and the system then grows
     // the frame to whole pixels: one point wider than asked.
@@ -1794,8 +1804,10 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
             // (`packaging/linux/dev.tinyclient.app.desktop`). The Windows list is written under
             // the identity the installer's shortcuts carry, so it groups with them
             // (`packaging/windows/tinyclient.iss`). A shot run leaves the user's own list alone.
+            let app_id = protocol::app_id(APP_ID);
+            let app_title = protocol::app_title();
             if !cfg!(feature = "gui-shot") {
-                cx.set_app_identity(APP_ID, "tinyclient");
+                cx.set_app_identity(&app_id, &app_title);
                 cx.set_dock_menu(vec![
                     MenuItem::action("New Message", NewMessage),
                     MenuItem::action("Inbox", Place1),
@@ -1807,17 +1819,17 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                 window_bounds: Some(WindowBounds::Windowed(window_bounds(prefs.frame, cx))),
                 // A phone window asks for no minimum: folded and split-screen windows must be
                 // allowed to be smaller than the frame we chose.
-                window_min_size: (!layout::phone(window_size().0) && !phone::form(false, window_size().0, window_size().1))
-                    .then_some(size(px(layout::WINDOW_MIN.0), px(layout::WINDOW_MIN.1))),
+                window_min_size: (!phone::HANDHELD && !cfg!(feature = "gui-shot"))
+                    .then_some(size(px(layout::MAIN_MIN.0), px(layout::MAIN_MIN.1))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("tinyclient".into()),
+                    title: Some(app_title.into()),
                     appears_transparent: true,
                     // Centered on the 52 pt strips, inside the rail.
                     traffic_light_position: Some(point(px(10.), px(20.))),
                 }),
                 // A compositor's own title bar where it draws one; `chrome` draws the rest.
                 window_decorations: Some(WindowDecorations::Server),
-                app_id: Some(APP_ID.into()),
+                app_id: Some(app_id),
                 ..Default::default()
             };
             #[cfg(windows)]
@@ -1876,6 +1888,23 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
                 }
             };
             cx.default_global::<MainWindowHost>().window = Some(window);
+            #[cfg(all(target_os = "android", feature = "mobile"))]
+            {
+                use futures_lite::StreamExt;
+                let mut events = crate::mobile::android::back_events();
+                cx.spawn(async move |cx| {
+                    while events.next().await.is_some() {
+                        let handled = window.update(cx, |shell, window, cx| {
+                            !lock::held() && shell.close_top(window, cx)
+                        });
+                        match handled {
+                            Ok(true) => {}
+                            Ok(false) => crate::mobile::android::leave_task(),
+                            Err(_) => break,
+                        }
+                    }
+                }).detach();
+            }
             // The HWND can die while GPUI's loop keeps spinning on "Invalid window handle"
             // and never drains timers. Watch from a plain OS thread so a hung UI still exits.
             watch_for_vanished_window();

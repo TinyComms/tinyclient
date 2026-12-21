@@ -133,6 +133,7 @@ fn pointed_row(position: Point<Pixels>, viewport: Bounds<Pixels>, seen: &[(usize
 
 /// The context menu of a message, where the pointer was.
 pub struct Menu {
+    popup: crate::gui::menu_popup::Popup,
     pub message: Rc<Message>,
     pub at: Point<Pixels>,
     focus_before: Option<gpui::FocusHandle>,
@@ -159,7 +160,7 @@ pub enum Submenu {
 
 impl Menu {
     fn new(message: Rc<Message>, at: Point<Pixels>, focus_before: Option<gpui::FocusHandle>, reactor: Option<(usize, bool)>) -> Menu {
-        Menu { message, at, focus_before, cursor: 0, reactor, sub: None, sub_cursor: 0, reminder: None }
+        Menu { popup: Default::default(), message, at, focus_before, cursor: 0, reactor, sub: None, sub_cursor: 0, reminder: None }
     }
 }
 
@@ -545,6 +546,30 @@ pub fn can_with_network_topic(
     can_with_network_context(message, network, caps, rights, kind, protocol::Special::None, in_thread, topic, now)
 }
 
+/// Menu, keyboard shortcut and Save must agree, including when the edit window has elapsed.
+pub(in crate::gui) fn message_edit_allowed(
+    message: &Message,
+    network: Network,
+    caps: &Capabilities,
+    kind: ConversationKind,
+    special: protocol::Special,
+    topic: &str,
+    now: i64,
+) -> bool {
+    message.state == SendState::Sent
+        && !message.deleted
+        && !message.saved_history
+        && !(network == Network::Slack && message.id.starts_with("scheduled:"))
+        && match message.can_edit {
+            Some(allowed) => allowed,
+            None => message.outgoing
+                && message.kind == MessageKind::Normal
+                && caps.edit
+                && (network != Network::Messages || topic.starts_with("RCS message"))
+                && within_edit_window(message, network, kind, special, caps, now),
+        }
+}
+
 /// Full capability + network + rights + topic + special-role check used by the conversation pane.
 pub fn can_with_network_context(
     message: &Message,
@@ -562,13 +587,7 @@ pub fn can_with_network_context(
     let act = sent && said;
     let own = message.outgoing && message.kind == MessageKind::Normal && !message.deleted;
     let messages_rcs = network != Network::Messages || topic.starts_with("RCS message");
-    let edit = sent
-        && !message.deleted
-        && !message.saved_history
-        && match message.can_edit {
-            Some(allowed) => allowed,
-            None => own && caps.edit && messages_rcs && within_edit_window(message, network, kind, special, caps, now),
-        };
+    let edit = message_edit_allowed(message, network, caps, kind, special, topic, now);
     let delete_everyone = !message.deleted
         && sent
         && match message.can_delete {
@@ -635,6 +654,11 @@ fn tool(id: impl Into<ElementId>, child: impl IntoElement) -> Stateful<Div> {
 fn sheet_quick(width: f32, adds: bool) -> usize {
     let discs = ((width - 32. + 8.) / 52.).floor().max(0.) as usize;
     discs.saturating_sub(usize::from(adds)).clamp(1, 6)
+}
+
+/// A landscape window still keeps reactions and actions within thumb reach.
+fn sheet_width(width: f32, left: f32, right: f32) -> f32 {
+    (width - left - right).clamp(0., 480.)
 }
 
 fn glyph_of(emoji: &str) -> Div {
@@ -2413,12 +2437,14 @@ impl Pane {
     }
 
     /// A phone's message menu: a sheet from the bottom with the message it is about, the quick
-    /// reactions as a row of 44 pt discs, then the desktop menu's groups as 48 pt rows. What opens
-    /// a list beside the desktop menu (Seen by, Remind me) is spelled out in the sheet.
+    /// reactions as a row of 44 pt discs, then the desktop menu's groups as 48 pt rows.
+    /// Reminder choices expand in place so Copy and Select stay near the top.
     fn menu_sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::gui::composer::picker::{sheet_panel, sheet_scrim};
         use crate::gui::phone::tokens::{self, PhoneType};
-        let Menu { message, at, reminder, .. } = self.menu.as_ref()?;
+        let Menu { message, at, reminder, sub, sub_cursor, .. } = self.menu.as_ref()?;
+        let expanded = *sub == Some(Submenu::Remind);
+        let width = sheet_width(f32::from(window.viewport_size().width), tokens::safe_left(), tokens::safe_right());
         let reminder = *reminder;
         let can = self.can(message);
         let network = self.network_label();
@@ -2428,6 +2454,9 @@ impl Pane {
             let tone = if danger { theme::danger() } else { theme::text() };
             div()
                 .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(words.clone())
+                .flex_none()
                 .h(px(row_height))
                 .mx(px(8.))
                 .px(px(12.))
@@ -2436,6 +2465,7 @@ impl Pane {
                 .items_center()
                 .gap(px(14.))
                 .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()))
                 .active(|style| style.bg(theme::pressed()))
                 .child(crate::gui::components::glyph(icon, 20., if danger { theme::danger() } else { theme::text_soft() }))
                 .child(
@@ -2513,7 +2543,7 @@ impl Pane {
             if can.act && !message.protected {
                 let label = if can.forward { "Forward…" } else { "Copy to…" };
                 respond.push(
-                    row("sheet-forward".into(), "icons/corner-up-right.svg", label.into(), false)
+                    row("sheet-forward".into(), "icons/send-horizontal.svg", label.into(), false)
                         .on_click(then(|this, message, window, cx| {
                             let native = this.can(message).forward;
                             this.open_forward(message.clone(), native, window, cx);
@@ -2552,14 +2582,26 @@ impl Pane {
                 );
             }
             if can.remind {
-                for (ix, when) in remind_rows(reminder).into_iter().enumerate() {
-                    let words = match (when, reminder) {
-                        (RemindIn::Cancel, Some(due)) => format!("Cancel reminder ({})", time::tooltip(due)),
-                        (RemindIn::Tomorrow, _) => "Remind me tomorrow at 9:00".to_owned(),
-                        _ => format!("Remind me {}", when.label().to_lowercase()),
-                    };
+                let title = if reminder.is_some() { "Change reminder" } else { "Remind me" };
+                let chevron = if expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" };
+                own.push(
+                    row("sheet-reminder".into(), "icons/clock.svg", title.into(), false)
+                        .aria_expanded(expanded)
+                        .child(crate::gui::components::glyph(chevron, 16., theme::text_faint()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if expanded {
+                                this.hide_sub(cx);
+                            } else {
+                                this.show_sub(Submenu::Remind, cx);
+                            }
+                        }))
+                        .into_any_element(),
+                );
+                for (ix, when) in remind_rows(reminder).into_iter().enumerate().filter(|_| expanded) {
                     own.push(
-                        row(("sheet-remind", ix).into(), "icons/clock.svg", words.into(), false)
+                        row(("sheet-remind", ix).into(), "icons/clock.svg", when.label().into(), false)
+                            .pl(px(36.))
+                            .when(*sub_cursor == ix, |choice| choice.bg(theme::selected()))
                             .on_click({
                                 let target = message.clone();
                                 cx.listener(move |this, _, _, cx| {
@@ -2747,7 +2789,7 @@ impl Pane {
             let adds = self.adds(message);
             // As many 44 pt discs as fit 8 apart inside the 16 pt gutters: six and the picker at
             // 390, five and the picker at 360.
-            let fit = sheet_quick(f32::from(window.viewport_size().width), adds);
+            let fit = sheet_quick(width, adds);
             let quick = emoji::quick(self.rules(), &message.reactions, fit);
             let disc = |id: ElementId| {
                 div()
@@ -2813,13 +2855,25 @@ impl Pane {
                     .into_any_element()
             })
             .collect();
-        let panel = sheet_panel()
-            .max_h(px(f32::from(window.viewport_size().height) * 0.85))
+        // Keep the grab handle still. Scroll everything else together, including
+        // previews and reactions that can fill a short screen on their own.
+        let contents = div()
+            .id("sheet-rows")
+            .flex_initial()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .child(about)
             .child(div().flex_none().h(px(1.)).bg(theme::hairline()))
-            .children(reacted_by)
             .children(quick_row.map(|strip| div().flex_none().flex().flex_col().child(strip).child(div().h(px(1.)).mt(px(4.)).bg(theme::hairline()))))
-            .child(div().id("sheet-rows").flex_1().min_h_0().overflow_y_scroll().pt(px(4.)).flex().flex_col().children(rows));
+            .children(reacted_by)
+            .children(rows);
+        let panel = sheet_panel()
+            .w(px(width))
+            .self_center()
+            .max_h(px(f32::from(window.viewport_size().height) * 0.85))
+            .child(contents);
         let scrim = sheet_scrim(window)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_menu(cx)))
             .child(panel);
@@ -2854,16 +2908,50 @@ impl Pane {
         let _ = self.shell.update(cx, |shell, cx| shell.run_app_command(conversation, command, target, cx));
     }
 
+    /// Commands that focus a field or open a dialog need the chat's window.
+    /// Release the pane borrow before entering the other window, and ignore a
+    /// queued click if the menu closed or was replaced in the meantime.
+    fn in_menu_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(menu) = self.menu.as_ref() else { return };
+        let Some(owner) = menu.popup.owner().filter(|owner| *owner != window.window_handle()) else {
+            run(self, window, cx);
+            return;
+        };
+        let pane = cx.weak_entity();
+        let message = menu.message.clone();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(owner, |_, window, cx| {
+                let _ = pane.update(cx, |this, cx| {
+                    if this.menu.as_ref().is_some_and(|menu| menu.popup.owner() == Some(owner) && Rc::ptr_eq(&menu.message, &message)) {
+                        run(this, window, cx);
+                    }
+                });
+            });
+        });
+    }
+
     /// The list beside the menu that its Seen by, Remind me or Apps row opened.
     fn submenu_layer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu_state = self.menu.as_ref()?;
         let sub = menu_state.sub?;
-        let anchor = self.sub_anchor.get()?;
+        let popup = menu_state.popup.owner().is_some();
+        let place = if popup { Place::Pointer(menu_state.at) } else { Place::Submenu(self.sub_anchor.get()?) };
         let (message, cursor, reminder) = (menu_state.message.clone(), menu_state.sub_cursor, menu_state.reminder);
         let mark = self.sub_menu.clone();
-        let mut list = menu().w(px(if sub == Submenu::SeenBy { 248. } else { 220. })).relative().child(
-            canvas(move |bounds, _, _| mark.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
-        );
+        let mut list = menu().w(px(if popup || sub == Submenu::SeenBy { 248. } else { 220. })).relative();
+        if popup {
+            list = list.min_h_full()
+                .child(menu_item("message-menu-back", Some("icons/chevron-left.svg"), "Back", None)
+                    .on_click(cx.listener(|this, _, _, cx| this.hide_sub(cx))))
+                .child(menu_separator());
+        } else {
+            list = list.child(canvas(move |bounds, _, _| mark.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
+        }
         match sub {
             Submenu::Remind => {
                 for (ix, when) in remind_rows(reminder).into_iter().enumerate() {
@@ -2875,7 +2963,9 @@ impl Pane {
                         menu_item(("remind", ix), Some("icons/clock.svg"), label, None)
                             .when(cursor == ix, |row| row.bg(theme::selected()))
                             .on_click(cx.listener(move |this: &mut Pane, _: &gpui::ClickEvent, window, cx| {
-                                this.run_act(MenuAct::RemindWith(when), false, window, cx)
+                                this.in_menu_window(window, cx, move |this, window, cx| {
+                                    this.run_act(MenuAct::RemindWith(when), false, window, cx)
+                                })
                             })),
                     );
                 }
@@ -2907,16 +2997,19 @@ impl Pane {
                     let key = row.key.clone();
                     list = list.child(menu_person_row(("seen", ix), face, row.name, row.detail, cursor == ix).on_click(cx.listener(
                         move |this: &mut Pane, _: &gpui::ClickEvent, window, cx| {
-                            this.close_menu(cx);
-                            let at = window.mouse_position();
-                            let _ = this.shell.update(cx, |shell, cx| shell.open_profile(key.clone(), at, cx));
+                            let key = key.clone();
+                            this.in_menu_window(window, cx, move |this, window, cx| {
+                                this.close_menu(cx);
+                                let at = window.mouse_position();
+                                let _ = this.shell.update(cx, |shell, cx| shell.open_profile(key, at, cx));
+                            });
                         },
                     )));
                 }
             }
             Submenu::Apps => {
                 let commands = self.message_app_commands(cx);
-                if commands.is_empty() {
+                if commands.is_empty() && !popup {
                     return None;
                 }
                 let mut last = String::new();
@@ -2932,14 +3025,19 @@ impl Pane {
                     list = list.child(
                         menu_item(("app-cmd", ix), None, command.name.clone(), None)
                             .when(cursor == ix, |row| row.bg(theme::selected()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.run_message_app(chosen.clone(), target.clone(), cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let (chosen, target) = (chosen.clone(), target.clone());
+                                this.in_menu_window(window, cx, move |this, _, cx| this.run_message_app(chosen, target, cx));
                             })),
                     );
                 }
             }
         }
-        Some(placed("message-submenu", Place::Submenu(anchor), Layer::Submenu, window, list))
+        Some(if popup {
+            menu_state.popup.placed("message-submenu", place, Layer::Submenu, window, list)
+        } else {
+            placed("message-submenu", place, Layer::Submenu, window, list)
+        })
     }
 
     fn menu_layer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2950,6 +3048,24 @@ impl Pane {
         if let Some(reactor) = shown.reactor {
             return self.reactors_layer(&message, reactor, at, window, cx);
         }
+        if shown.popup.show_with_key(
+            at, window, cx,
+            |this, window, cx| this.menu_layer(window, cx),
+            |this, cx| this.close_menu(cx),
+            |this, event, window, cx| {
+                let event = event.clone();
+                this.in_menu_window(window, cx, move |this, window, cx| {
+                    this.action_key(&event, window, cx);
+                });
+                true
+            },
+        ) {
+            return None;
+        }
+        let popup = shown.popup.owner().is_some();
+        if popup && sub.is_some() {
+            return self.submenu_layer(window, cx);
+        }
         let can = self.can(&message);
         let network = self.network_label();
         let net = self.open.as_ref().map_or(Network::Tiny, |open| open.key.network);
@@ -2959,7 +3075,9 @@ impl Pane {
         let lit = |act: MenuAct| chosen == Some(act);
         let mut items = menu().id("message-actions-menu").role(gpui::Role::Menu).aria_label("Message actions").w(px(248.));
         let go = |act: MenuAct| {
-            cx.listener(move |this: &mut Pane, _: &gpui::ClickEvent, window, cx| this.run_act(act, false, window, cx))
+            cx.listener(move |this: &mut Pane, _: &gpui::ClickEvent, window, cx| {
+                this.in_menu_window(window, cx, move |this, window, cx| this.run_act(act, false, window, cx));
+            })
         };
         let item = |id: &'static str, icon: &'static str, label: SharedString, shortcut: Option<&'static str>, act: MenuAct| -> AnyElement {
             menu_item(id, Some(icon), label, shortcut)
@@ -2978,7 +3096,9 @@ impl Pane {
         let opener = |row: Stateful<Div>, which: Submenu| -> AnyElement {
             let row = row
                 .on_hover(cx.listener(move |this: &mut Pane, over: &bool, _, cx| {
-                    if *over {
+                    // A popup replaces the menu with the list. Only switch on
+                    // click or Right, never while crossing a row on the way down.
+                    if *over && !popup {
                         this.show_sub(which, cx);
                     }
                 }))
@@ -3024,7 +3144,7 @@ impl Pane {
             }
             if can.act && !message.protected {
                 let label = if can.forward { "Forward…" } else { "Copy to…" };
-                respond.push(item("forward", "icons/corner-up-right.svg", label.into(), None, MenuAct::Forward));
+                respond.push(item("forward", "icons/send-horizontal.svg", label.into(), None, MenuAct::Forward));
             }
             // The message itself.
             let mut own = Vec::new();
@@ -3106,7 +3226,8 @@ impl Pane {
                     menu_item_danger("delete", Some("icons/trash-2.svg"), "Delete…")
                         .when(lit(MenuAct::Delete), |row| row.bg(theme::danger_soft()))
                         .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
-                            this.run_act(MenuAct::Delete, event.modifiers().shift, window, cx);
+                            let shift = event.modifiers().shift;
+                            this.in_menu_window(window, cx, move |this, window, cx| this.run_act(MenuAct::Delete, shift, window, cx));
                         }))
                         .into_any_element(),
                 );
@@ -3121,13 +3242,16 @@ impl Pane {
                 this.close_menu(cx);
             }
         }));
-        let main = placed(
+        let main = shown.popup.placed(
             "message-menu-scroll",
             Place::Pointer(at),
             Layer::Menu,
             window,
             fade_in("message-menu", 120, items),
         );
+        if popup {
+            return Some(main);
+        }
         let submenu = self.submenu_layer(window, cx);
         Some(div().child(main).children(submenu).into_any_element())
     }
@@ -3436,18 +3560,20 @@ impl Pane {
         let picking = self.picker.as_ref()?;
         let place = Place::Pointer(picking.at);
         let viewport = window.viewport_size();
+        let width = emoji::WIDTH.min((f32::from(viewport.width) - 16.).max(200.));
         let room = max_height(
             place,
             (f32::from(viewport.width), f32::from(viewport.height)),
         );
         picking.picker.update(cx, |picker, cx| {
+            picker.set_width(width, cx);
             picker.set_height(room.min(emoji::HEIGHT), cx)
         });
         let toggle = self.super_react_toggle(picking.burst, cx);
         let panel = popover()
             .p(px(0.))
-            .w(px(emoji::WIDTH))
-            .max_w(px(emoji::WIDTH))
+            .w(px(width))
+            .max_w(px(width))
             .flex()
             .flex_col()
             .children(toggle)
@@ -4938,6 +5064,14 @@ mod tests {
         assert!(reactors_stale(&message, "🎉", false, 3, false), "the reaction is gone");
         message.reactions[0].burst = 0;
         assert!(reactors_stale(&message, "🔥", true, 2, false));
+    }
+
+    #[test]
+    fn message_sheet_keeps_reactions_in_the_usable_width() {
+        assert_eq!(sheet_width(390., 0., 0.), 390.);
+        assert_eq!(sheet_width(760., 36., 36.), 480.);
+        assert_eq!(sheet_width(390., 12., 18.), 360.);
+        assert_eq!(sheet_quick(sheet_width(390., 12., 18.), true), 5);
     }
 
     #[test]
