@@ -88,6 +88,16 @@ fn scoped(sources: &[&[Rc<Conversation>]], network: Network, space: Option<&Key>
 /// Older is history: search and the sidebar still hold it.
 const WINDOW: i64 = 14 * 86_400;
 
+/// Header unread and mention counts across all non-voice/non-thread conversations in scope,
+/// matching what "Mark all read" clears — including older unread mentions outside the 14-day
+/// timeline window and mentions inside muted channels.
+fn header_counts(rows: &[Rc<Conversation>]) -> (u32, u32) {
+    let countable = rows.iter().filter(|c| !matches!(c.kind, ConversationKind::Voice | ConversationKind::Thread));
+    let unread = countable.clone().filter(|c| !c.muted).map(|c| c.unread.max(c.mentions)).sum();
+    let mentions = countable.map(|c| c.mentions).sum();
+    (unread, mentions)
+}
+
 fn in_timeline(c: &Conversation, now: i64) -> bool {
     c.updated > 0
         && c.updated >= now - WINDOW
@@ -216,8 +226,7 @@ impl Shell {
             .as_ref()
             .and_then(|space| rows.iter().find(|c| !c.space_title.is_empty() && c.space.as_deref() == Some(space.id.as_str())).map(|c| c.space_title.clone()))
             .unwrap_or_else(|| network.label().to_owned());
-        let unread: u32 = timeline.iter().filter(|c| !c.muted).map(|c| c.unread.max(c.mentions)).sum();
-        let mentions: u32 = timeline.iter().map(|c| c.mentions).sum();
+        let (unread, mentions) = header_counts(&rows);
         let accounts: Vec<_> = snapshot
             .accounts
             .iter()
@@ -273,7 +282,7 @@ impl Shell {
                             button_with_icon("nh-new-message", ButtonKind::Primary, "icons/square-pen.svg", "New message")
                                 .on_click(cx.listener(|this, _, window, cx| this.open_switcher("", window, cx))),
                         )
-                        .when(unread > 0, |actions| {
+                        .when(unread > 0 || mentions > 0, |actions| {
                             let space = space.clone();
                             actions.child(
                                 button_with_icon("nh-mark-read", ButtonKind::Secondary, "icons/check-check.svg", "Mark all read")
@@ -718,5 +727,22 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].action, LiveAction::Handoff(huddle.key.clone()));
         assert_eq!(live[0].detail, "Huddle · 2 in it");
+    }
+
+    #[test]
+    fn older_unread_mentions_still_count_for_header_and_mark_all_read() {
+        let now = 2_000_000;
+        // Older than the 14-day timeline window, with an unread mention in a muted channel.
+        let old_mention = with(&row("old", ConversationKind::Channel, now - WINDOW - 10), |c| {
+            c.unread = 2;
+            c.mentions = 1;
+            c.muted = true;
+        });
+        assert!(!in_timeline(&old_mention, now));
+        let (unread, mentions) = header_counts(&[old_mention]);
+        assert_eq!(unread, 0);
+        assert_eq!(mentions, 1);
+        // Header shows Mark all read whenever unread > 0 || mentions > 0.
+        assert!(unread > 0 || mentions > 0);
     }
 }

@@ -49,16 +49,26 @@ def stop(process):
 
 
 def logs():
-    for path in (OUT / "data" / "logs").glob("tinyclient.log*"):
+    paths = sorted(
+        (OUT / "data" / "logs").glob("tinyclient.log*"),
+        key=lambda p: (p.stat().st_mtime, p.name == "tinyclient.log"),
+    )
+    for path in paths:
         yield path.read_bytes()
 
 
+def latest_filtered(blobs):
+    """Returns the newest (shown, total) observation across log blobs, so an initial 0-of-0 render
+    never hides a later populated render."""
+    newest = None
+    for blob in blobs:
+        for found in FILTERED.finditer(blob):
+            newest = (int(found.group(1)), int(found.group(2)))
+    return newest
+
+
 def filtered():
-    for blob in logs():
-        found = FILTERED.search(blob)
-        if found:
-            return int(found.group(1)), int(found.group(2))
-    return None
+    return latest_filtered(logs())
 
 
 def main():
