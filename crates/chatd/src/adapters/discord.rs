@@ -4421,7 +4421,7 @@ impl Discord {
                 answer(reply, self.set_folder(&folder_id, name, color))
             }
             Command::Search { reply, .. } => drop(reply.send(Err(Refusal::Unsupported))),
-            Command::Catalog { kind, space_id, query, cursor, reply } => {
+            Command::Catalog { kind, space_id, query, cursor, reply, .. } => {
                 answer(reply, self.catalog(kind, space_id.as_deref(), &query, cursor.as_deref()))
             }
             Command::Favourite { kind, id, on, reply } => answer(reply, self.favourite(kind, &id, on)),

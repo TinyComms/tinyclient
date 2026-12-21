@@ -781,7 +781,7 @@ fn the_picker_lists_the_servers_emoji_and_reactions_may_use_them() {
     let world = World::start();
     world.ready();
     let account = world.key("c_town").account();
-    let page = |query: &str, cursor: Option<String>| match world.ask(Request::Catalog { account: account.clone(), kind: protocol::CatalogKind::Emoji, space: None, query: query.into(), cursor }) {
+    let page = |query: &str, cursor: Option<String>| match world.ask(Request::Catalog { refresh: false, account: account.clone(), kind: protocol::CatalogKind::Emoji, space: None, query: query.into(), cursor }) {
         Response::Catalog { items, cursor } => (items, cursor),
         other => panic!("{other:?}"),
     };

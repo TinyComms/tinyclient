@@ -2245,7 +2245,7 @@ fn searching_and_sending_gifs_from_the_composer() {
     assert!(signal.can.gifs, "Signal advertises GIF picker capability");
 
     // Search GIFs via Catalog.
-    let Response::Catalog { items, .. } = world.ask(Request::Catalog {
+    let Response::Catalog { items, .. } = world.ask(Request::Catalog { refresh: false,
         account: account(),
         kind: protocol::CatalogKind::Gifs,
         space: None,
@@ -2445,7 +2445,7 @@ fn sticker_packs_the_storage_service_holds_fill_the_picker_and_a_removal_takes_o
     world.connected();
 
     let stickers = |world: &World| -> Vec<protocol::CatalogItem> {
-        match world.ask(Request::Catalog {
+        match world.ask(Request::Catalog { refresh: false,
             account: account(),
             space: None,
             kind: protocol::CatalogKind::Stickers,
@@ -3476,7 +3476,7 @@ fn stickers_render_inline_packs_install_sync_persist_and_stickers_send() {
     world.heard(&format!("sticker-pack-install {pack_id}"));
 
     // 3. Catalog { kind: Stickers } lists installed packs and stickers; fetching a catalog tile downloads it.
-    let Response::Catalog { items, .. } = world.ask(Request::Catalog {
+    let Response::Catalog { items, .. } = world.ask(Request::Catalog { refresh: false,
         account: account(),
         space: None,
         kind: protocol::CatalogKind::Stickers,
@@ -3517,7 +3517,7 @@ fn stickers_render_inline_packs_install_sync_persist_and_stickers_send() {
     // 5. Installed packs persist across restart, and phone sync install/remove updates the catalog.
     world.restart();
     world.connected();
-    let Response::Catalog { items: after_restart, .. } = world.ask(Request::Catalog {
+    let Response::Catalog { items: after_restart, .. } = world.ask(Request::Catalog { refresh: false,
         account: account(),
         space: None,
         kind: protocol::CatalogKind::Stickers,
@@ -3532,7 +3532,7 @@ fn stickers_render_inline_packs_install_sync_persist_and_stickers_send() {
     let pack2_key = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     world.steer(&format!("sticker-pack-op install {pack2_id} {pack2_key} Party Pack|Signal"));
     world.until("synced pack appears in catalog", || {
-        let Response::Catalog { items, .. } = world.ask(Request::Catalog {
+        let Response::Catalog { items, .. } = world.ask(Request::Catalog { refresh: false,
             account: account(),
             space: None,
             kind: protocol::CatalogKind::Stickers,
@@ -3546,7 +3546,7 @@ fn stickers_render_inline_packs_install_sync_persist_and_stickers_send() {
 
     world.steer(&format!("sticker-pack-op remove {pack2_id} {pack2_key}"));
     world.until("removed pack disappears from catalog", || {
-        let Response::Catalog { items, .. } = world.ask(Request::Catalog {
+        let Response::Catalog { items, .. } = world.ask(Request::Catalog { refresh: false,
             account: account(),
             space: None,
             kind: protocol::CatalogKind::Stickers,

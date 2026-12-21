@@ -984,6 +984,9 @@ pub struct Composer {
     /// The account's custom emoji for `:`, asked once per account and Space.
     customs: Vec<Custom>,
     customs_for: Option<(AccountKey, Option<Key>)>,
+    /// Monotonic generation for in-flight custom emoji catalog paging so late pages from an
+    /// earlier request or another space on the same account cannot overwrite active results.
+    customs_generation: u64,
     // Niceties.
     /// The link chip's ×: the network is asked not to unfurl this message's links.
     no_preview: bool,
@@ -1255,6 +1258,7 @@ impl Composer {
             colon_dismissed: None,
             customs: Vec::new(),
             customs_for: None,
+            customs_generation: 0,
             no_preview: false,
             ping_off: HashSet::new(),
             armed: None,
@@ -4394,6 +4398,8 @@ impl Composer {
             // Shift-Return: chosen, and the picker stays open with its search focused.
             let (event, keep) = match event {
                 PickerEvent::Kept(inner) => (inner.as_ref(), true),
+                // A refetch lands in place; the picker stays open for it.
+                PickerEvent::Refreshed => (event, true),
                 event => (event, false),
             };
             match event {
@@ -4403,6 +4409,12 @@ impl Composer {
                 PickerEvent::OpenUrl(url) => {
                     let url = url.clone();
                     let _ = this.shell.update(cx, |shell, cx| shell.open_external_link(&url, window, cx));
+                }
+                // The picker's list was refetched: ours is stale, to be asked again on next use.
+                PickerEvent::Refreshed => {
+                    this.customs_generation = this.customs_generation.wrapping_add(1);
+                    this.customs_for = None;
+                    this.customs.clear();
                 }
                 PickerEvent::Kept(_) | PickerEvent::Closed => {}
             }
@@ -5125,32 +5137,56 @@ impl Composer {
             EmojiScope::Space => target.space_key(),
             EmojiScope::All => None,
         };
-        let wanted = Some((account.clone(), space.clone()));
+        let scope = (account.clone(), space.clone());
+        let wanted = Some(scope.clone());
         if self.customs_for == wanted {
             return;
         }
+        self.customs_generation = self.customs_generation.wrapping_add(1);
+        let generation = self.customs_generation;
         self.customs_for = wanted;
         self.customs.clear();
-        let request = Request::Catalog { account: account.clone(), kind: CatalogKind::Emoji, space, query: String::new(), cursor: None };
         let this = cx.weak_entity();
-        ask_later(cx, request, move |answer, cx| {
-            let Ok(Response::Catalog { items, .. }) = answer else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.customs_for.as_ref().map(|(held, _)| held) != Some(&account) {
+        cx.spawn(async move |_, cx| {
+            // Catalogs page a few hundred at a time and `:` search reads everything loaded, so
+            // every page is asked for, each page shown as it lands.
+            let mut customs: Vec<Custom> = Vec::new();
+            let mut cursor = None;
+            for _ in 0..128 {
+                let request = Request::Catalog { account: account.clone(), kind: CatalogKind::Emoji, space: space.clone(), query: String::new(), cursor: cursor.clone(), refresh: false };
+                let Ok(Response::Catalog { items, cursor: next }) = ask_async(request).await else {
+                    break;
+                };
+                customs.extend(items.into_iter().map(|item| Custom {
+                    name: if item.name.starts_with(':') { item.name } else { format!(":{}:", item.name) },
+                    id: item.id,
+                    file: item.file,
+                    pack: item.pack,
+                    animated: item.animated,
+                }));
+                let shown = customs.clone();
+                let mut stale = false;
+                let _ = this.update(cx, |this, cx| {
+                    if !customs_answer_is_current(this.customs_for.as_ref(), this.customs_generation, &scope, generation) {
+                        stale = true;
+                        return;
+                    }
+                    this.customs = shown;
+                    this.look_up(cx);
+                    cx.notify();
+                });
+                if stale {
                     return;
                 }
-                this.customs = items
-                    .into_iter()
-                    .map(|item| Custom {
-                        name: if item.name.starts_with(':') { item.name } else { format!(":{}:", item.name) },
-                        id: item.id,
-                        file: item.file,
-                        pack: item.pack,
-                        animated: item.animated,
-                    })
-                    .collect();
+                cursor = next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if !customs_answer_is_current(this.customs_for.as_ref(), this.customs_generation, &scope, generation) {
+                    return;
+                }
                 let missing: Vec<String> = this.customs.iter().filter_map(|custom| custom.file.as_ref()).filter(|file| file.path.is_none()).map(|file| file.id.clone()).collect();
                 if !missing.is_empty() && live() {
                     ask_later(cx, Request::Fetch { account, ids: missing, size: Some(40), retry: false, span: None }, |_, _| {});
@@ -5158,7 +5194,8 @@ impl Composer {
                 this.look_up(cx);
                 cx.notify();
             });
-        });
+        })
+        .detach();
     }
 
     fn looked_up(&mut self, target: &Target, trigger: &mention::Trigger, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
@@ -9496,6 +9533,24 @@ mod tests {
     }
 
     #[test]
+    fn late_custom_emoji_results_from_another_discord_space_or_older_generation_are_discarded() {
+        let account = AccountKey { network: Network::Discord, account: "u1".into() };
+        let guild_a = Key::new(&account, "guild-a");
+        let guild_b = Key::new(&account, "guild-b");
+        let scope_a = (account.clone(), Some(guild_a));
+        let scope_b = (account, Some(guild_b));
+
+        // Switching to another space on the same account discards the earlier space's late page.
+        assert!(!customs_answer_is_current(Some(&scope_b), 2, &scope_a, 1));
+        assert!(!customs_answer_is_current(Some(&scope_b), 1, &scope_a, 1));
+        // Returning to the original space or refreshing bumps the generation so stale pages drop.
+        assert!(!customs_answer_is_current(Some(&scope_a), 3, &scope_a, 1));
+        assert!(!customs_answer_is_current(None, 2, &scope_a, 1));
+        // Only the active scope and current generation are accepted.
+        assert!(customs_answer_is_current(Some(&scope_b), 2, &scope_b, 2));
+    }
+
+    #[test]
     fn late_lock_while_focused_blurs_input_so_shortcuts_keep_working() {
         // Explicit blur always blurs.
         assert_eq!(focus_action(true, false, true, true), FocusAction::Blur);
@@ -9512,4 +9567,14 @@ mod tests {
         // Normal focused render while writable stays focused.
         assert_eq!(focus_action(false, false, true, true), FocusAction::Keep);
     }
+}
+
+/// Whether an in-flight custom emoji catalog answer still matches the active account, space and request.
+fn customs_answer_is_current(
+    active_scope: Option<&(AccountKey, Option<Key>)>,
+    active_generation: u64,
+    expected_scope: &(AccountKey, Option<Key>),
+    generation: u64,
+) -> bool {
+    active_generation == generation && active_scope == Some(expected_scope)
 }

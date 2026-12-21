@@ -1,0 +1,12 @@
+{
+  "id": "emoji-custom-search",
+  "title": "Searching the emoji picker finds a custom emoji by token, pack and subsequence",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window. The picker search is a keyboard's.",
+    "ios": "The phone proof build does not run the desktop window. The picker search is a keyboard's."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

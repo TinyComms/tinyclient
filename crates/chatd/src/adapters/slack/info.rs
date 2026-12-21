@@ -605,7 +605,12 @@ impl Slack {
 
     /// The workspace's custom emoji, from the list kept a day (`list_emoji`), a page at a time,
     /// those whose name holds `query`. Aliases of standard emoji are the shell's own list.
-    pub(super) fn emoji_catalog(&self, query: &str, cursor: Option<&str>) -> Result<CatalogPage, Fault> {
+    /// `refresh` on the first page (`cursor.is_none()`) refetches the daily list once; later pages
+    /// paginate that same snapshot without refetching `emoji.list`.
+    pub(super) fn emoji_catalog(&self, query: &str, cursor: Option<&str>, refresh: bool) -> Result<CatalogPage, Fault> {
+        if refresh && cursor.is_none() {
+            self.ctx.set_note("emoji", "0");
+        }
         self.list_emoji();
         let names = self.ctx.note("emoji:names").unwrap_or_default();
         let query = query.trim().trim_matches(':').to_lowercase();

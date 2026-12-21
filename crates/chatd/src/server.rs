@@ -3637,17 +3637,26 @@ impl Chat {
         }
     }
 
-    fn catalog(&self, account: AccountKey, kind: CatalogKind, space: Option<Key>, query: String, cursor: Option<String>) -> Response {
+    fn catalog(&self, account: AccountKey, kind: CatalogKind, space: Option<Key>, query: String, cursor: Option<String>, refresh: bool) -> Response {
         let mut query = query.trim().to_owned();
         clip(&mut query, 100);
         let asked = (account.clone(), kind, space.clone(), query.clone(), cursor.clone());
         // The first page of Telegram stickers is rebuilt on every open. A pack can be installed
         // on another device between opens, and the adapter refetches that page for that reason.
-        // The few-minute catalog cache would keep showing the old list.
-        let refetch = account.network == Network::Telegram
-            && kind == CatalogKind::Stickers
-            && query.is_empty()
-            && cursor.is_none();
+        // The few-minute catalog cache would keep showing the old list. A `refresh` ask (the
+        // picker's button) skips the cache the same way, for any kind.
+        let refetch = refresh
+            || (account.network == Network::Telegram
+                && kind == CatalogKind::Stickers
+                && query.is_empty()
+                && cursor.is_none());
+        if refresh && cursor.is_none() {
+            // A first-page refresh invalidates every cached page for this catalog so subsequent
+            // pages read the refreshed snapshot instead of stale cached pages.
+            self.hub.catalogs.forget_where(|(acct, cached_kind, cached_space, ..)| {
+                acct == &account && *cached_kind == kind && cached_space == &space
+            });
+        }
         if !refetch {
             if let Some((items, cursor)) = self.hub.catalogs.get(&asked) {
                 return Response::Catalog { items, cursor };
@@ -3657,7 +3666,8 @@ impl Chat {
             return *refused;
         }
         let space_id = space.filter(|space| space.account() == account).map(|space| space.id);
-        match self.ask(&account, |reply| Command::Catalog { kind, space_id, query, cursor, reply }) {
+        let refresh_source = refresh && cursor.is_none();
+        match self.ask(&account, |reply| Command::Catalog { kind, space_id, query, cursor, refresh: refresh_source, reply }) {
             Ok(mut page) => {
                 page.items.truncate(protocol::CATALOG_LIMIT);
                 for item in &mut page.items {
@@ -4813,7 +4823,7 @@ impl Chat {
             }
             Request::InVoice { network } => self.in_voice(network),
             Request::Around { network } => self.around(network),
-            Request::Catalog { account, kind, space, query, cursor } => self.catalog(account, kind, space, query, cursor),
+            Request::Catalog { account, kind, space, query, cursor, refresh } => self.catalog(account, kind, space, query, cursor, refresh),
             Request::SaveGif { account, id, unsave } => {
                 match self.ask(&account, |reply| Command::SaveGif { id, unsave, reply }) {
                     Ok(()) => {

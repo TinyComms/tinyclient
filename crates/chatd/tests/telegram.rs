@@ -2465,7 +2465,7 @@ fn pickers_and_sending_with_files_options_and_picks() {
     let world = World::signed_in();
     world.connected();
     world.until("history", || world.message("u7002", "12"));
-    let catalog = |kind, query: &str, cursor: Option<&str>| match world.ask(Request::Catalog { account: account(), kind, space: None, query: query.into(), cursor: cursor.map(str::to_owned) }) {
+    let catalog = |kind, query: &str, cursor: Option<&str>| match world.ask(Request::Catalog { refresh: false, account: account(), kind, space: None, query: query.into(), cursor: cursor.map(str::to_owned) }) {
         Response::Catalog { items, cursor } => (items, cursor),
         other => panic!("{other:?}"),
     };
@@ -2550,7 +2550,7 @@ fn pickers_and_sending_with_files_options_and_picks() {
 
 #[test]
 fn an_uninstalled_sticker_can_be_added_and_recent_favourite_and_searched_stickers_show() {
-    let stickers = |world: &World, query: &str, cursor: Option<&str>| match world.ask(Request::Catalog {
+    let stickers = |world: &World, query: &str, cursor: Option<&str>| match world.ask(Request::Catalog { refresh: false,
         account: account(),
         kind: protocol::CatalogKind::Stickers,
         space: None,
@@ -2666,7 +2666,7 @@ fn an_inline_bot_query_lists_articles_and_a_pick_sends_the_result() {
     let world = World::signed_in();
     world.connected();
     world.until("history", || world.message("u7002", "12"));
-    let (found, next) = match world.ask(Request::Catalog {
+    let (found, next) = match world.ask(Request::Catalog { refresh: false,
         account: account(),
         kind: protocol::CatalogKind::Gifs,
         space: Some(key("u7002")),
@@ -3066,7 +3066,7 @@ fn a_premium_account_lists_its_emoji_packs_and_sending_one_names_the_document() 
     assert_eq!(accounts[0].name, "Mira Kessler · Premium");
     assert_eq!(accounts[0].can.max_file_bytes, 4_000 * 1024 * 1024);
     assert_eq!(accounts[0].can.custom_emoji, EmojiScope::All);
-    let Response::Catalog { items, .. } = world.ask(Request::Catalog {
+    let Response::Catalog { items, .. } = world.ask(Request::Catalog { refresh: false,
         account: account(),
         kind: protocol::CatalogKind::Emoji,
         space: None,
@@ -3098,7 +3098,7 @@ fn a_premium_account_lists_its_emoji_packs_and_sending_one_names_the_document() 
     // Without Premium the same pack is listed, and it is sent only in Saved Messages.
     let plain = World::signed_in();
     plain.connected();
-    let Response::Catalog { items, .. } = plain.ask(Request::Catalog {
+    let Response::Catalog { items, .. } = plain.ask(Request::Catalog { refresh: false,
         account: account(),
         kind: protocol::CatalogKind::Emoji,
         space: None,
@@ -4369,7 +4369,7 @@ fn save_and_unsave_gif() {
     assert!(can.save_gif, "Telegram must advertise save_gif capability");
 
     // Initial saved GIFs contain d6200.
-    let initial = match world.ask(Request::Catalog {
+    let initial = match world.ask(Request::Catalog { refresh: false,
         account: account(),
         kind: protocol::CatalogKind::Gifs,
         space: None,
@@ -4395,7 +4395,7 @@ fn save_and_unsave_gif() {
     );
 
     // Saved GIFs list should no longer contain d6200.
-    let after_unsave = match world.ask(Request::Catalog {
+    let after_unsave = match world.ask(Request::Catalog { refresh: false,
         account: account(),
         kind: protocol::CatalogKind::Gifs,
         space: None,
@@ -4421,7 +4421,7 @@ fn save_and_unsave_gif() {
     );
 
     // Saved GIFs list should contain d6200 again.
-    let after_save = match world.ask(Request::Catalog {
+    let after_save = match world.ask(Request::Catalog { refresh: false,
         account: account(),
         kind: protocol::CatalogKind::Gifs,
         space: None,

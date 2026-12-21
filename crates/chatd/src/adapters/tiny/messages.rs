@@ -794,7 +794,7 @@ pub(crate) fn serve(ctx: &Context, saved: &Saved, live: &Live, command: Command)
             };
             let _ = reply.send(answer);
         }
-        Command::Catalog { kind, query, reply, .. } => match kind {
+        Command::Catalog { kind, query, cursor, reply, .. } => match kind {
             CatalogKind::Emoji | CatalogKind::Stickers => {
                 let want_kind = if kind == CatalogKind::Stickers { "sticker" } else { "emoji" };
                 let known = super::manage::known(saved);
@@ -807,7 +807,7 @@ pub(crate) fn serve(ctx: &Context, saved: &Saved, live: &Live, command: Command)
                     known.emoji
                 };
                 let q = query.trim().to_ascii_lowercase();
-                let items = items_src
+                let items: Vec<_> = items_src
                     .into_iter()
                     .filter(|item| item.kind == want_kind && (q.is_empty() || item.name.to_ascii_lowercase().contains(&q)))
                     .map(|item| {
@@ -827,7 +827,13 @@ pub(crate) fn serve(ctx: &Context, saved: &Saved, live: &Live, command: Command)
                         }
                     })
                     .collect();
-                let _ = reply.send(Ok(CatalogPage { items, cursor: None }));
+                // A page at a time, like the other adapters': the server truncates every answer
+                // to CATALOG_LIMIT, so everything past the first page needs the offset cursor.
+                let total = items.len();
+                let from: usize = cursor.as_deref().and_then(|cursor| cursor.parse().ok()).unwrap_or(0);
+                let page: Vec<_> = items.into_iter().skip(from).take(protocol::CATALOG_LIMIT).collect();
+                let next = from + page.len();
+                let _ = reply.send(Ok(CatalogPage { items: page, cursor: (next < total).then(|| next.to_string()) }));
             }
             CatalogKind::Gifs => {
                 let _ = reply.send(Ok(CatalogPage::default()));
@@ -7605,7 +7611,7 @@ mod tests {
         let saved = saved(&base);
         let (_adapter, ctx) = open_ctx();
         let (page_tx, page_rx) = std::sync::mpsc::channel();
-        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog {
+        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { refresh: false,
             kind: CatalogKind::Gifs,
             space_id: None,
             query: String::new(),
@@ -7628,6 +7634,40 @@ mod tests {
         let (no_tx, no_rx) = std::sync::mpsc::channel();
         serve(&ctx, &saved, &Live::new().unwrap(), Command::Download { id: "x".into(), url: "https://evil.example/v1/media/x".into(), reply: no_tx });
         assert!(no_rx.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn tiny_catalog_pages_past_the_first_200_emoji() {
+        let body = format!(
+            "[{}]",
+            (0..250).map(|n| format!(r#"{{"id":"e-{n}","kind":"emoji","name":"emoji{n}","animated":false,"sha256":"aa"}}"#)).collect::<Vec<_>>().join(",")
+        );
+        let (_adapter, ctx, saved) = fixture(move |request| {
+            if request.starts_with("GET /v1/capabilities") {
+                return Some(http(200, "OK", r#"{"version":"0.6.0","features":["custom_emoji"]}"#));
+            }
+            if request.starts_with("GET /v1/emoji ") {
+                return Some(http(200, "OK", &body));
+            }
+            None
+        });
+        let ask = |cursor: Option<String>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            serve(
+                &ctx,
+                &saved,
+                &Live::new().unwrap(),
+                Command::Catalog { refresh: false, kind: CatalogKind::Emoji, space_id: None, query: String::new(), cursor, reply: tx },
+            );
+            rx.recv().unwrap().unwrap()
+        };
+        let first = ask(None);
+        assert_eq!(first.items.len(), protocol::CATALOG_LIMIT);
+        assert_eq!(first.items[0].name, ":emoji0:");
+        let second = ask(first.cursor.clone());
+        assert_eq!(second.items.len(), 50);
+        assert_eq!(second.items[0].name, ":emoji200:");
+        assert_eq!(second.cursor, None);
     }
 
     #[test]
@@ -7971,13 +8011,13 @@ mod tests {
 
         // Catalog returns custom emoji and stickers filtered by query, and downloads images up front.
         let (tx, rx) = std::sync::mpsc::channel();
-        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { kind: CatalogKind::Emoji, space_id: None, query: "par".into(), cursor: None, reply: tx });
+        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { refresh: false, kind: CatalogKind::Emoji, space_id: None, query: "par".into(), cursor: None, reply: tx });
         let page = rx.recv().unwrap().unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].name, ":party:");
 
         let (tx, rx) = std::sync::mpsc::channel();
-        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { kind: CatalogKind::Stickers, space_id: None, query: "".into(), cursor: None, reply: tx });
+        serve(&ctx, &saved, &Live::new().unwrap(), Command::Catalog { refresh: false, kind: CatalogKind::Stickers, space_id: None, query: "".into(), cursor: None, reply: tx });
         let page = rx.recv().unwrap().unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].id, "s-1");

@@ -3814,7 +3814,7 @@ fn info_mute_pins_files_emoji_threads_and_a_scheduled_send_ask_slack_once_each()
     assert_eq!(world.fake.calls(ALPHA, "files.list").len(), 1);
 
     // The workspace's emoji, from the list kept a day: asked once, then read from the store.
-    let emoji = |query: &str| match world.ask(Request::Catalog { account: alpha("x").account(), kind: protocol::CatalogKind::Emoji, space: None, query: query.into(), cursor: None }) {
+    let emoji = |query: &str| match world.ask(Request::Catalog { refresh: false, account: alpha("x").account(), kind: protocol::CatalogKind::Emoji, space: None, query: query.into(), cursor: None }) {
         Response::Catalog { items, .. } => items.into_iter().map(|item| item.name).collect::<Vec<_>>(),
         other => panic!("{other:?}"),
     };
@@ -4083,6 +4083,85 @@ fn a_custom_emoji_is_a_picture_without_opening_the_picker() {
         world.message(&general, "1760000501.000501").and_then(|message| emoji_span(&message, "party-parrot").map(|file| file.id.clone()))
     });
     assert!(renamed.starts_with("emoji:party-parrot:") && world.fake.calls(ALPHA, "emoji.list").len() == 1, "{renamed}");
+}
+
+#[test]
+fn a_catalog_refresh_refetches_the_emoji_list_the_daily_cache_would_keep() {
+    let world = World::start();
+    world.ready();
+    let catalog = |refresh: bool| match world.ask(Request::Catalog { account: alpha("x").account(), kind: protocol::CatalogKind::Emoji, space: None, query: String::new(), cursor: None, refresh }) {
+        Response::Catalog { items, .. } => items.into_iter().map(|item| item.name).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert!(catalog(false).contains(&":partyparrot:".to_owned()));
+    let listed = world.fake.calls(ALPHA, "emoji.list").len();
+    // An emoji added on the web while the kept list is a day fresh.
+    world
+        .fake
+        .added_emoji
+        .lock()
+        .unwrap()
+        .insert("freshparrot".into(), "https://emoji.slack-edge.com/T01ALPHA/freshparrot/f00d.gif".into());
+    assert!(!catalog(false).contains(&":freshparrot:".to_owned()), "the kept list is still served");
+    assert_eq!(world.fake.calls(ALPHA, "emoji.list").len(), listed);
+    assert!(catalog(true).contains(&":freshparrot:".to_owned()), "refresh asks Slack again");
+    assert_eq!(world.fake.calls(ALPHA, "emoji.list").len(), listed + 1);
+    assert!(catalog(false).contains(&":freshparrot:".to_owned()), "the refreshed list is kept now");
+}
+
+#[test]
+fn a_multipage_catalog_refresh_fetches_emoji_list_once_and_paginates_that_snapshot() {
+    let world = World::start();
+    world.ready();
+    {
+        let mut added = world.fake.added_emoji.lock().unwrap();
+        for n in 0..(protocol::CATALOG_LIMIT + 25) {
+            added.insert(
+                format!("e{n:04}"),
+                format!("https://emoji.slack-edge.com/T01ALPHA/e{n:04}/1.png"),
+            );
+        }
+    }
+    let page = |cursor: Option<String>, refresh: bool| match world.ask(Request::Catalog {
+        account: alpha("x").account(),
+        kind: protocol::CatalogKind::Emoji,
+        space: None,
+        query: String::new(),
+        cursor,
+        refresh,
+    }) {
+        Response::Catalog { items, cursor } => (items.into_iter().map(|item| item.name).collect::<Vec<_>>(), cursor),
+        other => panic!("{other:?}"),
+    };
+
+    // Populate both pages in the catalog cache.
+    let (first, next) = page(None, true);
+    assert_eq!(first.len(), protocol::CATALOG_LIMIT);
+    let next = next.expect("more than one page of custom emoji");
+    let (second, end) = page(Some(next.clone()), false);
+    assert!(end.is_none());
+    assert!(!second.is_empty());
+
+    let listed = world.fake.calls(ALPHA, "emoji.list").len();
+    // Add an emoji that sorts onto page 2, then refresh page 1 and paginate page 2.
+    world
+        .fake
+        .added_emoji
+        .lock()
+        .unwrap()
+        .insert("zzz_freshparrot".into(), "https://emoji.slack-edge.com/T01ALPHA/zzz_freshparrot/f00d.gif".into());
+
+    let (_p1, cursor2) = page(None, true);
+    assert_eq!(world.fake.calls(ALPHA, "emoji.list").len(), listed + 1, "first page refreshes once");
+    let cursor2 = cursor2.expect("second page cursor after refresh");
+    // Even if a caller passes refresh=false or refresh=true on a later page, emoji.list must not be called again,
+    // and page 2 must serve the refreshed snapshot rather than the stale pre-refresh cached page.
+    let (p2, _) = page(Some(cursor2.clone()), false);
+    assert_eq!(world.fake.calls(ALPHA, "emoji.list").len(), listed + 1, "later page reuses refreshed snapshot");
+    assert!(p2.contains(&":zzz_freshparrot:".to_owned()), "page 2 should include refreshed emoji, got {} items", p2.len());
+    let (p2_flagged, _) = page(Some(cursor2), true);
+    assert_eq!(world.fake.calls(ALPHA, "emoji.list").len(), listed + 1, "cursor page with refresh=true still does not refetch emoji.list");
+    assert!(p2_flagged.contains(&":zzz_freshparrot:".to_owned()));
 }
 
 #[test]
@@ -6105,7 +6184,7 @@ fn slack_gif_picker_catalog_and_send() {
     assert!(can.gifs && !can.stickers);
 
     // 1. Trending GIFs catalog (`query: ""`).
-    let Response::Catalog { items: trending, cursor } = world.ask(Request::Catalog {
+    let Response::Catalog { items: trending, cursor } = world.ask(Request::Catalog { refresh: false,
         account: account.clone(),
         kind: protocol::CatalogKind::Gifs,
         space: None,
@@ -6122,7 +6201,7 @@ fn slack_gif_picker_catalog_and_send() {
     assert_eq!(cursor.as_deref(), Some("gif-page-2"));
 
     // 2. Search GIFs (`query: "celebrate"`).
-    let Response::Catalog { items: hits, cursor: next } = world.ask(Request::Catalog {
+    let Response::Catalog { items: hits, cursor: next } = world.ask(Request::Catalog { refresh: false,
         account: account.clone(),
         kind: protocol::CatalogKind::Gifs,
         space: None,
@@ -6901,7 +6980,7 @@ fn slack_workspace_info_invites_custom_emoji_and_user_groups() {
     assert_eq!(add_call.params["name"], "shipit_tiny");
     assert_eq!(add_call.params["image:filename"], "shipit_tiny.png");
 
-    let Response::Catalog { items, .. } = world.ask(Request::Catalog {
+    let Response::Catalog { items, .. } = world.ask(Request::Catalog { refresh: false,
         account: acct.clone(),
         kind: protocol::CatalogKind::Emoji,
         space: None,

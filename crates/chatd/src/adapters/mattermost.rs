@@ -522,7 +522,12 @@ impl Mattermost {
     }
 
     /// The picker's list of the server's emoji, by name, matching `query`, a page at a time.
-    fn emoji_catalog(&self, query: &str, cursor: Option<&str>) -> Result<CatalogPage, Fault> {
+    /// `refresh` on the first page (`cursor.is_none()`) drops the kept list so it is asked of the
+    /// server once; later pages paginate the refreshed snapshot.
+    fn emoji_catalog(&self, query: &str, cursor: Option<&str>, refresh: bool) -> Result<CatalogPage, Fault> {
+        if refresh && cursor.is_none() {
+            self.state().catalog = None;
+        }
         if self.state().catalog.is_none() {
             self.load_emoji()?;
         }
@@ -750,8 +755,8 @@ impl Mattermost {
                 };
                 let _ = reply.send(done);
             }
-            Command::Catalog { kind: CatalogKind::Emoji, query, cursor, reply, .. } => {
-                let _ = reply.send(self.emoji_catalog(&query, cursor.as_deref()).map_err(refused));
+            Command::Catalog { kind: CatalogKind::Emoji, query, cursor, refresh, reply, .. } => {
+                let _ = reply.send(self.emoji_catalog(&query, cursor.as_deref(), refresh).map_err(refused));
             }
             Command::ReactionRules { reply, .. } => {
                 let _ = reply.send(Ok(reaction_rules()));
