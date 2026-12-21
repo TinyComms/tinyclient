@@ -10,7 +10,13 @@ use protocol::Network;
 #[cfg(target_os = "android")]
 pub mod app_file;
 
-const SERVICE: &str = "tinyclient";
+fn service_name() -> String {
+    protocol::keychain_service()
+}
+
+fn is_default_profile() -> bool {
+    protocol::profile().is_none()
+}
 // Some providers wait for GPG inside GetSecret, outside the Secret Service prompt
 // protocol. The backend's two-second method timeout must not end the whole read.
 const UNLOCK_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
@@ -249,13 +255,15 @@ fn read_session(network: Network, retry_timeouts: bool) -> Stored {
     return apple::read(network);
     #[cfg(not(target_os = "macos"))]
     {
-        let entry = match Entry::new(SERVICE, account(network)) {
+        let service = service_name();
+        let entry = match Entry::new(&service, account(network)) {
             Ok(entry) => entry,
             Err(err) => return Stored::Unreadable(err.to_string()),
         };
         match read_password(&entry, retry_timeouts) {
             Ok(session) => Stored::Found(session),
-            Err(keyring::Error::NoEntry) => moved(network, &entry, retry_timeouts),
+            Err(keyring::Error::NoEntry) if is_default_profile() => moved(network, &entry, retry_timeouts),
+            Err(keyring::Error::NoEntry) => Stored::Absent,
             Err(err) => Stored::Unreadable(err.to_string()),
         }
     }
@@ -288,7 +296,8 @@ pub fn save(network: Network, session: &str) -> Result<(), String> {
     if !persistent() {
         return Err(NO_STORE.to_owned());
     }
-    let saved = Entry::new(SERVICE, account(network))
+    let service = service_name();
+    let saved = Entry::new(&service, account(network))
         .map_err(|err| format!("keychain: {err}"))
         .and_then(|entry| keep(&entry, session).map_err(|err| format!("keychain: {err}")));
     // The item a sign-in just wrote trusts only this binary. Open it to later releases too.
@@ -335,8 +344,10 @@ pub fn rewrite(network: Network, rewrite: impl FnOnce(&str) -> Option<String>) -
 
 pub fn forget(network: Network) {
     if enabled() {
-        for service in [SERVICE, RENAMED_FROM] {
-            let _ = Entry::new(service, account(network)).and_then(|entry| entry.delete_credential());
+        let service = service_name();
+        let _ = Entry::new(&service, account(network)).and_then(|entry| entry.delete_credential());
+        if is_default_profile() {
+            let _ = Entry::new(RENAMED_FROM, account(network)).and_then(|entry| entry.delete_credential());
         }
     }
 }
@@ -345,7 +356,7 @@ pub fn forget(network: Network) {
 /// a Tiny server's history kept after signing out). In a scratch directory it is kept in this
 /// process only.
 pub mod item {
-    use super::{enabled, keep, persistent, read_password, Entry, SERVICE};
+    use super::{enabled, keep, persistent, read_password, service_name, Entry};
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
@@ -362,7 +373,8 @@ pub mod item {
         if !persistent() {
             return Err(super::NO_STORE.to_owned());
         }
-        let entry = Entry::new(SERVICE, name).map_err(|err| err.to_string())?;
+        let service = service_name();
+        let entry = Entry::new(&service, name).map_err(|err| err.to_string())?;
         match read_password(&entry, false) {
             Ok(text) => Ok(Some(text)),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -378,7 +390,8 @@ pub mod item {
         if !persistent() {
             return Err(super::NO_STORE.to_owned());
         }
-        let saved = Entry::new(SERVICE, name)
+        let service = service_name();
+        let saved = Entry::new(&service, name)
             .and_then(|entry| keep(&entry, text))
             .map_err(|err| format!("keychain: {err}"));
         #[cfg(target_os = "macos")]
@@ -393,7 +406,8 @@ pub mod item {
             scratch().remove(name);
             return;
         }
-        let _ = Entry::new(SERVICE, name).and_then(|entry| entry.delete_credential());
+        let service = service_name();
+        let _ = Entry::new(&service, name).and_then(|entry| entry.delete_credential());
     }
 }
 
@@ -405,7 +419,7 @@ pub mod item {
 /// limit that list to chatd; this release is not signed with one.
 #[cfg(target_os = "macos")]
 mod apple {
-    use super::{account, moved, Stored, SERVICE};
+    use super::{account, is_default_profile, moved, service_name, Stored};
     use core_foundation::array::CFArray;
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
@@ -436,11 +450,12 @@ mod apple {
 
     pub(super) fn read(network: Network) -> Stored {
         let name = account(network);
+        let service = service_name();
         let keychain = match SecKeychain::default() {
             Ok(keychain) => keychain,
             Err(err) => return Stored::Unreadable(err.to_string()),
         };
-        match find_generic_password(Some(&[keychain]), SERVICE, name) {
+        match find_generic_password(Some(&[keychain]), &service, name) {
             Ok((password, item)) => {
                 let session = match String::from_utf8(password.as_ref().to_vec()) {
                     Ok(session) => session,
@@ -451,10 +466,11 @@ mod apple {
                 trust_item(name, &item);
                 Stored::Found(session)
             }
-            Err(err) if err.code() == errSecItemNotFound => match keyring::Entry::new(SERVICE, name) {
+            Err(err) if err.code() == errSecItemNotFound && is_default_profile() => match keyring::Entry::new(&service, name) {
                 Ok(entry) => moved(network, &entry, false),
                 Err(err) => Stored::Unreadable(err.to_string()),
             },
+            Err(err) if err.code() == errSecItemNotFound => Stored::Absent,
             Err(err) => Stored::Unreadable(err.to_string()),
         }
     }
@@ -463,7 +479,8 @@ mod apple {
         let Ok(keychain) = SecKeychain::default() else {
             return;
         };
-        match find_generic_password(Some(&[keychain]), SERVICE, name) {
+        let service = service_name();
+        match find_generic_password(Some(&[keychain]), &service, name) {
             Ok((password, item)) => {
                 drop(password);
                 trust_item(name, &item);
@@ -481,7 +498,8 @@ mod apple {
     /// `nil` applications means any app may read the item without a prompt. An empty list would
     /// trust nobody. Apple documents the difference on `SecACLSetContents`.
     fn allow_anyone(item: &SecKeychainItem) -> Result<(), String> {
-        let label = CFString::from("tinyclient");
+        let service = service_name();
+        let label = CFString::from(service.as_str());
         let label_ref = label.as_concrete_TypeRef();
         unsafe {
             let mut created: SecAccessRef = ptr::null_mut();

@@ -228,6 +228,16 @@ fn borrow_console() {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match protocol::extract_profile_arg(&args) {
+        Ok(Some(profile)) => std::env::set_var(protocol::PROFILE_ENV, &profile),
+        Ok(None) => {}
+        Err(why) => {
+            #[cfg(all(windows, feature = "gui"))]
+            borrow_console();
+            eprintln!("tinyclient: {why}");
+            return ExitCode::from(64);
+        }
+    }
     let query = match args.iter().position(|arg| arg == "--search") {
         Some(at) => match args.get(at + 1) {
             Some(query) => Some(query.as_str()),
