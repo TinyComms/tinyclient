@@ -62,6 +62,20 @@ impl From<Synthesis> for FontSynthesis {
     }
 }
 
+impl FontSynthesis {
+    /// tinyclient patch: Fontique 0.11 suggests a synthetic bold for any weight above the
+    /// face's, so Medium (500) on a family with no 500 (Segoe UI: 400, 600) drew Regular with
+    /// thickened outlines and Regular's advances, and the letters ran into each other. Fontique
+    /// 0.12 emboldens only past 200 above the face (linebender/parley#724); this is that rule
+    /// until gpui_ce_parley moves to it.
+    fn selected(synthesis: Synthesis, face_weight: f32, requested_weight: f32) -> Self {
+        Self {
+            embolden: synthesis.embolden() && requested_weight > face_weight + 200.0,
+            ..synthesis.into()
+        }
+    }
+}
+
 /// The immutable face and instance selected by Parley for a glyph.
 #[derive(Clone, Copy)]
 pub struct RasterFace<'a> {
@@ -168,11 +182,11 @@ struct SynthesisKey {
     skew_bits: Option<u32>,
 }
 
-impl From<Synthesis> for SynthesisKey {
-    fn from(synthesis: Synthesis) -> Self {
+impl From<FontSynthesis> for SynthesisKey {
+    fn from(synthesis: FontSynthesis) -> Self {
         Self {
-            embolden: synthesis.embolden(),
-            skew_bits: synthesis.skew().map(f32::to_bits),
+            embolden: synthesis.embolden,
+            skew_bits: synthesis.skew_degrees.map(f32::to_bits),
         }
     }
 }
@@ -198,7 +212,7 @@ pub(crate) struct LoadedFont {
     /// Design-space coordinates for native font APIs.
     pub(crate) variations: Vec<FontVariation>,
     /// Synthetic styling requested for the selected face.
-    pub(crate) synthesis: Synthesis,
+    pub(crate) synthesis: FontSynthesis,
     /// Whether this face advertises color glyph data.
     pub(crate) has_color_glyphs: bool,
 }
@@ -403,7 +417,7 @@ impl LoadedFont {
             face_index: self.index,
             normalized_coords: &self.normalized_coords,
             variations: &self.variations,
-            synthesis: self.synthesis.into(),
+            synthesis: self.synthesis,
             has_color_glyphs: self.has_color_glyphs,
         }
     }
@@ -443,6 +457,7 @@ impl FontStore {
         data: Blob<u8>,
         index: u32,
         synthesis: Synthesis,
+        requested_weight: f32,
     ) -> Result<FontId> {
         let normalized_coords = {
             let font = FontRef::from_index(data.as_ref(), index)
@@ -453,16 +468,27 @@ impl FontStore {
                 .to_vec()
         };
 
-        self.intern(data, index, &normalized_coords, synthesis, &[])
+        self.intern(
+            data,
+            index,
+            &normalized_coords,
+            synthesis,
+            requested_weight,
+            &[],
+        )
     }
 
     /// Interns a selected font instance and returns its canonical GPUI ID.
+    ///
+    /// tinyclient patch: `requested_weight` is the weight the text asked for, which decides
+    /// whether Fontique's synthetic bold is kept ([`FontSynthesis::selected`]).
     pub(crate) fn intern(
         &mut self,
         data: Blob<u8>,
         index: u32,
         normalized_coords: &[NormalizedCoord],
         synthesis: Synthesis,
+        requested_weight: f32,
         shaping_variations: &[FontVariation],
     ) -> Result<FontId> {
         let font = FontRef::from_index(data.as_ref(), index)
@@ -476,6 +502,8 @@ impl FontStore {
         canonical_coords.resize(axis_count, NormalizedCoord::default());
         let variations =
             verified_design_variations(&font, &canonical_coords, synthesis, shaping_variations)?;
+        let synthesis =
+            FontSynthesis::selected(synthesis, font.attributes().weight.value(), requested_weight);
         let key = FontKey {
             source_id: data.id(),
             face_index: index,
@@ -1127,10 +1155,10 @@ mod tests {
         let data = Blob::from(SOURCE_SERIF.data.to_vec());
         let mut store = FontStore::default();
         let first = store
-            .intern_synthesized(data.clone(), 0, Synthesis::default())
+            .intern_synthesized(data.clone(), 0, Synthesis::default(), 400.0)
             .unwrap();
         let duplicate = store
-            .intern_synthesized(data.clone(), 0, Synthesis::default())
+            .intern_synthesized(data.clone(), 0, Synthesis::default(), 400.0)
             .unwrap();
         assert_eq!(first, duplicate);
 
@@ -1142,6 +1170,7 @@ mod tests {
                 0,
                 &explicit_defaults,
                 Synthesis::default(),
+                400.0,
                 &[],
             )
             .unwrap();
@@ -1153,6 +1182,7 @@ mod tests {
                     0,
                     &explicit_defaults,
                     Synthesis::default(),
+                    400.0,
                     &[FontVariation::new(*b"wght", 340.0)],
                 )
                 .is_err()
@@ -1170,6 +1200,7 @@ mod tests {
                 0,
                 varied_location.coords(),
                 Synthesis::default(),
+                400.0,
                 &varied_settings,
             )
             .unwrap();
@@ -1180,6 +1211,7 @@ mod tests {
                 Blob::from(SOURCE_SERIF.data.to_vec()),
                 0,
                 Synthesis::default(),
+                400.0,
             )
             .unwrap();
         assert_ne!(first, copied_source);

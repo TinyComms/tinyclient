@@ -1,0 +1,13 @@
+{
+  "id": "medium-weight-text",
+  "title": "Medium labels on Windows are drawn in a real Medium, not a thickened Regular whose letters run together",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The system interface face (SF Pro) has a real 500, so Medium never took the synthetic bold there and the base draws it right.",
+    "linux": "Segoe UI Variable and the ClearType atlas are in the Windows backend. The synthetic-bold rule is shared, but it shows only on a desktop whose interface font has no 500, which the lab VM's font choice does not pin down.",
+    "android": "The interface face is Roboto, which has a real 500, so Medium never took the synthetic bold there.",
+    "ios": "The system interface face (SF Pro) has a real 500, so Medium never took the synthetic bold there."
+  },
+  "needs": [],
+  "release": false
+}
