@@ -953,6 +953,7 @@ mod tests {
             unread: false,
             reconnecting: false,
             required: String::new(),
+            ended_soon_after_sign_in: false,
             avatar: None,
             presence: protocol::Presence::Unknown,
             status: String::new(),

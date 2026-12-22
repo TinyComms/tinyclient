@@ -211,6 +211,7 @@ fn account(key: AccountKey, name: &str, attention: u32, unread: bool, presence: 
         unread,
         reconnecting: false,
         required: String::new(),
+        ended_soon_after_sign_in: false,
         avatar: Some(face("robin-vale", "avatar-robin-vale.jpg")),
         presence,
         status: String::new(),

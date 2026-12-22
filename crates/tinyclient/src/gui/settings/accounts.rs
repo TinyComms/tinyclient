@@ -2050,6 +2050,7 @@ mod tests {
             detail: String::new(),
             reconnecting: false,
             required: String::new(),
+            ended_soon_after_sign_in: false,
             attention: 0,
             unread: false,
             avatar: None,

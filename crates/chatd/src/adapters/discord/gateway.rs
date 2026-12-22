@@ -454,6 +454,11 @@ impl Discord {
         self.sequence.store(0, Ordering::Relaxed);
     }
 
+    /// Why the session is over, for the log (#1121).
+    fn ended(&self) -> String {
+        "Discord ended the session.".to_owned()
+    }
+
     /// 4004 is the token being refused. A session Discord no longer holds is started again; any
     /// other drop is resumed.
     fn lost(&self, lost: Lost) -> Failure {
@@ -461,7 +466,7 @@ impl Discord {
             Lost::Closed(4004, _) => {
                 // Nothing more is asked over HTTP with a token Discord has refused.
                 self.rest.expired.store(true, Ordering::Relaxed);
-                Failure::SignedOut("Discord ended the session.".to_owned())
+                Failure::SignedOut(self.ended())
             }
             // The session is gone and the next attempt identifies, so each of these counts
             // towards the limit on doing that.
@@ -495,7 +500,7 @@ impl Discord {
                 return Ok(());
             }
             if self.rest.expired.load(Ordering::Relaxed) {
-                return Err(Failure::SignedOut("Discord ended the session.".to_owned()));
+                return Err(Failure::SignedOut(self.ended()));
             }
             loop {
                 match wire.read() {

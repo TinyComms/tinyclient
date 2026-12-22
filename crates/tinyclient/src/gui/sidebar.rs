@@ -7880,6 +7880,7 @@ pub(crate) mod tests {
             unread: false,
             reconnecting,
             required: required.into(),
+            ended_soon_after_sign_in: false,
             avatar: None,
             presence: Presence::Unknown,
             status: String::new(),
@@ -7919,6 +7920,30 @@ pub(crate) mod tests {
         assert_eq!(say(&status(Link::Offline, true, ""), false, true, true).as_deref(), Some("Slack is reconnecting"));
         let wanted = "Discord wants you to verify your account in its app.";
         assert_eq!(say(&status(Link::Connected, false, wanted), false, true, false).as_deref(), Some(wanted));
+    }
+
+    #[test]
+    fn a_session_that_ended_soon_after_a_sign_in_is_said_so_and_an_older_chatd_s_status_keeps_todays_words() {
+        let say = |status: &AccountStatus, several| banner_words(Network::Discord, several, status, false, || false).map(|(_, words)| words);
+        let mut ended = status(Link::Expired, false, "");
+        ended.ended_soon_after_sign_in = true;
+        // What happened, and no cause; the tone that brings the Sign in button.
+        assert_eq!(
+            say(&ended, false).as_deref(),
+            Some("Discord ended this session within a minute of the sign-in. Signing in again at once usually ends the same way, and it signs the browser out too.")
+        );
+        assert!(banner_words(Network::Discord, false, &ended, false, || false).is_some_and(|(tone, _)| tone == Tone::Danger));
+        assert_eq!(
+            say(&ended, true).as_deref(),
+            Some("Discord ended Fernhill's session within a minute of the sign-in. Signing in again at once usually ends the same way, and it signs the browser out too.")
+        );
+        // What an older chatd sends: no such field, and the words it always showed.
+        let older: AccountStatus = serde_json::from_value(serde_json::json!({
+            "key": {"network": "discord", "account": "1000"}, "name": "Fernhill", "link": "expired", "attention": 0, "unread": false
+        }))
+        .unwrap();
+        assert!(!older.ended_soon_after_sign_in);
+        assert_eq!(say(&older, false).as_deref(), Some("Discord signed you out"));
     }
 
     #[test]

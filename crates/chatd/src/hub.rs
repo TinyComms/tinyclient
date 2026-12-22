@@ -135,6 +135,9 @@ pub struct Linked {
     pub reconnecting: bool,
     /// What the user must do in the network's own app before this account works. Empty: nothing.
     pub required: String,
+    /// With `Expired`: the network ended the session within a minute of the sign-in that made
+    /// it (#1121). Said by [`Hub::set_ended_soon_after_sign_in`] alone, and by no later link.
+    pub ended_soon_after_sign_in: bool,
     /// What it may send, as the adapter last said.
     pub can: Capabilities,
     /// Selectable sending identities or lines (e.g. dual-SIM cards on Messages).
@@ -433,13 +436,19 @@ impl Hub {
 
     /// `SignedOut` removes the account from the list.
     pub fn set_link(&self, account: &AccountKey, link: Link, detail: &str) {
-        self.set_linked(account, link, detail, false);
+        self.set_linked(account, link, detail, false, false);
+    }
+
+    /// The network ended the session within a minute of the sign-in that made it (#1121). The
+    /// link is `Expired`, and the window is told so until any other link is set.
+    pub fn set_ended_soon_after_sign_in(&self, account: &AccountKey, detail: &str) {
+        self.set_linked(account, Link::Expired, detail, false, true);
     }
 
     /// The connection dropped. `retrying` says the next attempt is seconds away, which the shell
     /// words differently from an account that is simply down.
     pub fn set_offline(&self, account: &AccountKey, retrying: bool) {
-        self.set_linked(account, Link::Offline, "", retrying);
+        self.set_linked(account, Link::Offline, "", retrying, false);
     }
 
     /// Told once when an account becomes connected, after [`Self::changed`]. The links lock is
@@ -449,7 +458,7 @@ impl Hub {
         *lock(&self.on_connected) = Some(hook);
     }
 
-    fn set_linked(&self, account: &AccountKey, link: Link, detail: &str, reconnecting: bool) {
+    fn set_linked(&self, account: &AccountKey, link: Link, detail: &str, reconnecting: bool, ended_soon_after_sign_in: bool) {
         let became_connected = {
             let mut links = lock(&self.links);
             let at = links.iter().position(|linked| linked.account == *account);
@@ -462,12 +471,13 @@ impl Hub {
                 (None, Link::SignedOut) => return,
                 (Some(at), _) => {
                     let linked = &mut links[at];
-                    if (linked.link, linked.detail.as_str(), linked.reconnecting) == (link, detail, reconnecting) {
+                    if (linked.link, linked.detail.as_str(), linked.reconnecting, linked.ended_soon_after_sign_in) == (link, detail, reconnecting, ended_soon_after_sign_in) {
                         return;
                     }
                     linked.link = link;
                     linked.detail = detail.to_owned();
                     linked.reconnecting = reconnecting;
+                    linked.ended_soon_after_sign_in = ended_soon_after_sign_in;
                     link == Link::Connected && previous != Some(Link::Connected)
                 }
                 (None, _) => {
@@ -476,6 +486,7 @@ impl Hub {
                         link,
                         detail: detail.to_owned(),
                         reconnecting,
+                        ended_soon_after_sign_in,
                         required: String::new(),
                         can: Capabilities::default(),
                         send_as: Vec::new(),

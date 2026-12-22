@@ -127,6 +127,13 @@ pub fn enabled() -> bool {
     !cfg!(test) && std::env::var_os("TINYCLIENT_DIR").is_none()
 }
 
+/// Scratch-only: a test says the session it hands over in `TINYCLIENT_SESSION_<NETWORK>` was
+/// signed in a moment ago, so its accounts start the way a sign-in starts them (#1121). Nothing
+/// outside a scratch directory reads it.
+pub fn signed_in_a_moment_ago(network: Network) -> bool {
+    !enabled() && std::env::var_os(format!("TINYCLIENT_TEST_SIGNED_IN_{}", network.label().to_uppercase())).is_some()
+}
+
 /// The store sign-ins are kept in, named the way this system names it.
 pub const STORE: &str = if cfg!(target_os = "macos") {
     "the keychain"

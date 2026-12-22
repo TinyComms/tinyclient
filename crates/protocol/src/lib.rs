@@ -265,6 +265,11 @@ pub struct AccountStatus {
     /// most requests.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub required: String,
+    /// With `Expired`: the network ended the session within a minute of the sign-in that made
+    /// it, so another sign-in at once usually ends the same way (#1121). False for any other
+    /// ending, and on an older chatd, which sends none.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ended_soon_after_sign_in: bool,
     /// Our own picture on this account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<MediaFile>,
@@ -5984,6 +5989,19 @@ mod tests {
         let said: super::Response = serde_json::from_value(value).unwrap();
         assert!(matches!(said, super::Response::Status { ref notice, .. } if notice.as_str() == "Remove it there."));
         assert_eq!(serde_json::to_value(said).unwrap()["notice"], "Remove it there.");
+    }
+
+    #[test]
+    fn a_session_ended_soon_after_a_sign_in_is_explicit_and_old_status_answers_still_decode() {
+        let mut value = serde_json::json!({"key": {"network": "discord", "account": "1000"}, "name": "Fernhill", "link": "expired", "attention": 0, "unread": false});
+        // What an older chatd sends: nothing of it, and it reads as false.
+        let stored: super::AccountStatus = serde_json::from_value(value.clone()).unwrap();
+        assert!(!stored.ended_soon_after_sign_in, "an older chatd says nothing of it");
+        assert!(serde_json::to_value(stored).unwrap().get("ended_soon_after_sign_in").is_none(), "nothing is sent while it is false");
+        value["ended_soon_after_sign_in"] = serde_json::json!(true);
+        let soon: super::AccountStatus = serde_json::from_value(value).unwrap();
+        assert!(soon.ended_soon_after_sign_in);
+        assert_eq!(serde_json::to_value(soon).unwrap()["ended_soon_after_sign_in"], true);
     }
 
     use super::*;

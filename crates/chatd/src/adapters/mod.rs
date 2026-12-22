@@ -2631,6 +2631,10 @@ pub struct Context {
     /// connection, so live messages can advance the watermark instead of causing `close_gap`
     /// to wipe contiguous cached history on reopen.
     contiguous: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The adapter said the network ended its session within a minute of the sign-in that made
+    /// it (#1121). Read when the link becomes `Expired`; every adapter that was not started by
+    /// a sign-in leaves it alone.
+    ended_soon_after_sign_in: Arc<AtomicBool>,
 }
 
 type Stores = rusqlite::Result<()>;
@@ -2709,6 +2713,12 @@ impl Context {
     /// on the account whatever its link is.
     pub fn attention(&self, required: &str) {
         self.hub.set_required(&self.account, required);
+    }
+
+    /// The network ended this session within a minute of the sign-in that made it (#1121).
+    /// Said before the `SignedOut` failure, so the link says so when it is set.
+    pub fn ended_soon_after_sign_in(&self) {
+        self.ended_soon_after_sign_in.store(true, Ordering::Relaxed);
     }
 
     /// The network reissued part of the session (Slack's rotated `d` cookie). `rewrite` is given
@@ -4654,8 +4664,20 @@ pub fn without(network: Network, session: &str, account: &str) -> Option<String>
     }
 }
 
-/// Starts the adapter for an account from its part of the session.
-pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>) -> Result<Adapter, String> {
+/// What an adapter's start follows: chatd finding the session stored, or the person's sign-in.
+/// Discord is told, so it can say when Discord ends a session soon after the sign-in that made
+/// it (#1121); the other networks do not look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Follows {
+    /// The session was stored: chatd started, or read its sessions again.
+    Stored,
+    /// The person has just signed in.
+    SignIn,
+}
+
+/// Starts the adapter for an account from its part of the session. `follows` says whether the
+/// person has just signed in.
+pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>, follows: Follows) -> Result<Adapter, String> {
     let stop = Arc::new(Halt::default());
     recovery::watch(&stop);
     let (commands, inbox): (Sender<Command>, Receiver<Command>) = channel();
@@ -4665,13 +4687,14 @@ pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>) -> Result<Adapte
         commands: commands.clone(),
         stop: stop.clone(),
         contiguous: Arc::default(),
+        ended_soon_after_sign_in: Arc::default(),
     };
     // Offline until the adapter says more, and said before its threads start: one that connects
     // at once (the scripted wires do) would otherwise have its Connected overwritten for good.
     ctx.link(Link::Offline);
     let started = match account.network {
         Network::Slack => slack::start(ctx.clone(), session, inbox),
-        Network::Discord => discord::start(ctx.clone(), session, inbox),
+        Network::Discord => discord::start(ctx.clone(), session, inbox, follows),
         Network::Telegram => telegram::start(ctx.clone(), session, inbox),
         Network::Teams => teams::start(ctx.clone(), session, inbox),
         Network::Signal => signal::start(ctx.clone(), session, inbox),
@@ -4799,7 +4822,7 @@ pub fn prove_failed_start_offline() -> Result<(), String> {
         network: Network::Tiny,
         account: "11111111-1111-1111-1111-111111111111".into(),
     };
-    if start(account.clone(), "not-json", hub.clone()).is_ok() {
+    if start(account.clone(), "not-json", hub.clone(), Follows::Stored).is_ok() {
         return Err("a broken session started".to_owned());
     }
     match hub.link(&account) {
@@ -5057,6 +5080,7 @@ pub(crate) fn local(account: AccountKey, hub: Arc<Hub>) -> (Adapter, Context, Re
         commands: commands.clone(),
         stop: stop.clone(),
         contiguous: Arc::default(),
+        ended_soon_after_sign_in: Arc::default(),
     };
     (Adapter { commands, stop }, ctx, inbox)
 }
@@ -5150,7 +5174,7 @@ mod tests {
             network: Network::Tiny,
             account: "11111111-1111-1111-1111-111111111111".into(),
         };
-        let err = super::start(account.clone(), "not-json", hub.clone());
+        let err = super::start(account.clone(), "not-json", hub.clone(), Follows::Stored);
         assert!(err.is_err(), "a broken session must not start");
         let (link, detail) = linked(&hub, &account);
         assert_eq!(link, Link::Offline, "SignedOut would hide the cache and clear the pane");
@@ -5230,6 +5254,35 @@ mod tests {
         assert_eq!(attempts, 2, "restarted once");
         assert_eq!(said, Some((Link::Offline, RECOVERING.to_owned())), "while it recovered the account said why");
         assert_eq!(linked(&hub, &account).0, Link::Expired);
+    }
+
+    /// Whether the account's link says the session ended soon after a sign-in, as `Status` carries it.
+    fn ended_soon(hub: &Hub, account: &AccountKey) -> bool {
+        hub.links().iter().find(|linked| linked.account == *account).expect("the account is linked").ended_soon_after_sign_in
+    }
+
+    #[test]
+    fn a_session_the_adapter_says_ended_soon_after_a_sign_in_is_said_so_on_its_expired_link() {
+        let hub = hub();
+        let account = AccountKey { network: Network::Discord, account: "1000".into() };
+        let (_adapter, ctx, _inbox) = local(account.clone(), hub.clone());
+        ctx.ended_soon_after_sign_in();
+        keep_connected(&ctx, || Failure::SignedOut("Discord ended the session.".into()));
+        assert_eq!(linked(&hub, &account), (Link::Expired, "Discord ended the session.".to_owned()), "the reason is the one it always was");
+        assert!(ended_soon(&hub, &account), "the window is told the session ended soon after the sign-in");
+        // Any later link, as the next sign-in sets, says it no more.
+        ctx.link(Link::Offline);
+        assert!(!ended_soon(&hub, &account), "a new link drops it");
+    }
+
+    #[test]
+    fn a_session_ended_by_an_adapter_that_no_sign_in_started_says_nothing_of_a_sign_in() {
+        let hub = hub();
+        let account = AccountKey { network: Network::Discord, account: "1000".into() };
+        let (_adapter, ctx, _inbox) = local(account.clone(), hub.clone());
+        keep_connected(&ctx, || Failure::SignedOut("Discord ended the session.".into()));
+        assert_eq!(linked(&hub, &account), (Link::Expired, "Discord ended the session.".into()));
+        assert!(!ended_soon(&hub, &account), "no sign-in was said, so none is told of");
     }
 
     #[test]
