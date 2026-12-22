@@ -1609,7 +1609,9 @@ mod tests {
             "one packet less is still inside what a sender keeps"
         );
         fed(&mut w, 11 + ASK_BACK as u16, now + Duration::from_millis(1));
-        ask(&mut w, now + REORDER_WINDOW + RETRY_EVERY);
+        // Past what a sender keeps. The hole's second ask would be due now as well, so that it
+        // is not sent is the bound's doing and not the clock's.
+        ask(&mut w, now + Duration::from_millis(1) + REORDER_WINDOW + RETRY_EVERY);
         assert!(
             asked(&w).is_none(),
             "this far back, the sender can no longer have it"
@@ -1819,6 +1821,8 @@ mod tests {
             asked(&w).is_none(),
             "and nothing is asked for the layer that was left"
         );
+        // The paint above started this leg's decode thread: end it.
+        w.drive.finish();
     }
 
     #[test]
@@ -1859,5 +1863,30 @@ mod tests {
         assert_eq!(fed(&mut w, 16, at), [16], "the stream goes on");
         ask(&mut w, at + RETRY_EVERY);
         assert!(asked(&w).is_none(), "and a given-up hole is not asked for again");
+    }
+
+    #[test]
+    fn a_hole_that_is_filled_after_an_older_one_was_given_up_lets_the_stream_go_on() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        assert!(fed(&mut w, 12, now).is_empty(), "12 waits on 11");
+        // A second loss a moment later: 13 is missing, and 14 waits on it.
+        let later = now + Duration::from_millis(300);
+        assert!(fed(&mut w, 14, later).is_empty());
+        // The first hole has outlived its life and is given up; the second is asked for. What
+        // waited on the first goes on.
+        ask(&mut w, later + Duration::from_millis(60));
+        assert_eq!(w.drive.holes(MEDIA), [13], "11 is given up and 13 is open");
+        assert_eq!(w.drive.held(MEDIA), 1, "14 waits on 13; 12 went on with the rest of 11");
+        // 13 is repaired: it and what waited behind it go on at once.
+        assert_eq!(
+            fed(&mut w, 13, later + Duration::from_millis(100)),
+            [13, 14],
+            "the repair releases what waited on it"
+        );
+        assert_eq!((w.drive.held(MEDIA), w.drive.holes(MEDIA).len()), (0, 0));
+        // And the stream is not stuck: the next packet goes straight on.
+        assert_eq!(fed(&mut w, 15, later + Duration::from_millis(120)), [15]);
     }
 }
