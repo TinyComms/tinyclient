@@ -223,7 +223,8 @@ const MAX_ASKS: u8 = 3;
 /// A hole further back than this, in packets, is never asked for: a sender keeps only its last
 /// packets to retransmit. This client's own sending side keeps 128 ([`History`]); what Discord's
 /// senders keep is not written in this repository, so 128 is a choice, made to match our own.
-/// The hole is still waited on, in case its packet was only very late, until the buffer's bound.
+/// The hole is still waited on, in case its packet was only very late, until the end of its life
+/// or the buffer's bound, whichever comes first.
 const ASK_BACK: i64 = 128;
 
 /// The most packets one stream holds ahead of a hole, and the most bytes. What waits is what came
@@ -386,36 +387,37 @@ impl Receive {
         (missing, out)
     }
 
-    /// Hands on what waited, from the next sequence number, while it is here. The next sequence
-    /// number is stepped over when it is neither a hole nor here: it was a hole that was given
-    /// up behind an older one, as 13 is behind 11 while 12 waits.
+    /// Hands on what waited, from the next sequence number, while it is here. `give_up` keeps that
+    /// number the oldest of the open holes and of the waiting packets, so nothing that waits is
+    /// ever left above it.
     fn release(&mut self, out: &mut Vec<Packet>) {
-        while let Some(first) = self.waiting.first_key_value().map(|(at, _)| *at) {
-            if first == self.next {
-                let Some((_, packet)) = self.waiting.pop_first() else {
-                    break;
-                };
+        while self
+            .waiting
+            .first_key_value()
+            .is_some_and(|(at, _)| *at == self.next)
+        {
+            if let Some((_, packet)) = self.waiting.pop_first() {
                 self.held_bytes -= packet.payload.len();
                 self.next += 1;
                 out.push(packet);
-            } else if first > self.next && !self.holes.contains_key(&self.next) {
-                self.next += 1;
-            } else {
-                break;
             }
         }
     }
 
-    /// The hole at `at` is not waited for any more, and what waited behind it goes on.
+    /// The hole at `at` is not waited for any more. The next sequence number the assembler takes
+    /// is the oldest of the holes still open and of the packets waiting: a packet that waits
+    /// between two holes goes on when the first is given up, whether the second is given up later
+    /// or filled. What can go on now, goes on.
     fn give_up(&mut self, at: i64, out: &mut Vec<Packet>) {
         self.holes.remove(&at);
-        // The next hole, or the first packet waiting, or what the stream sends from here.
         self.next = self
             .holes
             .first_key_value()
             .map(|(at, _)| *at)
-            .or_else(|| self.waiting.first_key_value().map(|(at, _)| *at))
-            .unwrap_or(self.newest.map_or(self.next, |newest| newest + 1));
+            .into_iter()
+            .chain(self.waiting.first_key_value().map(|(at, _)| *at))
+            .min()
+            .unwrap_or_else(|| self.newest.map_or(self.next, |newest| newest + 1));
         self.release(out);
     }
 
