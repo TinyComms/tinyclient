@@ -1494,7 +1494,7 @@ mod tests {
         assert_eq!(media, MEDIA);
         assert_eq!(
             pairs,
-            [(11, 0xfffe), (28, 0b1001)],
+            [(11, 0xfffe), (28, 0b0101)],
             "11 with 13 to 27 under it, then 28 with 29 and 31"
         );
         assert!(asked(&w).is_none(), "one NACK, not one per hole");
@@ -1596,7 +1596,8 @@ mod tests {
         for n in 12..11 + ASK_BACK as u16 {
             fed(&mut w, n, now + Duration::from_millis(1));
         }
-        ask(&mut w, now + REORDER_WINDOW);
+        // The hole was noticed when 12 came, a millisecond after `now`: its window ends then too.
+        ask(&mut w, now + Duration::from_millis(1) + REORDER_WINDOW);
         assert_eq!(
             asked(&w).map(|sent| sent.2),
             Some(vec![(11, 0)]),
@@ -1833,5 +1834,25 @@ mod tests {
         let (from, media, pairs) = asked(&w)
             .expect("a watcher asks too: on the same side of the send check as a keyframe request");
         assert_eq!((from, media, pairs), (w.ours, MEDIA, vec![(11, 0)]));
+    }
+
+    #[test]
+    fn a_packet_that_waited_between_two_holes_goes_on_when_they_are_given_up() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        // 12 came early and waits on 11; 14 found 11 and 13 missing.
+        assert!(fed(&mut w, 12, now).is_empty());
+        assert!(fed(&mut w, 14, now).is_empty());
+        assert_eq!((w.drive.holes(MEDIA), w.drive.held(MEDIA)), (vec![11, 13], 2));
+        assert!(fed(&mut w, 15, now).is_empty());
+        // Nothing repairs them: both are given up, and all that waited goes on, in order.
+        let at = now + REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
+        ask(&mut w, at);
+        assert!(w.drive.holes(MEDIA).is_empty(), "both holes are given up");
+        assert_eq!(w.drive.held(MEDIA), 0, "and nothing waits on them any more");
+        assert_eq!(fed(&mut w, 16, at), [16], "the stream goes on");
+        ask(&mut w, at + RETRY_EVERY);
+        assert!(asked(&w).is_none(), "and a given-up hole is not asked for again");
     }
 }
