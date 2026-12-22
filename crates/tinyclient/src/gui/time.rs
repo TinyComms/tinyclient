@@ -474,7 +474,6 @@ pub fn meeting_display(event: &protocol::MeetingEvent, now: i64) -> String {
 }
 
 /// Seconds from `now` to the next local midnight: when day labels roll over.
-#[allow(dead_code)]
 pub fn until_midnight(now: i64) -> u64 {
     let t = local(now);
     let passed = (t.hour * 3600 + t.minute * 60) as i64 + now.rem_euclid(60);

@@ -201,11 +201,11 @@ impl DndPreset {
             DndPreset::Minutes30 => now + 30 * 60,
             DndPreset::Hour1 => now + 3600,
             DndPreset::Hours2 => now + 2 * 3600,
-            // Next day at 09:00 UTC (at least 1 hour ahead, capped at 24h).
+            // Tomorrow at 09:00 on this clock, not at 09:00 UTC (at least 1 hour ahead, capped at
+            // 24h).
             DndPreset::UntilTomorrow => {
                 let day = 86_400;
-                let midnight = now - now.rem_euclid(day);
-                let nine_am = midnight + day + 9 * 3600;
+                let nine_am = now + crate::gui::time::until_midnight(now) as i64 + 9 * 3600;
                 (nine_am - now).clamp(3600, day) + now
             }
         }
@@ -1388,7 +1388,9 @@ mod tests {
             morning.hour,
             morning.minute,
         );
-        assert_eq!(end - now, 18 * 3600);
+        // A clock that is whole hours off UTC is 18 hours from tomorrow at nine; one that is half
+        // an hour off is 17 and a half, so the distance follows the clock too.
+        assert_eq!(end - now, crate::gui::time::until_midnight(now) as i64 + 9 * 3600);
         assert_eq!(morning.day, today + 1, "it did not end tomorrow");
     }
 }
