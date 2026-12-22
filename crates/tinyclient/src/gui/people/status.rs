@@ -201,11 +201,11 @@ impl DndPreset {
             DndPreset::Minutes30 => now + 30 * 60,
             DndPreset::Hour1 => now + 3600,
             DndPreset::Hours2 => now + 2 * 3600,
-            // Next day at 09:00 UTC (at least 1 hour ahead, capped at 24h).
+            // Tomorrow at 09:00 on this clock, not at 09:00 UTC (at least 1 hour ahead, capped at
+            // 24h).
             DndPreset::UntilTomorrow => {
                 let day = 86_400;
-                let midnight = now - now.rem_euclid(day);
-                let nine_am = midnight + day + 9 * 3600;
+                let nine_am = now + crate::gui::time::until_midnight(now) as i64 + 9 * 3600;
                 (nine_am - now).clamp(3600, day) + now
             }
         }
@@ -1361,5 +1361,36 @@ mod tests {
         assert_eq!(DndPreset::Hours2.until(now), now + 7200);
         let tomorrow = DndPreset::UntilTomorrow.until(now);
         assert!(tomorrow >= now + 3600 && tomorrow <= now + 86_400);
+    }
+
+    #[test]
+    fn until_tomorrow_is_nine_tomorrow_on_this_clock_and_not_nine_in_utc() {
+        // Nine hours ahead of UTC is far enough that an answer taken from UTC is wrong. POSIX
+        // writes the zone without a zone file, so every unix libc reads it; Windows keeps the
+        // machine's own zone. What is expected follows whichever clock applies, so a right
+        // answer passes everywhere. nextest gives each test its own process, which is what lets
+        // this one move the clock.
+        if cfg!(unix) {
+            std::env::set_var("TZ", "JST-9");
+        }
+        let base = 1_800_000_000_i64;
+        let here = crate::gui::time::local(base);
+        // 15:00 on that clock. It is mid-January, when no zone changes its offset, so tomorrow
+        // at 09:00 is 18 hours away: inside the preset's 1 to 24 hours.
+        let now = base + i64::from(15 * 3600 - here.hour * 3600 - here.minute * 60);
+        let today = crate::gui::time::local(now).day;
+        let end = DndPreset::UntilTomorrow.until(now);
+        let morning = crate::gui::time::local(end);
+        assert_eq!(
+            (morning.hour, morning.minute),
+            (9, 0),
+            "it ended at {:02}:{:02} on this clock",
+            morning.hour,
+            morning.minute,
+        );
+        // A clock that is whole hours off UTC is 18 hours from tomorrow at nine; one that is half
+        // an hour off is 17 and a half, so the distance follows the clock too.
+        assert_eq!(end - now, crate::gui::time::until_midnight(now) as i64 + 9 * 3600);
+        assert_eq!(morning.day, today + 1, "it did not end tomorrow");
     }
 }
