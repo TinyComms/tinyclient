@@ -128,7 +128,7 @@ if ($needsBuild) {
         if ($toolchains -match [regex]::Escape($gnu)) {
             $toolchainArgs = @("+$gnu")
         } else {
-            Write-Warning "Rust $gnu is not installed, so the default toolchain is used and linking may fail. Install it once: rustup toolchain install $gnu --force-non-host"
+            Write-Warning "Rust $gnu is not installed, so cargo builds with the compiler rust-toolchain.toml names, for the MSVC host, and linking may fail. Install it once: rustup toolchain install $gnu --force-non-host"
         }
     }
     Write-Host "Building chatd, mediad, and tinyclient (gui) into $TargetDir ..." -ForegroundColor Cyan
