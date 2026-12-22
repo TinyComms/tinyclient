@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use ureq::RequestBuilder;
 
 /// The web client speaks v9.
 const API: &str = "https://discord.com/api/v9";
@@ -81,6 +82,28 @@ fn client_fields(user_agent: &str) -> (&'static str, &'static str, &'static str,
     }
 }
 
+/// A language as a browser writes it: letters and digits joined by hyphens. Anything else in a
+/// session is not a language and is not sent.
+fn a_tag(language: &str) -> bool {
+    !language.is_empty() && language.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// `X-Discord-Locale` and `Accept-Language` for the sign-in page's languages, most preferred
+/// first: the first names the locale and starts the header as it is, and every other follows at
+/// 0.9, as `en` did. A session that carries none sends what every session sent before they were
+/// read.
+fn locales(languages: &[String]) -> (String, String) {
+    let mut tags = languages.iter().filter(|language| a_tag(language.as_str())).map(String::as_str);
+    let Some(first) = tags.next() else {
+        return ("en-US".to_owned(), "en-US,en;q=0.9".to_owned());
+    };
+    let mut accept_language = String::from(first);
+    for other in tags {
+        accept_language.push_str(&format!(",{other};q=0.9"));
+    }
+    (first.to_owned(), accept_language)
+}
+
 /// Who the session says it is: the Discord web client in the browser this OS signs in with.
 pub struct Identity {
     pub user_agent: String,
@@ -88,20 +111,26 @@ pub struct Identity {
     pub properties: Value,
     /// The same, as the `X-Super-Properties` header.
     pub super_properties: String,
+    /// `X-Discord-Locale`: the sign-in page's first language.
+    locale: String,
+    /// `Accept-Language`: the sign-in page's languages.
+    accept_language: String,
     timezone: Option<String>,
 }
 
 impl Identity {
     /// The Safari the sign-in window presented (`net::browser`), so the session keeps one
-    /// identity from sign-in through every request and the socket.
-    pub fn new(build: u64) -> Identity {
+    /// identity from sign-in through every request and the socket. The languages are the sign-in
+    /// page's when the session carries them.
+    pub fn new(build: u64, languages: &[String]) -> Identity {
         let user_agent = browser().to_owned();
         let (os, browser_name, os_version, version) = client_fields(&user_agent);
+        let (locale, accept_language) = locales(languages);
         let properties = json!({
             "os": os,
             "browser": browser_name,
             "device": "",
-            "system_locale": "en-US",
+            "system_locale": locale,
             "has_client_mods": false,
             "browser_user_agent": user_agent,
             "browser_version": version,
@@ -119,8 +148,28 @@ impl Identity {
             user_agent,
             properties,
             super_properties,
+            locale,
+            accept_language,
             timezone: timezone(),
         }
+    }
+
+    /// The session on a request of any method: its token, who it is, and the zone. The headers
+    /// of a request of its own come after these.
+    fn dress<B>(&self, request: RequestBuilder<B>, token: &str) -> RequestBuilder<B> {
+        let mut request = request
+            .header("Authorization", token)
+            .header("User-Agent", &self.user_agent)
+            .header("X-Super-Properties", &self.super_properties)
+            .header("X-Discord-Locale", &self.locale)
+            .header("Accept", "*/*")
+            .header("Accept-Language", &self.accept_language)
+            .header("Origin", "https://discord.com")
+            .header("Referer", "https://discord.com/channels/@me");
+        if let Some(zone) = &self.timezone {
+            request = request.header("X-Discord-Timezone", zone);
+        }
+        request
     }
 }
 
@@ -193,6 +242,8 @@ pub struct Rest {
     /// Short-timeout agent for best-effort calls such as typing indicators.
     short_agent: OnceLock<ureq::Agent>,
     identity: OnceLock<Identity>,
+    /// The sign-in page's languages, most preferred first, when the session carries them.
+    languages: Option<Vec<String>>,
     token: String,
     windows: Mutex<HashMap<String, Window>>,
     /// Dynamic `route -> X-RateLimit-Bucket` map learned from Discord response headers.
@@ -260,12 +311,13 @@ fn limit(problem: &Value, header: impl Fn(&str) -> Option<String>) -> Limit {
 }
 
 impl Rest {
-    pub fn new(token: String, ctx: Context) -> Rest {
+    pub fn new(token: String, ctx: Context, languages: Option<Vec<String>>) -> Rest {
         Rest {
             ctx,
             agent: OnceLock::new(),
             short_agent: OnceLock::new(),
             identity: OnceLock::new(),
+            languages,
             token,
             windows: Mutex::new(HashMap::new()),
             buckets: Mutex::new(HashMap::new()),
@@ -320,7 +372,7 @@ impl Rest {
             if let Some(read) = read.filter(|read| Some(*read) != remembered) {
                 self.ctx.set_note("build", &read.to_string());
             }
-            Identity::new(read.or(remembered).unwrap_or(BUILD).max(BUILD))
+            Identity::new(read.or(remembered).unwrap_or(BUILD).max(BUILD), self.languages.as_deref().unwrap_or(&[]))
         })
     }
 
@@ -407,18 +459,7 @@ impl Rest {
         let agent = if short_timeout { self.short_agent() } else { self.agent.get_or_init(agent) };
         macro_rules! dressed {
             ($request:expr) => {{
-                let mut request = $request
-                    .header("Authorization", &self.token)
-                    .header("User-Agent", &identity.user_agent)
-                    .header("X-Super-Properties", &identity.super_properties)
-                    .header("X-Discord-Locale", "en-US")
-                    .header("Accept", "*/*")
-                    .header("Accept-Language", "en-US,en;q=0.9")
-                    .header("Origin", "https://discord.com")
-                    .header("Referer", "https://discord.com/channels/@me");
-                if let Some(zone) = &identity.timezone {
-                    request = request.header("X-Discord-Timezone", zone);
-                }
+                let mut request = identity.dress($request, &self.token);
                 for (name, value) in extra {
                     request = request.header(*name, *value);
                 }
@@ -483,20 +524,8 @@ impl Rest {
         self.pace(&route, PATIENCE)?;
         let identity = self.identity();
         let agent = self.agent.get_or_init(agent);
-        let mut request = agent
-            .post(&url)
-            .header("Authorization", &self.token)
-            .header("User-Agent", &identity.user_agent)
-            .header("X-Super-Properties", &identity.super_properties)
-            .header("X-Discord-Locale", "en-US")
-            .header("Accept", "*/*")
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Origin", "https://discord.com")
-            .header("Referer", "https://discord.com/channels/@me")
+        let request = identity.dress(agent.post(&url), &self.token)
             .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"));
-        if let Some(zone) = &identity.timezone {
-            request = request.header("X-Discord-Timezone", zone);
-        }
         let mut response = request.send(body).map_err(|err| Refused::Network(err.to_string()))?;
         let headers = response.headers().clone();
         let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
@@ -649,6 +678,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_pages_languages_name_the_locale_and_the_header_and_none_is_what_it_always_was() {
+        let languages = |list: &[&str]| list.iter().map(|language| (*language).to_owned()).collect::<Vec<_>>();
+        fn says(identity: &Identity) -> (&str, &str) {
+            (identity.locale.as_str(), identity.accept_language.as_str())
+        }
+        // A session that carries none says what every session said before they were read.
+        assert_eq!(says(&Identity::new(636_431, &[])), ("en-US", "en-US,en;q=0.9"));
+        // The first names the locale; the header has it as it is and each of the others at 0.9.
+        let german = Identity::new(636_431, &languages(&["de-DE", "de", "en-US"]));
+        assert_eq!(says(&german), ("de-DE", "de-DE,de;q=0.9,en-US;q=0.9"));
+        assert_eq!(german.properties["system_locale"], "de-DE");
+        // What is not a language tag is not sent: a header value has to stay one.
+        assert_eq!(says(&Identity::new(636_431, &languages(&["", "de\r\nX-Injected: 1", "fr"]))), ("fr", "fr"));
+        assert_eq!(says(&Identity::new(636_431, &languages(&["*", "de DE"]))), ("en-US", "en-US,en;q=0.9"));
+    }
+
+    #[test]
+    fn a_request_of_any_method_is_dressed_with_the_session_and_its_languages() {
+        let identity = Identity::new(698_700, &["de-DE".to_owned(), "de".to_owned()]);
+        let http = agent();
+        let get = identity.dress(http.get("https://discord.com/api/v9/users/@me"), "tok");
+        // A POST, which is also how a multipart upload starts.
+        let post = identity.dress(http.post("https://discord.com/api/v9/channels/1/messages"), "tok");
+        for headers in [get.headers_ref(), post.headers_ref()] {
+            let headers = headers.unwrap();
+            assert_eq!(headers["authorization"], "tok");
+            assert_eq!(headers["user-agent"], identity.user_agent);
+            assert_eq!(headers["x-super-properties"], identity.super_properties);
+            assert_eq!(headers["x-discord-locale"], "de-DE");
+            assert_eq!(headers["accept-language"], "de-DE,de;q=0.9");
+            assert_eq!(headers["accept"], "*/*");
+            assert_eq!(headers["origin"], "https://discord.com");
+            assert_eq!(headers["referer"], "https://discord.com/channels/@me");
+            assert_eq!(headers.get("x-discord-timezone").is_some(), identity.timezone.is_some());
+        }
+    }
+
+    #[test]
     fn every_message_of_a_channel_shares_its_channels_window() {
         assert_eq!(route("POST", "/channels/5/messages/77/ack"), route("POST", "/channels/5/messages/78/ack"));
         assert_ne!(route("GET", "/channels/5/messages?limit=50"), route("GET", "/channels/6/messages?limit=50"));
@@ -746,7 +813,7 @@ mod tests {
             }
         });
 
-        let rest = Rest::new("tok".to_owned(), ctx);
+        let rest = Rest::new("tok".to_owned(), ctx, None);
         let base = format!("http://{addr}");
 
         // Helper calling against our local server without touching process env.

@@ -220,6 +220,9 @@ const STRETCHES: usize = 8;
 #[derive(Deserialize)]
 struct Session {
     token: String,
+    /// The sign-in page's `navigator.languages`, most preferred first. A session signed in before
+    /// the helper read them carries none.
+    languages: Option<Vec<String>>,
 }
 
 /// A server's settings as the user made them in Discord. Times are unix seconds; `i64::MAX` is
@@ -867,6 +870,14 @@ struct Row {
     name: String,
 }
 
+/// What the sign-in window said about itself, kept beside the accounts so that each one's session
+/// carries it. The page's languages are absent from a session signed in before the helper read them.
+struct Window {
+    user_agent: String,
+    /// The sign-in page's `navigator.languages`, most preferred first.
+    languages: Option<Vec<String>>,
+}
+
 fn account_id(token: &str, id: &str) -> String {
     if let Some(user) = user_of(token) {
         return user;
@@ -883,10 +894,19 @@ fn stored_text(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
 }
 
-/// `(user_agent, rows)`. One account stays the legacy object; an empty token is not an account.
-fn rows(session: &str) -> Result<(String, Vec<Row>), String> {
+/// `languages` as a session may carry it: the strings of the list, and none for anything else.
+fn stored_languages(value: &Value) -> Option<Vec<String>> {
+    let languages: Vec<String> = value.get("languages")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    (!languages.is_empty()).then_some(languages)
+}
+
+/// The sign-in window and the rows. One account stays the legacy object; an empty token is not an account.
+fn rows(session: &str) -> Result<(Window, Vec<Row>), String> {
     let parsed: Value = serde_json::from_str(session).map_err(|_| unreadable())?;
-    let agent = stored_text(&parsed, "user_agent");
+    let window = Window {
+        user_agent: stored_text(&parsed, "user_agent"),
+        languages: stored_languages(&parsed),
+    };
     if let Some(list) = parsed.get("accounts").and_then(Value::as_array).filter(|list| !list.is_empty()) {
         let mut found = Vec::new();
         for entry in list {
@@ -899,29 +919,37 @@ fn rows(session: &str) -> Result<(String, Vec<Row>), String> {
         if found.is_empty() {
             return Err(unreadable());
         }
-        return Ok((agent, found));
+        return Ok((window, found));
     }
     let token = stored_text(&parsed, "token");
     if token.is_empty() {
         return Err(unreadable());
     }
-    Ok((agent, vec![Row { id: account_id(&token, ""), token, name: String::new() }]))
+    Ok((window, vec![Row { id: account_id(&token, ""), token, name: String::new() }]))
 }
 
 /// What `start` is given: one token, so each account is its own adapter.
-fn one_session(agent: &str, token: &str) -> String {
-    if agent.is_empty() {
-        json!({"token": token}).to_string()
-    } else {
-        json!({"token": token, "user_agent": agent}).to_string()
+fn one_session(window: &Window, token: &str) -> String {
+    let mut session = json!({"token": token});
+    describe(window, &mut session);
+    session.to_string()
+}
+
+/// The sign-in window's facts beside the accounts: each only when the session knows it.
+fn describe(window: &Window, stored: &mut Value) {
+    if !window.user_agent.is_empty() {
+        stored["user_agent"] = Value::String(window.user_agent.clone());
+    }
+    if let Some(languages) = &window.languages {
+        stored["languages"] = json!(languages);
     }
 }
 
 /// One account is the legacy object. Several are a list. Nothing left is `None`.
-fn pack(agent: &str, rows: &[Row]) -> Option<String> {
+fn pack(window: &Window, rows: &[Row]) -> Option<String> {
     match rows {
         [] => None,
-        [one] => Some(one_session(agent, &one.token)),
+        [one] => Some(one_session(window, &one.token)),
         many => {
             let accounts: Vec<Value> = many
                 .iter()
@@ -934,9 +962,7 @@ fn pack(agent: &str, rows: &[Row]) -> Option<String> {
                 })
                 .collect();
             let mut stored = json!({"accounts": accounts});
-            if !agent.is_empty() {
-                stored["user_agent"] = Value::String(agent.to_owned());
-            }
+            describe(window, &mut stored);
             Some(stored.to_string())
         }
     }
@@ -944,14 +970,14 @@ fn pack(agent: &str, rows: &[Row]) -> Option<String> {
 
 /// One account per token, named by the user's id when the token shows it.
 pub fn accounts(session: &str) -> Result<Vec<Signed>, String> {
-    let (agent, rows) = rows(session)?;
+    let (window, rows) = rows(session)?;
     let mut found = Vec::new();
     for row in rows {
         if found.iter().any(|signed: &Signed| signed.account == row.id) {
             continue;
         }
         let name = if row.name.is_empty() { "Discord".to_owned() } else { row.name };
-        found.push(Signed { account: row.id, name, session: one_session(&agent, &row.token) });
+        found.push(Signed { account: row.id, name, session: one_session(&window, &row.token) });
     }
     if found.is_empty() {
         return Err(unreadable());
@@ -962,25 +988,29 @@ pub fn accounts(session: &str) -> Result<Vec<Signed>, String> {
 /// The session with one account taken out. `None` only when that was the last one. An account
 /// that is not in it leaves the original string untouched.
 pub fn without(session: &str, account: &str) -> Option<String> {
-    let (agent, mut rows) = rows(session).ok()?;
+    let (window, mut rows) = rows(session).ok()?;
     let before = rows.len();
     rows.retain(|row| row.id != account);
     if rows.len() == before {
         return Some(session.to_owned());
     }
-    pack(&agent, &rows)
+    pack(&window, &rows)
 }
 
 /// A finished sign-in joins the accounts already stored. The same user replaces their own token.
 pub fn combine(existing: &str, fresh: &str) -> Result<String, String> {
-    let (old_agent, mut kept) = rows(existing)?;
-    let (new_agent, fresh_rows) = rows(fresh)?;
-    let agent = if new_agent.is_empty() { old_agent } else { new_agent };
+    let (old_window, mut kept) = rows(existing)?;
+    let (new_window, fresh_rows) = rows(fresh)?;
+    // What the fresh sign-in says about the window stands; what it does not know is left as stored.
+    let window = Window {
+        user_agent: if new_window.user_agent.is_empty() { old_window.user_agent } else { new_window.user_agent },
+        languages: new_window.languages.or(old_window.languages),
+    };
     for row in fresh_rows {
         kept.retain(|one| one.id != row.id);
         kept.push(row);
     }
-    pack(&agent, &kept).ok_or_else(unreadable)
+    pack(&window, &kept).ok_or_else(unreadable)
 }
 
 /// Starts the adapter for one account. `follows` says whether the person has just signed in
@@ -993,7 +1023,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>, follows: Fol
     // so chatd is serving before any of it.
     let (bg_tx, bg_rx) = sync_channel::<BgJob>(64);
     let discord = Arc::new(Discord {
-        rest: Rest::new(session.token.clone(), ctx.clone()),
+        rest: Rest::new(session.token.clone(), ctx.clone(), session.languages),
         ctx,
         token: session.token,
         state: Mutex::new(State::default()),
@@ -5345,6 +5375,43 @@ mod tests {
     }
 
     #[test]
+    fn the_pages_languages_reach_every_account_and_survive_a_sign_in_and_a_sign_out() {
+        fn languages(session: &Session) -> Option<Vec<&str>> {
+            session.languages.as_deref().map(|list| list.iter().map(String::as_str).collect())
+        }
+        // "MTAwMA" is base64 for "1000"; "MjAwMA" for "2000". What the helper makes of a sign-in
+        // once it reads the page.
+        let first = r#"{"token":"MTAwMA.Gabcde.signature","languages":["de-DE","de"]}"#;
+        let started: Session = serde_json::from_str(&accounts(first).unwrap()[0].session).unwrap();
+        assert_eq!(languages(&started), Some(vec!["de-DE", "de"]), "what `start` is given carries the page's languages");
+
+        // A second account signs in from a session that knows none: what was stored stands for both.
+        let both = combine(first, r#"{"token":"MjAwMA.Gabcde.signature"}"#).unwrap();
+        for signed in accounts(&both).unwrap() {
+            let session: Session = serde_json::from_str(&signed.session).unwrap();
+            assert_eq!(languages(&session), Some(vec!["de-DE", "de"]), "account {} keeps the page's languages", signed.account);
+        }
+        // The other way round: the fresh sign-in read them, the account stored before did not.
+        let again = combine(r#"{"token":"MjAwMA.Gabcde.signature"}"#, first).unwrap();
+        for signed in accounts(&again).unwrap() {
+            let session: Session = serde_json::from_str(&signed.session).unwrap();
+            assert_eq!(languages(&session), Some(vec!["de-DE", "de"]), "account {} is given the page's languages", signed.account);
+        }
+        // Signing out of one leaves the other its session as `start` reads it.
+        let left = accounts(&without(&both, "1000").unwrap()).unwrap();
+        let session: Session = serde_json::from_str(&left[0].session).unwrap();
+        assert_eq!((left[0].account.as_str(), languages(&session)), ("2000", Some(vec!["de-DE", "de"])));
+        // A field of the wrong shape is as good as absent: the session still starts.
+        for odd in [
+            r#"{"token":"MTAwMA.Gabcde.signature","languages":"de"}"#,
+            r#"{"token":"MTAwMA.Gabcde.signature","languages":[]}"#,
+        ] {
+            let started: Session = serde_json::from_str(&accounts(odd).unwrap()[0].session).unwrap();
+            assert_eq!(languages(&started), None, "{odd}");
+        }
+    }
+
+    #[test]
     fn two_accounts_stay_apart_and_signing_one_out_keeps_the_other() {
         // "MjAwMA" is base64 for "2000".
         let first = r#"{"token":"MTAwMA.Gabcde.signature","user_agent":"Safari/26.0"}"#;
@@ -5536,7 +5603,7 @@ mod tests {
 
         let wake = gateway::WakePair::new().unwrap();
         let discord = Arc::new(Discord {
-            rest: Rest::new("tok".into(), ctx.clone()),
+            rest: Rest::new("tok".into(), ctx.clone(), None),
             ctx,
             token: "tok".into(),
             state: Mutex::new(State::default()),

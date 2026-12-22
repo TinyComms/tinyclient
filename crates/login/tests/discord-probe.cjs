@@ -6,7 +6,9 @@ const { runInNewContext } = require('node:vm');
 
 const probe = readFileSync(new URL('../src/discord-probe.js', `file://${__filename}`), 'utf8');
 
-async function check(main, frame, expected, expectFrame, status = 200) {
+// `page` is what the page says about itself: `languages` is the browser's (`navigator.languages`).
+// What is left out, the page lacks.
+async function check(main, frame, expected, expectFrame, status = 200, page = {}) {
   let cleared = false;
   let redirected = null;
   let requests = 0;
@@ -42,6 +44,7 @@ async function check(main, frame, expected, expectFrame, status = 200) {
       return { ok: status === 200, status };
     },
   };
+  if ('languages' in page) context.navigator = { languages: page.languages };
   const first = runInNewContext(probe, context);
   assert.equal(first, null, 'a stored token must be checked before it is returned');
   await new Promise(resolve => setImmediate(resolve));
@@ -77,3 +80,12 @@ test('a server error keeps the browser login for another attempt', () =>
   check('"revoked-token"', null, null, false, 503));
 test('a connection failure keeps the browser login for another attempt', () =>
   check('"revoked-token"', null, null, false, 'offline'));
+
+test("the session carries the page's languages", async () => {
+  await check('"direct-token"', null, { token: 'direct-token', languages: ['de-DE', 'de', 'en-US'] }, false, 200, { languages: ['de-DE', 'de', 'en-US'] });
+  // A token read through a frame, because the client hid the main storage, carries them too.
+  await check('blocked', '"frame-token"', { token: 'frame-token', languages: ['fr'] }, true, 200, { languages: ['fr'] });
+  // A page that names none carries none: the sign-in ends all the same.
+  await check('"direct-token"', null, { token: 'direct-token' }, false, 200, { languages: [] });
+  await check('"direct-token"', null, { token: 'direct-token', languages: ['de'] }, false, 200, { languages: ['de', 7, ''] });
+});

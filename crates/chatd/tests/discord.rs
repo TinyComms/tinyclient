@@ -4283,6 +4283,35 @@ fn chatd_serves_before_the_build_is_read_and_remembers_the_last_one_read() {
     assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(9), "identified after {took:?}");
 }
 
+/// The first REST request the adapter made, as the fake saw it.
+fn first_rest_request(world: &World) -> Seen {
+    wait("a REST request", || world.discord.requests.lock().unwrap().iter().find(|seen| seen.path != "/login").cloned())
+}
+
+#[test]
+fn the_sign_in_pages_languages_are_sent_and_a_session_without_them_sends_what_it_always_did() {
+    // What a helper makes of a sign-in once it reads the page: the browser's languages, most
+    // preferred first.
+    let session = json!({"token": TOKEN, "languages": ["de-DE", "de", "en-US"]}).to_string();
+    let world = World::launch(&[("TINYCLIENT_SESSION_DISCORD", session.as_str())], |_| {});
+    wait("the account to connect", || (world.link() == Link::Connected).then_some(()));
+    // IDENTIFY's properties, and the headers of every REST request.
+    let identify = world.discord.frames_of(2).remove(0);
+    assert_eq!(identify["d"]["properties"]["system_locale"], "de-DE", "IDENTIFY names the page's first language");
+    let sent = first_rest_request(&world);
+    assert_eq!(sent.headers["accept-language"], "de-DE,de;q=0.9,en-US;q=0.9", "Accept-Language is built from the page's languages");
+    assert_eq!(sent.headers["x-discord-locale"], "de-DE", "X-Discord-Locale is the page's first language");
+    drop(world);
+
+    // A session from before the helper read them sends what every session sent until now, to the letter.
+    let world = World::start();
+    let identify = world.discord.frames_of(2).remove(0);
+    assert_eq!(identify["d"]["properties"]["system_locale"], "en-US", "IDENTIFY without the page's languages");
+    let sent = first_rest_request(&world);
+    assert_eq!(sent.headers["accept-language"], "en-US,en;q=0.9", "Accept-Language without the page's languages");
+    assert_eq!(sent.headers["x-discord-locale"], "en-US", "X-Discord-Locale without the page's languages");
+}
+
 #[test]
 fn who_may_see_a_channel_follows_roles_membership_and_categories_live() {
     let world = World::start();

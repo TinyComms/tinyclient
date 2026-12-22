@@ -31,6 +31,15 @@
         }
     };
 
+    // What the page says about itself, for the client that then uses the token: the browser's
+    // languages. Read here, in the page, so nothing is asked for them. What cannot be read is
+    // left out, and the sign-in ends all the same.
+    const withPage = session => {
+        const languages = typeof navigator === 'undefined' ? [] : Array.from(navigator.languages || []).filter(language => typeof language === 'string' && language);
+        if (languages.length) session.languages = languages;
+        return session;
+    };
+
     const token = parseToken(withStorage(localStorage => localStorage.getItem('token')));
     if (!token) return null;
 
@@ -38,7 +47,7 @@
     // to chatd just because the web client has not noticed the logout yet.
     const previous = window.__tinyclientDiscordSession;
     if (previous && previous.token === token) {
-        return previous.valid ? JSON.stringify({token}) : null;
+        return previous.valid ? JSON.stringify(withPage({token})) : null;
     }
     const check = {token, valid: false};
     window.__tinyclientDiscordSession = check;
