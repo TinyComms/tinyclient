@@ -2599,7 +2599,8 @@ impl Shell {
     /// window's own banner (chatd, the keychain) comes first; then the most urgent account's.
     fn banners(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         if let Some(window) = self.window_banner(cx) {
-            return vec![window];
+            // It stands in place of the account's banner, so it carries the same id.
+            return vec![window.id("account-banner")];
         }
         let mode = &self.sidebar_state.mode;
         let mut found: Vec<(AccountKey, Tone, String)> = Vec::new();
