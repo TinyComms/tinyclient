@@ -8069,7 +8069,7 @@ impl Shell {
     }
 
     /// Whether the account's status says the network ended its session soon after a sign-in (#1121).
-    fn ended_soon_of(&self, conversation: &Key) -> bool {
+    pub(in crate::gui) fn ended_soon_of(&self, conversation: &Key) -> bool {
         self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&conversation.account())).is_some_and(|account| account.ended_soon_after_sign_in)
     }
 
@@ -9241,7 +9241,7 @@ mod tests {
         let (words, action) = expired_card("Discord", true);
         assert_eq!(
             words,
-            "Discord ended this session within a minute of the sign-in. Signing in again at once usually ends the same way, and it signs the browser out too."
+            "Discord ended this session within a minute of the sign-in. Signing in again at once usually ends the same way, and each attempt looks to Discord like a stolen token."
         );
         assert_eq!(action, "Sign in again", "the person can still try again");
         // Expired the ordinary way: today's words, to the letter.

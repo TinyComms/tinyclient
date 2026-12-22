@@ -653,7 +653,7 @@ mod tests {
         account.ended_soon_after_sign_in = true;
         assert_eq!(
             account_trouble(&account).as_deref(),
-            Some("Discord ended Fernhill's session within a minute of the sign-in. Signing in again at once usually ends the same way, and it signs the browser out too.")
+            Some("Discord ended Fernhill's session within a minute of the sign-in. Signing in again at once usually ends the same way, and each attempt looks to Discord like a stolen token.")
         );
         // Only with `Expired`: an account that is up says nothing of a sign-in.
         account.link = Link::Connected;

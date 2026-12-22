@@ -1130,6 +1130,8 @@ impl World {
             .env("TINYCLIENT_DISCORD_GATEWAY", format!("{}/?encoding=json&v=9", self.gateway))
             .env("TINYCLIENT_SESSION_DISCORD", json!({"token": TOKEN}).to_string())
             .env_remove("TINYCLIENT_SESSION_SLACK")
+            // A test may say the session was just signed in (#1121); the next one must not inherit that.
+            .env_remove("TINYCLIENT_TEST_SIGNED_IN_DISCORD")
             // The fake stands in for the CDN and the media proxy too: nothing here reaches Discord.
             .env("TINYCLIENT_DISCORD_CDN", format!("{}/media", self.api))
             .env("TINYCLIENT_MEDIA_HOSTS", "127.0.0.1")

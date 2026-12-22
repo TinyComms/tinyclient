@@ -3,7 +3,7 @@
 //! The connection's state is a banner under the strip, never in it, so the title keeps the
 //! width it needs.
 
-use crate::gui::components::{banner, banner_action, glyph, icon_button, network_icon, Tone};
+use crate::gui::components::{banner, banner_action, ended_soon_words, glyph, icon_button, network_icon, Tone};
 use crate::gui::phone::tokens::{self, PhoneType};
 use crate::gui::state::Shell;
 use crate::gui::theme;
@@ -11,13 +11,26 @@ use gpui::{div, prelude::*, px, Context, Div, MouseButton, Window};
 use protocol::{Conversation, ConversationKind, Link};
 
 /// What the connection says under the strip, when it says anything: the words, the tone, and
-/// whether the one thing to do about it is to sign in again.
-pub fn trouble(link: Link) -> Option<(&'static str, Tone, bool)> {
+/// whether the one thing to do about it is to sign in again. A session the network ended within
+/// a minute of the sign-in that made it (#1121) is said so, as the desktop says it:
+/// `ended_soon` names that network.
+pub fn trouble(link: Link, ended_soon: Option<&str>) -> Option<(String, Tone, bool)> {
     match link {
         Link::Connected => None,
-        Link::Offline => Some(("Reconnecting", Tone::Warning, false)),
-        Link::Expired => Some(("Signed out by the network", Tone::Attention, true)),
-        Link::SignedOut => Some(("Signed out", Tone::Attention, true)),
+        Link::Offline => Some(("Reconnecting".to_owned(), Tone::Warning, false)),
+        Link::Expired => match ended_soon {
+            Some(network) => Some((
+                ended_soon_words(network, "this session"),
+                Tone::Attention,
+                true,
+            )),
+            None => Some((
+                "Signed out by the network".to_owned(),
+                Tone::Attention,
+                true,
+            )),
+        },
+        Link::SignedOut => Some(("Signed out".to_owned(), Tone::Attention, true)),
     }
 }
 
@@ -214,7 +227,8 @@ impl Shell {
             .children(members)
             .children(details)
             .child(more);
-        let state = trouble(link).map(|(words, tone, sign_in)| {
+        let ended_soon = self.ended_soon_of(&open.key).then(|| open.key.network.label());
+        let state = trouble(link, ended_soon).map(|(words, tone, sign_in)| {
             let row = banner(tone, words);
             let row = if sign_in {
                 // The same sign-in entry the desktop's banner uses for an expired or signed-out
@@ -236,10 +250,25 @@ mod tests {
 
     #[test]
     fn only_a_link_in_trouble_gets_a_banner_and_only_a_signed_out_one_offers_sign_in() {
-        assert!(trouble(Link::Connected).is_none());
-        assert_eq!(trouble(Link::Offline).map(|t| t.0), Some("Reconnecting"));
-        assert!(!trouble(Link::Offline).unwrap().2);
-        assert!(trouble(Link::SignedOut).unwrap().2);
-        assert!(trouble(Link::Expired).unwrap().2);
+        assert!(trouble(Link::Connected, None).is_none());
+        assert_eq!(trouble(Link::Offline, None).map(|said| said.0), Some("Reconnecting".to_owned()));
+        assert!(!trouble(Link::Offline, None).unwrap().2);
+        assert!(trouble(Link::SignedOut, None).unwrap().2);
+        let expired = trouble(Link::Expired, None).unwrap();
+        assert_eq!(expired.0, "Signed out by the network");
+        assert!(expired.2);
+    }
+
+    #[test]
+    fn a_session_the_network_ended_soon_after_a_sign_in_is_said_so_under_the_strip() {
+        let (words, _, sign_in) = trouble(Link::Expired, Some("Discord")).unwrap();
+        assert!(
+            words.starts_with("Discord ended this session within a minute of the sign-in."),
+            "what happened, and no cause: {words}"
+        );
+        assert!(sign_in, "the person can still try again");
+        // Only an expired link says it: a link that is up says nothing of a sign-in.
+        assert!(trouble(Link::Connected, Some("Discord")).is_none());
+        assert_eq!(trouble(Link::Offline, Some("Discord")).unwrap().0, "Reconnecting");
     }
 }

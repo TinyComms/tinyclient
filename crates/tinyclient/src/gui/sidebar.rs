@@ -7939,12 +7939,12 @@ pub(crate) mod tests {
         // What happened, and no cause; the tone that brings the Sign in button.
         assert_eq!(
             say(&ended, false).as_deref(),
-            Some("Discord ended this session within a minute of the sign-in. Signing in again at once usually ends the same way, and it signs the browser out too.")
+            Some("Discord ended this session within a minute of the sign-in. Signing in again at once usually ends the same way, and each attempt looks to Discord like a stolen token.")
         );
         assert!(banner_words(Network::Discord, false, &ended, false, || false).is_some_and(|(tone, _)| tone == Tone::Danger));
         assert_eq!(
             say(&ended, true).as_deref(),
-            Some("Discord ended Fernhill's session within a minute of the sign-in. Signing in again at once usually ends the same way, and it signs the browser out too.")
+            Some("Discord ended Fernhill's session within a minute of the sign-in. Signing in again at once usually ends the same way, and each attempt looks to Discord like a stolen token.")
         );
         // What an older chatd sends: no such field, and the words it always showed.
         let older: AccountStatus = serde_json::from_value(serde_json::json!({
