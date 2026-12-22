@@ -680,7 +680,9 @@ mod tests {
     #[test]
     fn the_pages_languages_name_the_locale_and_the_header_and_none_is_what_it_always_was() {
         let languages = |list: &[&str]| list.iter().map(|language| (*language).to_owned()).collect::<Vec<_>>();
-        let says = |identity: &Identity| (identity.locale.as_str(), identity.accept_language.as_str());
+        fn says(identity: &Identity) -> (&str, &str) {
+            (identity.locale.as_str(), identity.accept_language.as_str())
+        }
         // A session that carries none says what every session said before they were read.
         assert_eq!(says(&Identity::new(636_431, &[])), ("en-US", "en-US,en;q=0.9"));
         // The first names the locale; the header has it as it is and each of the others at 0.9.
