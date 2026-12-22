@@ -4304,3 +4304,13 @@ fn signal_group_call_banner_join_ring_raise_hand_reactions_screen_share_and_full
     assert!(failed.contains("full"), "{failed}");
     let _ = world.ask(Request::CallEnd);
 }
+
+#[test]
+fn signal_text_is_counted_in_bytes() {
+    let world = World::linked();
+    world.connected();
+    // Signal counts bytes, and the issue asked for the composer to count what the wire counts:
+    // a Cyrillic writer was not told until the send was refused.
+    let can = world.account().expect("the account").can;
+    assert_eq!((can.text_limit, can.text_limit_bytes), (65_536, 65_536));
+}

@@ -4896,13 +4896,14 @@ pub(crate) fn call_offer(kind: ConversationKind) -> protocol::CallOffer {
 }
 
 /// What this account may send: text as long as Signal sends at all (past one body the wire
-/// carries it as a long text; the composer counts characters where Signal counts bytes), files
-/// up to Signal's limits, and a one-day edit window (how long Signal Desktop still sends an
-/// edit; a late delete is delete-for-me instead, decided in `delete`).
+/// carries it as a long text; Signal counts bytes, so the composer is told to), files up to
+/// Signal's limits, and a one-day edit window (how long Signal Desktop still sends an edit; a
+/// late delete is delete-for-me instead, decided in `delete`).
 fn capabilities(link_previews: bool) -> protocol::Capabilities {
     let files = files::capabilities();
     protocol::Capabilities {
         text_limit: wire::TEXT_LIMIT as u32,
+        text_limit_bytes: wire::TEXT_LIMIT as u32,
         edit_window: (SEND_WINDOW_MS / 1_000) as u32,
         max_file_bytes: files.max_file_bytes,
         max_files: files.max_files,
