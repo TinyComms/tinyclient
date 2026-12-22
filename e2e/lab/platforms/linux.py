@@ -112,8 +112,10 @@ cd "$src"
 export CARGO_TARGET_DIR=$target
 flag=--release; dir=release
 [ "$profile" = dev ] && { flag=; dir=debug; }
-# Stable: nightly 2026-10-31 hits a query cycle in zvariant_utils (E0391).
-cargo +stable build $flag -p tinyclient --features "$features" -p chatd -p mediad
+# The compiler is the one rust-toolchain.toml names. A tree from before that file has none, and
+# the default here is nightly, which hits a query cycle in zvariant_utils (E0391): stable for those.
+tc=(); [ -f rust-toolchain.toml ] || tc=(+stable)
+cargo "${tc[@]}" build $flag -p tinyclient --features "$features" -p chatd -p mediad
 sha256sum "$target/$dir/tinyclient" | cut -d' ' -f1 > "$target/$dir/tinyclient.sha256"
 echo "built: $target/$dir"
 '''

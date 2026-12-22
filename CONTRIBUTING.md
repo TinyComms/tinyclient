@@ -9,8 +9,9 @@ A security problem is not an issue: report it privately as [SECURITY.md](SECURIT
 
 ## Build
 
-You need current stable Rust and `protoc` (Signal's libraries compile protobufs at build time:
-`brew install protobuf`, or `apt install protobuf-compiler`). On Linux, install the libraries
+You need the Rust that `rust-toolchain.toml` names (rustup installs it on the first `cargo` call)
+and `protoc` (Signal's libraries compile protobufs at build time: `brew install protobuf`, or
+`apt install protobuf-compiler`). On Linux, install the libraries
 listed under "Build from source" in the [README](README.md#build-from-source). With Nix,
 `nix develop` (or `direnv allow`, for `.envrc`) provides all of it.
 

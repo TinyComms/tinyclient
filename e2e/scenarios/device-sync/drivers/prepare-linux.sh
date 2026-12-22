@@ -2,7 +2,7 @@
 # Builds the device-link proof's Linux device on tiny-linux, from a client checkout on the coordinator.
 # Run from Git Bash on the coordinator:  bash drivers/prepare-linux.sh [client-checkout] [profile] [ref]
 # (default: this client repository, release, HEAD). Only the committed `ref` is built (git archive). Same build as the lab's (e2e/lab/platforms/linux.py
-# BUILD_SH: stable, -p tinyclient --features gui -p chatd -p mediad) into the lab's own warm target
+# BUILD_SH: the rust-toolchain.toml compiler, -p tinyclient --features gui -p chatd -p mediad) into the lab's own warm target
 # dir ~/tiny-lab/target; immutable results go to ~/tiny-dl/bin/apps/<full-sha>.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -32,11 +32,14 @@ export CARGO_TARGET_DIR=$HOME/tiny-lab/target
 export CARGO_BUILD_JOBS=1
 flag=--release; dir=release
 [ "$profile" = dev ] && { flag=; dir=debug; }
-cargo +stable build $flag -p tinyclient --features gui -p chatd -p mediad -p login
+# The compiler is the one rust-toolchain.toml names. A commit from before that file has none, and
+# the default here is nightly, which hits a query cycle in zvariant_utils (E0391): stable for those.
+tc=(); [ -f rust-toolchain.toml ] || tc=(+stable)
+cargo "${tc[@]}" build $flag -p tinyclient --features gui -p chatd -p mediad -p login
 # dlctl against this checkout's own protocol crate
 sed -i 's#path = "../../../../crates/protocol"#path = "../crates/protocol"#' dlctl/Cargo.toml
 cp Cargo.lock dlctl/Cargo.lock
-(cd dlctl && cargo +stable build --release)
+(cd dlctl && cargo "${tc[@]}" build --release)
 app=$HOME/tiny-dl/bin/apps/$sha
 if [ -e "$app" ]; then
     [ -f "$app/SOURCE_SHA" ] && [ "$(cat "$app/SOURCE_SHA")" = "$sha" ] || { echo "refusing to replace existing app directory: $app" >&2; exit 1; }

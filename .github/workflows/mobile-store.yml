@@ -73,9 +73,8 @@ jobs:
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "Building Android versionName=$ver versionCode=${{ inputs.version_code }}"
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+      # The compiler is the one rust-toolchain.toml names; the target is added to that toolchain.
+      - run: packaging/ci/toolchain.sh aarch64-linux-android
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -245,9 +244,8 @@ jobs:
             --issuer-id "$ASC_ISSUER_ID" \
             --install-profiles
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
+      # The compiler is the one rust-toolchain.toml names; the target is added to that toolchain.
+      - run: packaging/ci/toolchain.sh aarch64-apple-ios
 
       - uses: swatinem/rust-cache@v2
         with:

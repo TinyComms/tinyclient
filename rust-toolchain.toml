@@ -1,0 +1,12 @@
+# The compiler for every checkout, runner and release (#971). A build directory goes stale only
+# when `channel` changes, in a pull request somebody chose to open. rustup reads this file on the
+# first cargo call in a checkout and installs the toolchain then; a `cargo +channel` skips it, and
+# so does a cargo that is not rustup's.
+#
+# A new Rust is one pull request that moves `channel` here, `rust-version` in Cargo.toml and the
+# manifest hash in flake.nix, and rebuilds every build directory once.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+# For the checkouts: CI runs neither, and they are small.
+components = ["clippy", "rustfmt"]

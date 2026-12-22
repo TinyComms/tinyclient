@@ -267,7 +267,7 @@ The updater never replaces `/nix/store`. Upgrade by building this flake again.
 
 Prerequisites:
 
-- Rust, current stable, through [rustup](https://rustup.rs). There is no `rust-toolchain.toml`. CI uses stable on Ubuntu 22.04, macOS, and Windows.
+- Rust, through [rustup](https://rustup.rs). `rust-toolchain.toml` names the compiler: the first `cargo` call in a checkout installs it, and CI, the releases and every checkout build with that one. A new Rust is a pull request that moves the pin, which rebuilds every build directory once.
 - `protoc` on the `PATH` for the default Signal build. Signal's libraries compile protobufs at build time, and the compiler has to accept proto3 optional fields. CI installs [protoc 29.3](packaging/ci/protoc.sh) on Linux, macOS, and Windows. Ubuntu 22.04's `protobuf-compiler` is 3.12 and cannot compile them, so do not use that package for a Signal build. On macOS, `brew install protobuf` is enough when Homebrew's bottle is a current protoc. `cargo build -p chatd --no-default-features` leaves Signal out and does not need `protoc`.
 - macOS: the Command Line Tools. The window builds with GPUI's runtime shaders, so Xcode's Metal compiler is not required.
 - Linux, the libraries CI installs to compile (`packaging/ci/apt.sh`, without the packaging tools):
