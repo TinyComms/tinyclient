@@ -705,7 +705,9 @@ impl Wire for Real {
         }
         // A send that uploads waits for an upload: a file, or a text too long for one body, as a
         // message or as an edit. Both are handed to the wire loop's `ready_sends` and sent only
-        // while this reply is open, so one that outlives the wait is not sent after it.
+        // while this reply is open, so one that outlives the wait is not sent after it. A short
+        // text with a preview's picture is uploaded off the loop too, under the ordinary wait, as
+        // before.
         let uploads = match &body {
             Body::Files { .. } => true,
             Body::Text { text, .. } | Body::Edit { text, .. } => long_text_parts(text).is_some(),
@@ -3739,28 +3741,17 @@ impl Session {
         let group_v2 = self.group_context(to)?;
         let content = match body {
             Body::Text { text, quote, ranges, timer, previews } => {
+                // Nothing is uploaded on this path. A text with a preview's picture, or one too
+                // long for a body, takes a spawned arm of the wire loop, which uploads it off
+                // the loop; only a text that needs no upload comes here.
                 let mut proto_previews = Vec::with_capacity(previews.len());
                 for p in previews {
-                    let mut image_ptr = None;
-                    if let Some(bytes) = p.image.filter(|b| !b.is_empty()) {
-                        let spec = AttachmentSpec {
-                            content_type: "image/jpeg".to_owned(),
-                            length: bytes.len(),
-                            file_name: Some("preview.jpg".to_owned()),
-                            width: (p.image_width > 0).then_some(p.image_width),
-                            height: (p.image_height > 0).then_some(p.image_height),
-                            ..AttachmentSpec::default()
-                        };
-                        if let Ok(Ok(ptr)) = self.manager.upload_attachment(spec, bytes).await {
-                            image_ptr = Some(ptr);
-                        }
-                    }
                     proto_previews.push(presage::proto::Preview {
                         url: Some(p.url),
                         title: (!p.title.is_empty()).then_some(p.title),
                         description: (!p.description.is_empty()).then_some(p.description),
                         date: (p.date > 0).then_some(p.date),
-                        image: image_ptr,
+                        image: None,
                     });
                 }
                 let (body, attachments) = carry_text(&self.manager, text, at).await?;

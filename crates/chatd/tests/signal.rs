@@ -4306,7 +4306,7 @@ fn signal_group_call_banner_join_ring_raise_hand_reactions_screen_share_and_full
 }
 
 #[test]
-fn signal_text_is_counted_in_bytes() {
+fn signal_reports_that_it_counts_bytes() {
     let world = World::linked();
     world.connected();
     // Signal counts bytes, and the issue asked for the composer to count what the wire counts:
