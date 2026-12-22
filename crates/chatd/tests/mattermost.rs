@@ -598,6 +598,7 @@ fn history_reads_as_it_does_in_mattermost() {
     assert!(town.iter().all(|message| message.id != "p4"), "the reply is not in the channel");
     let summary = plan.thread.as_ref().expect("the root opens a thread");
     assert_eq!((summary.id.as_str(), summary.replies), ("c_town:p1", 1));
+    assert_eq!(summary.participants.iter().map(|person| person.id.as_str()).collect::<Vec<_>>(), ["u2", "u3"], "the last to speak first");
     assert!(by_id("p2").kind == MessageKind::System);
     let mine = by_id("p3");
     assert!(mine.outgoing && mine.edited && mine.client_id.as_deref() == Some("CLIENT3"));

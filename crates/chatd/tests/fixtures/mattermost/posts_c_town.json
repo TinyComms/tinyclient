@@ -35,7 +35,8 @@
         ],
         "reactions": null
       },
-      "reply_count": 1
+      "reply_count": 1,
+      "participants": [{ "id": "u3" }, { "id": "u2" }]
     },
     "p2": {
       "id": "p2",

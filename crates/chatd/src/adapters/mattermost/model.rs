@@ -196,8 +196,17 @@ pub(super) struct Post {
     /// When the last reply came, in milliseconds. Only servers with collapsed threads say.
     #[serde(default)]
     pub last_reply_at: i64,
+    /// Who wrote in the thread, the last to speak at the end. Only with collapsed threads.
+    #[serde(default, deserialize_with = "list")]
+    pub participants: Vec<Participant>,
     #[serde(default)]
     pub metadata: Meta,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub(super) struct Participant {
+    #[serde(default)]
+    pub id: String,
 }
 
 impl Post {
