@@ -2296,6 +2296,14 @@ impl Composer {
             self.save_edit(&target, cx);
             return;
         }
+        // A whole-message `+:name:` shortcut reacts to the newest message here instead of
+        // posting the text. It is not a message, so slow mode and send options do not apply.
+        // Anything staged in the tray stays staged.
+        let text = self.input.read(cx).text().to_owned();
+        if let Some(emoji) = protocol::reaction_shortcut(&text) {
+            self.react_shortcut(target, emoji.to_owned(), text, cx);
+            return;
+        }
         if self.slowmode_blocks() {
             self.schedule_at = None;
             self.schedule_slowmode_tick(cx);
@@ -2475,6 +2483,66 @@ impl Composer {
             voice_chip,
         };
         self.dispatch(out, with, cx);
+    }
+
+    /// Return on a `+:name:` shortcut: chatd adds that reaction to the newest message here.
+    /// The text stays until chatd accepts it, so a refusal loses nothing.
+    fn react_shortcut(&mut self, target: Target, emoji: String, field: String, cx: &mut Context<Self>) {
+        self.schedule_at = None;
+        self.armed = None;
+        self.paid_confirmed = None;
+        self.send_menu = false;
+        self.actions_menu = false;
+        self.mic_menu = false;
+        self.schedule_day = None;
+        if !live() {
+            return;
+        }
+        let key = target.key;
+        let request = Request::ReactLatest { conversation: key.clone(), emoji };
+        let this = cx.weak_entity();
+        ask_later(cx, request, move |answer, cx| {
+            let _ = this.update(cx, |this, cx| this.shortcut_answered(&key, &field, answer, cx));
+        });
+        cx.notify();
+    }
+
+    fn shortcut_answered(&mut self, key: &Key, field: &str, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
+        match answer {
+            Ok(Response::Ok) => {
+                if self.target.as_ref().is_some_and(|target| &target.key == key) {
+                    self.caption = None;
+                    if self.input.read(cx).text() == field {
+                        self.set_field(&Draft::default(), cx);
+                        self.subject_open = false;
+                        self.draft_timer = None;
+                        self.save_draft(cx);
+                    }
+                } else {
+                    let same = self.drafts.get_mut(key).is_some_and(|draft| {
+                        if draft.text != field {
+                            return false;
+                        }
+                        draft.text.clear();
+                        draft.subject.clear();
+                        draft.tokens.clear();
+                        draft.note = None;
+                        true
+                    });
+                    if same {
+                        self.store_draft(key.clone(), String::new(), cx);
+                    }
+                }
+            }
+            Ok(Response::Error { detail, .. }) => self.tell(key, (format!("Couldn't react: {detail}"), Tone::Refused), cx),
+            Ok(_) => self.tell(
+                key,
+                ("Couldn't react: tinyclient's background process answered something it should not have.".to_owned(), Tone::Refused),
+                cx,
+            ),
+            Err(_) => self.tell(key, (format!("{NOT_ANSWERING} Couldn't react."), Tone::Refused), cx),
+        }
+        cx.notify();
     }
 
     fn dispatch(&mut self, out: Outgoing, with: protocol::Outgoing, cx: &mut Context<Self>) {
