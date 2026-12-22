@@ -51,7 +51,9 @@ pub use typing::preview_for as typing_preview_for;
 pub(super) use typing::wording_for as typing_wording_for;
 
 use super::components::place::{max_height, placed, Layer, Place};
-use super::components::{button, glyph, menu, menu_item, menu_item_check, menu_item_disabled, menu_label, menu_separator, tip, ButtonKind};
+use super::components::{
+    button, ended_soon_words, glyph, menu, menu_item, menu_item_check, menu_item_disabled, menu_label, menu_separator, tip, ButtonKind,
+};
 use super::input::{InputEvent, InputKey, InputList, InputPaste, PickEmoji, PickGifs, SubmitSilently, TextInput};
 use super::people::{ask_later, rough_last_seen, Hub};
 use super::playing;
@@ -386,6 +388,9 @@ struct Target {
     title: String,
     kind: ConversationKind,
     link: Link,
+    /// With `Expired`: the network ended the session within a minute of the sign-in that made
+    /// it (#1121). The card then says so; its button stays.
+    ended_soon_after_sign_in: bool,
     /// The Space it is in, for `#` completion and the Space's own emoji. A thread pane is not told.
     space: Option<String>,
     /// Peer person id for a 1:1 Direct chat (used for out-of-office banner).
@@ -462,6 +467,19 @@ impl Target {
     fn space_key(&self) -> Option<Key> {
         self.space.as_ref().map(|space| Key { id: space.clone(), ..self.key.clone() })
     }
+}
+
+/// What stands where the card would be for an expired account: its words, and the label of the
+/// button that signs in again. `soon`: the network ended the session within a minute of the
+/// sign-in that made it (#1121), which is said in place of "signed you out". The button stays:
+/// a person must be able to try again.
+fn expired_card(name: &str, soon: bool) -> (String, &'static str) {
+    let words = if soon {
+        ended_soon_words(name, "this session")
+    } else {
+        format!("{name} signed you out. Your messages are still here.")
+    };
+    (words, "Sign in again")
 }
 
 /// What was typed, the mentions in it, and the files staged with it.
@@ -5584,13 +5602,14 @@ impl Composer {
         } else {
             network.label().to_owned()
         };
+        // Read with `Expired` alone: a link that is up says nothing of a sign-in.
+        let soon = matches!(locked, Locked::Expired) && self.target.as_ref().is_some_and(|target| target.ended_soon_after_sign_in);
         let (icon, words, action) = match locked {
             Locked::SignedOut => ("icons/lock.svg", format!("{name} is signed out."), Some("Sign in")),
-            Locked::Expired => (
-                "icons/circle-alert.svg",
-                format!("{name} signed you out. Your messages are still here."),
-                Some("Sign in again"),
-            ),
+            Locked::Expired => {
+                let (words, action) = expired_card(&name, soon);
+                ("icons/circle-alert.svg", words, Some(action))
+            },
             Locked::ReadOnly(sentence) => {
                 let action = if sentence == "Accept the rules to talk here" {
                     Some("Accept the rules")
@@ -5618,7 +5637,16 @@ impl Composer {
             .type_ui()
             .text_color(if expired { theme::text() } else { theme::text_soft() })
             .child(glyph(icon, 16., if expired { theme::danger() } else { theme::text_faint() }))
-            .child(div().flex_1().min_w_0().truncate().child(words))
+            // The words truncate to one line: hovering shows the long ones whole.
+            .child(
+                div()
+                    .id("composer-lock-words")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(soon, |line| line.tooltip(tip(words.clone(), None)))
+                    .child(words),
+            )
             .children(action.map(|label| {
                 button("composer-sign-in", ButtonKind::Primary, label).on_click(cx.listener(move |this, _, window, cx| {
                     if label == "Accept the rules" {
@@ -8046,6 +8074,11 @@ impl Shell {
             .unwrap_or_default()
     }
 
+    /// Whether the account's status says the network ended its session soon after a sign-in (#1121).
+    pub(in crate::gui) fn ended_soon_of(&self, conversation: &Key) -> bool {
+        self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&conversation.account())).is_some_and(|account| account.ended_soon_after_sign_in)
+    }
+
     /// Where a conversation's composer writes. A screenshot run can lock the link and the kind.
     fn target_of(&self, open: &Conversation, link: Link) -> Target {
         #[cfg(feature = "gui-shot")]
@@ -8080,6 +8113,7 @@ impl Shell {
             title: open.title.clone(),
             kind,
             link,
+            ended_soon_after_sign_in: self.ended_soon_of(&open.key),
             space: open.space.clone(),
             peer: open.peer.clone(),
             read_only: open.read_only,
@@ -8168,6 +8202,7 @@ impl Shell {
             title,
             kind: ConversationKind::Thread,
             link,
+            ended_soon_after_sign_in: self.ended_soon_of(key),
             space: held.as_ref().and_then(|row| row.space.clone()),
             peer: None,
             read_only: held.as_ref().is_some_and(|row| row.read_only),
@@ -8293,6 +8328,7 @@ impl Shell {
                 title: open.title.clone(),
                 kind: ConversationKind::Thread,
                 link,
+                ended_soon_after_sign_in: self.ended_soon_of(&open.key),
                 space: None,
                 read_only: open.read_only,
                 read_only_reason: open.read_only_reason.clone(),
@@ -9171,6 +9207,7 @@ mod tests {
             title: "#announcements".into(),
             kind,
             link,
+            ended_soon_after_sign_in: false,
             space: None,
             peer: None,
             read_only,
@@ -9203,6 +9240,22 @@ mod tests {
         assert_eq!(format_slowmode(3600), "1 h");
         assert_eq!(format_slowmode(3661), "1 h 1 m");
         assert_eq!(format_slowmode(7200), "2 h");
+    }
+
+    #[test]
+    fn an_expired_account_whose_session_ended_soon_after_a_sign_in_is_said_so_and_can_still_sign_in_again() {
+        let (words, action) = expired_card("Discord", true);
+        assert_eq!(
+            words,
+            "Discord ended this session within a minute of the sign-in. Signing in again at once usually ends the same way, and each attempt looks to Discord like a stolen token."
+        );
+        assert_eq!(action, "Sign in again", "the person can still try again");
+        // Expired the ordinary way: today's words, to the letter.
+        assert_eq!(expired_card("Discord", false), ("Discord signed you out. Your messages are still here.".to_owned(), "Sign in again"));
+        // It is read with `Expired` alone: a link that is up says nothing of a sign-in.
+        let mut over = target(Link::Connected, ConversationKind::Channel, false);
+        over.ended_soon_after_sign_in = true;
+        assert!(over.locked().is_none());
     }
 
     #[test]

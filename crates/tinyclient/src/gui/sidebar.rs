@@ -22,7 +22,7 @@ mod voice_settings;
 pub(super) use voice_settings::discord_voice_editor;
 
 use super::components::{
-    badge_dot, badge_mention, banner, banner_action, button, empty_state, fade_in, glyph, icon_button, keycap,
+    badge_dot, badge_mention, banner, banner_action, button, empty_state, ended_soon_words, fade_in, glyph, icon_button, keycap,
     list_row, modal_layer, modal_layer_fit, network_icon, pane_title, place, placed, rollup_badge, row_badge,
     row_tone, segment, segmented, skeleton, tip, Avatar, ButtonKind, Layer, Place, Shape, Tone,
 };
@@ -2597,9 +2597,10 @@ impl Shell {
     /// What a pane says while a link is not normal. Healthy is silent, and a pane speaks only
     /// for the accounts it shows: a workspace's tree says nothing of another workspace. The
     /// window's own banner (chatd, the keychain) comes first; then the most urgent account's.
-    fn banners(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Vec<Div> {
+    fn banners(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         if let Some(window) = self.window_banner(cx) {
-            return vec![window];
+            // It stands in place of the account's banner, so it carries the same id.
+            return vec![window.id("account-banner")];
         }
         let mode = &self.sidebar_state.mode;
         let mut found: Vec<(AccountKey, Tone, String)> = Vec::new();
@@ -2631,25 +2632,28 @@ impl Shell {
             .map(|(account, tone, words)| {
                 let network = account.network;
                 match tone {
-                Tone::Danger => banner(tone, words).child(
-                    banner_action("sign-in-again", "Sign in").on_click(cx.listener(move |this, _, _, cx| this.sign_in_account(account.clone(), cx))),
-                ),
+                // The words truncate to one line: hovering shows them whole. One banner a pane,
+                // so they can share an id.
+                Tone::Danger => banner(tone, words.clone())
+                        .id("account-banner")
+                        .tooltip(tip(words, None))
+                        .child(banner_action("sign-in-again", "Sign in").on_click(cx.listener(move |this, _, _, cx| this.sign_in_account(account.clone(), cx)))),
                 Tone::Attention if slack_can_continue(network, &words) => {
                     let id = account.account.clone();
                     banner(tone, words).child(
                         banner_action("continue-slack", "Continue in tinyclient").on_click(cx.listener(move |this, _, _, cx| {
                             this.continue_slack(id.clone(), cx);
                         })),
-                    )
+                    ).id("account-banner")
                 }
-                Tone::Attention if network == Network::Slack => banner(tone, words),
+                Tone::Attention if network == Network::Slack => banner(tone, words).id("account-banner"),
                 Tone::Attention => banner(tone, words).child(
                     banner_action("open-network", format!("Open {}", network.label())).on_click(cx.listener(move |this, _, _, cx| {
                         if network == Network::Tiny { this.tiny_reconnect(account.clone(), cx); }
                         else { cx.open_url(network_app(network)); }
                     })),
-                ),
-                tone => banner(tone, words),
+                ).id("account-banner"),
+                tone => banner(tone, words).id("account-banner"),
             }})
             .collect()
     }
@@ -7673,6 +7677,11 @@ fn banner_words(network: Network, several: bool, status: &protocol::AccountStatu
         return Some((Tone::Attention, status.required.clone()));
     }
     match status.link {
+        // A session the network ended soon after the sign-in that made it: said so, and no cause (#1121).
+        Link::Expired if status.ended_soon_after_sign_in && several => {
+            Some((Tone::Danger, ended_soon_words(name, &format!("{account}'s session"))))
+        }
+        Link::Expired if status.ended_soon_after_sign_in => Some((Tone::Danger, ended_soon_words(name, "this session"))),
         Link::Expired if several => Some((Tone::Danger, format!("{name} signed you out of {account}"))),
         Link::Expired => Some((Tone::Danger, format!("{name} signed you out"))),
         Link::Offline if long() => Some(match (status.reconnecting, several || mixed) {
@@ -7880,6 +7889,7 @@ pub(crate) mod tests {
             unread: false,
             reconnecting,
             required: required.into(),
+            ended_soon_after_sign_in: false,
             avatar: None,
             presence: Presence::Unknown,
             status: String::new(),
@@ -7919,6 +7929,30 @@ pub(crate) mod tests {
         assert_eq!(say(&status(Link::Offline, true, ""), false, true, true).as_deref(), Some("Slack is reconnecting"));
         let wanted = "Discord wants you to verify your account in its app.";
         assert_eq!(say(&status(Link::Connected, false, wanted), false, true, false).as_deref(), Some(wanted));
+    }
+
+    #[test]
+    fn a_session_that_ended_soon_after_a_sign_in_is_said_so_and_an_older_chatd_s_status_keeps_todays_words() {
+        let say = |status: &AccountStatus, several| banner_words(Network::Discord, several, status, false, || false).map(|(_, words)| words);
+        let mut ended = status(Link::Expired, false, "");
+        ended.ended_soon_after_sign_in = true;
+        // What happened, and no cause; the tone that brings the Sign in button.
+        assert_eq!(
+            say(&ended, false).as_deref(),
+            Some("Discord ended this session within a minute of the sign-in. Signing in again at once usually ends the same way, and each attempt looks to Discord like a stolen token.")
+        );
+        assert!(banner_words(Network::Discord, false, &ended, false, || false).is_some_and(|(tone, _)| tone == Tone::Danger));
+        assert_eq!(
+            say(&ended, true).as_deref(),
+            Some("Discord ended Fernhill's session within a minute of the sign-in. Signing in again at once usually ends the same way, and each attempt looks to Discord like a stolen token.")
+        );
+        // What an older chatd sends: no such field, and the words it always showed.
+        let older: AccountStatus = serde_json::from_value(serde_json::json!({
+            "key": {"network": "discord", "account": "1000"}, "name": "Fernhill", "link": "expired", "attention": 0, "unread": false
+        }))
+        .unwrap();
+        assert!(!older.ended_soon_after_sign_in);
+        assert_eq!(say(&older, false).as_deref(), Some("Discord signed you out"));
     }
 
     #[test]

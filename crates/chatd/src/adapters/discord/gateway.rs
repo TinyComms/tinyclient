@@ -8,7 +8,7 @@
 use super::super::net::address;
 use super::super::Failure;
 use super::ready::Ready;
-use super::{jitter, Discord};
+use super::{ended_soon_after_sign_in, jitter, Discord};
 use crate::hub::lock;
 use protocol::Link;
 use serde::Deserialize;
@@ -454,6 +454,15 @@ impl Discord {
         self.sequence.store(0, Ordering::Relaxed);
     }
 
+    /// Why the session is over, for the log. When Discord ended it soon after the sign-in that
+    /// made it, the window is told so first (#1121).
+    fn ended(&self) -> String {
+        if ended_soon_after_sign_in(self.signed_in_at, Instant::now()) {
+            self.ctx.ended_soon_after_sign_in();
+        }
+        "Discord ended the session.".to_owned()
+    }
+
     /// 4004 is the token being refused. A session Discord no longer holds is started again; any
     /// other drop is resumed.
     fn lost(&self, lost: Lost) -> Failure {
@@ -461,7 +470,7 @@ impl Discord {
             Lost::Closed(4004, _) => {
                 // Nothing more is asked over HTTP with a token Discord has refused.
                 self.rest.expired.store(true, Ordering::Relaxed);
-                Failure::SignedOut("Discord ended the session.".to_owned())
+                Failure::SignedOut(self.ended())
             }
             // The session is gone and the next attempt identifies, so each of these counts
             // towards the limit on doing that.
@@ -495,7 +504,7 @@ impl Discord {
                 return Ok(());
             }
             if self.rest.expired.load(Ordering::Relaxed) {
-                return Err(Failure::SignedOut("Discord ended the session.".to_owned()));
+                return Err(Failure::SignedOut(self.ended()));
             }
             loop {
                 match wire.read() {

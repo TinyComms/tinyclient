@@ -38,7 +38,7 @@ mod send;
 mod voice;
 mod voice_ux;
 
-use super::{serve_commands, keep_connected, Command, Context, Download, Failure, Refusal, Reply, Signed};
+use super::{serve_commands, keep_connected, Command, Context, Download, Failure, Follows, Refusal, Reply, Signed};
 use crate::blobs::upload;
 use crate::store::ConversationRow;
 use base64::Engine;
@@ -67,6 +67,17 @@ const PAGE: usize = 50;
 const LONGEST: usize = 2000;
 /// Discord's limit on a group DM, including ourselves (at most 9 friends).
 const GROUP_DM_LIMIT: usize = 10;
+/// A session Discord ends this soon after the sign-in that made it is one it would not keep:
+/// the reports name 20 to 35 seconds, and a slow machine may take longer to connect (#1121).
+/// Past it, the sign-in is not what ended the session.
+const ENDED_SOON_AFTER_SIGN_IN: Duration = Duration::from_secs(60);
+
+/// Whether a session that ended at `now` ended soon after the sign-in that made it. Only a
+/// start that followed a sign-in has a moment (`signed_in_at`): a stored session that ends at
+/// once is a restart into a dead one, and the ordinary words are right for it (#1121).
+fn ended_soon_after_sign_in(signed_in_at: Option<Instant>, now: Instant) -> bool {
+    signed_in_at.is_some_and(|at| now.saturating_duration_since(at) <= ENDED_SOON_AFTER_SIGN_IN)
+}
 
 /// Characters one message may hold. Nitro is 4,000. Every other plan, including Nitro Basic,
 /// stays at 2,000. A server's boosts are not part of this.
@@ -821,6 +832,9 @@ struct Discord {
     refused_sessions: Mutex<(u32, String)>,
     /// No session is asked for until the user does something (`gateway.rs::hold`).
     held: AtomicBool,
+    /// When this adapter started after a sign-in, or `None` for a session that was stored
+    /// (#1121). Only then can a session that ends at once be one Discord would not keep.
+    signed_in_at: Option<Instant>,
     /// This account's message searches: one in flight at a time, paced from when the last
     /// finished, with recent answers kept in memory.
     message_search: Mutex<info::MessageSearch>,
@@ -969,7 +983,9 @@ pub fn combine(existing: &str, fresh: &str) -> Result<String, String> {
     pack(&agent, &kept).ok_or_else(unreadable)
 }
 
-pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<(), String> {
+/// Starts the adapter for one account. `follows` says whether the person has just signed in
+/// (#1121): only then is the moment recorded, as `Discord::signed_in_at`.
+pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>, follows: Follows) -> Result<(), String> {
     let session: Session = serde_json::from_str(session).map_err(|err| err.to_string())?;
     let wake = gateway::WakePair::new().map_err(|err| err.to_string())?;
     // Nothing here touches the network or runs a program: who the session says it is (the
@@ -988,6 +1004,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         sequence: AtomicU64::new(0),
         refused_sessions: Mutex::new((0, String::new())),
         held: AtomicBool::new(false),
+        signed_in_at: (follows == Follows::SignIn).then(Instant::now),
         message_search: Mutex::new(info::MessageSearch::default()),
         search_turn: Mutex::new(()),
         stream_gate: Mutex::new(()),
@@ -5286,6 +5303,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_session_ended_within_a_minute_of_a_sign_in_is_soon_after_it_and_a_stored_one_never_is() {
+        // The moments are passed in: nothing here waits for a clock.
+        let signed_in = Instant::now();
+        let second = Duration::from_secs(1);
+        assert!(ended_soon_after_sign_in(Some(signed_in), signed_in), "at once");
+        assert!(ended_soon_after_sign_in(Some(signed_in), signed_in + 35 * second), "the reports name 20 to 35 seconds");
+        assert!(ended_soon_after_sign_in(Some(signed_in), signed_in + ENDED_SOON_AFTER_SIGN_IN), "the minute itself is within it");
+        assert!(!ended_soon_after_sign_in(Some(signed_in), signed_in + ENDED_SOON_AFTER_SIGN_IN + second), "a minute and a second is not");
+        assert!(!ended_soon_after_sign_in(Some(signed_in), signed_in + 20 * 60 * second), "long after the sign-in");
+        // A stored session has no moment, however soon it ends: that is a restart into a dead one.
+        assert!(!ended_soon_after_sign_in(None, signed_in));
+        assert!(!ended_soon_after_sign_in(None, signed_in + second));
+    }
+
+    #[test]
     fn a_phone_number_is_not_kept_and_a_missing_one_is_unknown() {
         let missing: User = serde_json::from_str(r#"{"id":"1","username":"a"}"#).unwrap();
         assert_eq!(missing.phone, None);
@@ -5512,6 +5544,7 @@ mod tests {
             sequence: AtomicU64::new(0),
             refused_sessions: Mutex::new((0, String::new())),
             held: AtomicBool::new(false),
+            signed_in_at: None,
             message_search: Mutex::new(info::MessageSearch::default()),
             search_turn: Mutex::new(()),
             stream_gate: Mutex::new(()),

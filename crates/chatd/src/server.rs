@@ -542,7 +542,9 @@ impl Chat {
             for network in networks {
                 match chat.read_session(network) {
                     session::Stored::Found(session) => {
-                        match chat.connect(network, &session) {
+                        // A test's handed-over session may stand for one just signed in (#1121).
+                        let follows = if session::signed_in_a_moment_ago(network) { adapters::Follows::SignIn } else { adapters::Follows::Stored };
+                        match chat.connect(network, &session, follows) {
                             Ok(()) => settled.push(network),
                             Err(err) => {
                                 tracing::warn!("chatd: {}: {err}; keeping its cache", network.label());
@@ -605,13 +607,13 @@ impl Chat {
     }
 
     /// Starts an adapter for every account in a network's session.
-    fn connect(&self, network: Network, session: &str) -> Result<(), String> {
-        self.start_accounts(network, session, None)
+    fn connect(&self, network: Network, session: &str, follows: adapters::Follows) -> Result<(), String> {
+        self.start_accounts(network, session, None, follows)
     }
 
     /// Starts adapters from a session. `only` starts that account and leaves every other
-    /// adapter of the network running.
-    fn start_accounts(&self, network: Network, session: &str, only: Option<&str>) -> Result<(), String> {
+    /// adapter of the network running. `follows` says whether the person has just signed in.
+    fn start_accounts(&self, network: Network, session: &str, only: Option<&str>, follows: adapters::Follows) -> Result<(), String> {
         let mut started = false;
         for signed in adapters::accounts(network, session)? {
             if only.is_some_and(|id| signed.account != id) {
@@ -624,7 +626,7 @@ impl Chat {
             };
             let named = self.hub.store().set_account(&account, &signed.name, "");
             named.map_err(|err| err.to_string())?;
-            let adapter = adapters::start(account.clone(), &signed.session, self.hub.clone())?;
+            let adapter = adapters::start(account.clone(), &signed.session, self.hub.clone(), follows)?;
             // Insert and take the catch-ups under one hold, so an ask that arrives in
             // between is either queued here or delivered to the adapter, not dropped.
             let ready = {
@@ -884,6 +886,7 @@ impl Chat {
                     },
                     reconnecting: linked.is_some_and(|linked| linked.reconnecting),
                     required: linked.map_or_else(String::new, |linked| linked.required.clone()),
+                    ended_soon_after_sign_in: linked.is_some_and(|linked| linked.ended_soon_after_sign_in),
                     key: row.key,
                     name: row.name,
                     me: row.me,
@@ -4021,12 +4024,12 @@ impl Chat {
                 for id in &fresh_ids {
                     let key = AccountKey { network, account: id.clone() };
                     lock(&self.adapters).remove(&key);
-                    self.start_accounts(network, &session, Some(id))?;
+                    self.start_accounts(network, &session, Some(id), adapters::Follows::SignIn)?;
                 }
                 Ok(())
             } else {
                 lock(&self.adapters).retain(|account, _| account.network != network);
-                self.connect(network, &session)
+                self.connect(network, &session, adapters::Follows::SignIn)
             }
         });
         match started {
@@ -4073,7 +4076,7 @@ impl Chat {
         let started = session::save(Network::Slack, &merged).and_then(|()| {
             lock(&self.adapters).remove(&key);
             self.hub.set_required(&key, "");
-            self.start_accounts(Network::Slack, &merged, Some(account))
+            self.start_accounts(Network::Slack, &merged, Some(account), adapters::Follows::SignIn)
         });
         match started {
             Ok(()) => self.status(),
@@ -8397,7 +8400,7 @@ fn adopt(hub: &Arc<Hub>, adapters: &Adapters, network: Network, session: &str) -
             account: signed.account,
         };
         hub.store().set_account(&account, &signed.name, "").map_err(|err| err.to_string())?;
-        let adapter = adapters::start(account.clone(), &signed.session, hub.clone())?;
+        let adapter = adapters::start(account.clone(), &signed.session, hub.clone(), adapters::Follows::SignIn)?;
         lock(adapters).insert(account.clone(), adapter);
         started.push(account);
     }

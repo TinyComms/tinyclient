@@ -1130,6 +1130,8 @@ impl World {
             .env("TINYCLIENT_DISCORD_GATEWAY", format!("{}/?encoding=json&v=9", self.gateway))
             .env("TINYCLIENT_SESSION_DISCORD", json!({"token": TOKEN}).to_string())
             .env_remove("TINYCLIENT_SESSION_SLACK")
+            // A test may say the session was just signed in (#1121); the next one must not inherit that.
+            .env_remove("TINYCLIENT_TEST_SIGNED_IN_DISCORD")
             // The fake stands in for the CDN and the media proxy too: nothing here reaches Discord.
             .env("TINYCLIENT_DISCORD_CDN", format!("{}/media", self.api))
             .env("TINYCLIENT_MEDIA_HOSTS", "127.0.0.1")
@@ -1274,6 +1276,16 @@ impl World {
 
     fn link(&self) -> Link {
         self.status().0
+    }
+
+    /// Whether the account's status says Discord ended its session soon after a sign-in (#1121).
+    fn ended_soon_after_sign_in(&self) -> Option<bool> {
+        match self.ask(Request::Status) {
+            Response::Status { accounts, .. } => {
+                accounts.into_iter().find(|account| account.key == self.account()).map(|account| account.ended_soon_after_sign_in)
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     fn conversation(&self, id: &str) -> Conversation {
@@ -3157,6 +3169,41 @@ fn a_401_over_http_expires_the_account_too() {
     // The socket is given up as well, and nothing reconnects.
     sleep(Duration::from_secs(3));
     assert_eq!(world.discord.connections.load(Ordering::Relaxed), 1);
+}
+
+/// The session chatd is started with stands for one signed in a moment ago. What `sign_in` hands
+/// `adapters::start` is said here through a variable, because a sign-in through the helper keeps
+/// no session in a scratch directory, and so starts nothing (#1121).
+const SIGNED_IN_A_MOMENT_AGO: (&str, &str) = ("TINYCLIENT_TEST_SIGNED_IN_DISCORD", "1");
+
+#[test]
+fn a_session_discord_ends_soon_after_a_sign_in_is_said_so_in_the_status() {
+    let world = World::launch(&[SIGNED_IN_A_MOMENT_AGO], |_| {});
+    wait("the account to connect", || (world.link() == Link::Connected).then_some(()));
+    world.discord.control.lock().unwrap().send(Control::Close(4004)).unwrap();
+    wait("the account to expire", || (world.link() == Link::Expired).then_some(()));
+    assert_eq!(world.status().1, "Discord ended the session.", "the reason is the one it always was");
+    assert_eq!(world.ended_soon_after_sign_in(), Some(true), "the status says the session ended soon after the sign-in");
+}
+
+#[test]
+fn a_401_over_http_soon_after_a_sign_in_is_said_so_in_the_status_too() {
+    let world = World::launch(&[SIGNED_IN_A_MOMENT_AGO], |_| {});
+    wait("the account to connect", || (world.link() == Link::Connected).then_some(()));
+    world.discord.script("/channels/3002/messages", 401, json!({"message": "401: Unauthorized", "code": 0}));
+    world.send("3002", "1730000000000000010", "still there?", None);
+    wait("the account to expire", || (world.link() == Link::Expired).then_some(()));
+    assert_eq!(world.ended_soon_after_sign_in(), Some(true), "the status says the session ended soon after the sign-in");
+}
+
+#[test]
+fn a_stored_session_discord_ends_at_once_is_not_taken_for_one_ended_after_a_sign_in() {
+    // A restart into a dead token ends within seconds of its first use too, and nobody signed in.
+    let world = World::launch(&[], |_| {});
+    wait("the account to connect", || (world.link() == Link::Connected).then_some(()));
+    world.discord.control.lock().unwrap().send(Control::Close(4004)).unwrap();
+    wait("the account to expire", || (world.link() == Link::Expired).then_some(()));
+    assert_eq!(world.ended_soon_after_sign_in(), Some(false), "a stored session is not told of as a sign-in");
 }
 
 #[test]

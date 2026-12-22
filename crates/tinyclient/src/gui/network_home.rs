@@ -7,7 +7,7 @@
 //! without a window.
 
 use super::chrome::{self, End};
-use super::components::{button_with_icon, glyph, network_icon, scroll::scroll_page, tip, ButtonKind};
+use super::components::{button_with_icon, ended_soon_words, glyph, network_icon, scroll::scroll_page, tip, ButtonKind};
 use super::layout::{drags_window, TOP_BAR};
 use super::sidebar::inbox::{days_ago, Day};
 use super::sidebar::Mode;
@@ -15,7 +15,7 @@ use super::state::{Shell, Snapshot};
 use super::theme::{self, Type};
 use crate::client::ask;
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, MouseButton, SharedString, Window};
-use protocol::{CallSupport, Conversation, ConversationKind, EventStatus, Key, Link, Network, Request, Response, Special};
+use protocol::{AccountStatus, CallSupport, Conversation, ConversationKind, EventStatus, Key, Link, Network, Request, Response, Special};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -195,6 +195,24 @@ fn happening(rows: &[Rc<Conversation>]) -> Vec<Live> {
     live
 }
 
+/// What the header says of an account that is not connected, or `None` when it is.
+fn account_trouble(account: &AccountStatus) -> Option<String> {
+    if !account.required.is_empty() {
+        return Some(account.required.clone());
+    }
+    match account.link {
+        Link::Connected => None,
+        Link::Offline if account.reconnecting => Some(format!("Reconnecting {}…", account.name)),
+        Link::Offline => Some(format!("{} is offline", account.name)),
+        // Ended within a minute of the sign-in that made it: said so, and no cause (#1121).
+        Link::Expired if account.ended_soon_after_sign_in => {
+            Some(ended_soon_words(account.key.network.label(), &format!("{}'s session", account.name)))
+        }
+        Link::Expired => Some(format!("{} was signed out by the network. Sign in again from Settings.", account.name)),
+        Link::SignedOut => Some(format!("{} is signed out", account.name)),
+    }
+}
+
 // ---- The window ----------------------------------------------------------------------------
 
 impl Shell {
@@ -292,18 +310,7 @@ impl Shell {
                 ),
         );
         for account in &accounts {
-            let words = if !account.required.is_empty() {
-                Some(account.required.clone())
-            } else {
-                match account.link {
-                    Link::Connected => None,
-                    Link::Offline if account.reconnecting => Some(format!("Reconnecting {}…", account.name)),
-                    Link::Offline => Some(format!("{} is offline", account.name)),
-                    Link::Expired => Some(format!("{} was signed out by the network. Sign in again from Settings.", account.name)),
-                    Link::SignedOut => Some(format!("{} is signed out", account.name)),
-                }
-            };
-            if let Some(words) = words {
+            if let Some(words) = account_trouble(account) {
                 header = header.child(
                     div()
                         .flex()
@@ -633,6 +640,24 @@ mod tests {
 
     fn ids(rows: &[Rc<Conversation>]) -> Vec<&str> {
         rows.iter().map(|c| c.key.id.as_str()).collect()
+    }
+
+    #[test]
+    fn an_expired_account_whose_session_ended_soon_after_a_sign_in_is_said_so_in_the_header() {
+        let mut account: AccountStatus = serde_json::from_value(serde_json::json!({
+            "key": {"network": "discord", "account": "1000"}, "name": "Fernhill", "link": "expired", "attention": 0, "unread": false
+        }))
+        .unwrap();
+        // Expired the ordinary way: today's words, to the letter.
+        assert_eq!(account_trouble(&account).as_deref(), Some("Fernhill was signed out by the network. Sign in again from Settings."));
+        account.ended_soon_after_sign_in = true;
+        assert_eq!(
+            account_trouble(&account).as_deref(),
+            Some("Discord ended Fernhill's session within a minute of the sign-in. Signing in again at once usually ends the same way, and each attempt looks to Discord like a stolen token.")
+        );
+        // Only with `Expired`: an account that is up says nothing of a sign-in.
+        account.link = Link::Connected;
+        assert_eq!(account_trouble(&account), None);
     }
 
     #[test]
