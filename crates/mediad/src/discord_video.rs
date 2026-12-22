@@ -2145,10 +2145,12 @@ mod tests {
         for road in 0..24usize {
             let mut w = watched(false);
             let now = Instant::now();
-            // Before which tick each hole is filled; one past the last tick means never.
-            let (fill15, rest) = (road % 4, road / 4);
-            let (fill13, rest) = (rest % 3, rest / 3);
-            let fill11 = rest % 2;
+            // Before which tick each hole is filled, counted from the first: 11 before the first
+            // or never (1); 13 before the first or the second, or never (2); 15 before any of
+            // the three, or never (3).
+            let fill15 = road % 4;
+            let fill13 = (road / 4) % 3;
+            let fill11 = (road / 12) % 2;
             let tick = [
                 now + life,
                 now + Duration::from_millis(50) + life,
@@ -2165,11 +2167,13 @@ mod tests {
             );
             let mut expected = vec![10, 12, 14, 16];
             for (stage, at) in tick.into_iter().enumerate() {
-                if fill11 == stage {
+                // A hole is filled only while it is open: 11 is given up at the first tick, and
+                // 13 at the second.
+                if stage == 0 && fill11 == 0 {
                     fed(&mut w, 11, at);
                     expected.push(11);
                 }
-                if fill13 == stage {
+                if stage < 2 && fill13 == stage {
                     fed(&mut w, 13, at);
                     expected.push(13);
                 }
