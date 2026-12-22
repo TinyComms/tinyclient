@@ -7398,6 +7398,136 @@ mod tests {
         assert!(page.messages[1].outgoing);
     }
 
+    /// A page of the direct as the server lists it. `messages` is the body of its `messages` array.
+    fn page_of(messages: String) -> impl Fn(&str) -> Option<Vec<u8>> {
+        move |request| {
+            if request.starts_with("GET /v1/conversations/direct-1/messages?") && request.contains("limit=50") {
+                return Some(http(200, "OK", &format!(r#"{{"messages":[{messages}]}}"#)));
+            }
+            None
+        }
+    }
+
+    /// The server sends a reference as the quoted message's id and nothing else. From that page
+    /// alone, a reply names who was answered and the first words of the message.
+    #[test]
+    fn a_reply_on_a_page_names_the_message_it_answers() {
+        let long = "Bea wrote more than one line and Ada answers it. Bea wrote more than one line and Ada answers it. Bea wrote more than one line.";
+        let (_adapter, ctx, saved) = fixture(page_of(format!(
+            r#"{{"id":"q-1","author_id":"{PEER}","body":"{long}","created_at":"{WHEN}"}},{{"id":"r-1","author_id":"{ME}","body":"answering","reply_to":"q-1","created_at":"{WHEN}"}}"#
+        )));
+        load_page(&ctx, &saved, "direct-1", None, PAGE);
+        let quoted = ctx.stored_message("direct-1", "r-1").unwrap().unwrap().reply_to.expect("the reply keeps its reference");
+        assert_eq!(quoted.id, "q-1");
+        assert_eq!(quoted.sender, "Bea", "the reply names who was answered");
+        assert_eq!(quoted.snippet, long.chars().take(120).collect::<String>(), "the first 120 characters of the message answered");
+        assert_eq!(quoted.person, Some(ctx.key(PEER)), "the author's key");
+        assert!(!quoted.deleted);
+    }
+
+    /// The message answered is gone from the conversation and stays in the store as a tombstone.
+    #[test]
+    fn a_reply_to_a_message_deleted_in_the_store_says_so() {
+        let (_adapter, ctx, saved) = fixture(|_| None);
+        let mut gone = Message::plain("q-1", "Bea", "gone soon", rfc3339(WHEN).unwrap(), false);
+        gone.sender.id = PEER.to_owned();
+        ctx.message("direct-1", &gone).unwrap();
+        ctx.deleted_by_moderator("direct-1", "q-1").unwrap();
+        on_live(&ctx, &saved, &HashMap::new(), "message.created", &json!({
+            "conversation_id": "direct-1",
+            "message": {"id": "r-2", "author_id": ME, "body": "answering", "reply_to": "q-1", "created_at": WHEN}
+        }));
+        let quoted = ctx.stored_message("direct-1", "r-2").unwrap().unwrap().reply_to.expect("the reply keeps its reference");
+        assert_eq!(quoted, ReplyTo {
+            id: "q-1".to_owned(),
+            sender: "Bea".to_owned(),
+            snippet: String::new(),
+            person: Some(ctx.key(PEER)),
+            deleted: true,
+            thumb: None,
+            story: false,
+        });
+    }
+
+    /// The message answered was deleted while this device was away, so no live frame said so:
+    /// the page has its tombstone, and the store still the message as it was. The page says what
+    /// the server holds now.
+    #[test]
+    fn a_reply_to_a_message_deleted_while_this_device_was_away_is_said_so_by_the_page_and_not_by_the_stale_store() {
+        let (_adapter, ctx, saved) = fixture(page_of(format!(
+            r#"{{"id":"q-1","author_id":"{PEER}","body":"","deleted_at":"{WHEN}","created_at":"{WHEN}"}},{{"id":"r-1","author_id":"{ME}","body":"answering","reply_to":"q-1","created_at":"{WHEN}"}}"#
+        )));
+        let mut stale = Message::plain("q-1", "Bea", "still here when this device left", rfc3339(WHEN).unwrap(), false);
+        stale.sender.id = PEER.to_owned();
+        ctx.message("direct-1", &stale).unwrap();
+        load_page(&ctx, &saved, "direct-1", None, PAGE);
+        let quoted = ctx.stored_message("direct-1", "r-1").unwrap().unwrap().reply_to.expect("the reply keeps its reference");
+        assert_eq!((quoted.id.as_str(), quoted.deleted, quoted.snippet.as_str()), ("q-1", true, ""));
+    }
+
+    #[test]
+    fn a_reply_arriving_live_names_the_stored_message_it_answers() {
+        let (_adapter, ctx, saved) = fixture(|_| None);
+        let mut asked = Message::plain("q-1", "Bea", "is the kettle on?", rfc3339(WHEN).unwrap(), false);
+        asked.sender.id = PEER.to_owned();
+        ctx.message("direct-1", &asked).unwrap();
+        on_live(&ctx, &saved, &HashMap::new(), "message.created", &json!({
+            "conversation_id": "direct-1",
+            "message": {"id": "r-1", "author_id": ME, "body": "it is", "reply_to": "q-1", "created_at": WHEN}
+        }));
+        let reply = ctx.stored_message("direct-1", "r-1").unwrap().expect("the reply is stored");
+        assert_eq!(reply.reply_to, Some(ReplyTo {
+            id: "q-1".to_owned(),
+            sender: "Bea".to_owned(),
+            snippet: "is the kettle on?".to_owned(),
+            person: Some(ctx.key(PEER)),
+            deleted: false,
+            thumb: None,
+            story: false,
+        }));
+    }
+
+    /// A thread is filed under its own conversation and its root in the channel. A reply in the
+    /// thread that answers the root names it from the channel.
+    #[test]
+    fn a_reply_in_a_thread_names_its_root_that_is_stored_in_the_channel() {
+        let (_adapter, ctx, saved) = fixture(|request| {
+            if request.starts_with("GET /v1/conversations/chan-1/messages?") {
+                return Some(http(200, "OK", &json!({ "messages": [{
+                    "id": "root-1", "author_id": PEER, "body": "the topic", "created_at": WHEN
+                }]}).to_string()));
+            }
+            if request.starts_with("GET /v1/messages/root-1/thread?") {
+                return Some(http(200, "OK", &json!({ "messages": [{
+                    "id": "rep-1", "author_id": ME, "body": "answering", "reply_to": "root-1", "created_at": WHEN
+                }]}).to_string()));
+            }
+            None
+        });
+        let mut channel = ConversationRow::new("chan-1", ConversationKind::Channel, "general");
+        channel.space = Some(SPACE.to_owned());
+        ctx.conversation(&channel).unwrap();
+        fetch_page(&ctx, &saved, "chan-1", None, 50).unwrap();
+        fetch_page(&ctx, &saved, "chan-1:root-1", None, 50).unwrap();
+        let quoted = ctx.stored_message("chan-1:root-1", "rep-1").unwrap().unwrap().reply_to.expect("the reply keeps its reference");
+        assert_eq!((quoted.id.as_str(), quoted.sender.as_str(), quoted.snippet.as_str()), ("root-1", "Bea", "the topic"));
+    }
+
+    /// The server sends the id alone. A reference that comes as an object with nothing but that
+    /// id reads as the bare id does.
+    #[test]
+    fn a_reference_sent_as_an_object_with_only_an_id_reads_as_the_bare_id() {
+        let (_adapter, ctx, saved) = fixture(page_of(format!(
+            r#"{{"id":"q-1","author_id":"{PEER}","body":"first","created_at":"{WHEN}"}},{{"id":"r-bare","author_id":"{ME}","body":"second","reply_to":"q-1","created_at":"{WHEN}"}},{{"id":"r-object","author_id":"{ME}","body":"third","reply_to":{{"id":"q-1"}},"created_at":"{WHEN}"}}"#
+        )));
+        load_page(&ctx, &saved, "direct-1", None, PAGE);
+        let bare = ctx.stored_message("direct-1", "r-bare").unwrap().unwrap().reply_to.expect("a bare id is a reference");
+        let object = ctx.stored_message("direct-1", "r-object").unwrap().unwrap().reply_to.expect("an object with an id is a reference");
+        assert_eq!(object, bare, "the object reads as the bare id does");
+        assert_eq!(bare.sender, "Bea", "and both name who was answered");
+        assert_eq!(bare.snippet, "first");
+    }
+
     #[test]
     fn a_reply_names_who_was_answered_and_only_a_deleted_original_reads_as_deleted() {
         let (_adapter, ctx, saved) = fixture(move |request| {

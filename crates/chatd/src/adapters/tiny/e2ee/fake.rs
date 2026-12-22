@@ -1686,6 +1686,77 @@ fn reloading_encrypted_history_keeps_folded_reactions_and_custom_emoji() {
     lock(devices()).remove(&(saved_bea.base_url.clone(), saved_bea.user_id.clone()));
 }
 
+/// A reply in an encrypted conversation carries its reference inside the envelope, as an id.
+/// It still names who was answered, the same while the message answered is only on the page and
+/// once it is stored too.
+#[test]
+fn a_sealed_reply_names_the_message_it_answers() {
+    let fake = Fake::start(0);
+    let mut ada = device(&fake, ADA, "reply-ada");
+    let mut bea = device(&fake, BEA, "reply-bea");
+    ada.sync(CONVERSATION).unwrap();
+    bea.sync(CONVERSATION).unwrap();
+    ada.sync(CONVERSATION).unwrap();
+    let first = id_of(
+        &ada.post(CONVERSATION, "c-1", Kind::Message, None, &Envelope::message("hello Bea"), &[])
+            .unwrap(),
+    );
+    let mut answering = Envelope::message("answering that");
+    answering.reply_to = Some(first.clone());
+    let answer = id_of(
+        &ada.post(CONVERSATION, "c-2", Kind::Message, None, &answering, &[])
+            .unwrap(),
+    );
+
+    let saved_bea = bea.saved.clone();
+    let shared = Arc::new(Mutex::new(bea));
+    lock(devices()).insert(
+        (saved_bea.base_url.clone(), saved_bea.user_id.clone()),
+        Arc::clone(&shared),
+    );
+    let hub = Arc::new(crate::hub::Hub::new(
+        crate::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+    ));
+    let account = protocol::AccountKey {
+        network: protocol::Network::Tiny,
+        account: saved_bea.user_id.clone(),
+    };
+    let (_adapter, ctx, _inbox) = crate::adapters::local(account.clone(), hub);
+    let mut row = crate::store::ConversationRow::new(
+        CONVERSATION,
+        protocol::ConversationKind::Direct,
+        "Ada",
+    );
+    row.encryption = protocol::Encryption::EndToEnd;
+    ctx.hub.store().upsert_conversation(&account, &row).unwrap();
+    let live = super::super::live::Live::new().unwrap();
+    // The first fetch finds the message answered on the page alone; the second, there and stored.
+    for round in ["the page alone", "the page and the store"] {
+        super::super::messages::serve(
+            &ctx,
+            &saved_bea,
+            &live,
+            crate::adapters::Command::Backfill(CONVERSATION.to_owned()),
+        );
+        let said = ctx
+            .stored_message(CONVERSATION, &first)
+            .unwrap()
+            .expect("the message answered is stored");
+        let quoted = ctx
+            .stored_message(CONVERSATION, &answer)
+            .unwrap()
+            .expect("the reply is stored")
+            .reply_to
+            .expect("the sealed reply keeps its reference");
+        assert_eq!(quoted.id, first, "it answers the first message");
+        assert_eq!(quoted.snippet, "hello Bea", "the snippet comes from {round}");
+        assert_eq!(quoted.sender, said.sender.name, "the sender comes from {round}");
+        assert_eq!(quoted.person, Some(ctx.key(&said.sender.id)), "the author's key comes from {round}");
+        assert!(!quoted.deleted);
+    }
+    lock(devices()).remove(&(saved_bea.base_url.clone(), saved_bea.user_id.clone()));
+}
+
 #[test]
 fn e2ee_required_reaction_upgrades_row_and_retries_sealed_when_device_ready() {
     let fake = Fake::start(0);
