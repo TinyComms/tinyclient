@@ -16,8 +16,8 @@ use super::wire::{
     MessageRequestAction, OwnCard, Peer, PersonProfile, Pointer, Quote, QuotedAttachment, SafetyNumber, Sticker,
     StickerEntry, StickerPackInfo, StorageAccount, StorageContact, StorageGroup, StorageSnapshot, StorageStickerPack,
     StoryContext,
-    StoryDistributionList, StoryMessageData, StoryText, Text, TransferOutcome, TransferProgress, TurnServer, Wire, LONG_TEXT,
-    TEXT_LIMIT,
+    StoryDistributionList, StoryMessageData, StoryText, Text, Timer, TransferOutcome, TransferProgress, TurnServer, Wire,
+    LONG_TEXT, TEXT_LIMIT,
 };
 use super::{group_delta, GroupRevisions, GroupSnap, GroupStep, MemberSnap, Saved};
 use futures::StreamExt;
@@ -579,6 +579,33 @@ async fn carry_text(manager: &Signal, text: String, at: u64) -> Result<(String, 
         return Ok((head.to_owned(), vec![pointer]));
     }
     Ok((text, Vec::new()))
+}
+
+/// Which of the wire loop's two roads a send takes.
+#[derive(Debug, PartialEq, Eq)]
+enum Road {
+    /// `Session::send` on the wire loop itself: nothing is uploaded, and the loop is free at once.
+    Inline,
+    /// A spawned arm of the loop: it uploads off the loop and hands what it built to
+    /// `ready_sends`, which sends it only while the window still waits.
+    Spawned,
+}
+
+/// The road a send takes, said once: the wire loop picks its arm by it and `Wire::send` waits
+/// by it. A body that uploads goes off the loop; a body that uploads nothing stays on it.
+fn road_of(_body: &Body) -> Road {
+    Road::Inline
+}
+
+/// How long the caller of `Wire::send` waits for `body`: an answer, or an upload and then a send.
+fn wait_for(_body: &Body) -> Duration {
+    ANSWER
+}
+
+/// The message that carries `sticker`: the quote it answers, its timer, the group it goes to,
+/// and when. Made here for both roads of the wire loop, so they cannot differ.
+fn sticker_message(_sticker: data_message::Sticker, _quote: Option<Quote>, _timer: Timer, _group_v2: Option<GroupContextV2>, _at: u64) -> ContentBody {
+    ContentBody::DataMessage(DataMessage::default())
 }
 
 impl Real {
@@ -5446,6 +5473,155 @@ mod tests {
         closed.store(true, Ordering::Release);
         drop(rx);
         assert!(reply.is_closed());
+    }
+
+    /// A file as a send carries it.
+    fn file() -> super::super::wire::File {
+        super::super::wire::File {
+            name: "photo.jpg".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            bytes: vec![0xff, 0xd8, 0xff],
+            width: 0,
+            height: 0,
+            thumb: Vec::new(),
+            blurhash: None,
+            gif: false,
+            voice: false,
+        }
+    }
+
+    /// Files, with no caption.
+    fn files() -> Body {
+        Body::Files { text: String::new(), quote: None, ranges: Vec::new(), files: vec![file()], timer: Timer::default() }
+    }
+
+    /// A message's text, with the previews a link leaves beside it.
+    fn text(text: &str, previews: Vec<LinkPreview>) -> Body {
+        Body::Text { text: text.to_owned(), quote: None, ranges: Vec::new(), timer: Timer::default(), previews }
+    }
+
+    /// An edit of the message sent at 1, to say `text`.
+    fn edit(text: &str) -> Body {
+        Body::Edit { target: 1, text: text.to_owned(), ranges: Vec::new(), timer: Timer::default() }
+    }
+
+    /// A link preview, with a picture or without one.
+    fn preview(image: Option<Vec<u8>>) -> LinkPreview {
+        LinkPreview { url: "https://example.com/".to_owned(), image, ..LinkPreview::default() }
+    }
+
+    /// A sticker of an installed pack, with `bytes` or with none.
+    fn sticker(bytes: Vec<u8>) -> Body {
+        Body::Sticker {
+            pack_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            pack_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            sticker_id: 7,
+            emoji: "frog".to_owned(),
+            bytes,
+            content_type: "image/webp".to_owned(),
+            quote: None,
+            timer: Timer::default(),
+        }
+    }
+
+    /// A sticker as a message carries it once its bytes are on Signal.
+    fn uploaded_sticker() -> data_message::Sticker {
+        data_message::Sticker {
+            pack_id: Some(vec![0x11; 16]),
+            pack_key: Some(vec![0x22; 32]),
+            sticker_id: Some(7),
+            data: Some(presage::proto::AttachmentPointer { content_type: Some("image/webp".to_owned()), ..Default::default() }),
+            emoji: Some("frog".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_send_that_uploads_takes_a_spawned_arm_of_the_wire_loop() {
+        let long_text = "x".repeat(2_049);
+        assert_eq!(road_of(&files()), Road::Spawned);
+        assert_eq!(road_of(&text(&long_text, vec![])), Road::Spawned);
+        assert_eq!(road_of(&text("Dear all", vec![preview(Some(vec![0xff, 0xd8]))])), Road::Spawned);
+        assert_eq!(road_of(&edit(&long_text)), Road::Spawned);
+        assert_eq!(road_of(&sticker(vec![0x52, 0x49, 0x46, 0x46])), Road::Spawned);
+    }
+
+    #[test]
+    fn a_send_that_uploads_nothing_stays_on_the_wire_loop() {
+        let aci = "9d0652a3-dcc3-4d11-975f-74d61598733f";
+        // A text that fits a body: with no preview, and with previews that carry no picture.
+        assert_eq!(road_of(&text("Dear all", vec![])), Road::Inline);
+        assert_eq!(road_of(&text("Dear all", vec![preview(None), preview(Some(Vec::new()))])), Road::Inline);
+        assert_eq!(road_of(&edit("Dear all")), Road::Inline);
+        // A sticker with no bytes.
+        assert_eq!(road_of(&sticker(Vec::new())), Road::Inline);
+        // Everything else `Body` has.
+        assert_eq!(road_of(&Body::React { author: aci.to_owned(), target: 1, emoji: "thumbsup".to_owned(), remove: false }), Road::Inline);
+        assert_eq!(road_of(&Body::Delete { target: 1 }), Road::Inline);
+        assert_eq!(road_of(&Body::Timer { timer: Timer::default() }), Road::Inline);
+        assert_eq!(road_of(&Body::DeleteForMe { author: aci.to_owned(), target: 1 }), Road::Inline);
+        assert_eq!(
+            road_of(&Body::Poll { question: "Noon or one?".to_owned(), options: vec!["Noon".to_owned(), "One".to_owned()], multiple: false, timer: Timer::default() }),
+            Road::Inline
+        );
+        assert_eq!(road_of(&Body::PollVote { author: aci.to_owned(), target: 1, indexes: vec![0], serial: 1 }), Road::Inline);
+        assert_eq!(road_of(&Body::PollEnd { target: 1 }), Road::Inline);
+        assert_eq!(road_of(&Body::Contact { contact: protocol::SharedContact::default(), timer: Timer::default() }), Road::Inline);
+        assert_eq!(road_of(&Body::Pin { author: aci.to_owned(), target: 1, duration_secs: None }), Road::Inline);
+        assert_eq!(road_of(&Body::Unpin { author: aci.to_owned(), target: 1 }), Road::Inline);
+        assert_eq!(
+            road_of(&Body::StoryReply { story_author: aci.to_owned(), story_sent: 1, text: "Nice".to_owned(), ranges: Vec::new(), timer: Timer::default() }),
+            Road::Inline
+        );
+        assert_eq!(road_of(&Body::StoryReact { story_author: aci.to_owned(), story_sent: 1, emoji: "thumbsup".to_owned(), remove: false }), Road::Inline);
+        // A story with text only. One with a photo uploads it on the loop, as a sticker did
+        // before: nothing passes a file today, and #1144 has it.
+        assert_eq!(
+            road_of(&Body::PostStory { recipients: vec![aci.to_owned()], group_id: None, text: Some(StoryText::default()), file: None, allows_replies: false }),
+            Road::Inline
+        );
+        assert_eq!(road_of(&Body::Call(CallSignal::Busy { id: 1 })), Road::Inline);
+        assert_eq!(road_of(&Body::GroupCallUpdate { era_id: None }), Road::Inline);
+    }
+
+    #[test]
+    fn the_wait_follows_the_road() {
+        let long_text = "x".repeat(2_049);
+        // What uploads waits for an upload, whatever kind of send it is.
+        assert_eq!(wait_for(&files()), SEND_UPLOAD_TIMEOUT);
+        assert_eq!(wait_for(&text(&long_text, vec![])), SEND_UPLOAD_TIMEOUT);
+        assert_eq!(wait_for(&text("Dear all", vec![preview(Some(vec![0xff, 0xd8]))])), SEND_UPLOAD_TIMEOUT);
+        assert_eq!(wait_for(&edit(&long_text)), SEND_UPLOAD_TIMEOUT);
+        assert_eq!(wait_for(&sticker(vec![0x52, 0x49, 0x46, 0x46])), SEND_UPLOAD_TIMEOUT);
+        // The rest waits for an answer, and no longer.
+        assert_eq!(wait_for(&text("Dear all", vec![])), ANSWER);
+        assert_eq!(wait_for(&edit("Dear all")), ANSWER);
+        assert_eq!(wait_for(&sticker(Vec::new())), ANSWER);
+    }
+
+    #[test]
+    fn a_sticker_message_is_its_sticker_and_what_every_message_carries_and_nothing_else() {
+        let at: u64 = 1_700_000_000_000;
+        let group_v2 = GroupContextV2 { master_key: Some(vec![0x33; 32]), revision: Some(4), group_change: None };
+        let ContentBody::DataMessage(message) = sticker_message(uploaded_sticker(), None, Timer { seconds: 60, version: 2 }, Some(group_v2.clone()), at) else {
+            panic!("a sticker goes as a data message");
+        };
+        let mut expected = DataMessage::default();
+        expected.sticker = Some(uploaded_sticker());
+        expected.timestamp = Some(at);
+        expected.group_v2 = Some(group_v2);
+        expected.expire_timer = Some(60);
+        expected.expire_timer_version = Some(2);
+        assert_eq!(message, expected);
+
+        // The message it answers is quoted on it; with no timer and no group, neither is on it.
+        let quote = Quote { sent: 5, author: "9d0652a3-dcc3-4d11-975f-74d61598733f".to_owned(), text: "See this".to_owned(), ..Quote::default() };
+        let ContentBody::DataMessage(answer) = sticker_message(uploaded_sticker(), Some(quote), Timer::default(), None, at) else {
+            panic!("a sticker goes as a data message");
+        };
+        let quote = answer.quote.expect("the message answered is quoted");
+        assert_eq!((quote.id, quote.text, quote.author_aci), (Some(5), Some("See this".to_owned()), Some("9d0652a3-dcc3-4d11-975f-74d61598733f".to_owned())));
+        assert_eq!(answer.sticker, Some(uploaded_sticker()));
+        assert_eq!((answer.group_v2, answer.expire_timer, answer.expire_timer_version), (None, None, None));
     }
 
     /// Seals `plain` the way the Storage Service keeps an item: `iv (12 bytes) || ciphertext || tag`.
