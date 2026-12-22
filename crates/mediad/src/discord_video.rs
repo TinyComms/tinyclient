@@ -16,7 +16,7 @@ use crate::session::{lock, Controls};
 use crate::video::{Rates, Received, Track, Video, VideoCodec, Wants, Word};
 use crate::{av1, h264, hear::Ear, opus, out, rt, share_audio, vp8, FRAME, FRAME_SAMPLES};
 use protocol::{MediaResponse, PictureKind, WatchSize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -164,6 +164,118 @@ fn pli_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= PLI_EVERY)
 }
 
+/// An RTCP Generic NACK (RFC 4585 §6.2.1: PT 205, FMT 1) from `ours` about the stream `media`:
+/// the packets `missing`, each named by its 16-bit sequence number. The 8-byte header stays
+/// clear; the media SSRC and the (pid, blp) pairs are sealed behind it, as a keyframe request
+/// is; the nonce counter follows.
+fn lost_packets(cipher: &Cipher, ours: u32, media: u32, missing: &[u16]) -> Option<Vec<u8>> {
+    let _ = (cipher, ours, media, missing);
+    None
+}
+
+/// `missing`, in order, as the (pid, blp) pairs of a Generic NACK: a pid names one packet, and
+/// bit `i` of its blp the packet `pid + i + 1` (RFC 4585 §6.2.1).
+fn missing_packets(missing: &[u16]) -> Vec<(u16, u16)> {
+    let _ = missing;
+    Vec::new()
+}
+
+/// A hole is left alone this long before it is first asked for, so that a packet which was only
+/// reordered has time to come: 60 ms, as long as the audio playout holds for the same reason
+/// (`jitter::START`), and three of the loop's 20 ms ticks. Too long holds every real loss back
+/// from the decoder for nothing; too short asks for packets that were only reordered, and the
+/// sender sends each of them twice.
+const REORDER_WINDOW: Duration = Duration::from_millis(60);
+
+/// How often a hole that is still open is asked for again: 100 ms, about one round trip to a
+/// voice server. Shorter asks again before the first retransmission can have arrived; longer
+/// gives a lost packet up before it has been tried.
+const RETRY_EVERY: Duration = Duration::from_millis(100);
+
+/// The most times one hole is asked for. After the last ask one more [`RETRY_EVERY`] is waited
+/// for its repair, so a hole is held at most 360 ms in all, and a picture does not stand still
+/// for a packet that is not coming.
+const MAX_ASKS: u8 = 3;
+
+/// A hole further back than this, in packets, is never asked for: a sender keeps only its last
+/// packets to retransmit. This client's own sending side keeps 128 ([`History`]); what Discord's
+/// senders keep is not written in this repository, so 128 is a choice, made to match our own.
+/// The hole is still waited on, in case its packet was only very late, until the buffer's bound.
+const ASK_BACK: i64 = 128;
+
+/// The most packets one stream holds ahead of a hole, and the most bytes. What waits is what came
+/// after the oldest hole, so this is how far behind a stream may be held for one packet. 192 is
+/// a few frames of a Go Live at its worst; the bound gives up the oldest hole first.
+const HOLD_PACKETS: usize = 192;
+const HOLD_BYTES: usize = 256 << 10;
+
+/// A jump this large in sequence numbers is a new stream on the same SSRC: nothing between is
+/// asked for, and nothing of the old stream is kept.
+const RESTART: i64 = 1000;
+
+/// A packet held ahead of a hole, as the assembler will take it.
+struct Packet {
+    sequence: u16,
+    timestamp: u32,
+    marker: bool,
+    payload: Vec<u8>,
+}
+
+/// A packet that did not arrive when its neighbours did.
+struct Hole {
+    /// When the packet after it arrived.
+    since: Instant,
+    /// How many times it has been asked for.
+    asks: u8,
+}
+
+/// One stream's holes, and the packets that came after them, waiting. Sequence numbers are
+/// unwrapped so that 65535 is followed by 65536.
+#[derive(Default)]
+struct Receive {
+    /// Whose stream, and what it carries: what a held packet needs to go on.
+    user: String,
+    codec: VideoCodec,
+    /// The newest sequence number seen, unwrapped.
+    newest: Option<i64>,
+    /// The sequence number the assembler takes next.
+    next: i64,
+    waiting: BTreeMap<i64, Packet>,
+    holes: BTreeMap<i64, Hole>,
+    held_bytes: usize,
+}
+
+impl Receive {
+    /// A packet arrived at `now`. Gives the packets the assembler takes now, in order.
+    fn push(&mut self, sequence: u16, timestamp: u32, marker: bool, payload: &[u8], now: Instant) -> Vec<Packet> {
+        let _ = (sequence, timestamp, marker, payload, now);
+        Vec::new()
+    }
+
+    /// Asks for what is still missing: the holes to ask for now, and the packets whose hole was
+    /// given up, in order.
+    fn due(&mut self, now: Instant) -> (Vec<u16>, Vec<Packet>) {
+        let _ = now;
+        (Vec::new(), Vec::new())
+    }
+
+    /// Packets held ahead of a hole.
+    fn held(&self) -> usize {
+        0
+    }
+
+    /// Bytes held ahead of a hole.
+    fn held_bytes(&self) -> usize {
+        0
+    }
+
+    /// The holes still open, in order.
+    #[cfg(test)]
+    fn holes(&self) -> Vec<u16> {
+        Vec::new()
+    }
+}
+
 fn frame_is_key(codec: VideoCodec, frame: &[u8]) -> bool {
     match codec {
         VideoCodec::H264 => h264::is_key(frame),
@@ -203,6 +315,8 @@ pub struct Drive {
     next_slot: usize,
     /// Remote sources dropped because this leg hit its concurrent decode ceiling.
     refused: Vec<(String, PictureKind)>,
+    /// What each remote stream is missing, and the packets that came ahead of it.
+    streams: HashMap<u32, Receive>,
     last_prune: Instant,
     /// Last share config version announced to the gateway.
     announced_version: u64,
@@ -250,6 +364,7 @@ impl Drive {
             free_slots: Vec::new(),
             next_slot: 0,
             refused: Vec::new(),
+            streams: HashMap::new(),
             last_prune: Instant::now(),
             announced_version: picture::share_config_version(),
             user_id,
@@ -337,6 +452,41 @@ impl Drive {
         };
         self.assemble(packet.ssrc, &remote.user_id, codec, packet.sequence, packet.timestamp, packet.marker, &packet.payload, dave);
         true
+    }
+
+    /// One primary packet of a stream, at `now`: held ahead of a hole, or given to the assembler.
+    /// Gives the sequence numbers the assembler took, in order.
+    #[allow(clippy::too_many_arguments)]
+    fn receive(&mut self, ssrc: u32, user: &str, codec: VideoCodec, sequence: u16, timestamp: u32, marker: bool, payload: &[u8], dave: &Mutex<Dave>, now: Instant) -> Vec<u16> {
+        let _ = (ssrc, user, codec, sequence, timestamp, marker, payload, dave, now);
+        Vec::new()
+    }
+
+    /// Asks for every packet a stream has been missing for longer than the reorder window, and
+    /// gives the assembler what waited on a hole that was given up.
+    fn ask_missing(&mut self, opener: &Cipher, dave: &Mutex<Dave>, socket: &UdpSocket, now: Instant) {
+        let _ = (opener, dave, socket, now);
+    }
+
+    /// The holes one stream still waits on, in order.
+    #[cfg(test)]
+    fn holes(&self, ssrc: u32) -> Vec<u16> {
+        let _ = ssrc;
+        Vec::new()
+    }
+
+    /// Packets one stream holds ahead of a hole.
+    #[cfg(test)]
+    fn held(&self, ssrc: u32) -> usize {
+        let _ = ssrc;
+        0
+    }
+
+    /// Bytes one stream holds ahead of a hole.
+    #[cfg(test)]
+    fn held_bytes(&self, ssrc: u32) -> usize {
+        let _ = ssrc;
+        0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -456,6 +606,12 @@ impl Drive {
     /// the control is only reported here: nothing is sent in that same turn, because the
     /// announcement has to be on the wire first.
     pub fn tick(&mut self, opener: &Cipher, dave: &Mutex<Dave>, socket: &UdpSocket, report: &Sender<FromMedia>) {
+        self.tick_at(opener, dave, socket, report, Instant::now());
+    }
+
+    /// [`Drive::tick`] at a given time.
+    fn tick_at(&mut self, opener: &Cipher, dave: &Mutex<Dave>, socket: &UdpSocket, report: &Sender<FromMedia>, now: Instant) {
+        let _ = now;
         self.prune_vanished();
         self.ask_keys(opener, socket);
         if !self.can_send {
@@ -876,5 +1032,367 @@ mod tests {
         assert!(pli_due(None, now));
         assert!(!pli_due(Some(now), now + Duration::from_millis(100)));
         assert!(pli_due(Some(now), now + PLI_EVERY));
+    }
+
+    #[test]
+    fn a_nack_names_the_stream_and_opens_with_the_transport_key() {
+        let cipher = Cipher::new(rtp::AES_GCM, &[7u8; 32]).unwrap();
+        let datagram = lost_packets(&cipher, 0x0102_0304, 0x0a0b_0c0d, &[11, 14, 16, 18, 40]).unwrap();
+        // Two pairs, so the length is two words more than the header's own two.
+        assert_eq!(&datagram[..8], [0x81, 205, 0, 4, 1, 2, 3, 4]);
+        let end = datagram.len() - 4;
+        let counter = datagram[end..].try_into().unwrap();
+        let plain = cipher.open_aad(counter, &datagram[..8], &datagram[8..end]).unwrap();
+        assert_eq!(plain, [0x0a, 0x0b, 0x0c, 0x0d, 0, 11, 0, 0x54, 0, 40, 0, 0]);
+    }
+
+    #[test]
+    fn missing_packets_are_packed_as_pid_and_blp() {
+        assert!(missing_packets(&[]).is_empty());
+        assert_eq!(missing_packets(&[11]), [(11, 0)]);
+        assert_eq!(missing_packets(&[11, 12, 13]), [(11, 0b11)]);
+        // Bit i of the blp is pid + i + 1: 14, 16 and 18 under 11.
+        assert_eq!(missing_packets(&[11, 14, 16, 18]), [(11, 0x54)]);
+        assert_eq!(missing_packets(&[11, 27]), [(11, 1 << 15)]);
+        // Seventeen past the pid is a pid of its own.
+        assert_eq!(missing_packets(&[11, 28]), [(11, 0), (28, 0)]);
+    }
+
+    /// The far end of a watched stream: the voice server's socket, the transport key, and a
+    /// drive that receives, as a Go Live watcher does.
+    struct Watched {
+        drive: Drive,
+        /// Ours: what the drive sends on.
+        near: UdpSocket,
+        /// The voice server's: what it reads the drive's requests from.
+        far: UdpSocket,
+        cipher: Cipher,
+        dave: Arc<Mutex<Dave>>,
+        /// Our SSRC, which signs an RTCP message.
+        ours: u32,
+    }
+
+    /// The remote member's video SSRC.
+    const MEDIA: u32 = 5001;
+    /// The RTX SSRC op 12 names for it.
+    const REPAIR: u32 = 5002;
+    /// The member's other simulcast layer, on the same call.
+    const OTHER_LAYER: u32 = 5003;
+    /// The user behind `MEDIA`.
+    const THEM: &str = "333";
+
+    fn watched(can_send: bool) -> Watched {
+        let (near, far) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
+        near.connect(far.local_addr().unwrap()).unwrap();
+        far.connect(near.local_addr().unwrap()).unwrap();
+        let cipher = Cipher::new(rtp::AES_GCM, &[7u8; 32]).unwrap();
+        let ours = 0x0102_0304;
+        let remote = |_ssrc: u32, repair_of: Option<u32>, rid: &str| Remote { user_id: THEM.into(), repair_of, rid: rid.into(), quality: 100, active: true };
+        let videos = HashMap::from([
+            (MEDIA, remote(MEDIA, None, "100")),
+            (REPAIR, remote(REPAIR, Some(MEDIA), "100")),
+            (OTHER_LAYER, remote(OTHER_LAYER, None, "50")),
+        ]);
+        let drive = Drive::new(
+            Arc::new(Controls::default()),
+            "222".into(),
+            Arc::new(Mutex::new(videos)),
+            Arc::new(AtomicBool::new(false)),
+            Some(Pipe::with_rid(cipher.clone(), ours, ours + 1, "100")),
+            true,
+            can_send,
+        );
+        Watched { drive, near, far, cipher, dave: Arc::new(Mutex::new(Dave::new(222, 900))), ours }
+    }
+
+    /// One VP8 packet of `ssrc` arrived at `now`, with a payload descriptor that is cut short: the
+    /// assembler takes the packet and makes no frame of it, so nothing is decoded or painted
+    /// here, and no keyframe request mixes with the requests under test. Gives what the
+    /// assembler took.
+    fn arrived(w: &mut Watched, ssrc: u32, sequence: u16, now: Instant) -> Vec<u16> {
+        w.drive.receive(ssrc, THEM, VideoCodec::Vp8, sequence, 90_000, true, &[0x90], &w.dave, now)
+    }
+
+    /// One packet of `MEDIA`.
+    fn fed(w: &mut Watched, sequence: u16, now: Instant) -> Vec<u16> {
+        arrived(w, MEDIA, sequence, now)
+    }
+
+    /// One RTCP message as the parser in `Drive::rtcp` reads it: who signed it, the stream it is
+    /// about, and its (pid, blp) pairs. `None` when nothing was written.
+    fn asked(w: &Watched) -> Option<(u32, u32, Vec<(u16, u16)>)> {
+        w.far.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut datagram = [0u8; 2048];
+        let len = w.far.recv(&mut datagram).ok()?;
+        let datagram = &datagram[..len];
+        assert_eq!(&datagram[..2], [0x81, 205], "a Generic NACK: version 2, FMT 1, PT 205");
+        let words = u16::from_be_bytes([datagram[2], datagram[3]]);
+        // The length counts the header and the sealed body; the tag and the counter follow.
+        assert_eq!(datagram.len(), 4 * (usize::from(words) + 1) + 16 + 4, "the length counts the whole packet, less one word");
+        let end = datagram.len() - 4;
+        let counter = datagram[end..].try_into().unwrap();
+        let plain = w.cipher.open_aad(counter, &datagram[..8], &datagram[8..end]).expect("sealed with the transport key");
+        let from = u32::from_be_bytes([datagram[4], datagram[5], datagram[6], datagram[7]]);
+        let media = u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]);
+        let pairs = plain[4..]
+            .chunks_exact(4)
+            .map(|pair| (u16::from_be_bytes([pair[0], pair[1]]), u16::from_be_bytes([pair[2], pair[3]])))
+            .collect();
+        Some((from, media, pairs))
+    }
+
+    /// Every request the drive has written so far.
+    fn every_ask(w: &Watched) -> Vec<(u32, u32, Vec<(u16, u16)>)> {
+        std::iter::from_fn(|| asked(w)).collect()
+    }
+
+    #[test]
+    fn a_hole_that_outlives_the_reorder_window_is_asked_for_with_one_nack() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        fed(&mut w, 12, now);
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now);
+        assert!(asked(&w).is_none(), "nothing is asked inside the reorder window");
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW - Duration::from_millis(1));
+        assert!(asked(&w).is_none(), "nor in its last millisecond");
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW);
+        let (from, media, pairs) = asked(&w).expect("the lost packet is asked for once the window has passed");
+        assert_eq!((from, media), (w.ours, MEDIA), "signed by our SSRC, about the primary SSRC");
+        assert_eq!(pairs, [(11, 0)]);
+        assert!(asked(&w).is_none(), "one NACK, not one per tick");
+    }
+
+    #[test]
+    fn several_holes_travel_in_one_nack_as_pid_and_blp() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        for n in [10u16, 12, 30, 32] {
+            fed(&mut w, n, now);
+        }
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW);
+        let (_, media, pairs) = asked(&w).expect("one NACK for the stream");
+        assert_eq!(media, MEDIA);
+        assert_eq!(pairs, [(11, 0xfffe), (28, 0b1001)], "11 with 13 to 27 under it, then 28 with 29 and 31");
+        assert!(asked(&w).is_none(), "one NACK, not one per hole");
+    }
+
+    #[test]
+    fn a_packet_that_arrives_reordered_inside_the_window_is_no_loss() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        assert_eq!(fed(&mut w, 10, now), [10], "a packet in order goes on at once");
+        assert!(fed(&mut w, 12, now).is_empty(), "12 waits for 11");
+        assert_eq!(w.drive.held(MEDIA), 1);
+        assert_eq!(fed(&mut w, 11, now + Duration::from_millis(20)), [11, 12], "the hole filled: both go on, in order");
+        assert_eq!(w.drive.held(MEDIA), 0);
+        assert!(w.drive.holes(MEDIA).is_empty());
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW);
+        assert!(asked(&w).is_none(), "a packet that was only reordered is not asked for");
+    }
+
+    #[test]
+    fn sequence_numbers_wrap_from_65535_to_0() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        for n in [65_534u16, 0, 1] {
+            fed(&mut w, n, now);
+        }
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW);
+        let (_, _, pairs) = asked(&w).expect("65_535 is asked for across the wrap");
+        assert_eq!(pairs, [(65_535, 0)]);
+        assert!(asked(&w).is_none(), "and not 0 or 1, which arrived");
+    }
+
+    #[test]
+    fn a_jump_that_is_a_new_stream_asks_for_nothing() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        fed(&mut w, 12, now);
+        assert_eq!(w.drive.held(MEDIA), 1, "a hole, and a packet waiting on it");
+        fed(&mut w, 30_000, now + Duration::from_millis(20));
+        assert_eq!((w.drive.held(MEDIA), w.drive.holes(MEDIA).len()), (0, 0), "nothing of the old stream is kept");
+        fed(&mut w, 30_002, now + Duration::from_millis(20));
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW + Duration::from_millis(20));
+        let (_, _, pairs) = asked(&w).expect("the new stream's own hole is asked for");
+        assert_eq!(pairs, [(30_001, 0)], "and nothing between 10 and 30_000");
+        assert!(asked(&w).is_none());
+    }
+
+    #[test]
+    fn the_same_hole_is_asked_for_again_only_after_the_retry_interval_and_not_past_the_maximum() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        fed(&mut w, 12, now);
+        let first = now + REORDER_WINDOW;
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, first);
+        assert_eq!(asked(&w).map(|ask| ask.2), Some(vec![(11, 0)]), "the first ask");
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, first + RETRY_EVERY - Duration::from_millis(1));
+        assert!(asked(&w).is_none(), "not again before the retry interval");
+        for n in 1..MAX_ASKS {
+            w.drive.ask_missing(&w.cipher, &w.dave, &w.near, first + RETRY_EVERY * u32::from(n));
+            assert_eq!(asked(&w).map(|ask| ask.2), Some(vec![(11, 0)]), "ask {}", n + 1);
+        }
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, first + RETRY_EVERY * u32::from(MAX_ASKS));
+        assert!(asked(&w).is_none(), "not past the maximum");
+        assert!(w.drive.holes(MEDIA).is_empty(), "and the hole is given up");
+    }
+
+    #[test]
+    fn a_hole_further_back_than_a_sender_keeps_is_not_asked_for() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        // The stream goes on in order, and every packet of it waits behind the hole.
+        for n in 12..11 + ASK_BACK as u16 {
+            fed(&mut w, n, now + Duration::from_millis(1));
+        }
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW);
+        assert_eq!(asked(&w).map(|ask| ask.2), Some(vec![(11, 0)]), "one packet less is still inside what a sender keeps");
+        fed(&mut w, 11 + ASK_BACK as u16, now + Duration::from_millis(1));
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW + RETRY_EVERY);
+        assert!(asked(&w).is_none(), "this far back, the sender can no longer have it");
+        assert_eq!((w.drive.holes(MEDIA), w.drive.held(MEDIA)), (vec![11], 128), "what came after is still held, up to the buffer's bound");
+    }
+
+    #[test]
+    fn the_oldest_hole_gives_way_when_the_buffer_is_full() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        let full = 12 + HOLD_PACKETS as u16;
+        let mut let_go = None;
+        for n in 12..=full + 2 {
+            let taken = fed(&mut w, n, now + Duration::from_millis(1));
+            assert!(w.drive.held(MEDIA) <= HOLD_PACKETS, "never more than {HOLD_PACKETS} packets: {}", w.drive.held(MEDIA));
+            assert!(taken.windows(2).all(|pair| pair[1] == pair[0] + 1), "released in order: {taken:?}");
+            if taken.len() > 1 {
+                let_go = Some((n, taken));
+            }
+        }
+        let (n, taken) = let_go.expect("the buffer let go once it was full");
+        assert_eq!(n, full, "at the packet past the bound");
+        assert_eq!((taken.first(), taken.last()), (Some(&12), Some(&full)), "everything that waited, from the packet after the hole");
+        assert!(w.drive.holes(MEDIA).is_empty(), "the hole was given up, not the packets behind it");
+    }
+
+    #[test]
+    fn the_buffer_gives_way_by_bytes_before_a_few_big_packets_fill_memory() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        // Far larger than a real packet, so the bound is reached in a handful of them.
+        let payload = vec![0x10u8; 60_000];
+        let mut most = 0;
+        for n in 12..=20u16 {
+            w.drive.receive(MEDIA, THEM, VideoCodec::Vp8, n, 90_000, true, &payload, &w.dave, now + Duration::from_millis(1));
+            most = most.max(w.drive.held(MEDIA));
+            assert!(w.drive.held_bytes(MEDIA) <= HOLD_BYTES, "never more than {HOLD_BYTES} bytes: {}", w.drive.held_bytes(MEDIA));
+        }
+        // Four such packets are under the bound in bytes, and the fifth is what gives way: the
+        // count never came near HOLD_PACKETS.
+        assert_eq!(most, 4, "bytes gave way first, four packets in");
+        assert!(w.drive.holes(MEDIA).is_empty());
+    }
+
+    #[test]
+    fn an_rtx_repair_that_arrives_fills_the_hole() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        fed(&mut w, 12, now);
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW);
+        assert!(asked(&w).is_some(), "asked once");
+        // The repair on the RTX SSRC: the original sequence number, then the packet.
+        let mut rtx = VideoSender::new(w.cipher.clone(), REPAIR);
+        let (datagram, _) = rtx.seal(rtp::VP8_RTX, false, 90_000, &[0x00, 0x0b, 0x10, 0x00, 0x10], &[]).unwrap();
+        assert!(w.drive.take(&datagram, &w.cipher, &w.dave, &w.near), "an RTX packet is video");
+        assert!(w.drive.holes(MEDIA).is_empty(), "the hole is filled");
+        assert_eq!(fed(&mut w, 13, now + Duration::from_millis(10)), [13], "and what follows goes on");
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW + RETRY_EVERY);
+        assert!(asked(&w).is_none(), "nothing more is asked for it");
+    }
+
+    #[test]
+    fn a_late_packet_after_the_hole_was_given_up_harms_nothing() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        fed(&mut w, 12, now);
+        assert_eq!(w.drive.holes(MEDIA), [11]);
+        for n in 0..=u32::from(MAX_ASKS) {
+            w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW + RETRY_EVERY * n);
+        }
+        assert_eq!(every_ask(&w).len(), usize::from(MAX_ASKS), "asked as often as the maximum, and no more");
+        assert!(w.drive.holes(MEDIA).is_empty(), "given up once the last ask had time to come back");
+        assert_eq!(w.drive.held(MEDIA), 0, "and what waited on it went on");
+        assert!(fed(&mut w, 11, now + Duration::from_secs(2)).is_empty(), "the late packet is no second gap");
+        assert!(w.drive.holes(MEDIA).is_empty());
+        assert_eq!(fed(&mut w, 13, now + Duration::from_secs(2)), [13], "the stream goes on");
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + Duration::from_secs(3));
+        assert!(asked(&w).is_none(), "and nothing is asked after it");
+    }
+
+    #[test]
+    fn a_nack_never_reuses_a_nonce_of_the_sending_side() {
+        let mut w = watched(false);
+        // The session hands the receiving side a clone of the sending cipher, which has sealed already.
+        let sent = w.cipher.seal_aad(&[0u8; 8], b"media").unwrap();
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        fed(&mut w, 12, now);
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW);
+        w.far.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut datagram = [0u8; 2048];
+        let len = w.far.recv(&mut datagram).expect("a NACK");
+        assert_ne!(sent[sent.len() - 4..], datagram[len - 4..len], "a nonce of its own");
+    }
+
+    #[test]
+    fn a_stream_that_vanishes_leaves_no_state_behind() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        fed(&mut w, 12, now);
+        assert_eq!(w.drive.holes(MEDIA), [11]);
+        lock(&w.drive.videos).clear();
+        w.drive.last_prune -= Duration::from_secs(1);
+        w.drive.prune_vanished();
+        assert!(w.drive.holes(MEDIA).is_empty(), "its holes went with it");
+        assert_eq!(w.drive.held(MEDIA), 0);
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW);
+        assert!(asked(&w).is_none(), "and nothing is asked for a video that left");
+    }
+
+    #[test]
+    fn a_layer_switch_drops_the_old_streams_holes() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        // The picture's slot, on the layer being left.
+        w.drive.paint(MEDIA, THEM, VideoCodec::Vp8, vec![0x00, 0x10]);
+        fed(&mut w, 12, now);
+        assert_eq!(w.drive.holes(MEDIA), [11], "a hole on the layer being left");
+        // The same person's picture arrives on another SSRC: the server switched layer.
+        w.drive.paint(OTHER_LAYER, THEM, VideoCodec::Vp8, vec![0x00, 0x10]);
+        assert!(w.drive.holes(MEDIA).is_empty(), "the old SSRC's holes must not reach the new one");
+        assert_eq!(w.drive.held(MEDIA), 0);
+        w.drive.ask_missing(&w.cipher, &w.dave, &w.near, now + REORDER_WINDOW + Duration::from_millis(20));
+        assert!(asked(&w).is_none(), "and nothing is asked for the layer that was left");
+    }
+
+    #[test]
+    fn a_watch_only_connection_asks_for_lost_packets_too() {
+        let mut w = watched(false);
+        assert!(!w.drive.can_send);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        fed(&mut w, 12, now);
+        // What the loop runs, at the first tick past the window.
+        w.drive.tick_at(&w.cipher, &w.dave, &w.near, &std::sync::mpsc::channel().0, now + REORDER_WINDOW);
+        let (from, media, pairs) = asked(&w).expect("a watcher asks too: on the same side of the send check as a keyframe request");
+        assert_eq!((from, media, pairs), (w.ours, MEDIA, vec![(11, 0)]));
     }
 }
