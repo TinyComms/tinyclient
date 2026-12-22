@@ -319,6 +319,11 @@ const ATTENTION: &str = "CASE WHEN c.special = 'request' OR c.hidden OR c.muted 
                               WHEN c.kind IN ('direct', 'group') AND NOT c.bot AND NOT c.archived
                               THEN max(c.unread, c.mentions) ELSE c.mentions END";
 
+/// Every column of a row, for the lists. A row's marks (`seen`, `delivered`) are about my newest
+/// message, the one `preview_id` names. The receipt is for that same message; or, for an id that
+/// carries its own order, for an id at or after it; or, for a UUID (Tiny), for a message the
+/// store places at or after it by time and then sequence, the order of [`PLACE`], when it holds
+/// both. A UUID the store does not hold cannot be placed, so it names nothing but itself.
 const CONVERSATION: &str = "
     SELECT c.network, c.account, c.id, c.kind, c.title, c.space, c.section, c.position, c.peer,
            c.unread, c.mentions, c.muted, c.starred, c.preview, c.updated, c.last_read, c.call,
@@ -327,12 +332,32 @@ const CONVERSATION: &str = "
            c.read_only, c.private, c.draft,
            c.folders, c.archived, c.pin, c.hidden, c.followed, c.bot, c.meeting, c.special, c.mark,
            c.opted_out, c.preview_from, c.preview_mine,
-           (c.preview_mine AND c.seen_to != '' AND (length(c.seen_to), c.seen_to) >= (length(c.preview_id), c.preview_id)
-            AND (c.seen_to = c.preview_id OR c.seen_to NOT GLOB '????????-????-????-????-????????????')),
+           (c.preview_mine AND c.seen_to != '' AND CASE
+                 WHEN c.seen_to = c.preview_id THEN 1
+                 WHEN c.seen_to GLOB '????????-????-????-????-????????????' THEN EXISTS (
+                     SELECT 1 FROM message r
+                      WHERE r.network = c.network AND r.account = c.account AND r.conversation = c.id
+                        AND r.id = c.seen_to
+                        AND (r.sent, coalesce(json_extract(r.body, '$.sent_subsec_millis'), 0), (r.seq = 0), r.seq)
+                         >= (SELECT p.sent, coalesce(json_extract(p.body, '$.sent_subsec_millis'), 0), (p.seq = 0), p.seq
+                               FROM message p
+                              WHERE p.network = c.network AND p.account = c.account AND p.conversation = c.id
+                                AND p.id = c.preview_id))
+                 ELSE (length(c.seen_to), c.seen_to) >= (length(c.preview_id), c.preview_id) END),
            (c.updated > 0 AND c.updated < CAST(strftime('%s', 'now') AS INTEGER) - 2592000 AND c.unread = 0 AND c.mentions = 0
             AND NOT c.starred AND c.draft = ''),
-           (c.preview_mine AND c.delivered_to != '' AND (length(c.delivered_to), c.delivered_to) >= (length(c.preview_id), c.preview_id)
-            AND (c.delivered_to = c.preview_id OR c.delivered_to NOT GLOB '????????-????-????-????-????????????')),
+           (c.preview_mine AND c.delivered_to != '' AND CASE
+                 WHEN c.delivered_to = c.preview_id THEN 1
+                 WHEN c.delivered_to GLOB '????????-????-????-????-????????????' THEN EXISTS (
+                     SELECT 1 FROM message r
+                      WHERE r.network = c.network AND r.account = c.account AND r.conversation = c.id
+                        AND r.id = c.delivered_to
+                        AND (r.sent, coalesce(json_extract(r.body, '$.sent_subsec_millis'), 0), (r.seq = 0), r.seq)
+                         >= (SELECT p.sent, coalesce(json_extract(p.body, '$.sent_subsec_millis'), 0), (p.seq = 0), p.seq
+                               FROM message p
+                              WHERE p.network = c.network AND p.account = c.account AND p.conversation = c.id
+                                AND p.id = c.preview_id))
+                 ELSE (length(c.delivered_to), c.delivered_to) >= (length(c.preview_id), c.preview_id) END),
            (c.preview_mine AND EXISTS (SELECT 1 FROM message f WHERE f.network = c.network AND f.account = c.account
                                          AND f.conversation = c.id AND f.id = c.preview_id AND f.pending = 1)),
            c.voice_limit, c.encryption, c.icon, c.max_file_bytes, c.read_only_reason, c.spam, c.rights, c.disappearing, c.moderate, c.can_pin, c.joined, c.call_video,
@@ -384,6 +409,9 @@ const PLACE: &str = "(sent, coalesce(json_extract(body, '$.sent_subsec_millis'),
 /// so a page read that way and then reversed matches the oldest-first form.
 const NEWEST_FIRST: &str = "ORDER BY sent DESC, coalesce(json_extract(body, '$.sent_subsec_millis'), 0) DESC, (seq = 0) DESC, seq DESC, length(id) DESC, id DESC";
 const OLDEST_FIRST: &str = "ORDER BY sent, coalesce(json_extract(body, '$.sent_subsec_millis'), 0), (seq = 0), seq, length(id), id";
+/// [`NEWEST_FIRST`] for a search, which aliases `message` as `m` and joins tables that have an
+/// `id` of their own, so the order has to say whose column it means.
+const NEWEST_FIRST_M: &str = "ORDER BY m.sent DESC, coalesce(json_extract(m.body, '$.sent_subsec_millis'), 0) DESC, (m.seq = 0) DESC, m.seq DESC, length(m.id) DESC, m.id DESC";
 
 pub struct Store {
     db: Connection,
@@ -3079,26 +3107,47 @@ impl Store {
     }
 
     /// The other side has read my messages up to `message_id`. True if the row changed.
-    /// UUID ids have no order of their own: of those, the receipt heard last stands.
     pub fn set_seen(&mut self, conversation: &Key, message_id: &str) -> rusqlite::Result<bool> {
+        self.set_receipt(conversation, "seen_to", message_id)
+    }
+
+    /// My messages up to `message_id` reached the other side's device. True if the row changed.
+    pub fn set_delivered(&mut self, conversation: &Key, message_id: &str) -> rusqlite::Result<bool> {
+        self.set_receipt(conversation, "delivered_to", message_id)
+    }
+
+    /// Files a receipt: the mark `column` (`seen_to` or `delivered_to`) names the last of my
+    /// messages it covers, and only moves forward. An id that carries its own order says which
+    /// of two messages is later, so a receipt for an earlier one is dropped. A UUID (Tiny) says
+    /// nothing: there the receipt heard last stands, unless the store holds both messages and
+    /// places this one first, as when a list fetched before a live read arrives after it.
+    fn set_receipt(&mut self, conversation: &Key, column: &str, message_id: &str) -> rusqlite::Result<bool> {
         let changed = self.db.execute(
-            "UPDATE conversation SET seen_to = ?4
-              WHERE network = ?1 AND account = ?2 AND id = ?3 AND seen_to != ?4
-                AND (seen_to = '' OR ?5 OR (length(seen_to), seen_to) < (length(?4), ?4))",
+            &format!(
+                "UPDATE conversation SET {column} = ?4
+                  WHERE network = ?1 AND account = ?2 AND id = ?3 AND {column} != ?4
+                    AND ({column} = ''
+                         OR (NOT ?5 AND (length({column}), {column}) < (length(?4), ?4))
+                         OR (?5 AND NOT {older}))",
+                older = Self::before_marker(column)
+            ),
             params![word(&conversation.network), conversation.account, conversation.id, message_id, is_uuid(message_id)],
         )?;
         Ok(changed == 1)
     }
 
-    /// My messages up to `message_id` reached the other side's device. True if the row changed.
-    pub fn set_delivered(&mut self, conversation: &Key, message_id: &str) -> rusqlite::Result<bool> {
-        let changed = self.db.execute(
-            "UPDATE conversation SET delivered_to = ?4
-              WHERE network = ?1 AND account = ?2 AND id = ?3 AND delivered_to != ?4
-                AND (delivered_to = '' OR ?5 OR (length(delivered_to), delivered_to) < (length(?4), ?4))",
-            params![word(&conversation.network), conversation.account, conversation.id, message_id, is_uuid(message_id)],
-        )?;
-        Ok(changed == 1)
+    /// SQL that is true when the store holds the message `?4` of the conversation `?1`, `?2`,
+    /// `?3`, holds the message its `marker` column names, and places `?4` before that one, in
+    /// the order the messages are read ([`PLACE`]). False when it does not hold both, or when
+    /// `?4` is not earlier.
+    fn before_marker(marker: &str) -> String {
+        format!(
+            "EXISTS (SELECT 1 FROM message
+                      WHERE network = ?1 AND account = ?2 AND conversation = ?3 AND id = ?4
+                        AND {PLACE} < (SELECT {PLACE_TERMS} FROM message
+                                        WHERE network = ?1 AND account = ?2 AND conversation = ?3
+                                          AND id = conversation.{marker}))"
+        )
     }
 
     /// Of these rows, the ones with no preview line yet.
@@ -3141,7 +3190,7 @@ impl Store {
         limit: u32,
     ) -> rusqlite::Result<Vec<MessageHit>> {
         let pattern = format!("%{}%", like_prefix(query));
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare(&format!(
             "SELECT m.network, m.account, m.conversation, m.id, m.sent, m.text, m.body, c.title,
                     COALESCE(s.name, ''), c.age_restricted
                FROM message m
@@ -3158,8 +3207,8 @@ impl Store {
                  AND (m.expires IS NULL OR m.expires > ?8)
                  AND IFNULL(json_extract(m.body, '$.ephemeral'), 0) != 1
                  AND NOT c.hidden AND c.special != 'request'
-               ORDER BY m.sent DESC, length(m.id) DESC, m.id DESC",
-        )?;
+                 {NEWEST_FIRST_M}"
+        ))?;
         let rows = stmt.query_map(
             params![
                 word(&account.network),
@@ -3291,7 +3340,7 @@ impl Store {
                      AND (?11 IS NULL OR (c.network = ?11 AND c.account = ?12 AND c.kind IN ('direct', 'group')))
                      AND IFNULL(json_extract(m.body, '$.ephemeral'), 0) != 1
                      AND NOT c.hidden AND c.special != 'request'
-                   ORDER BY m.sent DESC, length(m.id) DESC, m.id DESC LIMIT ?9",
+                   {NEWEST_FIRST_M} LIMIT ?9",
             ))?
             .query_map(
                 params![
