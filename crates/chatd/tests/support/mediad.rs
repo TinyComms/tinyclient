@@ -1,22 +1,15 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn path() -> PathBuf {
     let executable = std::env::current_exe().expect("test executable");
     resolve(
         std::env::var_os("TINYCLIENT_TEST_MEDIAD"),
-        executable,
+        executable.clone(),
         || {
             let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
             let mut command = std::process::Command::new(cargo);
             command.args(["build", "-p", "mediad", "--bin", "mediad"]);
-            if std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .ends_with("release")
-            {
+            if release_profile(&executable) {
                 command.arg("--release");
             }
             assert!(
@@ -25,6 +18,14 @@ pub fn path() -> PathBuf {
             );
         },
     )
+}
+
+/// Whether the test program was built for release, so that `mediad` is built that way too.
+fn release_profile(executable: &Path) -> bool {
+    executable
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|folder| folder.ends_with("release"))
 }
 
 fn resolve(
@@ -66,21 +67,60 @@ mod tests {
         );
     }
 
+    /// Where cargo puts a test program inside a profile folder.
+    #[derive(Debug, Clone, Copy)]
+    enum Spot {
+        /// `deps/`: where cargo put them until Rust 1.100.0.
+        Deps,
+        /// `build/<crate>/<hash>/out/`: where it puts them since (#1143).
+        Out,
+    }
+
+    /// A cargo target folder with one profile in it, as a build leaves it, and the path of a test
+    /// program cargo put at `spot`. The folder lives as long as the first thing given.
+    fn target(profile: &str, spot: Spot) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("target").join(profile);
+        let deps = folder.join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let out = folder.join("build").join("chatd-1a2b3c4d").join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let executable = match spot {
+            Spot::Deps => deps.join("test"),
+            Spot::Out => out.join("test"),
+        };
+        (dir, folder, executable)
+    }
+
+    /// Where `mediad` is built for a profile.
+    fn engine(profile: &Path) -> PathBuf {
+        profile.join(format!("mediad{}", std::env::consts::EXE_SUFFIX))
+    }
+
     #[test]
-    fn local_run_builds_the_engine_beside_the_test_binaries() {
-        let executable = std::env::current_dir()
-            .unwrap()
-            .join("target/release/deps/test");
-        let mut built = false;
-        let result = resolve(None, executable, || built = true);
-        assert!(built);
-        assert_eq!(
-            result,
-            std::env::current_dir().unwrap().join(format!(
-                "target/release/mediad{}",
-                std::env::consts::EXE_SUFFIX
-            ))
-        );
+    fn a_release_program_builds_a_release_engine_in_its_profile_folder() {
+        for spot in [Spot::Deps, Spot::Out] {
+            let (_target, profile, executable) = target("release", spot);
+            let mut built = false;
+            let result = resolve(None, executable.clone(), || built = true);
+            assert!(built);
+            assert_eq!(
+                result,
+                engine(&profile),
+                "in the profile folder, wherever the program itself sits ({spot:?})"
+            );
+            assert!(release_profile(&executable), "built for release ({spot:?})");
+        }
+    }
+
+    #[test]
+    fn a_debug_program_builds_a_debug_engine_in_its_profile_folder() {
+        for spot in [Spot::Deps, Spot::Out] {
+            let (_target, profile, executable) = target("debug", spot);
+            let result = resolve(None, executable.clone(), || {});
+            assert_eq!(result, engine(&profile), "{spot:?}");
+            assert!(!release_profile(&executable), "{spot:?}");
+        }
     }
 
     #[test]
