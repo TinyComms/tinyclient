@@ -51,7 +51,9 @@ pub use typing::preview_for as typing_preview_for;
 pub(super) use typing::wording_for as typing_wording_for;
 
 use super::components::place::{max_height, placed, Layer, Place};
-use super::components::{button, glyph, menu, menu_item, menu_item_check, menu_item_disabled, menu_label, menu_separator, tip, ButtonKind};
+use super::components::{
+    button, ended_soon_words, glyph, menu, menu_item, menu_item_check, menu_item_disabled, menu_label, menu_separator, tip, ButtonKind,
+};
 use super::input::{InputEvent, InputKey, InputList, InputPaste, PickEmoji, PickGifs, SubmitSilently, TextInput};
 use super::people::{ask_later, rough_last_seen, Hub};
 use super::playing;
@@ -469,10 +471,15 @@ impl Target {
 
 /// What stands where the card would be for an expired account: its words, and the label of the
 /// button that signs in again. `soon`: the network ended the session within a minute of the
-/// sign-in that made it (#1121).
+/// sign-in that made it (#1121), which is said in place of "signed you out". The button stays:
+/// a person must be able to try again.
 fn expired_card(name: &str, soon: bool) -> (String, &'static str) {
-    let _ = soon;
-    (format!("{name} signed you out. Your messages are still here."), "Sign in again")
+    let words = if soon {
+        ended_soon_words(name, "this session")
+    } else {
+        format!("{name} signed you out. Your messages are still here.")
+    };
+    (words, "Sign in again")
 }
 
 /// What was typed, the mentions in it, and the files staged with it.
@@ -5625,7 +5632,16 @@ impl Composer {
             .type_ui()
             .text_color(if expired { theme::text() } else { theme::text_soft() })
             .child(glyph(icon, 16., if expired { theme::danger() } else { theme::text_faint() }))
-            .child(div().flex_1().min_w_0().truncate().child(words))
+            // The words truncate to one line: hovering shows the long ones whole.
+            .child(
+                div()
+                    .id("composer-lock-words")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(soon, |line| line.tooltip(tip(words.clone(), None)))
+                    .child(words),
+            )
             .children(action.map(|label| {
                 button("composer-sign-in", ButtonKind::Primary, label).on_click(cx.listener(move |this, _, window, cx| {
                     if label == "Accept the rules" {

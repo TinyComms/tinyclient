@@ -2634,7 +2634,7 @@ pub struct Context {
     /// The adapter said the network ended its session within a minute of the sign-in that made
     /// it (#1121). Read when the link becomes `Expired`; every adapter that was not started by
     /// a sign-in leaves it alone.
-    ended_soon_after_sign_in: Arc<AtomicBool>,
+    ended_soon: Arc<AtomicBool>,
 }
 
 type Stores = rusqlite::Result<()>;
@@ -2718,7 +2718,7 @@ impl Context {
     /// The network ended this session within a minute of the sign-in that made it (#1121).
     /// Said before the `SignedOut` failure, so the link says so when it is set.
     pub fn ended_soon_after_sign_in(&self) {
-        self.ended_soon_after_sign_in.store(true, Ordering::Relaxed);
+        self.ended_soon.store(true, Ordering::Relaxed);
     }
 
     /// The network reissued part of the session (Slack's rotated `d` cookie). `rewrite` is given
@@ -4364,7 +4364,12 @@ fn keep_connected_with_backoff(ctx: &Context, mut connect: impl FnMut() -> Failu
             Failure::SignedOut(why) => {
                 tracing::warn!("chatd: {}: signed out: {}", ctx.account.network.label(), net::redact(&why));
                 ctx.hub.forget_all_live(&ctx.account);
-                ctx.hub.set_link(&ctx.account, Link::Expired, &why);
+                // Soon after a sign-in (#1121): the window says so, and why not to try again at once.
+                if ctx.ended_soon.load(Ordering::Relaxed) {
+                    ctx.hub.set_ended_soon_after_sign_in(&ctx.account, &why);
+                } else {
+                    ctx.hub.set_link(&ctx.account, Link::Expired, &why);
+                }
                 return;
             }
             Failure::Dropped(why) => {
@@ -4687,7 +4692,7 @@ pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>, follows: Follows
         commands: commands.clone(),
         stop: stop.clone(),
         contiguous: Arc::default(),
-        ended_soon_after_sign_in: Arc::default(),
+        ended_soon: Arc::default(),
     };
     // Offline until the adapter says more, and said before its threads start: one that connects
     // at once (the scripted wires do) would otherwise have its Connected overwritten for good.
@@ -5080,7 +5085,7 @@ pub(crate) fn local(account: AccountKey, hub: Arc<Hub>) -> (Adapter, Context, Re
         commands: commands.clone(),
         stop: stop.clone(),
         contiguous: Arc::default(),
-        ended_soon_after_sign_in: Arc::default(),
+        ended_soon: Arc::default(),
     };
     (Adapter { commands, stop }, ctx, inbox)
 }

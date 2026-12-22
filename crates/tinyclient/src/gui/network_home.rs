@@ -7,7 +7,7 @@
 //! without a window.
 
 use super::chrome::{self, End};
-use super::components::{button_with_icon, glyph, network_icon, scroll::scroll_page, tip, ButtonKind};
+use super::components::{button_with_icon, ended_soon_words, glyph, network_icon, scroll::scroll_page, tip, ButtonKind};
 use super::layout::{drags_window, TOP_BAR};
 use super::sidebar::inbox::{days_ago, Day};
 use super::sidebar::Mode;
@@ -204,6 +204,10 @@ fn account_trouble(account: &AccountStatus) -> Option<String> {
         Link::Connected => None,
         Link::Offline if account.reconnecting => Some(format!("Reconnecting {}…", account.name)),
         Link::Offline => Some(format!("{} is offline", account.name)),
+        // Ended within a minute of the sign-in that made it: said so, and no cause (#1121).
+        Link::Expired if account.ended_soon_after_sign_in => {
+            Some(ended_soon_words(account.key.network.label(), &format!("{}'s session", account.name)))
+        }
         Link::Expired => Some(format!("{} was signed out by the network. Sign in again from Settings.", account.name)),
         Link::SignedOut => Some(format!("{} is signed out", account.name)),
     }

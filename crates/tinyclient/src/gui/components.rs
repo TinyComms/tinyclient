@@ -869,6 +869,14 @@ pub fn link_word(link: Link) -> &'static str {
     }
 }
 
+/// What to say of a session the network ended within a minute of the sign-in that made it
+/// (`AccountStatus::ended_soon_after_sign_in`, #1121): what happened and no cause, then what
+/// another sign-in at once usually does. `which` names the session: "this session", or the
+/// account's own where several are shown.
+pub fn ended_soon_words(network: &str, which: &str) -> String {
+    format!("{network} ended {which} within a minute of the sign-in. Signing in again at once usually ends the same way, and it signs the browser out too.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

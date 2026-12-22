@@ -8,7 +8,7 @@
 use super::super::net::address;
 use super::super::Failure;
 use super::ready::Ready;
-use super::{jitter, Discord};
+use super::{ended_soon_after_sign_in, jitter, Discord};
 use crate::hub::lock;
 use protocol::Link;
 use serde::Deserialize;
@@ -454,8 +454,12 @@ impl Discord {
         self.sequence.store(0, Ordering::Relaxed);
     }
 
-    /// Why the session is over, for the log (#1121).
+    /// Why the session is over, for the log. When Discord ended it soon after the sign-in that
+    /// made it, the window is told so first (#1121).
     fn ended(&self) -> String {
+        if ended_soon_after_sign_in(self.signed_in_at, Instant::now()) {
+            self.ctx.ended_soon_after_sign_in();
+        }
         "Discord ended the session.".to_owned()
     }
 

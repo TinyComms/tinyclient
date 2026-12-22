@@ -76,8 +76,7 @@ const ENDED_SOON_AFTER_SIGN_IN: Duration = Duration::from_secs(60);
 /// start that followed a sign-in has a moment (`signed_in_at`): a stored session that ends at
 /// once is a restart into a dead one, and the ordinary words are right for it (#1121).
 fn ended_soon_after_sign_in(signed_in_at: Option<Instant>, now: Instant) -> bool {
-    let _ = (signed_in_at, now);
-    false
+    signed_in_at.is_some_and(|at| now.saturating_duration_since(at) <= ENDED_SOON_AFTER_SIGN_IN)
 }
 
 /// Characters one message may hold. Nitro is 4,000. Every other plan, including Nitro Basic,
@@ -985,7 +984,7 @@ pub fn combine(existing: &str, fresh: &str) -> Result<String, String> {
 }
 
 /// Starts the adapter for one account. `follows` says whether the person has just signed in
-/// (#1121): only then is the moment recorded, as [`Discord::signed_in_at`].
+/// (#1121): only then is the moment recorded, as `Discord::signed_in_at`.
 pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>, follows: Follows) -> Result<(), String> {
     let session: Session = serde_json::from_str(session).map_err(|err| err.to_string())?;
     let wake = gateway::WakePair::new().map_err(|err| err.to_string())?;
@@ -1005,7 +1004,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>, follows: Fol
         sequence: AtomicU64::new(0),
         refused_sessions: Mutex::new((0, String::new())),
         held: AtomicBool::new(false),
-        signed_in_at: None,
+        signed_in_at: (follows == Follows::SignIn).then(Instant::now),
         message_search: Mutex::new(info::MessageSearch::default()),
         search_turn: Mutex::new(()),
         stream_gate: Mutex::new(()),

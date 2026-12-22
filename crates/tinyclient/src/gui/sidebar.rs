@@ -22,7 +22,7 @@ mod voice_settings;
 pub(super) use voice_settings::discord_voice_editor;
 
 use super::components::{
-    badge_dot, badge_mention, banner, banner_action, button, empty_state, fade_in, glyph, icon_button, keycap,
+    badge_dot, badge_mention, banner, banner_action, button, empty_state, ended_soon_words, fade_in, glyph, icon_button, keycap,
     list_row, modal_layer, modal_layer_fit, network_icon, pane_title, place, placed, rollup_badge, row_badge,
     row_tone, segment, segmented, skeleton, tip, Avatar, ButtonKind, Layer, Place, Shape, Tone,
 };
@@ -2597,7 +2597,7 @@ impl Shell {
     /// What a pane says while a link is not normal. Healthy is silent, and a pane speaks only
     /// for the accounts it shows: a workspace's tree says nothing of another workspace. The
     /// window's own banner (chatd, the keychain) comes first; then the most urgent account's.
-    fn banners(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Vec<Div> {
+    fn banners(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         if let Some(window) = self.window_banner(cx) {
             return vec![window];
         }
@@ -2631,25 +2631,28 @@ impl Shell {
             .map(|(account, tone, words)| {
                 let network = account.network;
                 match tone {
-                Tone::Danger => banner(tone, words).child(
-                    banner_action("sign-in-again", "Sign in").on_click(cx.listener(move |this, _, _, cx| this.sign_in_account(account.clone(), cx))),
-                ),
+                // The words truncate to one line: hovering shows them whole. One banner a pane,
+                // so they can share an id.
+                Tone::Danger => banner(tone, words.clone())
+                        .id("account-banner")
+                        .tooltip(tip(words, None))
+                        .child(banner_action("sign-in-again", "Sign in").on_click(cx.listener(move |this, _, _, cx| this.sign_in_account(account.clone(), cx)))),
                 Tone::Attention if slack_can_continue(network, &words) => {
                     let id = account.account.clone();
                     banner(tone, words).child(
                         banner_action("continue-slack", "Continue in tinyclient").on_click(cx.listener(move |this, _, _, cx| {
                             this.continue_slack(id.clone(), cx);
                         })),
-                    )
+                    ).id("account-banner")
                 }
-                Tone::Attention if network == Network::Slack => banner(tone, words),
+                Tone::Attention if network == Network::Slack => banner(tone, words).id("account-banner"),
                 Tone::Attention => banner(tone, words).child(
                     banner_action("open-network", format!("Open {}", network.label())).on_click(cx.listener(move |this, _, _, cx| {
                         if network == Network::Tiny { this.tiny_reconnect(account.clone(), cx); }
                         else { cx.open_url(network_app(network)); }
                     })),
-                ),
-                tone => banner(tone, words),
+                ).id("account-banner"),
+                tone => banner(tone, words).id("account-banner"),
             }})
             .collect()
     }
@@ -7673,6 +7676,11 @@ fn banner_words(network: Network, several: bool, status: &protocol::AccountStatu
         return Some((Tone::Attention, status.required.clone()));
     }
     match status.link {
+        // A session the network ended soon after the sign-in that made it: said so, and no cause (#1121).
+        Link::Expired if status.ended_soon_after_sign_in && several => {
+            Some((Tone::Danger, ended_soon_words(name, &format!("{account}'s session"))))
+        }
+        Link::Expired if status.ended_soon_after_sign_in => Some((Tone::Danger, ended_soon_words(name, "this session"))),
         Link::Expired if several => Some((Tone::Danger, format!("{name} signed you out of {account}"))),
         Link::Expired => Some((Tone::Danger, format!("{name} signed you out"))),
         Link::Offline if long() => Some(match (status.reconnecting, several || mixed) {
