@@ -607,6 +607,7 @@ pub(crate) fn on_live(
                             e2ee::notify_handshake(&saved, conv_id);
                         }
                     }
+                    say_new_identities(&ctx, &saved);
                     // "New device added": the page shows it, on every device of the person.
                     if noticed {
                         ctx.community_changed();
@@ -1099,8 +1100,10 @@ fn deliver(ctx: &Context, saved: &Saved, names: &HashMap<String, String>, conver
     let target_thread = wire.thread_id.as_deref().or(sealed_thread).filter(|id| super::safe_id(id));
     if let Some(root_id) = target_thread {
         let tid = thread_known(ctx, conversation_id, root_id);
+        quote(ctx, &tid, &mut message, &HashMap::new());
         let _ = ctx.message(&tid, &message);
     } else {
+        quote(ctx, conversation_id, &mut message, &HashMap::new());
         let _ = ctx.message(conversation_id, &message);
     }
 }
@@ -1987,6 +1990,33 @@ fn load_page(ctx: &Context, saved: &Saved, conversation_id: &str, before: Option
     if let Err(detail) = fetch_page(ctx, saved, conversation_id, before, limit) {
         tracing::warn!("chatd: Tiny server: {conversation_id}: {detail}");
     }
+    say_new_identities(ctx, saved);
+}
+
+/// Someone never verified has new keys, and they were taken: a line in each conversation says so.
+fn say_new_identities(ctx: &Context, saved: &Saved) {
+    let Some(device) = e2ee::started(saved) else { return };
+    let notices = device.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).notices();
+    if notices.is_empty() {
+        return;
+    }
+    let names = member_names(saved);
+    let at = crate::hub::now();
+    for (conversation_id, people) in notices {
+        // Not listed here yet: it is said once it is.
+        if !matches!(ctx.known(&conversation_id), Ok(Some(_))) {
+            continue;
+        }
+        let said = people.iter().all(|user| {
+            let name = names.get(user).map_or("someone here", String::as_str);
+            let mut line = Message::plain(format!("identity-{at}-{user}"), String::new(), format!("Your safety number with {name} changed. They're using a new device."), at, false);
+            line.kind = MessageKind::System;
+            ctx.quiet_line(&conversation_id, &line, false).is_ok()
+        });
+        if said {
+            device.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).noticed(&conversation_id);
+        }
+    }
 }
 
 /// How many pages a jump walks back from the newest before it gives up on reaching the message.
@@ -2216,6 +2246,10 @@ fn fetch_page(ctx: &Context, saved: &Saved, conversation_id: &str, before: Optio
                     }
                     deferred_reactions = Some((device, landed));
                 }
+            }
+            let page: HashMap<String, ReplyTo> = messages.iter().map(|message| (message.id.clone(), quoted(ctx, message))).collect();
+            for message in &mut messages {
+                quote(ctx, conversation_id, message, &page);
             }
             if !messages.is_empty() {
                 ctx.history(conversation_id, &messages).map_err(|err| err.to_string())?;
@@ -2631,7 +2665,7 @@ fn post_message_with(
     let answer = super::asked("POST", saved, &path, Some(Value::Object(body)));
     crate::sendtime::stage("post");
     match answer {
-        Ok((200 | 201, value)) => accept_message(ctx, saved, target_conv, &value),
+        Ok((200 | 201, value)) => accept_message(ctx, saved, conversation_id, &value),
         Ok((status, value)) => Err(super::explain(status, &value, super::Missing::Plain).to_owned()),
         Err(detail) => Err(detail.to_owned()),
     }
@@ -2836,7 +2870,7 @@ fn post_sealed(
     envelope.previews = previews;
     envelope.sent_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|since| since.as_millis() as i64);
     let answer = e2ee::send(&device, target_conv, client_id, e2ee_core::Kind::Message, None, &envelope, &all_ids)?;
-    accept_message(ctx, saved, target_conv, &answer)
+    accept_message(ctx, saved, conversation_id, &answer)
 }
 
 fn send_with(ctx: &Context, saved: &Saved, conversation_id: String, client_id: String, text: String, reply_to: Option<String>, outgoing: Outgoing) {
@@ -3526,7 +3560,8 @@ fn answer_ok(answer: Result<(u16, Value), &'static str>, reply: crate::adapters:
 fn accept_message(ctx: &Context, saved: &Saved, conversation: &str, value: &Value) -> Result<Message, String> {
     let wire = one_wire(value).ok_or(super::UNREADABLE)?;
     let mut media = Vec::new();
-    let opened = open_rows(ctx, saved, conversation, &[&wire]);
+    let channel = split_thread_id(conversation).map_or(conversation, |(channel, _)| channel);
+    let opened = open_rows(ctx, saved, channel, &[&wire]);
     crate::sendtime::stage("open");
     // Our own message is named from the session. The people list (a full request to the server)
     // is for the rest, and nothing waits on it to settle a row of ours.
@@ -3535,7 +3570,8 @@ fn accept_message(ctx: &Context, saved: &Saved, conversation: &str, value: &Valu
     if !own {
         crate::sendtime::stage("members");
     }
-    let message = map_message(saved, &names, &wire, &opened, &mut media).ok_or(super::UNREADABLE)?;
+    let mut message = map_message(saved, &names, &wire, &opened, &mut media).ok_or(super::UNREADABLE)?;
+    quote(ctx, conversation, &mut message, &HashMap::new());
     if !media.is_empty() {
         let _ = ctx.media(&media);
     }
@@ -3857,6 +3893,36 @@ fn kept_offsets(raw: &str, plain: &str) -> Option<Vec<u32>> {
     }
     at.resize(raw.len() + 1, plain.len() as u32);
     Some(at)
+}
+
+/// Tiny sends a reply as the id of the message it answers. Who wrote that one and its first words
+/// come from `page`, which arrived with it, or from the store.
+fn quote(ctx: &Context, conversation_id: &str, message: &mut Message, page: &HashMap<String, ReplyTo>) {
+    let Some(reply) = message.reply_to.as_mut() else { return };
+    if let Some(found) = page.get(&reply.id) {
+        *reply = found.clone();
+        return;
+    }
+    let find = |conversation: &str| ctx.stored_message(conversation, &reply.id).ok().flatten();
+    // A thread's root is a row of its channel.
+    let stored = find(conversation_id).or_else(|| find(split_thread_id(conversation_id)?.0));
+    *reply = match stored {
+        Some(stored) => quoted(ctx, &stored),
+        // Older than what is here. Without words the window says it was deleted.
+        None => ReplyTo { snippet: "Earlier message".to_owned(), ..reply.clone() },
+    };
+}
+
+fn quoted(ctx: &Context, message: &Message) -> ReplyTo {
+    ReplyTo {
+        id: message.id.clone(),
+        sender: message.sender.name.clone(),
+        snippet: if message.deleted { String::new() } else { message.text.chars().take(120).collect() },
+        person: (!message.sender.id.is_empty()).then(|| ctx.key(&message.sender.id)),
+        deleted: message.deleted,
+        thumb: None,
+        story: false,
+    }
 }
 
 /// An end-to-end encrypted row: what this device opened, or the words that say it could not.
@@ -7330,6 +7396,35 @@ mod tests {
         assert_eq!(page.messages[0].text, "first");
         assert!(!page.messages[0].outgoing);
         assert!(page.messages[1].outgoing);
+    }
+
+    #[test]
+    fn a_reply_names_who_was_answered_and_only_a_deleted_original_reads_as_deleted() {
+        let (_adapter, ctx, saved) = fixture(move |request| {
+            let row = |id: &str, body: &str, more: &str| format!(r#"{{"id":"{id}","author_id":"{PEER}","body":"{body}","created_at":"{WHEN}"{more}}}"#);
+            if request.starts_with("GET /v1/conversations/direct-1/messages?") {
+                return Some(http(200, "OK", &format!(
+                    r#"{{"messages":[{},{},{},{},{},{}]}}"#,
+                    row("asked", "lunch?", ""),
+                    row("gone", "", &format!(r#","deleted_at":"{WHEN}""#)),
+                    row("same-page", "yes", r#","reply_to":"asked""#),
+                    row("to-stored", "yes", r#","reply_to":"stored""#),
+                    row("to-gone", "yes", r#","reply_to":"gone""#),
+                    row("to-older", "yes", r#","reply_to":"older""#),
+                )));
+            }
+            None
+        });
+        ctx.message("direct-1", &Message::plain("stored", "Ada", "from the store", 1_704_000_000, true)).unwrap();
+        load_page(&ctx, &saved, "direct-1", None, PAGE);
+        let reply = |id: &str| {
+            let reply = ctx.stored_message("direct-1", id).unwrap().unwrap().reply_to.unwrap();
+            (reply.sender, reply.snippet, reply.deleted)
+        };
+        assert_eq!(reply("same-page"), ("Bea".to_owned(), "lunch?".to_owned(), false));
+        assert_eq!(reply("to-stored"), ("Ada".to_owned(), "from the store".to_owned(), false));
+        assert_eq!(reply("to-gone"), ("Bea".to_owned(), String::new(), true));
+        assert_eq!(reply("to-older"), (String::new(), "Earlier message".to_owned(), false));
     }
 
     #[test]

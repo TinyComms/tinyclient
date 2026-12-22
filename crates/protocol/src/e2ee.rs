@@ -136,6 +136,10 @@ pub enum E2eeAsk {
     Approve { code: String },
     /// Revokes one of this person's devices (this one included). Answers `Ok`.
     Revoke { device_id: String },
+    /// On a device waiting to be approved, when the person has none of the others any more:
+    /// revokes them all and registers this one as their first. Does nothing on a device that is
+    /// already set up. Answers `Ok`.
+    StartOver,
     /// Marks the safety number with someone as compared, or takes that back. Answers `Ok`.
     Verify { user_id: String, verified: bool },
     /// The person agrees that someone has a new identity (every device of theirs was replaced).
@@ -352,8 +356,8 @@ pub struct E2eePerson {
     #[serde(default)]
     pub trust: Trust,
     /// None of their devices chain to the ones pinned before: they set tinyclient up again, or
-    /// someone (the server among them) put new keys in their place. Their new devices are let into
-    /// no group until the person accepts it.
+    /// someone (the server among them) put new keys in their place. Only for a person who was
+    /// marked verified: their new devices are let into no group until this person accepts it.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub identity_changed: bool,
 }

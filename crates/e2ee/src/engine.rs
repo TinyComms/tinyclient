@@ -427,6 +427,29 @@ impl Engine {
         Ok(report)
     }
 
+    /// Trusts a new identity of someone who was never verified (see [`Trust::verify_replaced`]).
+    /// The caller must show that it happened.
+    pub fn verify_replaced_devices(
+        &mut self,
+        user: UserId,
+        list: &[crate::identity::DeviceRecord],
+    ) -> Result<crate::identity::ChainReport> {
+        let report = self.trust.verify_replaced(user, list)?;
+        self.persist(true)?;
+        Ok(report)
+    }
+
+    /// This device was registered as the person's first, with nobody's signature: it is the root
+    /// their later devices chain to. Changes nothing when it is trusted already.
+    pub fn root_own_identity(&mut self) -> Result<()> {
+        let own = self.device_ref();
+        if self.trust.is_trusted(own.user, own.device, &own.signature_key) {
+            return Ok(());
+        }
+        self.trust.root_own(own);
+        self.persist(true)
+    }
+
     /// After the person agrees that `user` has a new identity.
     pub fn accept_new_identity(&mut self, user: UserId) -> Result<()> {
         self.trust.accept_new_identity(user);

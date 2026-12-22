@@ -321,6 +321,35 @@ impl Trust {
         self.users.remove(&user);
     }
 
+    /// [`Trust::verify_list`] for a person who replaced every device and whom nobody here ever
+    /// verified: their list is trusted on first use again. Unlike [`Trust::accept_new_identity`]
+    /// it remembers the old devices as revoked, so none of them can come back. Nothing is updated
+    /// when no device on the list can be trusted.
+    pub fn verify_replaced(&mut self, user: UserId, list: &[DeviceRecord]) -> Result<ChainReport> {
+        let mut candidate = self.clone();
+        if let Some(entry) = candidate.users.get_mut(&user) {
+            let old = std::mem::take(&mut entry.devices);
+            entry.revoked.extend(old.into_keys());
+            entry.pinned = false;
+        }
+        let report = candidate.verify_list(user, list)?;
+        if report.trusted.is_empty() {
+            return Err(Error::IdentityChanged);
+        }
+        *self = candidate;
+        Ok(report)
+    }
+
+    /// The server took `own` as this person's first device, with nobody's signature: it is their
+    /// root from here on, and whatever was trusted for them before is revoked.
+    pub(crate) fn root_own(&mut self, own: DeviceRef) {
+        let entry = self.users.entry(own.user).or_default();
+        let old = std::mem::take(&mut entry.devices);
+        entry.revoked.extend(old.into_keys().filter(|device| *device != own.device));
+        entry.devices.insert(own.device, Bytes(own.signature_key));
+        entry.pinned = true;
+    }
+
     /// Verifies the list the server gave for `user` and updates what is trusted.
     ///
     /// * No device of `user` is known: the earliest device on the list is the root (trusted on

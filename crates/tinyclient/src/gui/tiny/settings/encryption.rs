@@ -50,6 +50,8 @@ pub(in crate::gui) struct Draft {
     pub policy_draft: Option<protocol::CommunityPolicy>,
     /// Two-step confirmation for "Replace root" (warns every member).
     pub confirm_replace_root: bool,
+    /// Two-step confirmation for starting over without the person's other devices.
+    pub confirm_start_over: bool,
     scope: std::rc::Rc<()>,
     status_read: Option<std::rc::Rc<()>>,
     status_again: bool,
@@ -176,6 +178,49 @@ pub(in crate::gui) fn state_words(state: &DeviceState) -> (&'static str, String)
         ),
         DeviceState::Failed { why } => ("icons/triangle-alert.svg", why.clone()),
     }
+}
+
+/// The way on for someone who has none of their other devices, so nothing can approve this one.
+fn start_over(status: &E2eeStatus, draft: &Draft, cx: &mut Context<Shell>) -> Div {
+    if !draft.confirm_start_over {
+        return div().flex().child(
+            button("tiny-e2ee-start-over", ButtonKind::Ghost, "I don't have my other device").on_click(cx.listener(|this, _, _, cx| {
+                if let Some(overlay) = this.tiny_state.settings.as_mut() {
+                    overlay.encryption.confirm_start_over = true;
+                }
+                cx.notify();
+            })),
+        );
+    }
+    card()
+        .p(px(12.))
+        .gap(px(10.))
+        .child(kit::security_words(start_over_words(status)).type_ui().text_color(theme::text()))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(button("tiny-e2ee-start-over-confirm", ButtonKind::Danger, "Remove and set up").on_click(cx.listener(|this, _, _, cx| {
+                    let Some(overlay) = this.tiny_state.settings.as_mut() else { return };
+                    if overlay.encryption.loading { return; }
+                    overlay.encryption.confirm_start_over = false;
+                    this.tiny_e2ee_do(E2eeAsk::StartOver, "This device is set up. New messages will open here.", cx);
+                })))
+                .child(button("tiny-e2ee-start-over-cancel", ButtonKind::Secondary, "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(overlay) = this.tiny_state.settings.as_mut() {
+                        overlay.encryption.confirm_start_over = false;
+                    }
+                    cx.notify();
+                }))),
+        )
+}
+
+/// What starting over costs, naming what is removed.
+fn start_over_words(status: &E2eeStatus) -> String {
+    let others: Vec<&str> = status.devices.iter().filter(|device| !device.this).map(|device| if device.label.is_empty() { "a device with no name" } else { device.label.as_str() }).collect();
+    let removed = if others.is_empty() { "your other devices".to_owned() } else { others.join(", ") };
+    format!("This removes {removed} from your encrypted chats. Earlier encrypted messages won't open on this device.")
 }
 
 /// How a person's safety number stands, in words.
@@ -576,6 +621,9 @@ pub(in crate::gui::tiny) fn encryption(
     }
     if !linking || draft.details {
         this_device = this_device.child(this);
+    }
+    if matches!(status.device, DeviceState::AwaitingApproval { .. }) && !status.revoked {
+        this_device = this_device.child(start_over(status, draft, cx));
     }
     this_device = this_device.child(security_details(draft.details, cx));
     page = page.child(this_device);
@@ -1214,6 +1262,13 @@ mod tests {
             trust_words(&person(Trust::Changed, false)),
             "Changed since you verified it"
         );
+        let mut status = E2eeStatus::default();
+        assert!(start_over_words(&status).contains("removes your other devices from"));
+        status.devices = vec![
+            protocol::E2eeDevice { label: "old laptop".into(), ..Default::default() },
+            protocol::E2eeDevice { label: "here".into(), this: true, ..Default::default() },
+        ];
+        assert!(start_over_words(&status).contains("removes old laptop from"));
         assert!(state_words(&DeviceState::Off).1.contains("doesn't offer"));
         assert!(
             state_words(&DeviceState::AwaitingApproval { code: "x".into() })
