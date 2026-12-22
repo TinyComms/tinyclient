@@ -220,6 +220,10 @@ const RETRY_EVERY: Duration = Duration::from_millis(100);
 /// for a packet that is not coming.
 const MAX_ASKS: u8 = 3;
 
+/// After this many losses in a row that no repair filled, a stream's holes are held for the
+/// reorder window alone: a server that answers no NACK must not cost a wait at every loss.
+const UNANSWERED: u8 = 3;
+
 /// A hole further back than this, in packets, is never asked for: a sender keeps only its last
 /// packets to retransmit. This client's own sending side keeps 128 ([`History`]); what Discord's
 /// senders keep is not written in this repository, so 128 is a choice, made to match our own.
@@ -267,6 +271,8 @@ struct Receive {
     waiting: BTreeMap<i64, Packet>,
     holes: BTreeMap<i64, Hole>,
     held_bytes: usize,
+    /// Losses given up since a hole was last filled.
+    unanswered: u8,
 }
 
 impl Receive {
@@ -335,7 +341,9 @@ impl Receive {
                 }
             }
         }
-        self.holes.remove(&unwrapped);
+        if self.holes.remove(&unwrapped).is_some() {
+            self.unanswered = 0;
+        }
         if let Some(old) = self.waiting.insert(unwrapped, packet) {
             self.held_bytes -= old.payload.len();
         }
@@ -358,13 +366,17 @@ impl Receive {
         let mut out = Vec::new();
         // A hole is held for the window and one retry interval per ask. Past that it is given
         // up, whether or not it could be asked for.
-        let lived = REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
+        let asks = if self.unanswered < UNANSWERED { MAX_ASKS } else { 0 };
+        let lived = REORDER_WINDOW + RETRY_EVERY * u32::from(asks);
         let expired: Vec<i64> = self
             .holes
             .iter()
             .filter(|(_, hole)| now.saturating_duration_since(hole.since) >= lived)
             .map(|(at, _)| *at)
             .collect();
+        if !expired.is_empty() {
+            self.unanswered = self.unanswered.saturating_add(1);
+        }
         for at in expired {
             self.give_up(at, &mut out);
         }
@@ -1865,6 +1877,31 @@ mod tests {
         assert_eq!(fed(&mut w, 16, at), [16], "the stream goes on");
         ask(&mut w, at + RETRY_EVERY);
         assert!(asked(&w).is_none(), "and a given-up hole is not asked for again");
+    }
+
+    #[test]
+    fn a_stream_whose_losses_are_never_repaired_stops_waiting_for_them() {
+        let mut w = watched(false);
+        let mut now = Instant::now();
+        let mut at = 10u16;
+        fed(&mut w, at, now);
+        for _ in 0..UNANSWERED {
+            at += 2;
+            assert!(fed(&mut w, at, now).is_empty());
+            now += REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
+            ask(&mut w, now);
+        }
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty(), "a reordered packet still has its window");
+        ask(&mut w, now + REORDER_WINDOW);
+        assert_eq!(w.drive.held(MEDIA), 0, "and no longer than that");
+        assert!(asked(&w).is_none(), "nothing more is asked of a server that never answers");
+        // A hole that fills shows that waiting pays: the next one is asked for again.
+        fed(&mut w, at + 2, now);
+        assert_eq!(fed(&mut w, at + 1, now), [at + 1, at + 2]);
+        fed(&mut w, at + 4, now);
+        ask(&mut w, now + REORDER_WINDOW);
+        assert_eq!(asked(&w).map(|sent| sent.2), Some(vec![(at + 3, 0)]));
     }
 
     #[test]
