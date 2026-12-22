@@ -54,30 +54,43 @@ pub fn edit_with_spans(field: &str, tokens: &[Token], can: &Capabilities) -> (St
     (wire, spans)
 }
 
+/// How long a draft is for this network, the limit it is held to, and what the line under the
+/// composer calls it. A network counts characters, or bytes where its capability says so (Signal
+/// does, and refuses a longer text); the line then counts what the network counts and says so. A
+/// limit of 0 means the network does not count.
+pub fn measure(wire: &str, can: &Capabilities) -> (usize, u32, &'static str) {
+    if can.text_limit_bytes > 0 {
+        (wire.len(), can.text_limit_bytes, " bytes")
+    } else {
+        (wire.chars().count(), can.text_limit, "")
+    }
+}
+
 pub fn over(counted: usize, limit: u32) -> bool {
     limit > 0 && counted > limit as usize
 }
 
-/// Near the limit, or past it. None while the account does not count, or while more than 100 characters remain.
-pub fn line(counted: usize, limit: u32) -> Option<String> {
+/// Near the limit, or past it. None while the network does not count, or while more than 100 of
+/// what it counts remain. `unit` follows the numbers, and is empty for characters.
+pub fn line(counted: usize, limit: u32, unit: &str) -> Option<String> {
     if limit == 0 {
         return None;
     }
     let limit = limit as usize;
     if counted > limit {
         Some(format!(
-            "{counted} / {limit}. Press Return to send this as message.txt."
+            "{counted} / {limit}{unit}. Press Return to send this as message.txt."
         ))
     } else if limit.saturating_sub(counted) <= 100 {
-        Some(format!("{counted} / {limit}"))
+        Some(format!("{counted} / {limit}{unit}"))
     } else {
         None
     }
 }
 
 /// An edit has no file to fall back on.
-pub fn edit_refusal(counted: usize, limit: u32) -> Option<String> {
-    over(counted, limit).then(|| format!("{counted} / {limit}. An edit this long cannot be saved."))
+pub fn edit_refusal(counted: usize, limit: u32, unit: &str) -> Option<String> {
+    over(counted, limit).then(|| format!("{counted} / {limit}{unit}. An edit this long cannot be saved."))
 }
 
 #[cfg(test)]
@@ -127,22 +140,45 @@ mod tests {
 
     #[test]
     fn the_counter_appears_near_the_limit_and_offers_a_file_past_it() {
-        assert_eq!(line(1899, 2000), None);
-        assert_eq!(line(1900, 2000).as_deref(), Some("1900 / 2000"));
-        assert_eq!(line(2000, 2000).as_deref(), Some("2000 / 2000"));
+        assert_eq!(line(1899, 2000, ""), None);
+        assert_eq!(line(1900, 2000, "").as_deref(), Some("1900 / 2000"));
+        assert_eq!(line(2000, 2000, "").as_deref(), Some("2000 / 2000"));
         assert_eq!(
-            line(2001, 2000).as_deref(),
+            line(2001, 2000, "").as_deref(),
             Some("2001 / 2000. Press Return to send this as message.txt.")
         );
-        assert_eq!(line(5000, 0), None);
+        assert_eq!(line(5000, 0, ""), None);
         assert!(!over(2001, 0));
         assert!(!over(2000, 2000));
         assert!(over(2001, 2000));
         assert_eq!(
-            edit_refusal(2001, 2000).as_deref(),
+            edit_refusal(2001, 2000, "").as_deref(),
             Some("2001 / 2000. An edit this long cannot be saved.")
         );
-        assert_eq!(edit_refusal(2000, 2000), None);
-        assert_eq!(edit_refusal(2001, 0), None);
+        assert_eq!(edit_refusal(2000, 2000, ""), None);
+        assert_eq!(edit_refusal(2001, 0, ""), None);
+    }
+
+    #[test]
+    fn a_network_that_counts_bytes_is_counted_in_bytes_and_says_so() {
+        // Signal: 64 KiB, and every character of "привет" takes two bytes on the wire.
+        let signal = Capabilities { text_limit: 65_536, text_limit_bytes: 65_536, ..Capabilities::default() };
+        let (counted, limit, unit) = measure("привет", &signal);
+        assert_eq!((counted, limit, unit), (12, 65_536, " bytes"));
+        assert_eq!(line(65_536, limit, unit).as_deref(), Some("65536 / 65536 bytes"));
+        assert_eq!(
+            line(65_537, limit, unit).as_deref(),
+            Some("65537 / 65536 bytes. Press Return to send this as message.txt.")
+        );
+        assert_eq!(
+            edit_refusal(65_537, limit, unit).as_deref(),
+            Some("65537 / 65536 bytes. An edit this long cannot be saved.")
+        );
+
+        // A network that counts characters is counted as before, and an old chatd that sends no
+        // byte limit leaves its window counting characters.
+        let discord = Capabilities { text_limit: 2000, ..Capabilities::default() };
+        assert_eq!(measure("привет", &discord), (6, 2000, ""));
+        assert_eq!(measure("", &Capabilities::default()), (0, 0, ""));
     }
 }

@@ -2595,8 +2595,8 @@ impl Composer {
     /// `None` when this Return only offered to send the text as a file, or that file could not
     /// be written. `Some(true)` when message.txt is in the tray and the body should go out empty.
     fn stage_over_limit(&mut self, field: &str, wired: &str, target: &Target, cx: &mut Context<Self>) -> Option<bool> {
-        let counted = wired.chars().count();
-        if !length::over(counted, target.can.text_limit) {
+        let (counted, limit, unit) = length::measure(wired, &target.can);
+        if !length::over(counted, limit) {
             return Some(false);
         }
         if self.armed.as_ref().is_some_and(|armed| armed == field) {
@@ -2613,7 +2613,7 @@ impl Composer {
                 }
             }
         } else {
-            self.arm(field.to_owned(), length::line(counted, target.can.text_limit).unwrap_or_default(), cx);
+            self.arm(field.to_owned(), length::line(counted, limit, unit).unwrap_or_default(), cx);
             None
         }
     }
@@ -4657,8 +4657,13 @@ impl Composer {
         }
         let key = target.key.clone();
         let (wire, spans) = length::edit_with_spans(&field, &self.tokens, &target.can);
-        let limit = if has_media || replacement.is_some() { target.can.caption_limit } else { target.can.text_limit };
-        if let Some(words) = length::edit_refusal(wire.chars().count(), limit) {
+        // A caption keeps its own limit in characters; a text is counted as its network counts it.
+        let (counted, limit, unit) = if has_media || replacement.is_some() {
+            (wire.chars().count(), target.can.caption_limit, "")
+        } else {
+            length::measure(&wire, &target.can)
+        };
+        if let Some(words) = length::edit_refusal(counted, limit, unit) {
             self.caption = Some((words, Tone::Refused));
             cx.notify();
             return;
@@ -6696,14 +6701,15 @@ impl Composer {
             // count only where the send would convert them.
             let editing = self.editing.is_some();
             let emoticons = !editing && super::app::prefs::choices().emoticons;
-            let counted = length::wire_text(&text, &self.tokens, &target.can, emoticons).chars().count();
+            let wire = length::wire_text(&text, &self.tokens, &target.can, emoticons);
+            let (counted, limit, unit) = length::measure(&wire, &target.can);
             if editing {
-                if let Some(words) = length::edit_refusal(counted, target.can.text_limit) {
+                if let Some(words) = length::edit_refusal(counted, limit, unit) {
                     return Some((words, Tone::Refused));
                 }
             }
-            let tone = if length::over(counted, target.can.text_limit) { Tone::Warning } else { Tone::Note };
-            length::line(counted, target.can.text_limit).map(|words| (words, tone))
+            let tone = if length::over(counted, limit) { Tone::Warning } else { Tone::Note };
+            length::line(counted, limit, unit).map(|words| (words, tone))
         };
         let slowmode_active = || {
             (unlocked && self.editing.is_none() && self.slowmode_blocks())

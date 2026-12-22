@@ -871,6 +871,40 @@ pub fn view_once_label(content_type: Option<&str>) -> &'static str {
 /// first part, the rest on the phone.
 pub const CONTINUES: &str = "\n\n(message continues on your phone)";
 
+/// Signal's content type for text too long for one message: the whole text travels as this
+/// attachment, and the body repeats its first part.
+#[cfg_attr(not(feature = "signal"), allow(dead_code))]
+pub const LONG_TEXT: &str = "text/x-signal-plain";
+/// Most bytes of text a message keeps in its body (`SignalServiceMessageLimits`, one number in
+/// every official app): a longer body, in a message or in an edit, is dropped unshown.
+pub const BODY_LIMIT: usize = 2_048;
+/// Most bytes of text Signal sends at all, even as a long text (`MessageUtil` in Signal Android).
+pub const TEXT_LIMIT: usize = 64 * 1024;
+
+/// A text the way Signal carries it: `None` when it fits a body; else the part the body keeps,
+/// at most [`BODY_LIMIT`] bytes and never through a character, and the whole text to upload as a
+/// [`LONG_TEXT`] attachment beside it. Mention and style offsets are left alone: they are read
+/// against the whole text.
+pub fn long_text_parts(text: &str) -> Option<(&str, &[u8])> {
+    (text.len() > BODY_LIMIT).then(|| (&text[..body_end(text)], text.as_bytes()))
+}
+
+/// Where the body of a long `text` ends: byte [`BODY_LIMIT`], or the start of the character
+/// that would cross it.
+fn body_end(text: &str) -> usize {
+    let mut end = BODY_LIMIT.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// `Some`, in words for the person, when Signal does not carry this much text at all. An
+/// official app sends no long text past [`TEXT_LIMIT`].
+pub fn too_long(text: &str) -> Option<Fault> {
+    (text.len() > TEXT_LIMIT).then(|| Fault::Refused(format!("Signal does not send text longer than {} KB. Send it as a file.", TEXT_LIMIT >> 10)))
+}
+
 /// Something Signal sent unasked, or the end of the connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -1662,6 +1696,37 @@ mod tests {
         assert_eq!(view_once_label(Some("video/mp4")), "View-once video · open it on your phone");
         assert_eq!(view_once_label(Some("application/pdf")), "View-once media · open it on your phone");
         assert_eq!(view_once_label(None), "View-once media · open it on your phone");
+    }
+
+    #[test]
+    fn a_long_text_is_cut_at_the_body_limit_on_a_character() {
+        // Up to the limit in bytes is one body, whatever it weighs in characters.
+        let fits = "ä".repeat(1_024);
+        assert_eq!(fits.len(), BODY_LIMIT);
+        assert_eq!(long_text_parts(""), None);
+        assert_eq!(long_text_parts(&fits), None);
+
+        // One byte more: the body keeps the first part, the attachment the whole text.
+        let text = format!("{fits}x");
+        let (head, whole) = long_text_parts(&text).expect("a long text");
+        assert_eq!((head, whole), (fits.as_str(), text.as_bytes()));
+
+        // The limit falls inside a character: the body ends before it, never in it.
+        let text = format!("{}€ and the rest", "ä".repeat(1_023));
+        assert!(text.len() > BODY_LIMIT);
+        let short = "ä".repeat(1_023);
+        let (head, whole) = long_text_parts(&text).expect("a long text");
+        assert_eq!((head, head.len()), (short.as_str(), BODY_LIMIT - 2));
+        assert_eq!(whole, text.as_bytes());
+    }
+
+    #[test]
+    fn text_past_signal_own_limit_is_refused_in_words() {
+        assert_eq!(too_long(&"y".repeat(TEXT_LIMIT)), None);
+        assert_eq!(too_long(&"y".repeat(TEXT_LIMIT + 1)).map(|fault| fault.words()).as_deref(), Some("Signal does not send text longer than 64 KB. Send it as a file."));
+        // Bytes are counted, not characters: 30,000 three-byte characters are past it.
+        assert_eq!(too_long(&"日".repeat(30_000)).is_some(), true);
+        assert_eq!(too_long(&"日".repeat(20_000)), None);
     }
 
     #[test]

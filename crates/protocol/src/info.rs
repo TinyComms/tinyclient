@@ -1702,6 +1702,10 @@ pub struct Capabilities {
     /// Longest message, in characters. 0: the composer does not count.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub text_limit: u32,
+    /// Longest message, in bytes, where the network counts bytes and not characters (Signal
+    /// refuses a longer text). The composer then counts bytes. 0: the network counts characters.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub text_limit_bytes: u32,
     /// Per-file options.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spoiler: bool,

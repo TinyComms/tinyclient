@@ -43,6 +43,9 @@
 //!
 //! WHO is `grace` or `alan`; in a group change it is also `me`. Every request it is sent is
 //! appended to `signal.calls`, one line each, so a test can see what the network would have heard.
+//! A text is heard as `text WORDS…`, or past 2,048 bytes as `longtext BYTES HEAD…`: the whole of
+//! it as Signal's own long-text attachment, its first part in the body, as the real wire sends it.
+//! One past 64 KB is refused there too, in the words the real wire refuses it.
 //!
 //! The phone answers a device that connects with its contacts, its groups and its settings. A
 //! test keeps it from answering the settings with an empty `signal.phone-away` in the scratch
@@ -55,7 +58,7 @@
 
 use super::wire::{
     call_link_room_id, encode_group_call_signal, format_call_link, format_group_invite_link, gift_badge_label,
-    parse_call_link, parse_group_invite_link, payment_label, view_once_label, Body, CallKind, CallLink, CallLinkJoin,
+    long_text_parts, parse_call_link, parse_group_invite_link, payment_label, too_long, view_once_label, Body, CallKind, CallLink, CallLinkJoin,
     CallLogKind, CallOutcome, CallSignal, ChatFolder, ChatState, Contact, CONTINUES, Event, Fault, GifEntry,
     GroupAccess, GroupCallCredentials, GroupCallInfo, GroupCallSignal, GroupEdit, GroupInfo, GroupMember,
     GroupMembers, GroupRingMode, HangupKind, HistoryTransfer, IdentityState, InviteLinkMode, LinkPreview, Linked,
@@ -1810,6 +1813,15 @@ impl Wire for Fake {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Fault::Net("closed".into()));
         }
+        // Signal's own limit comes first, as on the real wire: no long text past it is heard at all.
+        let words = match &body {
+            Body::Text { text, .. } | Body::Files { text, .. } | Body::Edit { text, .. } => text.as_str(),
+            _ => "",
+        };
+        if let Some(fault) = too_long(words) {
+            record(&format!("send {} refused-longtext {}", describe(to), words.len()));
+            return Err(fault);
+        }
         let exp = |timer: super::wire::Timer| {
             if timer.seconds > 0 { format!(" expire={}", timer.seconds) } else { String::new() }
         };
@@ -1821,11 +1833,18 @@ impl Wire for Fake {
                 format!(" previews={}", urls.join(","))
             }
         };
+        // A text as Signal takes it: whole, or as a long text, with its first part in the body
+        // (`longtext BYTES HEAD…`) and the whole of it as its own attachment.
+        let carried = |text: &str| match long_text_parts(text) {
+            Some((head, whole)) => format!("longtext {} {head}", whole.len()),
+            None => format!("text {text}"),
+        };
         let line = match &body {
             Body::Text { text, quote: Some(quote), ranges, timer, previews } => {
                 format!(
-                    "send {} text {text}{}{}{} (answering {}-{})",
+                    "send {} {}{}{}{} (answering {}-{})",
                     describe(to),
+                    carried(text),
                     noted(ranges),
                     exp(*timer),
                     prev(previews),
@@ -1834,15 +1853,25 @@ impl Wire for Fake {
                 )
             }
             Body::Text { text, quote: None, ranges, timer, previews } => {
-                format!("send {} text {text}{}{}{}", describe(to), noted(ranges), exp(*timer), prev(previews))
+                format!("send {} {}{}{}{}", describe(to), carried(text), noted(ranges), exp(*timer), prev(previews))
             }
             Body::Files { text, quote, ranges, files, timer } => {
                 let names: Vec<String> = files.iter().map(|file| file.name.clone()).collect();
                 let voice = if files.iter().any(|f| f.voice) { " voice=true" } else { "" };
-                format!("{}{}{}{voice}", super::files::call_line(&describe(to), &names, text, quote.as_ref()), noted(ranges), exp(*timer))
+                // A caption that fits a body is written as it is, as every test of a file with a caption reads
+                // it; a long one is named as the long text it is.
+                let long = long_text_parts(text).map(|(head, whole)| format!("longtext {} {head}", whole.len()));
+                let caption = long.as_deref().unwrap_or(text);
+                format!("{}{}{}{voice}", super::files::call_line(&describe(to), &names, caption, quote.as_ref()), noted(ranges), exp(*timer))
             }
             Body::React { author, target, emoji, remove } => format!("send {} react {target}-{author} {emoji} remove={remove}", describe(to)),
-            Body::Edit { target, text, ranges, timer } => format!("send {} edit {target} {text}{}{}", describe(to), noted(ranges), exp(*timer)),
+            Body::Edit { target, text, ranges, timer } => {
+                // An edit that fits a body is written as it is, as every test of an edit reads
+                // it; a long one is named as the long text it is.
+                let long = long_text_parts(text).map(|(head, whole)| format!("longtext {} {head}", whole.len()));
+                let edited = long.as_deref().unwrap_or(text);
+                format!("send {} edit {target} {edited}{}{}", describe(to), noted(ranges), exp(*timer))
+            }
             Body::Delete { target } => format!("send {} delete {target}", describe(to)),
             Body::DeleteForMe { target, .. } => format!("send {} delete-for-me {target}", describe(to)),
             Body::Poll { question, options, multiple, timer } => format!("send {} poll {question} | {} multi={multiple}{}", describe(to), options.join(" | "), exp(*timer)),

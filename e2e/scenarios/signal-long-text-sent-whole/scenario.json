@@ -1,0 +1,12 @@
+{
+  "id": "signal-long-text-sent-whole",
+  "title": "A Signal text too long for one message is sent whole the way Signal sends it, and one past 64 KB is refused in words",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run desktop chatd. The long text is the desktop adapter's, on the scripted Signal wire.",
+    "ios": "The phone proof build does not run desktop chatd. The long text is the desktop adapter's, on the scripted Signal wire."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}
