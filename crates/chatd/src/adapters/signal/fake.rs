@@ -1842,7 +1842,7 @@ impl Wire for Fake {
         let line = match &body {
             Body::Text { text, quote: Some(quote), ranges, timer, previews } => {
                 format!(
-                    "send {} {}{}{} (answering {}-{})",
+                    "send {} {}{}{}{} (answering {}-{})",
                     describe(to),
                     carried(text),
                     noted(ranges),
