@@ -5252,6 +5252,17 @@ mod tests {
     }
 
     #[test]
+    fn a_long_text_is_found_wherever_it_sits() {
+        // A long caption from an app that lists its picture first: the text is still the text,
+        // and the message is not named after its picture.
+        let long = with_attachment(LONG_TEXT).attachments.remove(0);
+        let mut beside = photo();
+        beside.attachments.push(long);
+        assert!(long_text(&beside));
+        assert_eq!(unsupported_label(&beside), None);
+    }
+
+    #[test]
     fn group_context_for_key_reads_single_group_without_scanning_other_groups() {
         let path = std::env::temp_dir().join(format!("tinyclient-real-group-lookup-{}.state", std::process::id()));
         vault::remove(&path);

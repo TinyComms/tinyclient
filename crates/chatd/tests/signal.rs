@@ -431,6 +431,98 @@ fn a_long_text_is_the_message_not_a_file() {
 }
 
 #[test]
+fn a_long_text_goes_whole_the_way_signal_sends_it() {
+    let world = World::linked();
+    world.connected();
+    // The direct conversation with Grace exists once Signal has said something in it.
+    world.steer(&format!("incoming grace {} hello", T0 + 5_000));
+    world.arrived(GRACE, &id(T0 + 5_000, GRACE));
+    let head = "y".repeat(2_048);
+    let text = format!("{head} and the rest");
+    world.send(GRACE, "5002", &text, None);
+    // Signal hears the first 2,048 bytes in the body, and the whole text as its own long-text
+    // attachment: never one body it drops, and never a file.
+    world.heard(&format!("send {GRACE} longtext {} {head}", text.len()));
+    let in_one_body = format!("send {GRACE} text {text}");
+    assert!(!world.calls().iter().any(|call| call == &in_one_body), "{:?}", world.calls());
+    // The message here is the whole text, as a message and not a file.
+    let sent = world.until("our long text", || {
+        world.messages(GRACE).into_iter().find(|message| message.client_id.as_deref() == Some("5002") && message.id != "5002")
+    });
+    assert_eq!((&sent.kind, sent.text.as_str(), sent.attachments.len()), (&MessageKind::Normal, text.as_str(), 0), "{sent:?}");
+}
+
+#[test]
+fn a_long_edit_and_a_long_caption_travel_the_same_way() {
+    let world = World::linked();
+    world.connected();
+    world.steer(&format!("incoming grace {} hello", T0 + 5_000));
+    world.arrived(GRACE, &id(T0 + 5_000, GRACE));
+    let head = "y".repeat(2_048);
+
+    // An edit too long for a body carries its whole text the same way.
+    world.send(GRACE, "5003", "Short.", None);
+    let ours = world.until("our short message", || {
+        world.messages(GRACE).into_iter().find(|message| message.client_id.as_deref() == Some("5003") && message.id != "5003")
+    });
+    let ours_at = ours.id.split_once('-').unwrap().0;
+    let edited = format!("{head} edited");
+    assert_eq!(
+        world.ask(Request::Edit { conversation: key(GRACE), message_id: ours.id.clone(), text: edited.clone(), spans: Vec::new(), suppress_embeds: false, keep_attachments: None }),
+        Response::Ok
+    );
+    world.heard(&format!("send {GRACE} edit {ours_at} longtext {} {head}", edited.len()));
+    let changed = world.until("the edit", || world.messages(GRACE).into_iter().find(|message| message.id == ours.id && message.edited));
+    assert_eq!(changed.text, edited);
+
+    // So does a caption under a file: its first part is the body, beside the picture.
+    let dir = world.dir.join("outbox");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("card.png");
+    std::fs::write(&path, card_png()).unwrap();
+    let asked = Request::Send {
+        conversation: key(GRACE),
+        client_id: "5004".into(),
+        text: edited.clone(),
+        reply_to: None,
+        with: protocol::Outgoing {
+            files: vec![protocol::OutgoingFile {
+                alt: String::new(),
+                path: path.to_string_lossy().into_owned(),
+                name: "card.png".into(),
+                spoiler: false,
+                as_file: false,
+                original: false,
+                view_once: false, media: None,
+            }],
+            ..protocol::Outgoing::default()
+        },
+    };
+    assert!(matches!(world.ask(asked), Response::Sent { message } if matches!(message.state, SendState::Pending)));
+    world.heard(&format!("send {GRACE} files card.png longtext {} {head}", edited.len()));
+    let sent = world.until("the sent file", || {
+        world.messages(GRACE).into_iter().find(|message| message.client_id.as_deref() == Some("5004") && message.id != "5004")
+    });
+    assert_eq!((sent.text.as_str(), sent.attachments.len()), (edited.as_str(), 1), "{sent:?}");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn text_longer_than_signal_takes_at_all_is_refused_in_words() {
+    let world = World::linked();
+    world.connected();
+    world.steer(&format!("incoming grace {} hello", T0 + 5_000));
+    world.arrived(GRACE, &id(T0 + 5_000, GRACE));
+    // Signal's own apps send no text past 64 KB, even as a long text. It is not dropped on the
+    // phone without a word, and it is not sent as a file nobody asked for.
+    world.send(GRACE, "5005", &"z".repeat(64 * 1024 + 1), None);
+    let failed = world.until("the refusal", || {
+        world.messages(GRACE).into_iter().find(|message| message.client_id.as_deref() == Some("5005") && matches!(message.state, SendState::Failed { .. }))
+    });
+    assert_eq!(failed.state, SendState::Failed { reason: "Signal does not send text longer than 64 KB. Send it as a file.".into() });
+}
+
+#[test]
 fn an_incoming_call_rings_and_leaves_a_missed_call_or_none_when_answered() {
     let world = World::linked();
     world.connected();
