@@ -1865,7 +1865,13 @@ impl Wire for Fake {
                 format!("{}{}{}{voice}", super::files::call_line(&describe(to), &names, caption, quote.as_ref()), noted(ranges), exp(*timer))
             }
             Body::React { author, target, emoji, remove } => format!("send {} react {target}-{author} {emoji} remove={remove}", describe(to)),
-            Body::Edit { target, text, ranges, timer } => format!("send {} edit {target} {}{}{}", describe(to), carried(text), noted(ranges), exp(*timer)),
+            Body::Edit { target, text, ranges, timer } => {
+                // An edit that fits a body is written as it is, as every test of an edit reads
+                // it; a long one is named as the long text it is.
+                let long = long_text_parts(text).map(|(head, whole)| format!("longtext {} {head}", whole.len()));
+                let edited = long.as_deref().unwrap_or(text);
+                format!("send {} edit {target} {edited}{}{}{}", describe(to), noted(ranges), exp(*timer))
+            }
             Body::Delete { target } => format!("send {} delete {target}", describe(to)),
             Body::DeleteForMe { target, .. } => format!("send {} delete-for-me {target}", describe(to)),
             Body::Poll { question, options, multiple, timer } => format!("send {} poll {question} | {} multi={multiple}{}", describe(to), options.join(" | "), exp(*timer)),
