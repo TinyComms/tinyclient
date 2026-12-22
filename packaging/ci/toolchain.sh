@@ -25,7 +25,7 @@ if ! command -v rustc >/dev/null 2>&1; then
 fi
 line=$(rustc --version)             # rustc 1.100.1 (20ddd0171 2026-11-25)
 have=${line#rustc }
-have=${line%% *}
+have=${have%% *}
 echo "$line; rust-toolchain.toml names $want"
 if [ "$have" != "$want" ]; then
     echo "::error::this runner would build with another compiler than the $want that rust-toolchain.toml names" >&2
