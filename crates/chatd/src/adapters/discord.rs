@@ -209,6 +209,9 @@ const STRETCHES: usize = 8;
 #[derive(Deserialize)]
 struct Session {
     token: String,
+    /// The sign-in page's `navigator.languages`, most preferred first. A session signed in before
+    /// the helper read them carries none.
+    languages: Option<Vec<String>>,
 }
 
 /// A server's settings as the user made them in Discord. Times are unix seconds; `i64::MAX` is
@@ -5310,6 +5313,43 @@ mod tests {
         assert_eq!(started.token, "MTAwMA.Gabcde.signature");
         // A token that does not start with an id still signs in.
         assert_eq!(accounts(r#"{"token":"opaque"}"#).unwrap()[0].account, "main");
+    }
+
+    #[test]
+    fn the_pages_languages_reach_every_account_and_survive_a_sign_in_and_a_sign_out() {
+        fn languages(session: &Session) -> Option<Vec<&str>> {
+            session.languages.as_deref().map(|list| list.iter().map(String::as_str).collect())
+        }
+        // "MTAwMA" is base64 for "1000"; "MjAwMA" for "2000". What the helper makes of a sign-in
+        // once it reads the page.
+        let first = r#"{"token":"MTAwMA.Gabcde.signature","languages":["de-DE","de"]}"#;
+        let started: Session = serde_json::from_str(&accounts(first).unwrap()[0].session).unwrap();
+        assert_eq!(languages(&started), Some(vec!["de-DE", "de"]), "what `start` is given carries the page's languages");
+
+        // A second account signs in from a session that knows none: what was stored stands for both.
+        let both = combine(first, r#"{"token":"MjAwMA.Gabcde.signature"}"#).unwrap();
+        for signed in accounts(&both).unwrap() {
+            let session: Session = serde_json::from_str(&signed.session).unwrap();
+            assert_eq!(languages(&session), Some(vec!["de-DE", "de"]), "account {} keeps the page's languages", signed.account);
+        }
+        // The other way round: the fresh sign-in read them, the account stored before did not.
+        let again = combine(r#"{"token":"MjAwMA.Gabcde.signature"}"#, first).unwrap();
+        for signed in accounts(&again).unwrap() {
+            let session: Session = serde_json::from_str(&signed.session).unwrap();
+            assert_eq!(languages(&session), Some(vec!["de-DE", "de"]), "account {} is given the page's languages", signed.account);
+        }
+        // Signing out of one leaves the other its session as `start` reads it.
+        let left = accounts(&without(&both, "1000").unwrap()).unwrap();
+        let session: Session = serde_json::from_str(&left[0].session).unwrap();
+        assert_eq!((left[0].account.as_str(), languages(&session)), ("2000", Some(vec!["de-DE", "de"])));
+        // A field of the wrong shape is as good as absent: the session still starts.
+        for odd in [
+            r#"{"token":"MTAwMA.Gabcde.signature","languages":"de"}"#,
+            r#"{"token":"MTAwMA.Gabcde.signature","languages":[]}"#,
+        ] {
+            let started: Session = serde_json::from_str(&accounts(odd).unwrap()[0].session).unwrap();
+            assert_eq!(languages(&started), None, "{odd}");
+        }
     }
 
     #[test]
