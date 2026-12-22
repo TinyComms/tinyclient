@@ -4311,6 +4311,6 @@ fn signal_text_is_counted_in_bytes() {
     world.connected();
     // Signal counts bytes, and the issue asked for the composer to count what the wire counts:
     // a Cyrillic writer was not told until the send was refused.
-    let can = world.account().expect("the account").can;
+    let can = world.status().0.into_iter().find(|row| row.key == account()).expect("the account").can;
     assert_eq!((can.text_limit, can.text_limit_bytes), (65_536, 65_536));
 }
