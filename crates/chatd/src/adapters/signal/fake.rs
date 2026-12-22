@@ -1870,7 +1870,7 @@ impl Wire for Fake {
                 // it; a long one is named as the long text it is.
                 let long = long_text_parts(text).map(|(head, whole)| format!("longtext {} {head}", whole.len()));
                 let edited = long.as_deref().unwrap_or(text);
-                format!("send {} edit {target} {edited}{}{}{}", describe(to), noted(ranges), exp(*timer))
+                format!("send {} edit {target} {edited}{}{}", describe(to), noted(ranges), exp(*timer))
             }
             Body::Delete { target } => format!("send {} delete {target}", describe(to)),
             Body::DeleteForMe { target, .. } => format!("send {} delete-for-me {target}", describe(to)),
