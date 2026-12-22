@@ -386,17 +386,22 @@ impl Receive {
         (missing, out)
     }
 
-    /// Hands on what waited, from the next sequence number, while it is here.
+    /// Hands on what waited, from the next sequence number, while it is here. The next sequence
+    /// number is stepped over when it is neither a hole nor here: it was a hole that was given
+    /// up behind an older one, as 13 is behind 11 while 12 waits.
     fn release(&mut self, out: &mut Vec<Packet>) {
-        while self
-            .waiting
-            .first_key_value()
-            .is_some_and(|(at, _)| *at == self.next)
-        {
-            if let Some((_, packet)) = self.waiting.pop_first() {
+        while let Some(first) = self.waiting.first_key_value().map(|(at, _)| *at) {
+            if first == self.next {
+                let Some((_, packet)) = self.waiting.pop_first() else {
+                    break;
+                };
                 self.held_bytes -= packet.payload.len();
                 self.next += 1;
                 out.push(packet);
+            } else if first > self.next && !self.holes.contains_key(&self.next) {
+                self.next += 1;
+            } else {
+                break;
             }
         }
     }
