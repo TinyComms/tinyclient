@@ -624,7 +624,11 @@ impl Mattermost {
         if !safe_id(conversation) {
             return Err(Fault::Failed("That channel id is not valid.".to_owned()));
         }
-        let mut asked = vec![("per_page", PAGE)];
+        // Mattermost fills a root's `reply_count` only when the client asks for collapsed threads
+        // or to skip fetching them; a plain channel page says every post has none. Ask for
+        // collapsed threads (only roots, with their counts), and to skip fetching them as well
+        // for a server that does not know collapsed threads, so it counts the replies instead.
+        let mut asked = vec![("per_page", PAGE), ("collapsedThreads", "true"), ("skipFetchThreads", "true")];
         asked.extend_from_slice(query);
         let page: Page = self.get(&format!("/channels/{conversation}/posts"), &asked)?;
         // Replies are in their threads, not in the channel's list.
@@ -642,6 +646,8 @@ impl Mattermost {
                     state.empty_threads.remove(&post.id);
                 }
             }
+            drop(state);
+            self.thread_faces(conversation, &posts, &mut messages);
             Vec::new()
         };
         self.ctx.history(conversation, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
@@ -649,6 +655,21 @@ impl Mattermost {
             self.enqueue_thread_probes(conversation, to_probe);
         }
         Ok(messages.len())
+    }
+
+    /// The faces of the threads a page counts: the people the page names, newest first, or the
+    /// ones the store has when it names none.
+    fn thread_faces(&self, conversation: &str, posts: &[&Post], messages: &mut [Message]) {
+        for message in messages {
+            let Some(thread) = message.thread.as_mut() else { continue };
+            let people = posts.iter().find(|post| post.id == message.id).map_or(&[][..], |post| &post.participants);
+            thread.participants = people.iter().rev().filter(|person| safe_id(&person.id)).take(protocol::THREAD_FACES).map(|person| self.ctx.key(&person.id)).collect();
+            if thread.participants.is_empty() {
+                if let Ok(Some(stored)) = self.ctx.stored_message(conversation, &message.id) {
+                    thread.participants = stored.thread.map_or_else(Vec::new, |thread| thread.participants);
+                }
+            }
+        }
     }
 
     /// Preserves any thread summary already kept in the store for a silent page, and returns up to

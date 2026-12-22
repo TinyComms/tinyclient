@@ -214,20 +214,36 @@ impl Fake {
                 ok(Value::Array(self.users().into_iter().filter(|user| wanted.contains(&user["id"].as_str().unwrap())).collect()))
             }
             ("GET", ["channels", channel, "posts"]) => {
-                let mut body = match call.query.get("before") {
+                let mut page = match call.query.get("before") {
                     Some(before) => fixture(&format!("posts_{channel}_before_{before}")),
                     None => fixture(&format!("posts_{channel}")),
                 };
+                // A real server fills a root's reply count only when asked for collapsed threads
+                // or to skip fetching them, and collapsed threads leave replies out of the page.
+                let collapsed = call.query.get("collapsedThreads").is_some_and(|value| value == "true");
+                let skip = call.query.get("skipFetchThreads").is_some_and(|value| value == "true");
+                let listed: Vec<String> = page["order"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                let posts = page["posts"].as_object_mut().unwrap();
+                if collapsed {
+                    posts.retain(|_, post| post["root_id"].as_str().unwrap_or_default().is_empty());
+                }
                 if self.omit_reply_counts.load(Ordering::Relaxed) {
-                    if let Some(posts) = body.get_mut("posts").and_then(Value::as_object_mut) {
-                        for post in posts.values_mut() {
-                            if let Some(obj) = post.as_object_mut() {
-                                obj.remove("reply_count");
-                            }
+                    for post in posts.values_mut() {
+                        if let Some(obj) = post.as_object_mut() {
+                            obj.remove("reply_count");
+                        }
+                    }
+                } else if !collapsed && !skip {
+                    for post in posts.values_mut() {
+                        if let Some(obj) = post.as_object_mut() {
+                            obj.insert("reply_count".into(), json!(0));
+                            obj.insert("last_reply_at".into(), json!(0));
                         }
                     }
                 }
-                ok(body)
+                let order: Vec<String> = listed.into_iter().filter(|id| posts.contains_key(id)).collect();
+                page["order"] = json!(order);
+                ok(page)
             }
             ("GET", ["channels", channel, "members", "me"]) => {
                 let all = fixture("members_t_harbor");
@@ -582,6 +598,7 @@ fn history_reads_as_it_does_in_mattermost() {
     assert!(town.iter().all(|message| message.id != "p4"), "the reply is not in the channel");
     let summary = plan.thread.as_ref().expect("the root opens a thread");
     assert_eq!((summary.id.as_str(), summary.replies), ("c_town:p1", 1));
+    assert_eq!(summary.participants.iter().map(|person| person.id.as_str()).collect::<Vec<_>>(), ["u2", "u3"], "the last to speak first");
     assert!(by_id("p2").kind == MessageKind::System);
     let mine = by_id("p3");
     assert!(mine.outgoing && mine.edited && mine.client_id.as_deref() == Some("CLIENT3"));
