@@ -2,7 +2,7 @@
 # The desktop half of the local Tiny call test, on a Linux VM with an X11 desktop (tiny-linux).
 # Run by scripts/e2e/local-tiny-call.ps1 over ssh; nothing here touches the user's own desktop.
 #
-#   vm-desktop.sh build <src-dir>                 cargo build (stable) of tinyclient --features gui, chatd, mediad
+#   vm-desktop.sh build <src-dir>                 cargo build (the rust-toolchain.toml compiler) of tinyclient --features gui, chatd, mediad
 #   vm-desktop.sh start <src-dir> <run-dir> <session-json> <join> [audio]
 #                                                 tinyclient on DISPLAY=:0 as the session's person,
 #                                                 TINYCLIENT_DEBUG_JOIN=<join>, test audio [tone:440],
@@ -16,8 +16,10 @@ build)
     src=$2
     source "$HOME/.cargo/env"
     cd "$src"
-    # Stable: nightly 2026-10-31 hits a query cycle in zvariant_utils (E0391).
-    cargo +stable build -p tinyclient --features gui -p chatd -p mediad
+    # The compiler is the one rust-toolchain.toml names. A tree from before that file has none, and
+    # the default here is nightly, which hits a query cycle in zvariant_utils (E0391): stable for those.
+    tc=(); [ -f rust-toolchain.toml ] || tc=(+stable)
+    cargo "${tc[@]}" build -p tinyclient --features gui -p chatd -p mediad
     ;;
 start)
     src=$2 run=$3 session=$4 join=$5 audio=${6:-tone:440}

@@ -31,8 +31,21 @@ runs:
       shell: bash
       run: packaging/ci/protoc.sh
 
-    - uses: dtolnay/rust-toolchain@stable
+    # The compiler is the one rust-toolchain.toml names, on every runner: rustup installs it on the
+    # first call in a checkout, and the job stops when its runner would build with another (#971).
+    - name: Rust toolchain
+      shell: bash
+      run: packaging/ci/toolchain.sh
+
+    # The hosted test jobs cache nothing, so no job sees their incremental state again: building
+    # without it leaves less behind. A self-hosted runner keeps its target directory.
+    - name: Disable incremental compilation
       if: runner.environment != 'self-hosted'
+      shell: bash
+      run: |
+        if [ -z "${CARGO_INCREMENTAL+set}" ]; then
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+        fi
 
     - name: Enable sccache
       if: runner.environment == 'self-hosted'

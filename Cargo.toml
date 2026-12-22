@@ -15,6 +15,9 @@ version = "0.2.105"
 edition = "2021"
 license = "MIT"
 publish = false
+# The compiler is the one rust-toolchain.toml names. Cargo refuses an older one, also on a machine
+# whose cargo is not rustup's and never reads that file.
+rust-version = "1.100.1"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

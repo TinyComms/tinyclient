@@ -61,9 +61,9 @@ jobs:
       # x86_64 is the emulator slice. A local build still makes it. CI would compile and
       # link the whole library a second time, and that second target is what made the
       # android cache the one that no longer fit.
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+      #
+      # The compiler is the one rust-toolchain.toml names; the target is added to that toolchain.
+      - run: packaging/ci/toolchain.sh aarch64-linux-android
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -166,10 +166,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # The archive below is for a device, so the simulator slices are not built here.
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
+      # The archive below is for a device, so the simulator slices are not built here. The
+      # compiler is the one rust-toolchain.toml names; the target is added to that toolchain.
+      - run: packaging/ci/toolchain.sh aarch64-apple-ios
 
       - uses: swatinem/rust-cache@v2
         with:

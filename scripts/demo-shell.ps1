@@ -117,13 +117,18 @@ if ((Test-Path $DemoNextDir) -and -not $Rebuild) {
 $stagedMissing = -not (Test-Path $ChatdExe) -or -not (Test-Path $MediadExe) -or -not (Test-Path $ClientExe)
 $needsBuild = $Rebuild -or ($stagedMissing -and (-not (Test-Path $BuildChatdExe) -or -not (Test-Path $BuildMediadExe) -or -not (Test-Path $BuildClientExe)))
 if ($needsBuild) {
-    # Prefer the installed windows-gnu toolchain when MSVC Build Tools are absent.
+    # Prefer the installed windows-gnu toolchain when MSVC Build Tools are absent: the version
+    # rust-toolchain.toml names, so that this builds with the same compiler as everything else.
     $toolchainArgs = @()
     $hasMsvc = (Test-Path "C:\Program Files\Microsoft Visual Studio") -or (Test-Path "C:\Program Files (x86)\Microsoft Visual Studio") -or $env:LIB
     if (-not $hasMsvc) {
+        $channel = (Select-String -Path (Join-Path $RepoRoot "rust-toolchain.toml") -Pattern '^channel = "(.*)"').Matches[0].Groups[1].Value
+        $gnu = "$channel-x86_64-pc-windows-gnu"
         $toolchains = (& rustup toolchain list 2>$null) -join "`n"
-        if ($toolchains -match "stable-x86_64-pc-windows-gnu") {
-            $toolchainArgs = @("+stable-x86_64-pc-windows-gnu")
+        if ($toolchains -match [regex]::Escape($gnu)) {
+            $toolchainArgs = @("+$gnu")
+        } else {
+            Write-Warning "Rust $gnu is not installed, so the default toolchain is used and linking may fail. Install it once: rustup toolchain install $gnu --force-non-host"
         }
     }
     Write-Host "Building chatd, mediad, and tinyclient (gui) into $TargetDir ..." -ForegroundColor Cyan

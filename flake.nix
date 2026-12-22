@@ -32,9 +32,15 @@
     overlays.default = final: prev: let
       fenixPkgs = inputs.fenix.packages.${prev.stdenv.hostPlatform.system};
     in {
-      # The README and CI build with current stable Rust; there is no rust-toolchain.toml.
+      # The compiler is the one rust-toolchain.toml names, as for CI and every checkout (#971):
+      # fenix reads the channel from that file and fetches the manifest for it. The hash is that
+      # manifest's, which pure evaluation needs. When the channel moves, put final.lib.fakeHash here
+      # and take the new hash from the error message.
       rustToolchain = fenixPkgs.combine (
-        with fenixPkgs.stable; [
+        with fenixPkgs.fromToolchainName {
+          name = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+          sha256 = "sha256-W3A3rtdDaQW5yOvFr5JVTfngRUCKKUqPCPIW/3aH0nM=";
+        }; [
           clippy
           rustc
           cargo
