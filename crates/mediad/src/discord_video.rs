@@ -224,6 +224,12 @@ const MAX_ASKS: u8 = 3;
 /// reorder window alone: a server that answers no NACK must not cost a wait at every loss.
 const UNANSWERED: u8 = 3;
 
+/// While a stream asks for nothing, one hole in this long is asked for once all the same and
+/// held for that one ask: a server that answers again is found out that much later, and the
+/// asking starts again. It costs a stream whose server never answers one retry interval, at
+/// most this often.
+const PROBE_EVERY: Duration = Duration::from_secs(2);
+
 /// A hole further back than this, in packets, is never asked for: a sender keeps only its last
 /// packets to retransmit. This client's own sending side keeps 128 ([`History`]); what Discord's
 /// senders keep is not written in this repository, so 128 is a choice, made to match our own.
@@ -489,6 +495,9 @@ pub struct Drive {
     next_slot: usize,
     /// Remote sources dropped because this leg hit its concurrent decode ceiling.
     refused: Vec<(String, PictureKind)>,
+    /// The sequence numbers the assembler was given, in that order: for the tests.
+    #[cfg(test)]
+    taken: Vec<u16>,
     /// What each remote stream is missing, and the packets that came ahead of it.
     streams: HashMap<u32, Receive>,
     last_prune: Instant,
@@ -538,6 +547,8 @@ impl Drive {
             free_slots: Vec::new(),
             next_slot: 0,
             refused: Vec::new(),
+            #[cfg(test)]
+            taken: Vec::new(),
             streams: HashMap::new(),
             last_prune: Instant::now(),
             announced_version: picture::share_config_version(),
@@ -682,6 +693,8 @@ impl Drive {
                 dave,
             );
         }
+        #[cfg(test)]
+        self.taken.extend(taken.iter().map(|packet| packet.sequence));
         taken.iter().map(|packet| packet.sequence).collect()
     }
 
@@ -719,6 +732,8 @@ impl Drive {
                     &packet.payload,
                     dave,
                 );
+                #[cfg(test)]
+                self.taken.push(packet.sequence);
             }
         }
         for (media, missing) in asking {
@@ -755,6 +770,12 @@ impl Drive {
     #[cfg(test)]
     fn held_bytes(&self, ssrc: u32) -> usize {
         self.streams.get(&ssrc).map_or(0, Receive::held_bytes)
+    }
+
+    /// The sequence numbers the assembler was given, in that order.
+    #[cfg(test)]
+    fn taken(&self) -> Vec<u16> {
+        self.taken.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1879,31 +1900,294 @@ mod tests {
         assert!(asked(&w).is_none(), "and a given-up hole is not asked for again");
     }
 
+    /// Three losses in a row, each asked for as often as a hole is asked for and never repaired:
+    /// what makes a stream stop waiting for repairs. Leaves `now` at the last give-up and `at`
+    /// at the last packet that came.
+    fn stops_waiting(w: &mut Watched, now: &mut Instant, at: &mut u16) {
+        for _ in 0..UNANSWERED {
+            *at += 2;
+            assert!(fed(w, *at, *now).is_empty(), "a hole, and what came after it waits");
+            for n in 0..MAX_ASKS {
+                ask(w, *now + REORDER_WINDOW + RETRY_EVERY * u32::from(n));
+            }
+            assert_eq!(
+                every_ask(w).len(),
+                usize::from(MAX_ASKS),
+                "asked for in full while the stream still asks"
+            );
+            *now += REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
+            ask(w, *now);
+        }
+        assert_eq!(
+            (w.drive.held(MEDIA), w.drive.holes(MEDIA).len()),
+            (0, 0),
+            "every hole was given up, and none was repaired"
+        );
+    }
+
     #[test]
     fn a_stream_whose_losses_are_never_repaired_stops_waiting_for_them() {
+        let mut w = watched(false);
+        let (mut now, mut at) = (Instant::now(), 10u16);
+        fed(&mut w, at, now);
+        stops_waiting(&mut w, &mut now, &mut at);
+        // The stream has stopped waiting for repairs. The first hole after that is asked for
+        // once, to find out whether the server answers again, and is held for that one ask.
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty(), "a reordered packet still has its window");
+        ask(&mut w, now + REORDER_WINDOW);
+        assert!(asked(&w).is_some(), "one ask, to find out whether the server answers again");
+        assert_eq!(w.drive.held(MEDIA), 1, "held for its one ask");
+        ask(&mut w, now + REORDER_WINDOW + RETRY_EVERY);
+        assert_eq!(w.drive.held(MEDIA), 0, "and for no longer than that");
+        assert!(asked(&w).is_none(), "nothing more is asked of it");
+        // A hole inside the interval of that probe is held for the reorder window alone, and
+        // nothing is asked for it.
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty());
+        ask(&mut w, now + REORDER_WINDOW - Duration::from_millis(1));
+        assert_eq!(w.drive.held(MEDIA), 1, "inside the window");
+        ask(&mut w, now + REORDER_WINDOW);
+        assert_eq!(w.drive.held(MEDIA), 0, "and no longer than the window");
+        assert!(asked(&w).is_none(), "nothing is asked of a server that never answers");
+    }
+
+    #[test]
+    fn a_packet_that_was_only_reordered_is_no_repair_and_does_not_restart_the_asking() {
         let mut w = watched(false);
         let mut now = Instant::now();
         let mut at = 10u16;
         fed(&mut w, at, now);
         for _ in 0..UNANSWERED {
+            // A packet out of order inside the window leaves no hole, and no one was asked for
+            // it. It says nothing of the server, whatever holes were given up before it.
+            at += 2;
+            assert!(fed(&mut w, at, now).is_empty(), "what came after it waits");
+            assert_eq!(
+                fed(&mut w, at - 1, now + Duration::from_millis(10)),
+                [at - 1, at],
+                "reordered inside the window, and so no loss"
+            );
+            // A loss, asked for as often as a hole is asked for, and never repaired.
+            now += Duration::from_millis(10);
+            at += 2;
+            assert!(fed(&mut w, at, now).is_empty(), "a hole");
+            for n in 0..MAX_ASKS {
+                ask(&mut w, now + REORDER_WINDOW + RETRY_EVERY * u32::from(n));
+            }
+            assert_eq!(every_ask(&w).len(), usize::from(MAX_ASKS), "asked for in full");
+            now += REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
+            ask(&mut w, now);
+        }
+        assert!(w.drive.holes(MEDIA).is_empty(), "the holes are given up");
+        // Three holes the server never answered, and no repair among them: the stream has
+        // stopped waiting, and its first hole after that is asked for once, and no more. A
+        // packet that was only reordered is no repair, and did not start the asking again.
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty());
+        ask(&mut w, now + REORDER_WINDOW);
+        assert!(asked(&w).is_some(), "one ask, and no more than one");
+        ask(&mut w, now + REORDER_WINDOW + RETRY_EVERY);
+        assert!(
+            asked(&w).is_none(),
+            "a packet that was only reordered is no repair: the asking does not start again on it"
+        );
+    }
+
+    #[test]
+    fn a_stream_whose_server_answers_again_is_asked_for_in_full_again() {
+        let mut w = watched(false);
+        let (mut now, mut at) = (Instant::now(), 10u16);
+        fed(&mut w, at, now);
+        stops_waiting(&mut w, &mut now, &mut at);
+        // The first hole after that is asked for once, and this time the server answers.
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty());
+        ask(&mut w, now + REORDER_WINDOW);
+        assert_eq!(asked(&w).map(|sent| sent.2), Some(vec![(at - 1, 0)]), "the one ask");
+        now += REORDER_WINDOW + Duration::from_millis(20);
+        assert_eq!(fed(&mut w, at - 1, now), [at - 1, at], "and its repair");
+        // A repair after an ask: the next loss is asked for in full again.
+        let lost = at + 1;
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty());
+        for n in 0..MAX_ASKS {
+            ask(&mut w, now + REORDER_WINDOW + RETRY_EVERY * u32::from(n));
+            assert_eq!(asked(&w).map(|sent| sent.2), Some(vec![(lost, 0)]), "ask {}", n + 1);
+        }
+    }
+
+    #[test]
+    fn a_stream_that_asks_for_nothing_asks_again_once_every_probe_interval() {
+        let mut w = watched(false);
+        let (mut now, mut at) = (Instant::now(), 10u16);
+        fed(&mut w, at, now);
+        stops_waiting(&mut w, &mut now, &mut at);
+        // The first hole after that is the probe, and its repair is lost.
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty());
+        ask(&mut w, now + REORDER_WINDOW);
+        assert_eq!(asked(&w).map(|sent| sent.2), Some(vec![(at - 1, 0)]), "the probe");
+        let probed = now;
+        // No hole inside the interval is asked for: each is held for the reorder window alone.
+        for _ in 0..3 {
+            now += REORDER_WINDOW + RETRY_EVERY;
+            at += 2;
+            assert!(fed(&mut w, at, now).is_empty());
+            ask(&mut w, now + REORDER_WINDOW);
+            assert_eq!(w.drive.held(MEDIA), 0, "held for the reorder window alone");
+            assert!(asked(&w).is_none(), "no probe inside the interval");
+        }
+        // One interval since the probe: the next hole is a probe again.
+        now = probed + PROBE_EVERY;
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty());
+        ask(&mut w, now + REORDER_WINDOW);
+        assert_eq!(
+            asked(&w).map(|sent| sent.2),
+            Some(vec![(at - 1, 0)]),
+            "a probe again, one interval after the last"
+        );
+        assert_eq!(w.drive.held(MEDIA), 1, "held for its one ask");
+    }
+
+    #[test]
+    fn the_first_hole_after_a_stream_stops_is_a_probe_however_recent_the_last_one_was() {
+        let mut w = watched(false);
+        let (mut now, mut at) = (Instant::now(), 10u16);
+        fed(&mut w, at, now);
+        // It stops, and the probe is answered at once.
+        stops_waiting(&mut w, &mut now, &mut at);
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty());
+        ask(&mut w, now + REORDER_WINDOW);
+        assert!(asked(&w).is_some(), "the probe");
+        let probed = now;
+        now += REORDER_WINDOW + Duration::from_millis(20);
+        assert_eq!(fed(&mut w, at - 1, now), [at - 1, at], "answered");
+        // It stops again inside the interval of that probe.
+        stops_waiting(&mut w, &mut now, &mut at);
+        assert!(now.duration_since(probed) < PROBE_EVERY, "inside the interval");
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty());
+        ask(&mut w, now + REORDER_WINDOW);
+        assert!(
+            asked(&w).is_some(),
+            "and the first hole after it stopped again is a probe at once"
+        );
+    }
+
+    #[test]
+    fn a_hole_that_no_tick_asked_for_says_nothing_of_the_server() {
+        let mut w = watched(false);
+        let mut now = Instant::now();
+        let mut at = 10u16;
+        fed(&mut w, at, now);
+        for _ in 0..UNANSWERED {
+            // The ticks were so far apart that the life of the hole ended before any of them.
             at += 2;
             assert!(fed(&mut w, at, now).is_empty());
             now += REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
             ask(&mut w, now);
+            assert!(asked(&w).is_none(), "asked for at no tick");
         }
+        // Nobody was asked, so nobody failed to answer: the next hole is asked for in full.
         at += 2;
-        assert!(fed(&mut w, at, now).is_empty(), "a reordered packet still has its window");
-        ask(&mut w, now + REORDER_WINDOW);
-        assert_eq!(w.drive.held(MEDIA), 0, "and no longer than that");
-        assert!(asked(&w).is_none(), "nothing more is asked of a server that never answers");
-        // A hole that fills shows that waiting pays: the next one is asked for again.
-        fed(&mut w, at + 2, now);
-        assert_eq!(fed(&mut w, at + 1, now), [at + 1, at + 2]);
-        fed(&mut w, at + 4, now);
-        ask(&mut w, now + REORDER_WINDOW);
-        assert_eq!(asked(&w).map(|sent| sent.2), Some(vec![(at + 3, 0)]));
+        assert!(fed(&mut w, at, now).is_empty());
+        for n in 0..MAX_ASKS {
+            ask(&mut w, now + REORDER_WINDOW + RETRY_EVERY * u32::from(n));
+            assert_eq!(asked(&w).map(|sent| sent.2), Some(vec![(at - 1, 0)]), "ask {}", n + 1);
+        }
     }
 
+    #[test]
+    fn a_hole_made_while_the_stream_still_asked_keeps_its_full_life_though_the_stream_stops() {
+        let mut w = watched(false);
+        let now = Instant::now();
+        fed(&mut w, 10, now);
+        // Three losses at one moment, asked for as often as a hole is asked for and never
+        // repaired: the stream stops waiting when they are given up.
+        assert!(fed(&mut w, 14, now).is_empty());
+        assert_eq!(w.drive.holes(MEDIA), [11, 12, 13]);
+        for n in 0..MAX_ASKS {
+            ask(&mut w, now + REORDER_WINDOW + RETRY_EVERY * u32::from(n));
+        }
+        assert_eq!(every_ask(&w).len(), usize::from(MAX_ASKS));
+        // A fourth loss while the stream still asks, and so for its whole life.
+        let fourth = now + Duration::from_millis(200);
+        assert!(fed(&mut w, 16, fourth).is_empty());
+        assert_eq!(w.drive.holes(MEDIA), [11, 12, 13, 15]);
+        let stopped = now + REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
+        ask(&mut w, stopped);
+        assert_eq!(w.drive.holes(MEDIA), [15], "the fourth is open still");
+        assert_eq!(every_ask(&w).len(), 1, "and it is asked for");
+        // It is asked for twice more, though the stream has stopped, and given up only at the
+        // end of its own life.
+        ask(&mut w, stopped + RETRY_EVERY);
+        assert_eq!(every_ask(&w).len(), 1, "the second ask");
+        ask(&mut w, stopped + 2 * RETRY_EVERY - Duration::from_millis(20));
+        assert_eq!(every_ask(&w).len(), 1, "the third ask, still inside its life");
+        ask(&mut w, fourth + REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS));
+        assert!(w.drive.holes(MEDIA).is_empty(), "given up at the end of its life");
+        assert_eq!(w.drive.held(MEDIA), 0);
+        assert!(asked(&w).is_none(), "and not past the maximum");
+    }
+
+    #[test]
+    fn three_holes_with_packets_between_them_all_go_on_in_whichever_order_they_end() {
+        // Holes 11, 13 and 15, made 50 ms apart, with 12, 14 and 16 waiting between and behind
+        // them, and one tick at the end of the life of each. 11 is filled before the first tick
+        // or given up at it; 13 before the first tick, between the first and the second, or
+        // given up; 15 before the first tick, between the ticks, after the second, or given up.
+        // Each of the twenty-four roads must end with the assembler holding what came, in
+        // order, and nothing held.
+        let life = REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
+        for road in 0..24usize {
+            let mut w = watched(false);
+            let now = Instant::now();
+            // Before which tick each hole is filled; one past the last tick means never.
+            let (fill15, rest) = (road % 4, road / 4);
+            let (fill13, rest) = (rest % 3, rest / 3);
+            let fill11 = rest % 2;
+            let tick = [
+                now + life,
+                now + Duration::from_millis(50) + life,
+                now + Duration::from_millis(100) + life,
+            ];
+            fed(&mut w, 10, now);
+            assert!(fed(&mut w, 12, now).is_empty());
+            assert!(fed(&mut w, 14, now + Duration::from_millis(50)).is_empty());
+            assert!(fed(&mut w, 16, now + Duration::from_millis(100)).is_empty());
+            assert_eq!(
+                (w.drive.holes(MEDIA), w.drive.held(MEDIA)),
+                (vec![11, 13, 15], 3),
+                "road {road}"
+            );
+            let mut expected = vec![10, 12, 14, 16];
+            for (stage, at) in tick.into_iter().enumerate() {
+                if fill11 == stage {
+                    fed(&mut w, 11, at);
+                    expected.push(11);
+                }
+                if fill13 == stage {
+                    fed(&mut w, 13, at);
+                    expected.push(13);
+                }
+                if fill15 == stage {
+                    fed(&mut w, 15, at);
+                    expected.push(15);
+                }
+                ask(&mut w, at);
+                every_ask(&w);
+            }
+            expected.sort_unstable();
+            assert_eq!(
+                (w.drive.taken(), w.drive.held(MEDIA), w.drive.holes(MEDIA).len()),
+                (expected, 0, 0),
+                "road {road}: what came reaches the assembler in order, and nothing is held"
+            );
+        }
+    }
     #[test]
     fn a_hole_that_is_filled_after_an_older_one_was_given_up_lets_the_stream_go_on() {
         let mut w = watched(false);
