@@ -20,12 +20,20 @@ pub fn path() -> PathBuf {
     )
 }
 
+/// The folder cargo built the test program in, `<target>/<profile>`: the first folder up from
+/// the program that holds a `deps` folder. How deep the program sits does not matter, so it is
+/// found in `deps/` and in the `out/` of its build folder alike, where Rust 1.100.1 puts a test
+/// program (#1143).
+fn profile_of(executable: &Path) -> Option<&Path> {
+    executable
+        .ancestors()
+        .skip(1)
+        .find(|folder| folder.join("deps").is_dir())
+}
+
 /// Whether the test program was built for release, so that `mediad` is built that way too.
 fn release_profile(executable: &Path) -> bool {
-    executable
-        .parent()
-        .and_then(Path::parent)
-        .is_some_and(|folder| folder.ends_with("release"))
+    profile_of(executable).is_some_and(|profile| profile.ends_with("release"))
 }
 
 fn resolve(
@@ -42,12 +50,14 @@ fn resolve(
         );
         return path;
     }
+    let profile = profile_of(&executable).unwrap_or_else(|| {
+        panic!(
+            "the test program is not in a folder cargo built: {}",
+            executable.display()
+        )
+    });
     build();
-    executable
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target profile directory")
-        .join(format!("mediad{}", std::env::consts::EXE_SUFFIX))
+    profile.join(format!("mediad{}", std::env::consts::EXE_SUFFIX))
 }
 
 #[cfg(test)]
