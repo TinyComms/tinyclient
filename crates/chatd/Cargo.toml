@@ -14,7 +14,7 @@ notifier = { path = "../notifier" }
 # instead of running the `tinyclient-login` helper. No window: that is the helper's feature.
 login = { path = "../login", default-features = false }
 # Ships SQLite in the crate so Windows and Linux builds need no system libsqlite3.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 # Desktop and Apple use the system TLS (Security.framework), so no second TLS stack is linked or
