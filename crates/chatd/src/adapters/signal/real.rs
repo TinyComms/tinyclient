@@ -703,11 +703,15 @@ impl Wire for Real {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Fault::Net("closed".into()));
         }
-        let timeout = if matches!(body, Body::Files { .. }) {
-            SEND_UPLOAD_TIMEOUT
-        } else {
-            ANSWER
+        // A send that uploads waits for an upload: a file, or a text too long for one body, as a
+        // message or as an edit. Both are handed to the wire loop's `ready_sends` and sent only
+        // while this reply is open, so one that outlives the wait is not sent after it.
+        let uploads = match &body {
+            Body::Files { .. } => true,
+            Body::Text { text, .. } | Body::Edit { text, .. } => long_text_parts(text).is_some(),
+            _ => false,
         };
+        let timeout = if uploads { SEND_UPLOAD_TIMEOUT } else { ANSWER };
         let (answer, answered, caller_closed) = SendReply::channel();
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
@@ -2526,8 +2530,12 @@ impl Session {
                             let _ = ready_tx.send(ReadySend { to, content, at, answer });
                         });
                     }
+                    // A long text is uploaded as Signal's own attachment, so it takes this path
+                    // with or without a preview's picture: off the wire loop, and sent by the loop
+                    // only while the window still waits.
                     Body::Text { text, quote, ranges, timer, previews }
-                        if previews.iter().any(|p| p.image.as_ref().is_some_and(|b| !b.is_empty())) =>
+                        if previews.iter().any(|p| p.image.as_ref().is_some_and(|b| !b.is_empty()))
+                            || long_text_parts(&text).is_some() =>
                     {
                         let at = now_ms();
                         let group_v2 = match self.group_context(&to) {
@@ -2581,6 +2589,45 @@ impl Session {
                                 expire_timer: (timer.seconds > 0).then_some(timer.seconds),
                                 expire_timer_version: (timer.version > 0).then_some(timer.version),
                                 ..Default::default()
+                            });
+                            let _ = ready_tx.send(ReadySend { to, content, at, answer });
+                        });
+                    }
+                    // An edit too long for one body is uploaded as a long message is, so it takes
+                    // the guarded path of a file: off the wire loop, and sent by the loop only
+                    // while the window still waits for it.
+                    Body::Edit { target, text, ranges, timer }
+                        if long_text_parts(&text).is_some() =>
+                    {
+                        let at = now_ms();
+                        let group_v2 = match self.group_context(&to) {
+                            Ok(ctx) => ctx,
+                            Err(err) => return answer.send(Err(err)),
+                        };
+                        let manager = self.manager.clone();
+                        let ready_tx = self.ready_sends.clone();
+                        tokio::task::spawn_local(async move {
+                            let (body, attachments) = match carry_text(&manager, text, at).await {
+                                Ok(carried) => carried,
+                                Err(refused) => return answer.send(Err(refused)),
+                            };
+                            // Nothing is handed to the loop for a window that stopped waiting.
+                            // The loop asks again before it sends.
+                            if answer.is_closed() {
+                                return;
+                            }
+                            let content = ContentBody::EditMessage(EditMessage {
+                                target_sent_timestamp: Some(target),
+                                data_message: Some(DataMessage {
+                                    body: Some(body),
+                                    body_ranges: proto_ranges(&ranges),
+                                    attachments,
+                                    timestamp: Some(at),
+                                    group_v2,
+                                    expire_timer: (timer.seconds > 0).then_some(timer.seconds),
+                                    expire_timer_version: (timer.version > 0).then_some(timer.version),
+                                    ..Default::default()
+                                }),
                             });
                             let _ = ready_tx.send(ReadySend { to, content, at, answer });
                         });
