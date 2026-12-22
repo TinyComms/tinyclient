@@ -556,10 +556,6 @@ pub fn prove_signal_group_rename() -> Result<(), String> {
 
 /// Most pictures asked of Signal for one change to what is on screen.
 const PICTURES: usize = 25;
-/// What the official apps keep in the message itself of a long text; more travels as Signal's
-/// own plain-text attachment, whose first part the body repeats. Sending that way is still to
-/// come. The composer counts in characters where Signal cuts in bytes on a character boundary.
-const TEXT_LIMIT: u32 = 2_048;
 /// Marks a `SetPresence` status that is really an edit of our own profile. A status a person
 /// typed never starts with this, and the server sends it only for Signal, without changing
 /// presence.
@@ -4899,13 +4895,14 @@ pub(crate) fn call_offer(kind: ConversationKind) -> protocol::CallOffer {
     }
 }
 
-/// What this account may send: text up to the body other clients keep in the message itself,
-/// files up to Signal's limits, and a one-day edit window (how long Signal Desktop still sends an
+/// What this account may send: text as long as Signal sends at all (past one body the wire
+/// carries it as a long text; the composer counts characters where Signal counts bytes), files
+/// up to Signal's limits, and a one-day edit window (how long Signal Desktop still sends an
 /// edit; a late delete is delete-for-me instead, decided in `delete`).
 fn capabilities(link_previews: bool) -> protocol::Capabilities {
     let files = files::capabilities();
     protocol::Capabilities {
-        text_limit: TEXT_LIMIT,
+        text_limit: wire::TEXT_LIMIT as u32,
         edit_window: (SEND_WINDOW_MS / 1_000) as u32,
         max_file_bytes: files.max_file_bytes,
         max_files: files.max_files,

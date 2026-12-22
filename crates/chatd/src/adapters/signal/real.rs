@@ -9,14 +9,15 @@ use super::style::{self, Mark, Range};
 use super::vault::{self, Vault};
 use super::wire::{
     decode_sdp_opaque, encode_sdp_opaque, format_group_invite_link,
-    gift_badge_label, parse_group_invite_link, payment_label, view_once_label, Body, CallKind,
+    gift_badge_label, long_text_parts, parse_group_invite_link, payment_label, too_long, view_once_label, Body, CallKind,
     CallLink, CallLinkJoin, CallLogKind, CallOutcome, CallSignal, ChatFolder, Contact, CONTINUES, Event, Fault,
     GifEntry, GroupAccess, GroupCallCredentials, GroupCallInfo, GroupCallSignal, GroupEdit, GroupInfo, GroupMember,
     GroupMembers, HangupKind, HistoryTransfer, IdentityState, InviteLinkMode, LinkPreview, Linked, Linker,
     MessageRequestAction, OwnCard, Peer, PersonProfile, Pointer, Quote, QuotedAttachment, SafetyNumber, Sticker,
     StickerEntry, StickerPackInfo, StorageAccount, StorageContact, StorageGroup, StorageSnapshot, StorageStickerPack,
     StoryContext,
-    StoryDistributionList, StoryMessageData, StoryText, Text, TransferOutcome, TransferProgress, TurnServer, Wire,
+    StoryDistributionList, StoryMessageData, StoryText, Text, TransferOutcome, TransferProgress, TurnServer, Wire, LONG_TEXT,
+    TEXT_LIMIT,
 };
 use super::{group_delta, GroupRevisions, GroupSnap, GroupStep, MemberSnap, Saved};
 use futures::StreamExt;
@@ -59,9 +60,6 @@ const ANSWER: Duration = Duration::from_secs(45);
 const SEND_UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long connecting may take before the attempt counts as dropped.
 const CONNECT: Duration = Duration::from_secs(60);
-/// Signal's content type for text too long for one message: the whole text travels as this
-/// attachment, and the body repeats its first part.
-const LONG_TEXT: &str = "text/x-signal-plain";
 
 type Signal = Manager<Vault, Registered>;
 
@@ -562,6 +560,27 @@ fn attachment_refused(name: &str, err: &AttachmentUploadError) -> Fault {
     }
 }
 
+/// A text the way Signal carries it: whole in the body when it fits one; else the first part in
+/// the body and the whole text uploaded as Signal's own plain-text attachment, first in the
+/// returned list. Past what Signal sends at all it is refused in words.
+async fn carry_text(manager: &Signal, text: String, at: u64) -> Result<(String, Vec<presage::proto::AttachmentPointer>), Fault> {
+    if let Some(fault) = too_long(&text) {
+        return Err(fault);
+    }
+    if let Some((head, whole)) = long_text_parts(&text) {
+        let spec = AttachmentSpec {
+            content_type: LONG_TEXT.to_owned(),
+            length: whole.len(),
+            file_name: Some(format!("long-message-{at}.txt")),
+            ..AttachmentSpec::default()
+        };
+        let uploaded = manager.upload_attachment(spec, whole.to_vec()).await.map_err(fault)?;
+        let pointer = uploaded.map_err(|err| attachment_refused("The message", &err))?;
+        return Ok((head.to_owned(), vec![pointer]));
+    }
+    Ok((text, Vec::new()))
+}
+
 impl Real {
     pub fn open(saved: &Saved) -> Result<Real, String> {
         let vault = open_vault(saved)?;
@@ -1008,10 +1027,16 @@ async fn own_name(manager: &mut Signal) -> Option<String> {
     profile.name.map(|name| name.to_string()).filter(|name| !name.trim().is_empty())
 }
 
+/// Where the message's long text sits among its attachments: Signal's own plain text, wherever
+/// the sender's app listed it (after its picture, when the text is a long caption).
+fn long_text_at(message: &DataMessage) -> Option<usize> {
+    message.attachments.iter().position(|attachment| attachment.content_type.as_deref() == Some(LONG_TEXT))
+}
+
 /// Whether the message's text is too long for one message: Signal carries the whole text as
 /// its own plain-text attachment, the first part of which the body repeats.
 fn long_text(message: &DataMessage) -> bool {
-    message.attachments.first().is_some_and(|attachment| attachment.content_type.as_deref() == Some(LONG_TEXT))
+    long_text_at(message).is_some()
 }
 
 /// The whole of a long text once its attachment is read: only when it is text that begins as
@@ -1030,8 +1055,9 @@ fn words(message: &DataMessage) -> String {
     text
 }
 
-/// The lab's signal-long-text driver: a long text is the message's own words, not a file, and
-/// its body carries the note that the rest is on the phone.
+/// The lab's signal-long-text driver: a long text is the message's own words, not a file, its
+/// body carries the note that the rest is on the phone, and one that is sent goes whole the way
+/// Signal sends it, or is refused past what Signal sends at all.
 pub fn prove_long_text() -> Result<(), String> {
     let body = "x".repeat(2_048);
     let mut long = DataMessage::default();
@@ -1053,6 +1079,14 @@ pub fn prove_long_text() -> Result<(), String> {
     }
     if unsupported_label(&photo).as_deref() != Some("Photo") {
         return Err("a photo was no longer named a photo".into());
+    }
+    let text = format!("{body} and the rest");
+    match long_text_parts(&text) {
+        Some((head, whole)) if head == body && whole == text.as_bytes() => {}
+        _ => return Err("a long text was not sent as Signal sends it".into()),
+    }
+    if long_text_parts(&body).is_some() || too_long(&"x".repeat(TEXT_LIMIT)).is_some() || too_long(&"x".repeat(TEXT_LIMIT + 1)).is_none() {
+        return Err("the limits of what Signal sends were not kept".into());
     }
     Ok(())
 }
@@ -1687,16 +1721,23 @@ impl Session {
         }
     }
 
-    /// A long text read whole from its attachment. None when it is not one, or the read failed.
+    /// A long text read whole from its attachment. None when it is not one, when it is past what
+    /// Signal itself sends, or when the read failed.
     async fn long_words(&mut self, message: &DataMessage) -> Option<String> {
-        let attachment = message.attachments.first().filter(|_| long_text(message))?;
+        let attachment = message.attachments.get(long_text_at(message)?)?;
+        let pointer = pointer_of(attachment);
+        // What the sender names is not trusted: what landed is measured before it is read.
+        let past = |bytes: u64| bytes > TEXT_LIMIT as u64;
+        if past(u64::from(pointer.size)) {
+            return None;
+        }
         let credentials = self.credentials().ok()?;
         let held = std::env::temp_dir().join(format!("tinyclient-long-{:032x}.txt", rand::random::<u128>()));
-        let read = download_attachment_with(credentials, &pointer_of(attachment), &held).await;
-        let fetched = std::fs::read(&held);
+        let read = download_attachment_with(credentials, &pointer, &held).await;
+        let fetched = std::fs::metadata(&held).ok().filter(|meta| !past(meta.len())).and_then(|_| std::fs::read(&held).ok());
         let _ = std::fs::remove_file(&held);
         read.ok()?;
-        whole_text(message.body.as_deref().unwrap_or_default(), fetched.ok()?)
+        whole_text(message.body.as_deref().unwrap_or_default(), fetched?)
     }
 
     /// The words of a message: mentions read as names, styles kept, and what is not drawn here named.
@@ -1735,13 +1776,18 @@ impl Session {
             }
             None => None,
         };
-        let attachments = if message.is_view_once.unwrap_or(false) || long_text(message) {
+        // The long text is the body, not a file beside it; anything else the message carries is
+        // an attachment as usual.
+        let long = long_text_at(message);
+        let attachments = if message.is_view_once.unwrap_or(false) {
             Vec::new()
         } else {
             message
                 .attachments
                 .iter()
-                .map(pointer_of)
+                .enumerate()
+                .filter(|(at, _)| Some(*at) != long)
+                .map(|(_, attachment)| pointer_of(attachment))
                 .filter(Pointer::downloadable)
                 .collect()
         };
@@ -2421,7 +2467,11 @@ impl Session {
                         let manager = self.manager.clone();
                         let ready_tx = self.ready_sends.clone();
                         tokio::task::spawn_local(async move {
-                            let mut attachments = Vec::with_capacity(files.len());
+                            // The caption, as a long text if it is one, goes up before the files do.
+                            let (body, mut attachments) = match carry_text(&manager, text, at).await {
+                                Ok(carried) => carried,
+                                Err(refused) => return answer.send(Err(refused)),
+                            };
                             for file in files {
                                 if answer.is_closed() {
                                     return;
@@ -2463,7 +2513,7 @@ impl Session {
                                 return;
                             }
                             let content = ContentBody::DataMessage(DataMessage {
-                                body: (!text.is_empty()).then_some(text),
+                                body: (!body.is_empty()).then_some(body),
                                 body_ranges: proto_ranges(&ranges),
                                 attachments,
                                 quote: quoted(quote),
@@ -2517,9 +2567,14 @@ impl Session {
                             if answer.is_closed() {
                                 return;
                             }
+                            let (body, attachments) = match carry_text(&manager, text, at).await {
+                                Ok(carried) => carried,
+                                Err(refused) => return answer.send(Err(refused)),
+                            };
                             let content = ContentBody::DataMessage(DataMessage {
-                                body: Some(text),
+                                body: Some(body),
                                 body_ranges: proto_ranges(&ranges),
+                                attachments,
                                 quote: quoted(quote),
                                 preview: proto_previews,
                                 group_v2,
@@ -3661,9 +3716,11 @@ impl Session {
                         image: image_ptr,
                     });
                 }
+                let (body, attachments) = carry_text(&self.manager, text, at).await?;
                 ContentBody::DataMessage(DataMessage {
-                    body: Some(text),
+                    body: Some(body),
                     body_ranges: proto_ranges(&ranges),
+                    attachments,
                     quote: quoted(quote),
                     preview: proto_previews,
                     group_v2,
@@ -3673,7 +3730,9 @@ impl Session {
                 })
             }
             Body::Files { text, quote, ranges, files, timer } => {
-                let mut attachments = Vec::with_capacity(files.len());
+                // A long caption goes first and the way a long message does, before the files are
+                // read, so a refusal of it costs no upload.
+                let (body, mut attachments) = carry_text(&self.manager, text, at).await?;
                 for file in files {
                     let name = file.name.clone();
                     let gif = file.gif || file.mime == "image/gif";
@@ -3705,7 +3764,7 @@ impl Session {
                     attachments.push(pointer);
                 }
                 ContentBody::DataMessage(DataMessage {
-                    body: (!text.is_empty()).then_some(text),
+                    body: (!body.is_empty()).then_some(body),
                     body_ranges: proto_ranges(&ranges),
                     attachments,
                     quote: quoted(quote),
@@ -3745,18 +3804,23 @@ impl Session {
                 self.sync_to_self(sync).await?;
                 return Ok(at);
             }
-            Body::Edit { target, text, ranges, timer } => ContentBody::EditMessage(EditMessage {
-                target_sent_timestamp: Some(target),
-                data_message: Some(DataMessage {
-                    body: Some(text),
-                    body_ranges: proto_ranges(&ranges),
-                    timestamp: Some(at),
-                    group_v2,
-                    expire_timer: (timer.seconds > 0).then_some(timer.seconds),
-                    expire_timer_version: (timer.version > 0).then_some(timer.version),
-                    ..Default::default()
-                }),
-            }),
+            Body::Edit { target, text, ranges, timer } => {
+                // An edit is carried the same way: Signal drops an edit whose body is too long too.
+                let (body, attachments) = carry_text(&self.manager, text, at).await?;
+                ContentBody::EditMessage(EditMessage {
+                    target_sent_timestamp: Some(target),
+                    data_message: Some(DataMessage {
+                        body: Some(body),
+                        body_ranges: proto_ranges(&ranges),
+                        attachments,
+                        timestamp: Some(at),
+                        group_v2,
+                        expire_timer: (timer.seconds > 0).then_some(timer.seconds),
+                        expire_timer_version: (timer.version > 0).then_some(timer.version),
+                        ..Default::default()
+                    }),
+                })
+            }
             Body::Poll { question, options, multiple, timer } => ContentBody::DataMessage(DataMessage {
                 poll_create: Some(data_message::PollCreate { question: Some(question), allow_multiple: Some(multiple), options }),
                 timestamp: Some(at),
@@ -5260,6 +5324,12 @@ mod tests {
         beside.attachments.push(long);
         assert!(long_text(&beside));
         assert_eq!(unsupported_label(&beside), None);
+    }
+
+    #[test]
+    fn the_lab_driver_holds_both_ends_of_a_long_text() {
+        // What it checks is the receive rule above and the send rule `wire.rs` tests on its own.
+        assert_eq!(prove_long_text(), Ok(()));
     }
 
     #[test]
