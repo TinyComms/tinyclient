@@ -5486,15 +5486,16 @@ impl Composer {
         };
         let text = picker::emoji::text_of(cell, picker::emoji::tone(), &self.customs);
         picker::emoji::used(&text);
+        let insert = if list.trigger.shortcut { colon::shortcut_text(&text) } else { text };
         let custom = match cell {
             picker::emoji::Cell::Custom(ix) => self.customs.get(*ix as usize).cloned().filter(|custom| !custom.id.is_empty()),
             _ => None,
         };
-        self.input.update(cx, |input, cx| input.replace(start..caret, &text, cx));
+        self.input.update(cx, |input, cx| input.replace(start..caret, &insert, cx));
         self.follow_text(cx);
         if let Some(custom) = custom {
             let id = if custom.animated { format!("a:{}", custom.id) } else { custom.id };
-            self.tokens.push(Token { range: start..start + text.len(), label: text, kind: mention::Kind::Emoji, id });
+            self.tokens.push(Token { range: start..start + insert.len(), label: insert, kind: mention::Kind::Emoji, id });
             self.follow_text(cx);
         }
         cx.notify();
