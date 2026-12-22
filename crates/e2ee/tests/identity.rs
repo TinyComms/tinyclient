@@ -375,6 +375,28 @@ fn a_device_revoked_on_the_same_list_cannot_sign_in_a_new_one() {
 }
 
 #[test]
+fn a_replaced_identity_is_trusted_again_and_its_old_devices_never_are() {
+    let u = user();
+    let (a, fresh) = (device(u), device(u));
+    let mut trust = Trust::new();
+    trust.verify_list(u, &[record(&a, None, 1)]).unwrap();
+    let report = trust.verify_replaced(u, &[record(&fresh, None, 9)]).unwrap();
+    assert!(report.first_contact);
+    assert!(trust.is_trusted(u, fresh.device, &fresh.key.public_key()));
+    assert!(trust.was_revoked(u, a.device));
+    // The old device put back, alone or signing for another, gets nothing.
+    assert!(matches!(
+        trust.verify_replaced(u, &[record(&a, None, 1)]),
+        Err(Error::IdentityChanged)
+    ));
+    assert!(!trust.is_trusted(u, a.device, &a.key.public_key()));
+    assert!(
+        trust.is_trusted(u, fresh.device, &fresh.key.public_key()),
+        "a refused list changes nothing"
+    );
+}
+
+#[test]
 fn a_new_identity_is_reported_and_needs_the_person_to_agree() {
     let u = user();
     let (a, fresh) = (device(u), device(u));

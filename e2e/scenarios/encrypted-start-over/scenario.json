@@ -1,0 +1,7 @@
+{
+  "id": "encrypted-start-over",
+  "title": "Someone who lost their only device sets up encryption again and is let back into encrypted chats without anyone's help",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "two-people"],
+  "release": false
+}

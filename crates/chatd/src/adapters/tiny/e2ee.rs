@@ -63,10 +63,10 @@ const REACTION_RECHECK_MAX: usize = 16;
 /// Maximum opened messages per conversation selected by the history exporter.
 /// Local durable history must keep saving beyond this transfer limit.
 const CACHED: usize = 20_000;
-/// How long a send waits for the people of a conversation to join its group. Capped at 15 s
-/// (waking immediately on `e2ee.handshake` via condvar) so a send never stalls for 45 s polling.
-/// Past this the message goes to the group as it is.
-const JOIN_WAIT: Duration = Duration::from_secs(15);
+/// How long a send waits for the people of a conversation to join its group, waking immediately
+/// on `e2ee.handshake`. Longer than the server batches a join (`e2ee_commit_batch_secs`, 30 by
+/// default): until everyone is in, it refuses the message.
+const JOIN_WAIT: Duration = Duration::from_secs(40);
 /// How often a waiting send asks again. Asking is what has the server sign the batch.
 fn join_poll() -> Duration {
     // Unit tests use a short poll so a held commit batch finishes quickly.
@@ -439,6 +439,13 @@ struct Notes {
     /// People whose devices no longer chain to the ones pinned.
     #[serde(default)]
     changed: BTreeSet<String>,
+    /// People never verified whose new identity was taken by itself, to the conversations known
+    /// then that may still have to say so.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    replaced: BTreeMap<String, BTreeSet<String>>,
+    /// Conversation id to the people in it whose new identity is still to be said there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    notices: BTreeMap<String, BTreeSet<String>>,
     /// The recovery key's check value: a random salt and HKDF over the key with it. The key itself
     /// is shown once and never kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2239,7 +2246,8 @@ impl Device {
             let engine = self.engine()?;
             (engine.device_id(), engine.signature_key())
         };
-        if self.mine_registered(device_id, &key)? {
+        if let Some(first) = self.mine_registered(device_id, &key)? {
+            self.root_if(first)?;
             self.top_up(false)?;
             return Ok(DeviceState::Ready);
         }
@@ -2248,6 +2256,7 @@ impl Device {
             self.ask("PUT", &format!("/v1/e2ee/devices/{device_id}"), Some(body))?;
         match status {
             200 | 201 => {
+                self.root_if(true)?;
                 self.top_up(true)?;
                 Ok(DeviceState::Ready)
             }
@@ -2258,7 +2267,8 @@ impl Device {
             }
             409 => {
                 // Registered already, maybe by the last try: it is ours if the key matches.
-                if self.mine_registered(device_id, &key)? {
+                if let Some(first) = self.mine_registered(device_id, &key)? {
+                    self.root_if(first)?;
                     self.top_up(false)?;
                     Ok(DeviceState::Ready)
                 } else {
@@ -2290,10 +2300,12 @@ impl Device {
         }
     }
 
-    fn mine_registered(&self, device_id: DeviceId, key: &[u8]) -> Result<bool, String> {
+    /// Whether the server lists this device, and then whether as the person's first: without
+    /// anyone's signature.
+    fn mine_registered(&self, device_id: DeviceId, key: &[u8]) -> Result<Option<bool>, String> {
         let id = device_id.to_string();
         let rows = self.list(&self.saved.user_id)?;
-        Ok(rows.iter().any(|row| {
+        let mine = rows.iter().find(|row| {
             row.get("device_id").and_then(Value::as_str) == Some(id.as_str())
                 && row
                     .get("signature_key")
@@ -2301,7 +2313,17 @@ impl Device {
                     .and_then(unb64)
                     .as_deref()
                     == Some(key)
-        }))
+        });
+        Ok(mine.map(|row| row.get("cross_signature").is_none_or(Value::is_null)))
+    }
+
+    /// A first device is the root of this person's identity, whatever a backup or the devices
+    /// just removed had pinned here before. Otherwise the next device it approves chains to none.
+    fn root_if(&mut self, first: bool) -> Result<(), String> {
+        if first {
+            self.engine()?.root_own_identity().map_err(|err| words(&err))?;
+        }
+        Ok(())
     }
 
     /// Keeps the server's supply of this device's key packages at [`KEY_PACKAGES`], with a
@@ -2367,8 +2389,23 @@ impl Device {
                 })
             })
             .collect();
+        // Someone verified is never swapped for new keys without this person's word, and neither
+        // are this account's own devices. Anyone else is taken on first use again, and the
+        // conversations say so.
+        let guarded = user_id == self.saved.user_id || self.notes.verified.contains_key(user_id);
         let engine = self.engine()?;
-        match engine.verify_devices(user, &records) {
+        let mut replaced = false;
+        let mut verified = engine.verify_devices(user, &records);
+        if matches!(verified, Err(Error::IdentityChanged)) && !guarded {
+            verified = engine.verify_replaced_devices(user, &records);
+            replaced = verified.is_ok();
+        }
+        if replaced {
+            let known = self.known_encrypted();
+            self.notes.replaced.insert(user_id.to_owned(), known);
+            self.save_notes();
+        }
+        match verified {
             Ok(report) => {
                 if !report.rejected.is_empty() {
                     tracing::warn!("chatd: Tiny e2ee: {} device(s) of a member are not cross-signed; they are not trusted", report.rejected.len());
@@ -2386,6 +2423,36 @@ impl Device {
                 Err(words(&Error::IdentityChanged))
             }
             Err(err) => Err(format!("Their devices could not be checked: {err}")),
+        }
+    }
+
+    /// The people in `conversation_id` whose new identity was taken by itself: said there once.
+    /// True when there is something new to say.
+    fn note_replaced(&mut self, conversation_id: &str, users: &BTreeSet<String>) -> bool {
+        let mut found = Vec::new();
+        self.notes.replaced.retain(|user, conversations| {
+            if users.contains(user) && conversations.remove(conversation_id) {
+                found.push(user.clone());
+            }
+            !conversations.is_empty()
+        });
+        if found.is_empty() {
+            return false;
+        }
+        self.notes.notices.entry(conversation_id.to_owned()).or_default().extend(found);
+        self.save_notes();
+        true
+    }
+
+    /// Who has a new identity still to be said, by conversation. [`Device::noticed`] ends it.
+    pub(crate) fn notices(&self) -> BTreeMap<String, BTreeSet<String>> {
+        self.notes.notices.clone()
+    }
+
+    /// The new identities in `conversation_id` were said there.
+    pub(crate) fn noticed(&mut self, conversation_id: &str) {
+        if self.notes.notices.remove(conversation_id).is_some() {
+            self.save_notes();
         }
     }
 
@@ -2571,6 +2638,9 @@ impl Device {
                 if let Err(why) = self.verify_user(&user) {
                     tracing::warn!("chatd: Tiny e2ee: {conversation_id}: {why}");
                 }
+            }
+            if self.note_replaced(conversation_id, &users) {
+                self.reload(&BTreeSet::from([conversation_id.to_owned()]));
             }
             let has = self.engine()?.has_group(conv);
             let mut started = false;
@@ -4220,11 +4290,7 @@ impl Device {
     }
 
     pub(crate) fn accept_identity(&mut self, user_id: &str) -> Result<(), String> {
-        let user = UserId::parse(user_id).map_err(|_| super::CHECK.to_owned())?;
-        self.engine()?
-            .accept_new_identity(user)
-            .map_err(|err| err.to_string())?;
-        self.notes.changed.remove(user_id);
+        // No longer verified, so the check below takes the new keys and keeps the old ones revoked.
         self.notes.verified.remove(user_id);
         self.save_notes();
         self.verify_user(user_id)
@@ -4278,6 +4344,30 @@ impl Device {
             (status, answer) => {
                 Err(super::explain(status, &answer, super::Missing::Plain).to_owned())
             }
+        }
+    }
+
+    /// `E2eeAsk::StartOver`: the person has none of their other devices, so nothing can approve
+    /// this one. The others are revoked and this one registers as their first.
+    pub(crate) fn start_over(&mut self) -> Result<(), String> {
+        if self.ready() {
+            return Ok(());
+        }
+        if !matches!(self.state, DeviceState::AwaitingApproval { .. }) {
+            return Err("This device can't be set up yet. Try again shortly.".to_owned());
+        }
+        let this = self.engine()?.device_id().to_string();
+        for row in self.list(&self.saved.user_id)? {
+            let Some(id) = row.get("device_id").and_then(Value::as_str) else { continue };
+            if id != this {
+                self.revoke(id)?;
+            }
+        }
+        self.enrol();
+        if self.ready() {
+            Ok(())
+        } else {
+            Err("Your other devices were removed, but this one isn't set up yet. Try again shortly.".to_owned())
         }
     }
 
@@ -4386,6 +4476,8 @@ pub(crate) fn answer(
             linking::cancel(saved);
             return Response::Ok;
         }
+        // A code on show has nobody left to answer it.
+        E2eeAsk::StartOver => linking::cancel(saved),
         // A second of Argon2 and a whole cache: not under the device's lock, which they take
         // only to read the keys and to merge.
         E2eeAsk::ExportBackup { path, passphrase } => {
@@ -4453,8 +4545,23 @@ pub(crate) fn answer(
             }
             done(revoked)
         }
+        E2eeAsk::StartOver => {
+            let started = device.start_over();
+            drop(device);
+            if started.is_ok() {
+                linking::nudge(shared.clone());
+            }
+            done(started)
+        }
         E2eeAsk::Verify { user_id, verified } => done(device.verify(&user_id, verified)),
-        E2eeAsk::AcceptIdentity { user_id } => done(device.accept_identity(&user_id)),
+        E2eeAsk::AcceptIdentity { user_id } => {
+            let accepted = device.accept_identity(&user_id);
+            drop(device);
+            if accepted.is_ok() {
+                linking::nudge(shared.clone());
+            }
+            done(accepted)
+        }
         E2eeAsk::RecoveryKey => match device.recovery_key() {
             Ok(key) => Response::TinyRecoveryKey { key },
             Err(detail) => Response::Error {

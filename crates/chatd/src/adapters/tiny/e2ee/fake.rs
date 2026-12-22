@@ -47,6 +47,8 @@ struct Server {
     leaves: Vec<(String, String)>,
     joined: HashMap<String, u64>,
     pending: Vec<Add>,
+    /// Revoked devices still in the group, and whether their Remove was signed.
+    removing: Vec<(String, bool)>,
     feed: Vec<Handshake>,
     messages: Vec<Value>,
     /// Every request line, as "METHOD path", for tests that assert what was not asked.
@@ -74,6 +76,7 @@ impl Fake {
             leaves: Vec::new(),
             joined: HashMap::new(),
             pending: Vec::new(),
+            removing: Vec::new(),
             feed: Vec::new(),
             messages: Vec::new(),
             seen: Vec::new(),
@@ -155,12 +158,22 @@ impl Server {
             }
             "PUT" if path.starts_with("/v1/e2ee/devices/") => {
                 let id = path.trim_start_matches("/v1/e2ee/devices/").to_owned();
+                let at = format!("2026-11-05T00:{:02}:{:02}Z", self.seen.len() / 60 % 60, self.seen.len() % 60);
                 let rows = self.devices.entry(caller).or_default();
-                if !rows.is_empty() {
+                if !rows.is_empty() && body["cross_signature"].is_null() {
                     return (400, json!({ "error": "cross_signature_required" }));
                 }
-                rows.push(json!({ "device_id": id, "signature_key": body["signature_key"], "cross_signature": null, "created_at": "2026-11-05T00:00:00Z" }));
+                rows.push(json!({ "device_id": id, "signature_key": body["signature_key"], "cross_signature": body["cross_signature"], "created_at": at }));
                 (201, json!({}))
+            }
+            "DELETE" if path.starts_with("/v1/e2ee/devices/") => {
+                let id = path.trim_start_matches("/v1/e2ee/devices/").to_owned();
+                self.devices.entry(caller).or_default().retain(|row| row["device_id"] != id.as_str());
+                self.packages.remove(&id);
+                if self.leaves.iter().any(|(_, leaf)| *leaf == id) {
+                    self.removing.push((id, false));
+                }
+                (200, json!({}))
             }
             "GET" if path == "/v1/e2ee/key_packages/count" => {
                 let remaining = self.packages.get(&param("device_id")).map_or(0, Vec::len);
@@ -308,7 +321,7 @@ impl Server {
     /// Signs the waiting Adds into one proposals message, once the batch is waited out.
     fn issue(&mut self) {
         self.reconcile();
-        if !self.pending.iter().any(|add| !add.issued) {
+        if !self.pending.iter().any(|add| !add.issued) && self.removing.iter().all(|(_, issued)| *issued) {
             return;
         }
         if self.hold > 0 {
@@ -319,6 +332,20 @@ impl Server {
         let crypto = OpenMlsRustCrypto::default();
         let group = GroupId::from_slice(&uuid(CONVERSATION).unwrap());
         let mut batch: Vec<MlsMessageOut> = Vec::new();
+        for (device, issued) in self.removing.iter_mut().filter(|(_, issued)| !issued) {
+            let leaf = self.leaves.iter().position(|(_, leaf)| leaf == device).unwrap();
+            batch.push(
+                ExternalProposal::new_remove::<OpenMlsRustCrypto>(
+                    openmls::prelude::LeafNodeIndex::new(leaf as u32),
+                    group.clone(),
+                    GroupEpoch::from(epoch),
+                    &self.key,
+                    SenderExtensionIndex::new(0),
+                )
+                .unwrap(),
+            );
+            *issued = true;
+        }
         for add in self.pending.iter_mut().filter(|add| !add.issued) {
             let package = KeyPackageIn::tls_deserialize_exact_bytes(&add.package)
                 .unwrap()
@@ -368,7 +395,7 @@ impl Server {
         else {
             return (409, json!({ "error": "stale_epoch" }));
         };
-        if !self.pending.iter().any(|add| add.issued) {
+        if !self.pending.iter().any(|add| add.issued) && !self.removing.iter().any(|(_, issued)| *issued) {
             return (400, json!({ "error": "no_proposals" }));
         }
         let commit = unb64(body["commit"].as_str().unwrap_or("")).unwrap();
@@ -381,6 +408,9 @@ impl Server {
         let (added, waiting): (Vec<Add>, Vec<Add>) =
             self.pending.drain(..).partition(|add| add.issued);
         self.pending = waiting;
+        for (device, _) in self.removing.extract_if(.., |(_, issued)| *issued) {
+            self.leaves.retain(|(_, leaf)| *leaf != device);
+        }
         for add in added {
             self.joined.insert(add.device.clone(), epoch + 1);
             self.leaves.push((add.user, add.device));
@@ -478,6 +508,13 @@ fn reaction_aad(conversation: &str) -> Vec<u8> {
 
 /// A device of `user` against the fake, in a directory of its own, with keys of its own.
 fn device(fake: &Fake, user: &str, name: &str) -> Device {
+    let device = later_device(fake, user, name);
+    assert_eq!(device.state, DeviceState::Ready, "{name} is a first device");
+    device
+}
+
+/// [`device`], for a person who may have one already: then it waits to be approved.
+fn later_device(fake: &Fake, user: &str, name: &str) -> Device {
     let saved = Saved {
         base_url: fake.base.clone(),
         token: user.to_owned(),
@@ -497,8 +534,92 @@ fn device(fake: &Fake, user: &str, name: &str) -> Device {
     ));
     let _ = std::fs::remove_dir_all(&device.dir);
     device.enrol();
-    assert_eq!(device.state, DeviceState::Ready, "{name} is a first device");
     device
+}
+
+/// Bea's only device is gone and she signs in on another: what a person sees after losing a
+/// computer, or after being handed a reset account.
+fn bea_starts_over(fake: &Fake, ada: &mut Device) -> Device {
+    ada.sync(CONVERSATION).unwrap();
+    let old = device(fake, BEA, "bea-old");
+    ada.sync(CONVERSATION).unwrap();
+    assert!(lock(&fake.server).leaves.iter().any(|(user, _)| user == BEA), "the old device is in");
+    drop(old);
+    let mut fresh = later_device(fake, BEA, "bea-new");
+    assert!(matches!(fresh.state, DeviceState::AwaitingApproval { .. }), "{:?}", fresh.state);
+    fresh.start_over().unwrap();
+    assert_eq!(fresh.state, DeviceState::Ready);
+    ada.heard("e2ee.device", &json!({ "user_id": BEA }));
+    let _ = ada.sync(CONVERSATION);
+    let _ = fresh.sync(CONVERSATION);
+    fresh
+}
+
+fn in_group(device: &mut Device) -> bool {
+    device.engine().unwrap().has_group(ConversationId::parse(CONVERSATION).unwrap())
+}
+
+#[test]
+fn someone_who_starts_over_is_let_back_in_without_a_click_and_the_chat_says_so_once() {
+    let fake = Fake::start(0);
+    let mut ada = device(&fake, ADA, "ada");
+    let mut bea = bea_starts_over(&fake, &mut ada);
+    assert!(in_group(&mut bea), "Ada's device lets the new one in by itself");
+    let from_bea = bea.post(CONVERSATION, "c-1", Kind::Message, None, &Envelope::message("I'm back"), &[]).unwrap();
+    assert_eq!(text(&fake.read(&mut ada), &id_of(&from_bea)), "I'm back");
+    let from_ada = ada.post(CONVERSATION, "c-2", Kind::Message, None, &Envelope::message("welcome"), &[]).unwrap();
+    assert_eq!(text(&fake.read(&mut bea), &id_of(&from_ada)), "welcome");
+    assert_eq!(ada.notices(), BTreeMap::from([(CONVERSATION.to_owned(), BTreeSet::from([BEA.to_owned()]))]));
+    ada.noticed(CONVERSATION);
+    ada.sync(CONVERSATION).unwrap();
+    assert!(ada.notices().is_empty(), "said once");
+}
+
+#[test]
+fn someone_verified_who_starts_over_waits_for_the_person_to_accept() {
+    let fake = Fake::start(0);
+    let mut ada = device(&fake, ADA, "ada");
+    ada.notes.verified.insert(BEA.to_owned(), "the number Ada compared".to_owned());
+    let mut bea = bea_starts_over(&fake, &mut ada);
+    assert!(!in_group(&mut bea), "a verified person is never swapped silently");
+    assert!(ada.notes.changed.contains(BEA));
+    assert!(ada.notices().is_empty());
+    ada.accept_identity(BEA).unwrap();
+    ada.sync(CONVERSATION).unwrap();
+    bea.sync(CONVERSATION).unwrap();
+    assert!(in_group(&mut bea));
+}
+
+#[test]
+fn starting_over_with_two_old_devices_still_lets_the_next_one_in() {
+    let fake = Fake::start(0);
+    let approved = |by: &mut Device, name: &str| {
+        let mut next = later_device(&fake, BEA, name);
+        let DeviceState::AwaitingApproval { code } = next.state.clone() else { panic!("{:?}", next.state) };
+        by.approve(&code, &|| false).unwrap();
+        next.enrol();
+        assert_eq!(next.state, DeviceState::Ready);
+        next
+    };
+    let mut first = device(&fake, BEA, "bea-first");
+    drop(approved(&mut first, "bea-second"));
+    drop(first);
+    let mut fresh = later_device(&fake, BEA, "bea-fresh");
+    fresh.start_over().unwrap();
+    let mut phone = approved(&mut fresh, "bea-phone");
+    for _ in 0..2 {
+        fresh.sync(CONVERSATION).unwrap();
+        phone.sync(CONVERSATION).unwrap();
+    }
+    assert!(in_group(&mut phone), "the device that started over vouches for the next");
+}
+
+#[test]
+fn starting_over_on_a_device_that_is_set_up_removes_nothing() {
+    let fake = Fake::start(0);
+    let mut ada = device(&fake, ADA, "ada");
+    ada.start_over().unwrap();
+    assert!(!lock(&fake.server).seen.iter().any(|line| line.starts_with("DELETE")));
 }
 
 fn text(read: &HashMap<String, Read>, id: &str) -> String {

@@ -75,8 +75,13 @@ that account here (a new device) reads them. "Erase" deletes the directory and t
 - **Safety numbers.** Encryption lists the person's devices (one the server lists without a chain
   to a trusted device is shown as not approved), everyone met in encrypted conversations with the
   60-digit safety number (`e2ee::safety`), "Mark as verified", and a warning when a verified number
-  changed or a person has a new identity (their new devices are not let into any group until the
-  person accepts it).
+  changed. When a person replaces every device they have a new identity. If they were never marked
+  verified, it is trusted on first use again and each shared encrypted conversation gets one line:
+  "Your safety number with X changed." Their old devices stay revoked. If they were marked verified,
+  their new devices are not let into any group until this person accepts it in Encryption.
+- **Starting over.** A new device nobody can approve (the person has none of their others) offers
+  "I don't have my other device" in Encryption. After a confirmation it revokes the others and
+  registers as the person's first device. Earlier encrypted messages do not open on it.
 - **Adding a device with its history** (servers with `e2ee_device_link`; the contract is tiny's
   `research_notes/device-link-protocol.md`, the crypto `e2ee::link` and `e2ee::archive`, the
   flows `e2ee/linking.rs`). The new device makes a link and shows a `tiny-link-1.` code (text and
