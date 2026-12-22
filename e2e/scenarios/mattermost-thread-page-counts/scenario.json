@@ -1,0 +1,12 @@
+{
+  "id": "mattermost-thread-page-counts",
+  "title": "A Mattermost channel page asks for thread reply counts so thread chips show without probes",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The driver starts desktop chatd and the desktop window against a local fixture; a phone driver is a later pass.",
+    "ios": "The driver starts desktop chatd and the desktop window against a local fixture; a phone driver is a later pass."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

@@ -624,7 +624,11 @@ impl Mattermost {
         if !safe_id(conversation) {
             return Err(Fault::Failed("That channel id is not valid.".to_owned()));
         }
-        let mut asked = vec![("per_page", PAGE)];
+        // Mattermost fills a root's `reply_count` only when the client asks for collapsed threads
+        // or to skip fetching them; a plain channel page says every post has none. Ask for
+        // collapsed threads (only roots, with their counts), and to skip fetching them as well
+        // for a server that does not know collapsed threads, so it counts the replies instead.
+        let mut asked = vec![("per_page", PAGE), ("collapsedThreads", "true"), ("skipFetchThreads", "true")];
         asked.extend_from_slice(query);
         let page: Page = self.get(&format!("/channels/{conversation}/posts"), &asked)?;
         // Replies are in their threads, not in the channel's list.
