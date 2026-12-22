@@ -6043,6 +6043,10 @@ mod tests {
         page.messages.iter().map(|message| message.id.as_str()).collect()
     }
 
+    fn hit_ids(hits: &[MessageHit]) -> Vec<&str> {
+        hits.iter().map(|hit| hit.message_id.as_str()).collect()
+    }
+
     #[test]
     fn an_edit_keeps_its_time_and_does_not_keep_the_words_it_replaced() {
         let (mut store, key) = store();
@@ -6477,6 +6481,31 @@ mod tests {
         assert_eq!(far.len(), 1);
         assert!(far[0].snippet.starts_with("...") && far[0].snippet.ends_with("..."), "{}", far[0].snippet);
         assert!(far[0].snippet.contains("needle turns up"), "{}", far[0].snippet);
+    }
+
+    /// Search lists what it finds the way the timeline reads it: by time, then the server's
+    /// sequence. Tiny's ids are UUIDs and its messages share a second, so a burst ordered by id
+    /// came out at random.
+    #[test]
+    fn search_lists_uuid_messages_of_one_second_in_the_order_they_were_sent() {
+        let (mut store, key) = store();
+        let burst = [
+            ("ffffffff-ffff-4fff-8fff-ffffffffffff", 1, "lunch one"),
+            ("00000000-0000-4000-8000-000000000000", 2, "lunch two"),
+            ("77777777-7777-4777-8777-777777777777", 3, "lunch three"),
+        ];
+        for (id, seq, text) in burst {
+            let mut message = said(id, text, NOW);
+            message.seq = seq;
+            store.ingest(&key, &message, false).unwrap();
+        }
+        let hits = store.search_messages(Some(&key), None, None, "lunch", 10).unwrap();
+        assert_eq!(hit_ids(&hits), [burst[2].0, burst[1].0, burst[0].0], "newest first, as the timeline shows the burst");
+        let account = key.account();
+        let hits = store
+            .search_account_filtered(&account, Some(key.id.as_str()), None, "lunch", &protocol::SearchFilters::default(), 10)
+            .unwrap();
+        assert_eq!(hit_ids(&hits), [burst[2].0, burst[1].0, burst[0].0], "the account's own search reads the same order");
     }
 
     #[test]
@@ -6921,6 +6950,54 @@ mod tests {
         assert!(store.set_seen(&dm, high).unwrap());
         assert!(store.set_seen(&dm, low).unwrap(), "the newer receipt names the smaller id");
         assert!(!store.set_seen(&dm, low).unwrap());
+    }
+
+    /// Tiny message ids are UUIDs, so their text says nothing about which message is later. The
+    /// other side reads the later of two of my messages, and then a list fetched before that
+    /// read says they read only up to the earlier one. The mark must not go back with it.
+    #[test]
+    fn a_receipt_for_an_earlier_uuid_message_does_not_take_the_mark_back() {
+        let (mut store, key) = store();
+        let (early, late) = ("ffffffff-ffff-4fff-8fff-ffffffffffff", "00000000-0000-4000-8000-000000000000");
+        assert!(early > late, "the fixture is the UUID case: the later message has the smaller id");
+        let mine = |id: &str, text: &str, sent: i64| Message::plain(id, "me", text, sent, true);
+        store.ingest(&key, &mine(early, "first", NOW), false).unwrap();
+        store.ingest(&key, &mine(late, "second", NOW + 10), false).unwrap();
+        let receipt = |store: &Store| store.conversation(&key).unwrap().unwrap().receipt();
+        assert_eq!(receipt(&store), Some(Receipt::Sent));
+
+        assert!(store.set_delivered(&key, late).unwrap());
+        assert_eq!(receipt(&store), Some(Receipt::Delivered));
+        let stale = store.set_delivered(&key, early).unwrap();
+        assert_eq!(receipt(&store), Some(Receipt::Delivered), "a delivered receipt for the earlier message took the mark back");
+        assert!(!stale, "the store holds both messages, and places the earlier one first");
+
+        assert!(store.set_seen(&key, late).unwrap());
+        assert_eq!(receipt(&store), Some(Receipt::Read));
+        let stale = store.set_seen(&key, early).unwrap();
+        assert_eq!(receipt(&store), Some(Receipt::Read), "a read receipt for the earlier message took Seen away");
+        assert!(!stale, "the store holds both messages, and places the earlier one first");
+    }
+
+    /// The row previews the first of two of my messages sent in one second: the second came
+    /// without a sequence, so it did not take the preview, and the timeline shows it after the
+    /// first. A receipt for that second one is a receipt for my newest message.
+    #[test]
+    fn a_receipt_for_a_uuid_message_after_the_previewed_one_still_shows_the_mark() {
+        let (mut store, key) = store();
+        let (first, second) = ("ffffffff-ffff-4fff-8fff-ffffffffffff", "00000000-0000-4000-8000-000000000000");
+        let mut one = Message::plain(first, "me", "one", NOW, true);
+        one.seq = 1;
+        let two = Message::plain(second, "me", "two", NOW, true);
+        store.ingest(&key, &one, false).unwrap();
+        store.ingest(&key, &two, false).unwrap();
+        assert_eq!(store.preview_id(&key).unwrap(), first, "the fixture: the row still previews the first");
+        assert_eq!(store.newest(&key).unwrap().as_deref(), Some(second), "and the timeline ends with the second");
+
+        assert!(store.set_delivered(&key, second).unwrap());
+        assert!(store.conversation(&key).unwrap().unwrap().delivered, "my newest message reached the other side, whichever one the row previews");
+        assert!(store.set_seen(&key, second).unwrap());
+        assert!(store.conversation(&key).unwrap().unwrap().seen, "and they read it");
     }
 
     /// A chat forgotten before anything marked where it was read keeps no marker, so the next
