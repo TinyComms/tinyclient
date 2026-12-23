@@ -1557,10 +1557,10 @@ mod tests {
     }
 
     /// Every request the drive has written so far, without waiting for another: what a tick wrote
-    /// is in the socket before it returns. The read waits a millisecond to hear that there is no
-    /// more; a wait of zero is not one the socket accepts.
+    /// is in the socket before it returns. The read waits a few milliseconds to hear that there
+    /// is no more; a wait of zero is not one the socket accepts.
     fn every_ask(w: &Watched) -> Vec<(u32, u32, Vec<(u16, u16)>)> {
-        std::iter::from_fn(|| asked_within(w, Duration::from_millis(1))).collect()
+        std::iter::from_fn(|| asked_within(w, Duration::from_millis(5))).collect()
     }
 
     #[test]
@@ -1575,7 +1575,7 @@ mod tests {
             "nothing is asked inside the reorder window"
         );
         ask(&mut w, now + REORDER_WINDOW - Duration::from_millis(1));
-        assert!(asked(&w).is_none(), "nor in its last millisecond");
+        assert!(every_ask(&w).is_empty(), "nor in its last millisecond");
         ask(&mut w, now + REORDER_WINDOW);
         let (from, media, pairs) =
             asked(&w).expect("the lost packet is asked for once the window has passed");
@@ -1585,7 +1585,7 @@ mod tests {
             "signed by our SSRC, about the primary SSRC"
         );
         assert_eq!(pairs, [(11, 0)]);
-        assert!(asked(&w).is_none(), "one NACK, not one per tick");
+        assert!(every_ask(&w).is_empty(), "one NACK, not one per tick");
     }
 
     #[test]
@@ -1603,7 +1603,7 @@ mod tests {
             [(11, 0xfffe), (28, 0b0101)],
             "11 with 13 to 27 under it, then 28 with 29 and 31"
         );
-        assert!(asked(&w).is_none(), "one NACK, not one per hole");
+        assert!(every_ask(&w).is_empty(), "one NACK, not one per hole");
     }
 
     #[test]
@@ -1641,7 +1641,7 @@ mod tests {
         ask(&mut w, now + REORDER_WINDOW);
         let (_, _, pairs) = asked(&w).expect("65_535 is asked for across the wrap");
         assert_eq!(pairs, [(65_535, 0)]);
-        assert!(asked(&w).is_none(), "and not 0 or 1, which arrived");
+        assert!(every_ask(&w).is_empty(), "and not 0 or 1, which arrived");
     }
 
     #[test]
@@ -1678,7 +1678,7 @@ mod tests {
             "the first ask"
         );
         ask(&mut w, first + RETRY_EVERY - Duration::from_millis(1));
-        assert!(asked(&w).is_none(), "not again before the retry interval");
+        assert!(every_ask(&w).is_empty(), "not again before the retry interval");
         for n in 1..MAX_ASKS {
             ask(&mut w, first + RETRY_EVERY * u32::from(n));
             assert_eq!(
@@ -1689,7 +1689,7 @@ mod tests {
             );
         }
         ask(&mut w, first + RETRY_EVERY * u32::from(MAX_ASKS));
-        assert!(asked(&w).is_none(), "not past the maximum");
+        assert!(every_ask(&w).is_empty(), "not past the maximum");
         assert!(w.drive.holes(MEDIA).is_empty(), "and the hole is given up");
     }
 
@@ -1822,7 +1822,7 @@ mod tests {
             "and what follows goes on"
         );
         ask(&mut w, now + REORDER_WINDOW + RETRY_EVERY);
-        assert!(asked(&w).is_none(), "nothing more is asked for it");
+        assert!(every_ask(&w).is_empty(), "nothing more is asked for it");
     }
 
     #[test]
@@ -1856,7 +1856,7 @@ mod tests {
             "the stream goes on"
         );
         ask(&mut w, now + Duration::from_secs(3));
-        assert!(asked(&w).is_none(), "and nothing is asked after it");
+        assert!(every_ask(&w).is_empty(), "and nothing is asked after it");
     }
 
     #[test]
@@ -1963,7 +1963,7 @@ mod tests {
         assert_eq!(w.drive.held(MEDIA), 0, "and nothing waits on them any more");
         assert_eq!(fed(&mut w, 16, at), [16], "the stream goes on");
         ask(&mut w, at + RETRY_EVERY);
-        assert!(asked(&w).is_none(), "and a given-up hole is not asked for again");
+        assert!(every_ask(&w).is_empty(), "and a given-up hole is not asked for again");
     }
 
     /// Three losses in a row, each asked for as often as a hole is asked for and never repaired:
@@ -2014,7 +2014,7 @@ mod tests {
         );
         ask(&mut w, now + life);
         assert_eq!(w.drive.held(MEDIA), 0, "and no longer than the life of a hole asked for in full");
-        assert!(asked(&w).is_none(), "nothing more is asked of it");
+        assert!(every_ask(&w).is_empty(), "nothing more is asked of it");
         // A hole inside the interval of that probe is held for the reorder window alone, and
         // nothing is asked for it.
         now += life;
@@ -2024,7 +2024,7 @@ mod tests {
         assert_eq!(w.drive.held(MEDIA), 1, "inside the window");
         ask(&mut w, now + REORDER_WINDOW);
         assert_eq!(w.drive.held(MEDIA), 0, "and no longer than the window");
-        assert!(asked(&w).is_none(), "nothing is asked of a server that never answers");
+        assert!(every_ask(&w).is_empty(), "nothing is asked of a server that never answers");
     }
 
     #[test]
@@ -2115,7 +2115,7 @@ mod tests {
             assert!(fed(&mut w, at, now).is_empty());
             ask(&mut w, now + REORDER_WINDOW);
             assert_eq!(w.drive.held(MEDIA), 0, "held for the reorder window alone");
-            assert!(asked(&w).is_none(), "no probe inside the interval");
+            assert!(every_ask(&w).is_empty(), "no probe inside the interval");
         }
         // One interval since the probe: the next hole is a probe again.
         now = probed + PROBE_EVERY;
@@ -2168,7 +2168,7 @@ mod tests {
             assert!(fed(&mut w, at, now).is_empty());
             now += REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
             ask(&mut w, now);
-            assert!(asked(&w).is_none(), "asked for at no tick");
+            assert!(every_ask(&w).is_empty(), "asked for at no tick");
         }
         // Nobody was asked, so nobody failed to answer: the next hole is asked for in full.
         at += 2;
@@ -2209,7 +2209,7 @@ mod tests {
         ask(&mut w, fourth + REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS));
         assert!(w.drive.holes(MEDIA).is_empty(), "given up at the end of its life");
         assert_eq!(w.drive.held(MEDIA), 0);
-        assert!(asked(&w).is_none(), "and not past the maximum");
+        assert!(every_ask(&w).is_empty(), "and not past the maximum");
     }
 
     #[test]
@@ -2310,6 +2310,43 @@ mod tests {
             asked(&w).map(|sent| sent.2),
             Some(vec![(at - 1, 0)]),
             "the newest hole of the gap is the probe, and it is asked for"
+        );
+    }
+
+    #[test]
+    fn a_hole_that_was_given_up_behind_an_older_one_is_not_made_again_by_a_later_packet() {
+        let mut w = watched(false);
+        let (mut now, mut at) = (Instant::now(), 10u16);
+        fed(&mut w, at, now);
+        stops_waiting(&mut w, &mut now, &mut at);
+        // The stream has stopped: the probe is open and lives longest. A hole made after it is
+        // never asked for and ends with the reorder window, while the probe is still open.
+        let (probe, gone) = (at + 1, at + 3);
+        at += 2;
+        assert!(fed(&mut w, at, now).is_empty());
+        at += 2;
+        assert!(fed(&mut w, at, now + Duration::from_millis(70)).is_empty());
+        ask(&mut w, now + Duration::from_millis(130));
+        every_ask(&w);
+        assert_eq!((w.drive.holes(MEDIA), w.drive.held(MEDIA)), (vec![probe], 2), "{gone} is given up behind the probe");
+        // A later packet notices the gap again: a hole that was given up is not made a second
+        // time, with a new life, a new chance to be the probe and a new count against the server.
+        at += 2;
+        assert!(fed(&mut w, at, now + Duration::from_millis(150)).is_empty());
+        assert_eq!(
+            (w.drive.holes(MEDIA), w.drive.held(MEDIA)),
+            (vec![probe, at - 1], 3),
+            "only the hole in front of the new packet"
+        );
+        // The packet for the number that was given up arrives late: it waits for its turn.
+        assert!(fed(&mut w, gone, now + Duration::from_millis(160)).is_empty());
+        let life = REORDER_WINDOW + RETRY_EVERY * u32::from(MAX_ASKS);
+        ask(&mut w, now + life);
+        assert_eq!((w.drive.holes(MEDIA).len(), w.drive.held(MEDIA)), (0, 0), "and everything that waited goes on");
+        assert!(
+            w.drive.taken().ends_with(&[probe + 1, gone, gone + 1, at]),
+            "in order: {:?}",
+            w.drive.taken()
         );
     }
 
