@@ -2,55 +2,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Where `mediad` is for a test that starts the call engine: the one `TINYCLIENT_TEST_MEDIAD`
+/// names, or one built here the way the test program was. Cargo is asked where it put that one,
+/// so it does not matter where cargo put the test program (#1143).
 pub fn path() -> PathBuf {
     let executable = std::env::current_exe().expect("test executable");
-    resolve(
-        std::env::var_os("TINYCLIENT_TEST_MEDIAD"),
-        &executable,
-        |release| build(&executable, release),
-    )
-}
-
-/// Whether the test program was built for release.
-fn release_program(executable: &Path) -> bool {
-    executable
-        .parent()
-        .and_then(Path::parent)
-        .is_some_and(|folder| folder.ends_with("release"))
-}
-
-/// The command that builds `mediad`.
-fn cargo_build(release: bool) -> Command {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut command = Command::new(cargo);
-    command.args(["build", "-p", "mediad", "--bin", "mediad"]);
-    if release {
-        command.arg("--release");
-    }
-    command
-}
-
-/// Builds `mediad`, and says where it is when the folder is found.
-fn build(executable: &Path, release: bool) -> Option<PathBuf> {
-    assert!(
-        cargo_build(release).status().expect("cargo runs").success(),
-        "mediad builds"
-    );
-    profile_of(executable).map(|profile| profile.join(format!("mediad{}", std::env::consts::EXE_SUFFIX)))
-}
-
-/// The executable cargo names for the binary it built, in the messages it prints.
-fn executable_of(_messages: &str) -> Option<PathBuf> {
-    None
-}
-
-/// The folder cargo built the test program in, `<target>/<profile>`: the first folder up from
-/// the program that holds a `deps` folder (#1143).
-fn profile_of(executable: &Path) -> Option<&Path> {
-    executable
-        .ancestors()
-        .skip(1)
-        .find(|folder| folder.join("deps").is_dir())
+    resolve(std::env::var_os("TINYCLIENT_TEST_MEDIAD"), &executable, build)
 }
 
 fn resolve(
@@ -74,6 +31,61 @@ fn resolve(
             executable.display()
         )
     })
+}
+
+/// Whether the test program was built for release, read from where cargo put it: under a folder
+/// named `release`, the profile folder of cargo's layouts old and new. The five folders above the
+/// program are looked at: `deps/`, and the `out/` of a build folder, are the deepest it lies.
+fn release_program(executable: &Path) -> bool {
+    executable
+        .ancestors()
+        .skip(1)
+        .take(5)
+        .any(|folder| folder.ends_with("release"))
+}
+
+/// The command that builds `mediad` the way the test program was built, and has cargo say what
+/// it made: with `--message-format=json` cargo prints the path of each executable, wherever the
+/// layout of the target folder puts it.
+fn cargo_build(release: bool) -> Command {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command.args(["build", "-p", "mediad", "--bin", "mediad", "--message-format=json"]);
+    if release {
+        command.arg("--release");
+    }
+    command
+}
+
+/// Builds `mediad`, and gives the executable cargo says it made.
+fn build(release: bool) -> Option<PathBuf> {
+    let output = cargo_build(release).output().expect("cargo runs");
+    assert!(
+        output.status.success(),
+        "mediad builds:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    executable_of(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The executable cargo names for the `bin` it built, in its JSON messages, one object a line. A
+/// build script is an executable too, so only a `bin` counts.
+fn executable_of(messages: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| {
+            message
+                .pointer("/target/kind")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("bin")))
+        })
+        .find_map(|message| {
+            message
+                .get("executable")
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from)
+        })
 }
 
 #[cfg(test)]
