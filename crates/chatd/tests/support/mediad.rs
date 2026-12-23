@@ -3,11 +3,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Where `mediad` is for a test that starts the call engine: the one `TINYCLIENT_TEST_MEDIAD`
-/// names, or one built here the way the test program was. Cargo is asked where it put that one,
-/// so it does not matter where cargo put the test program (#1143).
+/// names, or one built here for release when the test program was, and for debug otherwise. Cargo
+/// is asked where it put that one; where cargo put the test program is read only to tell the two
+/// apart (#1143).
 pub fn path() -> PathBuf {
+    let prebuilt = std::env::var_os("TINYCLIENT_TEST_MEDIAD");
+    if prebuilt.is_some() {
+        return resolve(prebuilt, Path::new(""), build);
+    }
     let executable = std::env::current_exe().expect("test executable");
-    resolve(std::env::var_os("TINYCLIENT_TEST_MEDIAD"), &executable, build)
+    resolve(None, &executable, build)
 }
 
 fn resolve(
@@ -33,20 +38,23 @@ fn resolve(
     })
 }
 
-/// Whether the test program was built for release, read from where cargo put it: under a folder
-/// named `release`, the profile folder of cargo's layouts old and new. The five folders above the
-/// program are looked at: `deps/`, and the `out/` of a build folder, are the deepest it lies.
+/// Whether the test program was built for release, read from where cargo put it. The profile
+/// folder is the second folder above a program in `deps/`, and the fifth above one in the `out/`
+/// of its build folder (`build/<crate>/<hash>/out/`), with or without a target triple between the
+/// profile and the target folder. A folder named `release` anywhere else is no profile: a target
+/// folder can be called that too.
 fn release_program(executable: &Path) -> bool {
     executable
         .ancestors()
         .skip(1)
         .take(5)
-        .any(|folder| folder.ends_with("release"))
+        .enumerate()
+        .any(|(above, folder)| matches!(above, 1 | 4) && folder.ends_with("release"))
 }
 
-/// The command that builds `mediad` the way the test program was built, and has cargo say what
-/// it made: with `--message-format=json` cargo prints the path of each executable, wherever the
-/// layout of the target folder puts it.
+/// The command that builds `mediad` for release or for debug, as the test program was, and has
+/// cargo say what it made: with `--message-format=json` cargo prints the path of each
+/// executable, wherever the layout of the target folder puts it.
 fn cargo_build(release: bool) -> Command {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
@@ -59,7 +67,11 @@ fn cargo_build(release: bool) -> Command {
 
 /// Builds `mediad`, and gives the executable cargo says it made.
 fn build(release: bool) -> Option<PathBuf> {
-    let output = cargo_build(release).output().expect("cargo runs");
+    let output = cargo_build(release).output().unwrap_or_else(|err| {
+        panic!(
+            "cargo does not run ({err}). Set TINYCLIENT_TEST_MEDIAD to a mediad built like the tests."
+        )
+    });
     assert!(
         output.status.success(),
         "mediad builds:\n{}",
@@ -68,13 +80,31 @@ fn build(release: bool) -> Option<PathBuf> {
     executable_of(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// What to say when cargo did not build `mediad`: what the compiler said, then what cargo said.
-fn why_it_failed(_stdout: &[u8], stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr).into_owned()
+/// What to say when cargo did not build `mediad`: what the compiler said, each message as it
+/// rendered it, then what cargo said. With `--message-format=json` the compiler's words are
+/// objects on stdout, and stderr has cargo's summary only.
+fn why_it_failed(stdout: &[u8], stderr: &[u8]) -> String {
+    let compiler = String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| {
+            message.get("reason").and_then(serde_json::Value::as_str) == Some("compiler-message")
+        })
+        .filter_map(|message| {
+            message
+                .pointer("/message/rendered")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    let mut said = compiler;
+    said.push_str(&String::from_utf8_lossy(stderr));
+    said
 }
 
-/// The executable cargo names for the `bin` it built, in its JSON messages, one object a line. A
-/// build script is an executable too, so only a `bin` counts.
+/// The executable cargo names for a `bin` in its JSON messages, one object a line. A build
+/// script is an executable too, so only a `bin` counts; the command builds none but `mediad`.
 fn executable_of(messages: &str) -> Option<PathBuf> {
     messages
         .lines()
