@@ -225,8 +225,8 @@ const MAX_ASKS: u8 = 3;
 /// holes for the reorder window alone: a server that answers no NACK must not cost a wait at
 /// every loss. Only a hole that was asked for counts, for one that no tick asked about says
 /// nothing of the server, and neither does one the buffer bound gives up. Only a hole filled
-/// after it was asked for starts the count again, for a packet that was only reordered is no
-/// repair.
+/// while it is still waited for, after it was asked for, starts the count again, for a packet
+/// that was only reordered is no repair.
 const UNANSWERED: u8 = 3;
 
 /// While a stream makes no hole it asks for in full, one hole in this long is a probe: it is
@@ -301,9 +301,9 @@ struct Receive {
     /// it stops is a probe.
     probed: Option<Instant>,
     /// Sequence numbers given up that the assembler has not passed yet. A later packet that
-    /// notices the gap again must not make them holes a second time: with a new life each would
-    /// hold what came after it for one more window, could take the probe, and would be counted
-    /// again if it were asked for.
+    /// notices the gap again must not make them holes a second time: with a new life, each would
+    /// hold what came after it for one more window, and would be asked for, and counted, if its
+    /// stream asked in full again by then.
     given_up: BTreeSet<i64>,
 }
 
@@ -2344,7 +2344,8 @@ mod tests {
         every_ask(&w);
         assert_eq!((w.drive.holes(MEDIA), w.drive.held(MEDIA)), (vec![probe], 2), "{gone} is given up behind the probe");
         // A later packet notices the gap again: a hole that was given up is not made a second
-        // time, with a new life, a new chance to be the probe and a new count against the server.
+        // time, with a new life and, if the stream asked in full again by then, a new ask and a
+        // new count against the server.
         at += 2;
         assert!(fed(&mut w, at, now + Duration::from_millis(150)).is_empty());
         assert_eq!(
