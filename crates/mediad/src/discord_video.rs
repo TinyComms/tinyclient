@@ -1537,9 +1537,10 @@ mod tests {
     }
 
     /// Every request the drive has written so far, without waiting for another: what a tick wrote
-    /// is in the socket before it returns.
+    /// is in the socket before it returns. The read waits a millisecond to hear that there is no
+    /// more; a wait of zero is not one the socket accepts.
     fn every_ask(w: &Watched) -> Vec<(u32, u32, Vec<(u16, u16)>)> {
-        std::iter::from_fn(|| asked_within(w, Duration::ZERO)).collect()
+        std::iter::from_fn(|| asked_within(w, Duration::from_millis(1))).collect()
     }
 
     #[test]
