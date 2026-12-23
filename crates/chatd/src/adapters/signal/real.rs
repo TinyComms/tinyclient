@@ -582,7 +582,8 @@ async fn carry_text(manager: &Signal, text: String, at: u64) -> Result<(String, 
 }
 
 /// A sticker's bytes on Signal, and the sticker as a message carries it. Its pack id and key are
-/// checked before anything is uploaded, so a pack that is not Signal's costs no upload (#1134).
+/// checked for shape before anything is uploaded, so an id or key that is not well formed costs
+/// no upload (#1134).
 async fn upload_sticker(
     manager: &Signal,
     pack_id: &str,
@@ -631,17 +632,39 @@ enum Road {
 /// long edit and a sticker with bytes go off the loop, where their upload does not hold it
 /// up; everything else stays on it.
 fn road_of(body: &Body) -> Road {
+    // Every kind of send is named, and none falls through: a new kind has to choose its road
+    // here, and cannot upload on the loop by default.
     match body {
         Body::Files { .. } => Road::Spawned,
         // A text too long for one body is uploaded as Signal's own attachment, and so is the
         // picture of a preview.
-        Body::Text { text, previews, .. } if long_text_parts(text).is_some() || previews.iter().any(|p| p.image.as_ref().is_some_and(|b| !b.is_empty())) => {
+        Body::Text { text, previews, .. }
+            if long_text_parts(text).is_some()
+                || previews.iter().any(|p| p.image.as_ref().is_some_and(|b| !b.is_empty())) =>
+        {
             Road::Spawned
         }
         Body::Edit { text, .. } if long_text_parts(text).is_some() => Road::Spawned,
-        // A sticker with bytes uploads them, as a file does. One with no bytes stays on the loop.
+        // A sticker with bytes uploads them, as a file does.
         Body::Sticker { bytes, .. } if !bytes.is_empty() => Road::Spawned,
-        _ => Road::Inline,
+        Body::Text { .. } | Body::Edit { .. } => Road::Inline,
+        // A sticker with no bytes, and a story, are sent on the loop as before: #1144 has the
+        // story with a photo.
+        Body::Sticker { .. } | Body::PostStory { .. } => Road::Inline,
+        Body::React { .. }
+        | Body::Delete { .. }
+        | Body::Timer { .. }
+        | Body::DeleteForMe { .. }
+        | Body::Poll { .. }
+        | Body::PollVote { .. }
+        | Body::PollEnd { .. }
+        | Body::Contact { .. }
+        | Body::Pin { .. }
+        | Body::Unpin { .. }
+        | Body::StoryReply { .. }
+        | Body::StoryReact { .. }
+        | Body::Call(_)
+        | Body::GroupCallUpdate { .. } => Road::Inline,
     }
 }
 
@@ -2544,8 +2567,9 @@ impl Session {
                     return;
                 }
                 // The road is read once, here and in the caller's wait (`road_of`): a body on the
-                // inline road is sent on the loop, and every body that uploads has a spawned arm
-                // below, so the loop keeps taking messages while the upload runs.
+                // inline road is sent on the loop, and every body that passes the return above
+                // has a spawned arm below, so the loop keeps taking messages while the upload
+                // runs.
                 if road_of(&body) == Road::Inline {
                     let res = self.send(&to, body).await;
                     return answer.send(res);
@@ -2744,8 +2768,10 @@ impl Session {
                             let _ = ready_tx.send(ReadySend { to, content, at, answer });
                         });
                     }
-                    // No other body comes this far: `road_of` leaves every other one on the loop.
-                    _ => {}
+                    // No other body comes this far: `road_of` sends every other one back onto the
+                    // loop above. Should one ever get here, the caller is answered, and not left
+                    // to wait for the window to give up.
+                    _ => answer.send(Err(Fault::Refused("That message could not be sent.".to_owned()))),
                 }
             }
             Ask::Typing { to, started } => {
@@ -3880,9 +3906,9 @@ impl Session {
                     ..Default::default()
                 })
             }
-            // Never reached: a file send always uploads, so `road_of` gives it a spawned arm of
-            // the wire loop and it never takes the inline road. Nothing is uploaded on the loop
-            // for it, and nothing is sent without its files.
+            // Never reached: a file send always takes the spawned road, so `road_of` never lets
+            // it onto this one. Nothing is uploaded on the loop for it, and nothing is sent
+            // without its files.
             Body::Files { .. } => return Err(Fault::Refused("The files could not be sent.".to_owned())),
             Body::React { author, target, emoji, remove } => ContentBody::DataMessage(DataMessage {
                 reaction: Some(data_message::Reaction {
