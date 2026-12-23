@@ -63,9 +63,14 @@ fn build(release: bool) -> Option<PathBuf> {
     assert!(
         output.status.success(),
         "mediad builds:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        why_it_failed(&output.stdout, &output.stderr)
     );
     executable_of(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// What to say when cargo did not build `mediad`: what the compiler said, then what cargo said.
+fn why_it_failed(_stdout: &[u8], stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr).into_owned()
 }
 
 /// The executable cargo names for the `bin` it built, in its JSON messages, one object a line. A
@@ -114,14 +119,15 @@ mod tests {
     }
 
     /// The path of a test program under a target folder made in a temporary directory, with
-    /// nothing in it but the program's own folder: a target folder that only Rust 1.100 wrote
-    /// has no `deps` folder. The folder lives as long as the first thing given.
+    /// nothing in it but the program's own folder, as deep as cargo puts it: a target folder that
+    /// only Rust 1.100 wrote has no `deps` folder. The folder lives as long as the first thing
+    /// given.
     fn program(profile: &str, spot: Spot) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("a target folder of any name").join(profile);
         let executable = match spot {
             Spot::Deps => folder.join("deps").join("test"),
-            Spot::Out => folder.join("build").join("chatd-1a2b3c4d").join("out").join("test"),
+            Spot::Out => folder.join("build").join("chatd").join("1a2b3c4d").join("out").join("test"),
         };
         std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
         (dir, executable)
@@ -151,6 +157,23 @@ mod tests {
     }
 
     #[test]
+    fn a_debug_program_under_a_target_folder_named_release_is_still_a_debug_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("release").join("debug").join("deps").join("test");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        let mut asked = None;
+        resolve(None, &executable, |release| {
+            asked = Some(release);
+            Some(PathBuf::from("engine"))
+        });
+        assert_eq!(
+            asked,
+            Some(false),
+            "the folder named release is the target folder here, not the profile"
+        );
+    }
+
+    #[test]
     fn cargo_is_asked_where_the_engine_is_and_told_to_build_it_as_the_tests_were() {
         let said = |release: bool| {
             cargo_build(release)
@@ -165,14 +188,19 @@ mod tests {
 
     #[test]
     fn the_engine_is_the_executable_cargo_names_for_the_binary_and_not_for_a_build_script() {
-        // What cargo prints with `--message-format=json`: one JSON object a line, for a library,
-        // for a build script, and for the binary.
+        // What cargo prints with `--message-format=json`: one JSON object a line. The compiler's
+        // words about the binary come first and name no executable; a library names none either;
+        // a build script names its own.
         let messages = concat!(
+            r#"{"reason":"compiler-message","package_id":"mediad","target":{"kind":["bin"],"name":"mediad"},"message":{"rendered":"warning: unused variable: `x`\n"}}"#,
+            "\n",
             r#"{"reason":"compiler-artifact","package_id":"chatd","target":{"kind":["lib"]},"executable":null}"#,
             "\n",
-            r#"{"reason":"compiler-artifact","package_id":"ring","target":{"kind":["custom-build"]},"executable":"/t/debug/build/ring-1/out/build-script-build"}"#,
+            r#"{"reason":"compiler-artifact","package_id":"ring","target":{"kind":["custom-build"]},"executable":"/t/debug/build/ring-1/build-script-build"}"#,
             "\n",
             r#"{"reason":"compiler-artifact","package_id":"mediad","target":{"kind":["bin"],"name":"mediad"},"profile":{"test":false},"executable":"D:\\t\\debug\\mediad.exe"}"#,
+            "\n",
+            r#"{"reason":"build-finished","success":true}"#,
             "\n",
         );
         assert_eq!(
@@ -181,6 +209,27 @@ mod tests {
             "the binary, with its path as JSON wrote it"
         );
         assert!(executable_of(r#"{"reason":"build-finished","success":true}"#).is_none());
+    }
+
+    #[test]
+    fn a_failed_build_says_what_the_compiler_said() {
+        // With `--message-format=json` the compiler's words are objects on stdout; stderr has
+        // cargo's summary only.
+        let said = why_it_failed(
+            concat!(
+                r#"{"reason":"compiler-message","package_id":"mediad","target":{"kind":["bin"],"name":"mediad"},"message":{"rendered":"error[E0433]: failed to resolve: use of undeclared crate or module `nope`\n"}}"#,
+                "\n",
+                r#"{"reason":"build-finished","success":false}"#,
+                "\n",
+            )
+            .as_bytes(),
+            b"error: could not compile `mediad` (bin \"mediad\") due to 1 previous error\n",
+        );
+        assert!(
+            said.contains("error[E0433]: failed to resolve"),
+            "the compiler's words are in it:\n{said}"
+        );
+        assert!(said.contains("could not compile `mediad`"), "and cargo's:\n{said}");
     }
 
     #[test]
@@ -202,5 +251,12 @@ mod tests {
             Path::new(""),
             |_| panic!("must not build"),
         );
+    }
+
+    #[test]
+    #[ignore = "builds mediad with cargo: run it by hand, with TINYCLIENT_TEST_MEDIAD unset"]
+    fn cargo_builds_the_engine_and_names_it() {
+        let engine = build(false).expect("cargo names the engine it built");
+        assert!(engine.is_file(), "{}", engine.display());
     }
 }
