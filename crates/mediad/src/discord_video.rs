@@ -221,15 +221,17 @@ const RETRY_EVERY: Duration = Duration::from_millis(100);
 const MAX_ASKS: u8 = 3;
 
 /// After this many holes in a row that were asked for and given up unfilled, a stream asks for
-/// nothing for a while and holds its holes for the reorder window alone: a server that answers
-/// no NACK must not cost a wait at every loss. Only a hole that was asked for counts, for one
-/// that no tick asked about says nothing of the server. Only a hole filled after it was asked
+/// nothing for a while but one probe in [`PROBE_EVERY`], and holds its other holes for the
+/// reorder window alone: a server that answers no NACK must not cost a wait at every loss. Only
+/// a hole that was asked for counts, for one that no tick asked about says nothing of the
+/// server, and neither does one the buffer bound gives up. Only a hole filled after it was asked
 /// for starts the count again, for a packet that was only reordered is no repair.
 const UNANSWERED: u8 = 3;
 
-/// While a stream asks for nothing, one hole in this long is asked for once all the same and
-/// held for that one ask: a server that answers again is found out that much later, and the
-/// asking starts again. It costs a stream whose server never answers one retry interval, at
+/// While a stream asks for nothing, one hole in this long is a probe: it is asked for once, and
+/// held as long as a hole asked for in full is, so that its ask has the time such a hole gives
+/// its first. A server that answers again is found out at its next loss after the last probe,
+/// and the asking starts again. It costs a stream whose server never answers one such wait, at
 /// most this often.
 const PROBE_EVERY: Duration = Duration::from_secs(2);
 
@@ -271,9 +273,10 @@ struct Hole {
 }
 
 impl Hole {
-    /// How long it is held: the reorder window, and one retry interval per ask it may get.
+    /// How long it is held: the whole life of three asks for any hole that may be asked for at
+    /// all, whoever made it and whenever; the reorder window alone for the rest.
     fn lived(&self) -> Duration {
-        REORDER_WINDOW + RETRY_EVERY * u32::from(self.limit)
+        REORDER_WINDOW + RETRY_EVERY * u32::from(if self.limit == 0 { 0 } else { MAX_ASKS })
     }
 }
 
@@ -354,8 +357,9 @@ impl Receive {
             return out;
         }
         if unwrapped > self.next && !self.holes.contains_key(&unwrapped) {
-            // What should have come before it did not. Each is a hole from now.
-            for at in self.next..unwrapped {
+            // What should have come before it did not. Each is a hole from now, the newest first:
+            // if one of them is a probe, it is the one nearest to what the sender still has.
+            for at in (self.next..unwrapped).rev() {
                 if !self.waiting.contains_key(&at) && !self.holes.contains_key(&at) {
                     let limit = self.allowance(now);
                     self.holes.insert(at, Hole { since: now, asks: 0, limit });
@@ -367,8 +371,10 @@ impl Receive {
             .remove(&unwrapped)
             .is_some_and(|hole| hole.asks > 0)
         {
-            // Asked for, and answered. Whatever was given up before is forgotten.
+            // Asked for, and filled while it was waited for. Whatever was given up before is
+            // forgotten, and the first hole after another stop is a probe at once.
             self.unanswered = 0;
+            self.probed = None;
         }
         if let Some(old) = self.waiting.insert(unwrapped, packet) {
             self.held_bytes -= old.payload.len();
@@ -376,12 +382,14 @@ impl Receive {
         self.held_bytes += payload.len();
         self.release(&mut out);
         // What waits is what came after the oldest hole. Past what the buffer keeps, that hole
-        // is given up first, and the packets behind it go on to the assembler.
+        // is given up first, and the packets behind it go on to the assembler. That says nothing
+        // of the server, so it is not held against it.
         while self.held() > HOLD_PACKETS || self.held_bytes() > HOLD_BYTES {
             let Some(at) = self.holes.first_key_value().map(|(at, _)| *at) else {
                 break;
             };
-            self.give_up(at, &mut out);
+            self.holes.remove(&at);
+            self.move_on(&mut out);
         }
         out
     }
@@ -389,7 +397,7 @@ impl Receive {
     /// The most times a hole made at `now` is asked for: in full while the stream asks; once
     /// for a probe, the one hole in [`PROBE_EVERY`] that is asked for while the stream asks for
     /// nothing, so that a server that answers again is found out; not at all for any other hole
-    /// made then.
+    /// made then. A hole that may be asked for at all is held for the whole life (`Hole::lived`).
     fn allowance(&mut self, now: Instant) -> u8 {
         if self.unanswered < UNANSWERED {
             self.probed = None;
@@ -409,8 +417,8 @@ impl Receive {
     /// given up, in order.
     fn due(&mut self, now: Instant) -> (Vec<u16>, Vec<Packet>) {
         let mut out = Vec::new();
-        // A hole is held for the window and one retry interval per ask it may get. Past that it
-        // is given up, whether or not it was asked for.
+        // A hole is held for the life it was made with. Past that it is given up, whether or not
+        // it was asked for.
         let expired: Vec<i64> = self
             .holes
             .iter()
@@ -439,36 +447,48 @@ impl Receive {
         (missing, out)
     }
 
-    /// Hands on what waited, from the next sequence number, while it is here. `give_up` keeps that
-    /// number the oldest of the open holes and of the waiting packets, so nothing that waits is
-    /// ever left above it.
+    /// Hands on what waited, from the next sequence number, while it is here. `move_on` keeps
+    /// that number the oldest of the open holes and of the waiting packets. Each hole keeps the
+    /// life it was made with, so a younger hole can end before an older one: a number that was
+    /// given up behind an older hole is stepped over here, and nothing that waits is ever left
+    /// above it.
     fn release(&mut self, out: &mut Vec<Packet>) {
-        while self
-            .waiting
-            .first_key_value()
-            .is_some_and(|(at, _)| *at == self.next)
-        {
-            if let Some((_, packet)) = self.waiting.pop_first() {
-                self.held_bytes -= packet.payload.len();
+        loop {
+            let Some(first) = self.waiting.first_key_value().map(|(at, _)| *at) else {
+                break;
+            };
+            if first == self.next {
+                if let Some((_, packet)) = self.waiting.pop_first() {
+                    self.held_bytes -= packet.payload.len();
+                    self.next += 1;
+                    out.push(packet);
+                }
+            } else if first > self.next && !self.holes.contains_key(&self.next) {
                 self.next += 1;
-                out.push(packet);
+            } else {
+                break;
             }
         }
     }
 
-    /// The hole at `at` is not waited for any more. The next sequence number the assembler takes
-    /// is the oldest of the holes still open and of the packets waiting: a packet that waits
-    /// between two holes goes on when the first is given up, whether the second is given up later
-    /// or filled. What can go on now, goes on.
+    /// The hole at `at` has outlived its life. It is not waited for any more, and if it was
+    /// asked for it counts against the server. What can go on now, goes on.
     fn give_up(&mut self, at: i64, out: &mut Vec<Packet>) {
         if self
             .holes
             .remove(&at)
             .is_some_and(|hole| hole.asks > 0)
         {
-            // Asked for, and never answered.
+            // Asked for, and not filled while it was waited for.
             self.unanswered = self.unanswered.saturating_add(1);
         }
+        self.move_on(out);
+    }
+
+    /// The hole at `at` is gone. The next sequence number the assembler takes is the oldest of
+    /// the holes still open and of the packets waiting, so a packet that waits behind a hole
+    /// that ends goes on, unless a hole still open lies below it. What can go on now, goes on.
+    fn move_on(&mut self, out: &mut Vec<Packet>) {
         self.next = self
             .holes
             .first_key_value()
