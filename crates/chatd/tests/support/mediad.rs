@@ -1,29 +1,51 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub fn path() -> PathBuf {
     let executable = std::env::current_exe().expect("test executable");
     resolve(
         std::env::var_os("TINYCLIENT_TEST_MEDIAD"),
-        executable.clone(),
-        || {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let mut command = std::process::Command::new(cargo);
-            command.args(["build", "-p", "mediad", "--bin", "mediad"]);
-            if release_profile(&executable) {
-                command.arg("--release");
-            }
-            assert!(
-                command.status().expect("cargo runs").success(),
-                "mediad builds"
-            );
-        },
+        &executable,
+        |release| build(&executable, release),
     )
 }
 
+/// Whether the test program was built for release.
+fn release_program(executable: &Path) -> bool {
+    executable
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|folder| folder.ends_with("release"))
+}
+
+/// The command that builds `mediad`.
+fn cargo_build(release: bool) -> Command {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command.args(["build", "-p", "mediad", "--bin", "mediad"]);
+    if release {
+        command.arg("--release");
+    }
+    command
+}
+
+/// Builds `mediad`, and says where it is when the folder is found.
+fn build(executable: &Path, release: bool) -> Option<PathBuf> {
+    assert!(
+        cargo_build(release).status().expect("cargo runs").success(),
+        "mediad builds"
+    );
+    profile_of(executable).map(|profile| profile.join(format!("mediad{}", std::env::consts::EXE_SUFFIX)))
+}
+
+/// The executable cargo names for the binary it built, in the messages it prints.
+fn executable_of(_messages: &str) -> Option<PathBuf> {
+    None
+}
+
 /// The folder cargo built the test program in, `<target>/<profile>`: the first folder up from
-/// the program that holds a `deps` folder. How deep the program sits does not matter, so it is
-/// found in `deps/` and in the `out/` of its build folder alike, where Rust 1.100.1 puts a test
-/// program (#1143).
+/// the program that holds a `deps` folder (#1143).
 fn profile_of(executable: &Path) -> Option<&Path> {
     executable
         .ancestors()
@@ -31,15 +53,10 @@ fn profile_of(executable: &Path) -> Option<&Path> {
         .find(|folder| folder.join("deps").is_dir())
 }
 
-/// Whether the test program was built for release, so that `mediad` is built that way too.
-fn release_profile(executable: &Path) -> bool {
-    profile_of(executable).is_some_and(|profile| profile.ends_with("release"))
-}
-
 fn resolve(
-    prebuilt: Option<std::ffi::OsString>,
-    executable: PathBuf,
-    build: impl FnOnce(),
+    prebuilt: Option<OsString>,
+    executable: &Path,
+    build: impl FnOnce(bool) -> Option<PathBuf>,
 ) -> PathBuf {
     if let Some(prebuilt) = prebuilt {
         let path = PathBuf::from(prebuilt);
@@ -50,14 +67,13 @@ fn resolve(
         );
         return path;
     }
-    let profile = profile_of(&executable).unwrap_or_else(|| {
+    build(release_program(executable)).unwrap_or_else(|| {
         panic!(
-            "the test program is not in a folder cargo built: {}",
+            "cargo built mediad and named no executable for the test program {}. Set \
+             TINYCLIENT_TEST_MEDIAD to one built the way the tests were.",
             executable.display()
         )
-    });
-    build();
-    profile.join(format!("mediad{}", std::env::consts::EXE_SUFFIX))
+    })
 }
 
 #[cfg(test)]
@@ -70,67 +86,95 @@ mod tests {
         assert_eq!(
             resolve(
                 Some(executable.clone().into_os_string()),
-                executable.clone(),
-                || panic!("must not build")
+                &executable,
+                |_| panic!("must not build")
             ),
             executable
         );
     }
 
-    /// Where cargo puts a test program inside a profile folder.
+    /// Where cargo put a test program: in `deps/`, or in the `out/` of its build folder, where
+    /// Rust 1.100 puts it (#1143).
     #[derive(Debug, Clone, Copy)]
     enum Spot {
-        /// `deps/`: where cargo put them until Rust 1.100.0.
         Deps,
-        /// `build/<crate>/<hash>/out/`: where it puts them since (#1143).
         Out,
     }
 
-    /// A cargo target folder with one profile in it, as a build leaves it, and the path of a test
-    /// program cargo put at `spot`. The folder lives as long as the first thing given.
-    fn target(profile: &str, spot: Spot) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    /// The path of a test program under a target folder made in a temporary directory, with
+    /// nothing in it but the program's own folder: a target folder that only Rust 1.100 wrote
+    /// has no `deps` folder. The folder lives as long as the first thing given.
+    fn program(profile: &str, spot: Spot) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("target").join(profile);
-        let deps = folder.join("deps");
-        std::fs::create_dir_all(&deps).unwrap();
-        let out = folder.join("build").join("chatd-1a2b3c4d").join("out");
-        std::fs::create_dir_all(&out).unwrap();
+        let folder = dir.path().join("a target folder of any name").join(profile);
         let executable = match spot {
-            Spot::Deps => deps.join("test"),
-            Spot::Out => out.join("test"),
+            Spot::Deps => folder.join("deps").join("test"),
+            Spot::Out => folder.join("build").join("chatd-1a2b3c4d").join("out").join("test"),
         };
-        (dir, folder, executable)
-    }
-
-    /// Where `mediad` is built for a profile.
-    fn engine(profile: &Path) -> PathBuf {
-        profile.join(format!("mediad{}", std::env::consts::EXE_SUFFIX))
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        (dir, executable)
     }
 
     #[test]
-    fn a_release_program_builds_a_release_engine_in_its_profile_folder() {
+    fn only_a_program_cargo_built_for_release_makes_cargo_build_a_release_engine() {
         for spot in [Spot::Deps, Spot::Out] {
-            let (_target, profile, executable) = target("release", spot);
-            let mut built = false;
-            let result = resolve(None, executable.clone(), || built = true);
-            assert!(built);
-            assert_eq!(
-                result,
-                engine(&profile),
-                "in the profile folder, wherever the program itself sits ({spot:?})"
-            );
-            assert!(release_profile(&executable), "built for release ({spot:?})");
+            let (_dir, executable) = program("release", spot);
+            let mut asked = None;
+            let engine = resolve(None, &executable, |release| {
+                asked = Some(release);
+                Some(PathBuf::from("engine"))
+            });
+            assert_eq!(engine, PathBuf::from("engine"), "{spot:?}");
+            assert_eq!(asked, Some(true), "a program built for release ({spot:?})");
+        }
+        for spot in [Spot::Deps, Spot::Out] {
+            let (_dir, executable) = program("debug", spot);
+            let mut asked = None;
+            resolve(None, &executable, |release| {
+                asked = Some(release);
+                Some(PathBuf::from("engine"))
+            });
+            assert_eq!(asked, Some(false), "a program built for debug ({spot:?})");
         }
     }
 
     #[test]
-    fn a_debug_program_builds_a_debug_engine_in_its_profile_folder() {
-        for spot in [Spot::Deps, Spot::Out] {
-            let (_target, profile, executable) = target("debug", spot);
-            let result = resolve(None, executable.clone(), || {});
-            assert_eq!(result, engine(&profile), "{spot:?}");
-            assert!(!release_profile(&executable), "{spot:?}");
-        }
+    fn cargo_is_asked_where_the_engine_is_and_told_to_build_it_as_the_tests_were() {
+        let said = |release: bool| {
+            cargo_build(release)
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(said(false).contains(&"--message-format=json".to_owned()), "cargo says what it built");
+        assert!(!said(false).contains(&"--release".to_owned()), "a debug build");
+        assert!(said(true).contains(&"--release".to_owned()), "a release build");
+    }
+
+    #[test]
+    fn the_engine_is_the_executable_cargo_names_for_the_binary_and_not_for_a_build_script() {
+        // What cargo prints with `--message-format=json`: one JSON object a line, for a library,
+        // for a build script, and for the binary.
+        let messages = concat!(
+            r#"{"reason":"compiler-artifact","package_id":"chatd","target":{"kind":["lib"]},"executable":null}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","package_id":"ring","target":{"kind":["custom-build"]},"executable":"/t/debug/build/ring-1/out/build-script-build"}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","package_id":"mediad","target":{"kind":["bin"],"name":"mediad"},"profile":{"test":false},"executable":"D:\\t\\debug\\mediad.exe"}"#,
+            "\n",
+        );
+        assert_eq!(
+            executable_of(messages),
+            Some(PathBuf::from(r"D:\t\debug\mediad.exe")),
+            "the binary, with its path as JSON wrote it"
+        );
+        assert!(executable_of(r#"{"reason":"build-finished","success":true}"#).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "TINYCLIENT_TEST_MEDIAD")]
+    fn an_engine_cargo_did_not_name_fails_and_says_how_to_name_one() {
+        resolve(None, Path::new("/nowhere/test"), |_| None);
     }
 
     #[test]
@@ -143,8 +187,8 @@ mod tests {
                     .join("does-not-exist/mediad")
                     .into_os_string(),
             ),
-            PathBuf::new(),
-            || panic!("must not build"),
+            Path::new(""),
+            |_| panic!("must not build"),
         );
     }
 }
