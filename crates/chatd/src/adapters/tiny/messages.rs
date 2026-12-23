@@ -7425,7 +7425,7 @@ mod tests {
         assert!(!quoted.deleted);
     }
 
-    /// The message answered is gone from the conversation and stays in the store as a tombstone.
+    /// A moderator removed the message answered. It stays in the store as a tombstone.
     #[test]
     fn a_reply_to_a_message_deleted_in_the_store_says_so() {
         let (_adapter, ctx, saved) = fixture(|_| None);

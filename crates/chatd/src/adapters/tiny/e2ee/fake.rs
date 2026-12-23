@@ -1686,9 +1686,10 @@ fn reloading_encrypted_history_keeps_folded_reactions_and_custom_emoji() {
     lock(devices()).remove(&(saved_bea.base_url.clone(), saved_bea.user_id.clone()));
 }
 
-/// A reply in an encrypted conversation carries its reference inside the envelope, as an id.
-/// It still names who was answered, the same while the message answered is only on the page and
-/// once it is stored too.
+/// A reply in an encrypted conversation carries its reference inside the envelope, as an id. It
+/// takes the name and the first words of the message answered from that message, on a first
+/// fetch that reads the page, and on a second one, which rebuilds the reference although both
+/// messages are stored by then.
 #[test]
 fn a_sealed_reply_names_the_message_it_answers() {
     let fake = Fake::start(0);
@@ -1710,10 +1711,17 @@ fn a_sealed_reply_names_the_message_it_answers() {
 
     let saved_bea = bea.saved.clone();
     let shared = Arc::new(Mutex::new(bea));
-    lock(devices()).insert(
-        (saved_bea.base_url.clone(), saved_bea.user_id.clone()),
-        Arc::clone(&shared),
-    );
+    let registry_key = (saved_bea.base_url.clone(), saved_bea.user_id.clone());
+    // The registry is one map for the whole process: the device leaves it however this test
+    // ends, so that a failed assertion does not leave it for a later test to find.
+    struct Registered((String, String));
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            lock(devices()).remove(&self.0);
+        }
+    }
+    let _registered = Registered(registry_key.clone());
+    lock(devices()).insert(registry_key, Arc::clone(&shared));
     let hub = Arc::new(crate::hub::Hub::new(
         crate::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
     ));
@@ -1730,8 +1738,9 @@ fn a_sealed_reply_names_the_message_it_answers() {
     row.encryption = protocol::Encryption::EndToEnd;
     ctx.hub.store().upsert_conversation(&account, &row).unwrap();
     let live = super::super::live::Live::new().unwrap();
-    // The first fetch finds the message answered on the page alone; the second, there and stored.
-    for round in ["the page alone", "the page and the store"] {
+    // Both fetches read the page: the fake serves the two rows again. The second pins that a
+    // reload rebuilds the reference, now that both messages are stored too.
+    for round in ["the first fetch", "the second fetch"] {
         super::super::messages::serve(
             &ctx,
             &saved_bea,
@@ -1749,12 +1758,11 @@ fn a_sealed_reply_names_the_message_it_answers() {
             .reply_to
             .expect("the sealed reply keeps its reference");
         assert_eq!(quoted.id, first, "it answers the first message");
-        assert_eq!(quoted.snippet, "hello Bea", "the snippet comes from {round}");
-        assert_eq!(quoted.sender, said.sender.name, "the sender comes from {round}");
-        assert_eq!(quoted.person, Some(ctx.key(&said.sender.id)), "the author's key comes from {round}");
+        assert_eq!(quoted.snippet, "hello Bea", "the first words are taken from the message answered ({round})");
+        assert_eq!(quoted.sender, said.sender.name, "the name is taken from the message answered ({round})");
+        assert_eq!(quoted.person, Some(ctx.key(&said.sender.id)), "the author's key is taken from the message answered ({round})");
         assert!(!quoted.deleted);
     }
-    lock(devices()).remove(&(saved_bea.base_url.clone(), saved_bea.user_id.clone()));
 }
 
 #[test]
