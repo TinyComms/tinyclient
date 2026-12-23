@@ -16,7 +16,7 @@ use crate::session::{lock, Controls};
 use crate::video::{Rates, Received, Track, Video, VideoCodec, Wants, Word};
 use crate::{av1, h264, hear::Ear, opus, out, rt, share_audio, vp8, FRAME, FRAME_SAMPLES};
 use protocol::{MediaResponse, PictureKind, WatchSize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -220,19 +220,20 @@ const RETRY_EVERY: Duration = Duration::from_millis(100);
 /// for a packet that is not coming.
 const MAX_ASKS: u8 = 3;
 
-/// After this many holes in a row that were asked for and given up unfilled, a stream asks for
-/// nothing for a while but one probe in [`PROBE_EVERY`], and holds its other holes for the
-/// reorder window alone: a server that answers no NACK must not cost a wait at every loss. Only
-/// a hole that was asked for counts, for one that no tick asked about says nothing of the
-/// server, and neither does one the buffer bound gives up. Only a hole filled after it was asked
-/// for starts the count again, for a packet that was only reordered is no repair.
+/// After this many holes in a row that were asked for and given up unfilled, a stream makes no
+/// new hole that it asks for in full, but one probe in [`PROBE_EVERY`], and holds its other new
+/// holes for the reorder window alone: a server that answers no NACK must not cost a wait at
+/// every loss. Only a hole that was asked for counts, for one that no tick asked about says
+/// nothing of the server, and neither does one the buffer bound gives up. Only a hole filled
+/// after it was asked for starts the count again, for a packet that was only reordered is no
+/// repair.
 const UNANSWERED: u8 = 3;
 
-/// While a stream asks for nothing, one hole in this long is a probe: it is asked for once, and
-/// held as long as a hole asked for in full is, so that its ask has the time such a hole gives
-/// its first. A server that answers again is found out at its next loss after the last probe,
-/// and the asking starts again. It costs a stream whose server never answers one such wait, at
-/// most this often.
+/// While a stream makes no hole it asks for in full, one hole in this long is a probe: it is
+/// asked for once, and held as long as a hole asked for in full is, so that its ask has the
+/// time such a hole gives its first. A server that answers again is found out at the first loss
+/// one interval after the last probe, and the asking starts again. It costs a stream whose
+/// server never answers one such wait, at most this often.
 const PROBE_EVERY: Duration = Duration::from_secs(2);
 
 /// A hole further back than this, in packets, is never asked for: a sender keeps only its last
@@ -273,8 +274,8 @@ struct Hole {
 }
 
 impl Hole {
-    /// How long it is held: the whole life of three asks for any hole that may be asked for at
-    /// all, whoever made it and whenever; the reorder window alone for the rest.
+    /// How long it is held: the whole life of three asks for any hole with a limit above zero,
+    /// whoever made it and whenever; the reorder window alone for the rest.
     fn lived(&self) -> Duration {
         REORDER_WINDOW + RETRY_EVERY * u32::from(if self.limit == 0 { 0 } else { MAX_ASKS })
     }
@@ -299,6 +300,11 @@ struct Receive {
     /// When the last hole was made a probe. `None` while the stream asks: the first hole after
     /// it stops is a probe.
     probed: Option<Instant>,
+    /// Sequence numbers given up that the assembler has not passed yet. A later packet that
+    /// notices the gap again must not make them holes a second time: with a new life each would
+    /// hold what came after it for one more window, could take the probe, and would be counted
+    /// again if it were asked for.
+    given_up: BTreeSet<i64>,
 }
 
 impl Receive {
@@ -358,9 +364,13 @@ impl Receive {
         }
         if unwrapped > self.next && !self.holes.contains_key(&unwrapped) {
             // What should have come before it did not. Each is a hole from now, the newest first:
-            // if one of them is a probe, it is the one nearest to what the sender still has.
+            // if one of them is a probe, it is the one nearest to what the sender still has. What
+            // was given up is not made a hole again.
             for at in (self.next..unwrapped).rev() {
-                if !self.waiting.contains_key(&at) && !self.holes.contains_key(&at) {
+                if !self.waiting.contains_key(&at)
+                    && !self.holes.contains_key(&at)
+                    && !self.given_up.contains(&at)
+                {
                     let limit = self.allowance(now);
                     self.holes.insert(at, Hole { since: now, asks: 0, limit });
                 }
@@ -389,6 +399,7 @@ impl Receive {
                 break;
             };
             self.holes.remove(&at);
+            self.given_up.insert(at);
             self.move_on(&mut out);
         }
         out
@@ -397,7 +408,7 @@ impl Receive {
     /// The most times a hole made at `now` is asked for: in full while the stream asks; once
     /// for a probe, the one hole in [`PROBE_EVERY`] that is asked for while the stream asks for
     /// nothing, so that a server that answers again is found out; not at all for any other hole
-    /// made then. A hole that may be asked for at all is held for the whole life (`Hole::lived`).
+    /// made then. A hole with a limit above zero is held for the whole life (`Hole::lived`).
     fn allowance(&mut self, now: Instant) -> u8 {
         if self.unanswered < UNANSWERED {
             self.probed = None;
@@ -469,6 +480,8 @@ impl Receive {
                 break;
             }
         }
+        // What the assembler has passed is not looked for again.
+        self.given_up = self.given_up.split_off(&self.next);
     }
 
     /// The hole at `at` has outlived its life. It is not waited for any more, and if it was
@@ -482,10 +495,11 @@ impl Receive {
             // Asked for, and not filled while it was waited for.
             self.unanswered = self.unanswered.saturating_add(1);
         }
+        self.given_up.insert(at);
         self.move_on(out);
     }
 
-    /// The hole at `at` is gone. The next sequence number the assembler takes is the oldest of
+    /// A hole is gone. The next sequence number the assembler takes is the oldest of
     /// the holes still open and of the packets waiting, so a packet that waits behind a hole
     /// that ends goes on, unless a hole still open lies below it. What can go on now, goes on.
     fn move_on(&mut self, out: &mut Vec<Packet>) {
