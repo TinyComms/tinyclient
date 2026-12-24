@@ -160,9 +160,10 @@ jobs:
     name: ios (libs + unsigned archive)
     if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
     # Xcode is macOS-only. macos-26 carries Xcode 26.6 / iOS 26.5 SDK, which satisfies the
-    # current mandate; move to the xcode-27 preview image before April 2027.
-    runs-on: macos-26
-    timeout-minutes: 30
+    # current mandate; move to the xcode-27 preview image before April 2027. Intel, because GitHub
+    # cancels about half the jobs that ask for an arm64 Mac (release.yml).
+    runs-on: macos-26-intel
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
 

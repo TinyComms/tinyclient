@@ -60,7 +60,8 @@ fi
 
 if [ -n "$check" ]; then
     missing=0
-    for name in tinyclient-windows-x86_64-setup.exe SHA256SUMS; do
+    for name in tinyclient-windows-x86_64-setup.exe tinyclient-linux-x86_64.AppImage tinyclient-macos.zip \
+        tinyclient-macos-x86_64.zip tinyclient-android-debug.apk SHA256SUMS; do
         if curl -fsIL --max-time 10 "https://github.com/$repo/releases/download/v$check/$name" >/dev/null 2>&1; then
             echo "ok       $name"
         else
