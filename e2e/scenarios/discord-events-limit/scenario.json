@@ -1,0 +1,12 @@
+{
+  "id": "discord-events-limit",
+  "title": "With a Discord server on screen, messages in another server do not stop its channels from opening",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "This driver uses the desktop quick switcher. A touch driver with a Discord fixture is needed.",
+    "ios": "This driver uses the desktop quick switcher. A touch driver with a Discord fixture is needed."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

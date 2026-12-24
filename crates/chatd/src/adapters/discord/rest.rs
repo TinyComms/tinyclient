@@ -55,7 +55,10 @@ const BEST_EFFORT_TIMEOUT: Duration = Duration::from_secs(5);
 const BUCKETS_LIMIT: usize = 512;
 /// Discord bans an address for a day after 10,000 answers of 401, 403 or 429 in ten minutes.
 /// This many in that time and nothing more is asked until the ten minutes are over.
-const REFUSALS: usize = 50;
+const REFUSALS: usize = 500;
+/// A 403 is about what was asked, not about the account. One route that answered it this often in
+/// that time is not asked again until the oldest has aged out; everything else goes on.
+const ROUTE_REFUSALS: usize = 10;
 const REFUSALS_WITHIN: Duration = Duration::from_secs(600);
 
 /// The zone's name, as a browser reports it (IANA id).
@@ -255,9 +258,9 @@ pub struct Rest {
     pub challenged: AtomicBool,
     /// A request came back 401. The socket thread reads this and ends the session.
     pub expired: AtomicBool,
-    /// When each recent 401, 403 or 429 was answered, and until when nothing is asked because
-    /// there were too many.
-    refusals: Mutex<(VecDeque<Instant>, Option<Instant>)>,
+    /// When each recent 403 or 429 was answered, with the route of a 403, and until when nothing
+    /// is asked because there were too many.
+    refusals: Mutex<(VecDeque<(Instant, Option<String>)>, Option<Instant>)>,
 }
 
 /// The route a limit belongs to: the path with message ids taken out, so every message of a
@@ -276,6 +279,17 @@ fn route(method: &str, path: &str) -> String {
         reactions |= part == "reactions";
     }
     route
+}
+
+/// A route as the log may have it: only its fixed words, so no id, invite code or emoji.
+fn shape(route: &str) -> String {
+    let mut after_invites = false;
+    let part = |part: &str| {
+        let fixed = !after_invites && part.bytes().all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'@'));
+        after_invites = part == "invites";
+        if fixed { part.to_owned() } else { ":id".to_owned() }
+    };
+    route.split('/').map(part).collect::<Vec<_>>().join("/")
 }
 
 /// What a 429 says about itself, from its body when that is Discord's JSON and from its
@@ -407,26 +421,44 @@ impl Rest {
         Ok(())
     }
 
-    /// Counts an answer of 401, 403 or 429. Too many in ten minutes and every request is
-    /// refused here until they are over, with the account marked as needing attention.
-    fn refused(&self) {
+    /// Counts an answer of 403 or 429, and says in the log what was refused. Too many in ten
+    /// minutes and every request is refused here until they are over, with the account marked as
+    /// needing attention.
+    fn refused(&self, route: &str, status: u16, code: u64) {
         let now = Instant::now();
         let mut refusals = crate::hub::lock(&self.refusals);
         let (recent, paused) = &mut *refusals;
-        recent.push_back(now);
-        while recent.front().is_some_and(|at| now.duration_since(*at) > REFUSALS_WITHIN) {
+        // Asking again is what a loop does to a GET. A send held back by a limit is the user's.
+        let rests = status == 403 || route.starts_with("GET");
+        recent.push_back((now, rests.then(|| route.to_owned())));
+        while recent.front().is_some_and(|(at, _)| now.duration_since(*at) > REFUSALS_WITHIN) {
             recent.pop_front();
         }
-        if recent.len() >= REFUSALS && paused.is_none() {
+        let count = recent.len();
+        let stop = count >= REFUSALS && paused.is_none();
+        if stop {
             *paused = Some(now + REFUSALS_WITHIN);
             recent.clear();
-            drop(refusals);
-            self.ctx.attention("Discord is refusing tinyclient's requests. Nothing more is asked for 10 minutes; check your account in Discord.");
+        }
+        drop(refusals);
+        tracing::warn!("chatd: Discord: refused {} with {status} (code {code}), {count} in ten minutes", shape(route));
+        if stop {
+            self.ctx.attention("Discord is refusing tinyclient's requests. tinyclient asks again in 10 minutes.");
         }
     }
 
-    /// Seconds left of a pause for too many refusals.
-    fn paused(&self) -> Option<f64> {
+    /// Seconds until `route` may be asked again, when it alone answered 403 too often.
+    fn route_paused(&self, route: &str) -> Option<f64> {
+        let refusals = crate::hub::lock(&self.refusals);
+        let mut same = refusals.0.iter().rev().filter(|(_, refused)| refused.as_deref() == Some(route));
+        let (oldest, _) = same.nth(ROUTE_REFUSALS - 1)?;
+        let left = REFUSALS_WITHIN.saturating_sub(oldest.elapsed());
+        (!left.is_zero()).then_some(left.as_secs_f64())
+    }
+
+    /// Seconds left of a pause for too many refusals. The one that finds it over takes the
+    /// account's mark away, so the socket thread asks too: nobody may be making a request.
+    pub(super) fn paused(&self) -> Option<f64> {
         let mut refusals = crate::hub::lock(&self.refusals);
         let until = refusals.1?;
         let left = until.saturating_duration_since(Instant::now());
@@ -516,11 +548,11 @@ impl Rest {
         if self.expired.load(Ordering::Relaxed) {
             return Err(Refused::Expired);
         }
-        if let Some(left) = self.paused() {
+        let route = route("POST", path);
+        if let Some(left) = self.paused().or_else(|| self.route_paused(&route)) {
             return Err(Refused::Paused(left));
         }
         let url = format!("{}{path}", address("TINYCLIENT_DISCORD_API", API));
-        let route = route("POST", path);
         self.pace(&route, PATIENCE)?;
         let identity = self.identity();
         let agent = self.agent.get_or_init(agent);
@@ -558,7 +590,7 @@ impl Rest {
             429 if code != 20016 => {
                 let limit = limit(&problem, header);
                 if !limit.shared {
-                    self.refused();
+                    self.refused(&route, status, code);
                 }
                 let until = Instant::now() + Duration::from_secs_f64(limit.wait.min(3600.));
                 if limit.global {
@@ -569,7 +601,7 @@ impl Rest {
             }
             _ => {
                 if status == 403 {
-                    self.refused();
+                    self.refused(&route, status, code);
                 }
                 Err(Refused::Status {
                     status,
@@ -599,11 +631,11 @@ impl Rest {
         if self.expired.load(Ordering::Relaxed) {
             return Err(Refused::Expired);
         }
-        if let Some(left) = self.paused() {
+        let route = route(method, path);
+        if let Some(left) = self.paused().or_else(|| self.route_paused(&route)) {
             return Err(Refused::Paused(left));
         }
         let url = format!("{}{path}", address("TINYCLIENT_DISCORD_API", API));
-        let route = route(method, path);
         let mut waited = false;
         loop {
             self.pace(&route, max_wait)?;
@@ -645,7 +677,7 @@ impl Rest {
                 429 if code != 20016 => {
                     let limit = limit(&problem, header);
                     if !limit.shared {
-                        self.refused();
+                        self.refused(&route, status, code);
                     }
                     let until = Instant::now() + Duration::from_secs_f64(limit.wait.min(3600.));
                     if limit.global {
@@ -659,7 +691,7 @@ impl Rest {
                 }
                 _ => {
                     if status == 403 {
-                        self.refused();
+                        self.refused(&route, status, code);
                     }
                     return Err(Refused::Status {
                         status,
@@ -720,6 +752,52 @@ mod tests {
         assert_eq!(route("POST", "/channels/5/messages/77/ack"), route("POST", "/channels/5/messages/78/ack"));
         assert_ne!(route("GET", "/channels/5/messages?limit=50"), route("GET", "/channels/6/messages?limit=50"));
         assert_ne!(route("GET", "/channels/5/messages"), route("POST", "/channels/5/messages"));
+    }
+
+    #[test]
+    fn a_refused_route_rests_alone_and_only_a_flood_stops_everything() {
+        let db = std::env::temp_dir().join(format!("tinyclient-discord-refusals-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let hub = std::sync::Arc::new(crate::hub::Hub::new(crate::store::Store::open(&db).unwrap()));
+        let account = protocol::AccountKey { network: protocol::Network::Discord, account: "refusals".into() };
+        let (_adapter, ctx, _rx) = crate::adapters::local(account, hub);
+        let rest = Rest::new("tok".to_owned(), ctx, None);
+
+        for _ in 0..ROUTE_REFUSALS - 1 {
+            rest.refused("GET/channels/1/pins", 403, 50001);
+        }
+        assert_eq!(rest.route_paused("GET/channels/1/pins"), None);
+        rest.refused("GET/channels/1/pins", 403, 50001);
+        assert!(rest.route_paused("GET/channels/1/pins").is_some_and(|left| left > 590. && left <= 600.));
+        assert_eq!(rest.route_paused("GET/channels/2/pins"), None);
+        assert_eq!(rest.paused(), None, "the rest of Discord goes on");
+
+        // A read that is rate limited over and over is a loop, and rests too.
+        for _ in 0..ROUTE_REFUSALS {
+            rest.refused("GET/guilds/1/scheduled-events", 429, 0);
+        }
+        assert!(rest.route_paused("GET/guilds/1/scheduled-events").is_some());
+
+        // A limit on a send has its own wait: the route goes on, but it counts to the flood.
+        for _ in 2 * ROUTE_REFUSALS..REFUSALS - 1 {
+            rest.refused("POST/channels/1/messages", 429, 0);
+        }
+        assert_eq!(rest.route_paused("POST/channels/1/messages"), None);
+        assert_eq!(rest.paused(), None);
+        rest.refused("POST/channels/1/messages", 429, 0);
+        assert!(rest.paused().is_some());
+
+        // Over once the ten minutes are.
+        crate::hub::lock(&rest.refusals).1 = Some(Instant::now());
+        assert_eq!(rest.paused(), None);
+    }
+
+    #[test]
+    fn the_log_has_no_id_of_a_refused_route() {
+        assert_eq!(shape("GET/channels/5/messages/:id/ack"), "GET/channels/:id/messages/:id/ack");
+        assert_eq!(shape("GET/invites/rustlang"), "GET/invites/:id");
+        assert_eq!(shape("GET/streams/guild:1:2:3/preview"), "GET/streams/:id/preview");
+        assert_eq!(shape("PATCH/users/@me/settings-proto/1"), "PATCH/users/@me/settings-proto/:id");
     }
 
     #[test]

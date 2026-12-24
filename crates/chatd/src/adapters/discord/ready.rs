@@ -562,6 +562,7 @@ impl Discord {
                     )
                 })
                 .collect(),
+            events_asked: None,
         }
     }
 

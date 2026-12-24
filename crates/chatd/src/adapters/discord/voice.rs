@@ -2290,15 +2290,18 @@ impl Discord {
         if let Some(known) = lock(&self.state).voice.apps.get(id).cloned() {
             return known;
         }
-        let body = self.call("GET", &format!("/applications/public?application_ids={id}"), None).unwrap_or_default();
+        let unnamed = || ("Activity".to_owned(), None);
+        let body = match self.call("GET", &format!("/applications/public?application_ids={id}"), None) {
+            Ok(body) => body,
+            Err(Refused::Network(_) | Refused::Limited(_) | Refused::Paused(_)) => return unnamed(),
+            Err(_) => String::new(),
+        };
+        // One Discord does not name is kept too: its activity changes with everyone who joins or
+        // leaves it, and each change would ask again.
         let found = super::voice_ux::parse_applications(&body).into_iter().find(|app| app.0 == id)
-            .map(|(_, name, icon)| (name, icon));
-        if let Some(found) = found.clone() {
-            lock(&self.state).voice.apps.insert(id.to_owned(), found.clone());
-            found
-        } else {
-            ("Activity".to_owned(), None)
-        }
+            .map_or_else(unnamed, |(_, name, icon)| (name, icon));
+        lock(&self.state).voice.apps.insert(id.to_owned(), found.clone());
+        found
     }
 
     fn activity_icon(&self, id: &str, hash: &str) -> Option<MediaFile> {

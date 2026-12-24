@@ -4159,7 +4159,7 @@ fn pictures_come_at_the_size_drawn_from_renewed_addresses_as_the_same_browser() 
 }
 
 #[test]
-fn a_run_of_refusals_stops_every_request_and_says_so() {
+fn a_run_of_refusals_rests_the_route_and_nothing_else() {
     let world = World::start();
     let dm = "3001";
     wait("history of the conversation", || Some(world.messages(dm)).filter(|messages| messages.len() == 5));
@@ -4167,26 +4167,42 @@ fn a_run_of_refusals_stops_every_request_and_says_so() {
     world.discord.forbidden.lock().unwrap().push(format!("/channels/{dm}/messages/{mine}/reactions"));
     let react = || world.ask(Request::React { conversation: world.key(dm), message_id: mine.to_owned(), emoji: "👀".to_owned(), on: true , burst: false });
 
-    // Discord bans an address at 10,000 refusals in ten minutes. This stops at 50.
-    for _ in 0..49 {
+    // The route is asked ten times and then left alone. What the user tries says why.
+    for _ in 0..59 {
         assert!(matches!(react(), Response::Error { code: ErrorCode::Refused, .. }));
     }
-    assert_eq!(world.required(), "");
-    for _ in 0..11 {
-        assert!(matches!(react(), Response::Error { code: ErrorCode::Refused, .. }));
+    match react() {
+        Response::Error { detail, .. } => assert!(detail.contains("refused too many requests") && detail.contains("10 min"), "{detail}"),
+        other => panic!("{other:?}"),
     }
-    assert_eq!(world.discord.requests_to("PUT", "/channels/3001/messages").len(), 50);
-    assert!(world.required().contains("refusing"), "{:?}", world.required());
+    assert_eq!(world.discord.requests_to("PUT", "/channels/3001/messages").len(), 10);
 
-    // Nothing else is asked either, and what the user tries says why.
-    let before = world.discord.requests.lock().unwrap().len();
+    // The account is fine: no banner, and a message elsewhere is sent.
+    assert_eq!(world.required(), "");
     world.send("3002", "1730000000000000031", "anyone?", None);
-    let why = world.failure("3002", "1730000000000000031");
-    assert!(why.contains("refused too many requests") && why.contains("10 min"), "{why}");
-    allow_typing(&world, &world.key("3002"));
-    world.ask(Request::Typing { conversation: world.key("3002"), activity: protocol::Compose::Typing });
-    settled(&world);
-    assert_eq!(world.discord.requests.lock().unwrap().len(), before);
+    wait("the message to be sent", || (!world.discord.requests_to("POST", "/channels/3002/messages").is_empty()).then_some(()));
+}
+
+#[test]
+fn an_activity_discord_does_not_name_is_looked_up_once() {
+    let world = World::start();
+    world.ask(Request::Watch(Watching { space: Some(world.key("4000")), ..Watching::default() }));
+    world.discord.forbidden.lock().unwrap().push("/applications/public".to_owned());
+    for person in ["2001", "2002", "2001"] {
+        world.discord.push("EMBEDDED_ACTIVITY_UPDATE", json!({
+            "channel_id": "4201", "guild_id": "4000",
+            "embedded_activity": {"application_id": "89", "users": [{"id": person}]}
+        }));
+        wait("the activity's person", || match world.ask(Request::InVoice { network: Some(Network::Discord) }) {
+            Response::Conversations { conversations, .. } => {
+                let row = conversations.iter().find(|row| row.key.id == "4201")?;
+                let activity = row.occupants.as_ref()?.activity.clone()?;
+                (activity.participants == [person]).then_some(())
+            }
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(world.discord.requests_to("GET", "/applications/public").len(), 1);
 }
 
 #[test]
@@ -11142,6 +11158,17 @@ fn create_space_posts_guild_handles_templates_icon_and_refusals() {
 }
 
 #[test]
+fn a_refused_event_list_is_not_asked_for_with_every_refresh() {
+    let world = World::start();
+    world.discord.forbidden.lock().unwrap().push("/guilds/4000/scheduled-events".to_owned());
+    for _ in 0..30 {
+        assert!(matches!(world.ask(Request::Events { space: world.key("4000") }), Response::Events { .. }));
+    }
+    assert_eq!(world.discord.requests_to("GET", "/guilds/4000/scheduled-events").len(), 1);
+    assert_eq!(world.required(), "");
+}
+
+#[test]
 fn scheduled_events_list_interest_and_gateway_updates() {
     let world = World::start();
     let space = world.key("4000");
@@ -11214,31 +11241,39 @@ fn scheduled_events_list_interest_and_gateway_updates() {
         1
     );
 
-    // Re-listing preserves our interested flag for event 9001.
-    world.discord.script(
-        "/guilds/4000/scheduled-events",
-        200,
-        json!([
-            {
-                "id": "9001",
-                "guild_id": "4000",
-                "channel_id": "4201",
-                "name": "Weekly Standup",
-                "scheduled_start_time": "2026-10-20T18:00:00+00:00",
-                "status": 1,
-                "entity_type": 2,
-                "user_count": 6
-            }
-        ]),
+    // The socket reports our own click too: it is counted once. An edit from there keeps the count.
+    world.discord.push(
+        "GUILD_SCHEDULED_EVENT_USER_ADD",
+        json!({"guild_id": "4000", "guild_scheduled_event_id": "9001", "user_id": "1000"}),
     );
-    match world.ask(Request::Events { space: space.clone() }) {
-        Response::Events { events, .. } => {
-            assert_eq!(events.len(), 1);
-            assert!(events[0].interested);
-            assert_eq!(events[0].count, 6);
-        }
+    world.discord.push(
+        "GUILD_SCHEDULED_EVENT_USER_ADD",
+        json!({"guild_id": "4000", "guild_scheduled_event_id": "9001", "user_id": "2001"}),
+    );
+    world.discord.push(
+        "GUILD_SCHEDULED_EVENT_UPDATE",
+        json!({
+            "id": "9001",
+            "guild_id": "4000",
+            "channel_id": "4201",
+            "name": "Weekly Sync",
+            "scheduled_start_time": "2026-10-20T18:00:00+00:00",
+            "status": 1,
+            "entity_type": 2
+        }),
+    );
+    // Asked for again and again, as the shell does with every message, the list comes from
+    // memory: Discord was asked once.
+    let listed = wait("the edited event", || match world.ask(Request::Events { space: space.clone() }) {
+        Response::Events { events, .. } => events.into_iter().find(|event| event.name == "Weekly Sync"),
         other => panic!("expected Response::Events, got {other:?}"),
+    });
+    assert!(listed.interested);
+    assert_eq!(listed.count, 7);
+    for _ in 0..20 {
+        assert!(matches!(world.ask(Request::Events { space: space.clone() }), Response::Events { events, .. } if events.len() == 2));
     }
+    assert_eq!(world.discord.requests_to("GET", "/guilds/4000/scheduled-events").len(), 1);
 
     world.discord.script("/guilds/4000/scheduled-events/9001/users/@me", 204, json!(null));
     assert_eq!(
