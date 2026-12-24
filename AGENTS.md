@@ -32,7 +32,7 @@ The captain's check prints an `e2e:` line: the lab's recorded release suite on t
 - Exit 0: ready. Exit 1: blocked, each reason is a `BLOCK` line. Exit 2: it could not work out the cut.
 - `--apply --summary "<one line from the cut>"` makes the release commit and the tag and pushes both in one push. Pass it only when Justin asked to ship, cut, or release.
 - `--wait X.Y.Z` polls the GitHub release every 5s (up to 30m) until `tinyclient-windows-x86_64-setup.exe` and `SHA256SUMS` are present.
-- `--check-release X.Y.Z` confirms the GitHub release has its files: Windows, Linux, both Macs and Android. The Mac files arrive about an hour after the tag.
+- `--check-release X.Y.Z` confirms the GitHub release has its files: Windows, Linux, both Macs and Android. The Mac files arrive up to an hour and a half after the tag.
 
 ### The cut
 

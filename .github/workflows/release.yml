@@ -92,7 +92,7 @@ jobs:
   macos:
     if: github.event_name == 'push' || inputs.announce == ''
     runs-on: macos-26-intel
-    timeout-minutes: 120
+    timeout-minutes: 150
     env:
       TARGET_DIR: target/aarch64-apple-darwin
     steps:
@@ -339,7 +339,7 @@ jobs:
   macos-x86_64:
     if: github.event_name == 'push' || inputs.announce == ''
     runs-on: macos-26-intel
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
       - name: Name the files
