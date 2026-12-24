@@ -655,6 +655,8 @@ impl Discord {
         let search = self.search_tick();
         let collapse = self.collapse_tick();
         self.unmute_tick();
+        // A pause for refusals that is over takes its banner away, though nobody asks anything.
+        let _ = self.rest.paused();
         voice || search || collapse
     }
 }
