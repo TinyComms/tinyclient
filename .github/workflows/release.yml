@@ -86,24 +86,29 @@ jobs:
           name: release-windows
           path: dist/*
 
+  # Both Mac apps build on Intel runners. GitHub runs out of arm64 ones and cancels a job that
+  # waited 15 minutes for one: v0.2.106 went out with no Mac or phone files.
+  # shortcut: GitHub retires Intel runners in fall 2027, move to an arm64 runner before then.
   macos:
     if: github.event_name == 'push' || inputs.announce == ''
-    runs-on: macos-latest
-    timeout-minutes: 90
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      TARGET_DIR: target/aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v5
       - name: Name the files
         run: packaging/ci-label.sh >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: release
+          cache-key: none
+      - run: packaging/ci/toolchain.sh aarch64-apple-darwin
       - name: Build release
         env:
           TINYCLIENT_TELEGRAM_API_ID: ${{ secrets.TINYCLIENT_TELEGRAM_API_ID }}
           TINYCLIENT_TELEGRAM_API_HASH: ${{ secrets.TINYCLIENT_TELEGRAM_API_HASH }}
         run: |
-          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
-          cargo build --release \
+          cargo build --release --target aarch64-apple-darwin \
             -p tinyclient --features tinyclient/gui \
             -p chatd -p mediad -p login
       - name: Bundle tinyclient.app
@@ -111,11 +116,10 @@ jobs:
       - name: Zip and disk image
         run: |
           mkdir -p dist
-          ditto -c -k --keepParent target/release/tinyclient.app "dist/tinyclient-$LABEL-macos.zip"
+          ditto -c -k --keepParent "$TARGET_DIR/release/tinyclient.app" "dist/tinyclient-$LABEL-macos.zip"
           packaging/dmg.sh "dist/tinyclient-$LABEL-macos.dmg"
       - name: Smoke test the disk image and updater zip
         run: |
-          test "$(uname -m)" = "arm64"
           mnt=$(mktemp -d)
           stage=$(mktemp -d)
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist/tinyclient-$LABEL-macos.dmg"
@@ -129,9 +133,6 @@ jobs:
             for program in tinyclient chatd mediad tinyclient-login; do
               bin="$app/Contents/MacOS/$program"
               lipo "$bin" -verify_arch arm64
-              out=$("$bin" --version)
-              echo "$out"
-              test "$out" = "$program $VERSION"
             done
           done
       - uses: actions/upload-artifact@v6
@@ -210,6 +211,28 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           RELEASE_URL: ${{ steps.publish.outputs.url }}
         run: packaging/release-note.sh
+
+  # An Intel Mac cannot start the arm64 app, so this does when an arm64 runner is free. Nothing
+  # waits for it.
+  macos-start:
+    needs: [macos]
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Name the files
+        run: packaging/ci-label.sh >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-macos
+          path: dist
+      - name: Start each program
+        run: |
+          ditto -x -k "dist/tinyclient-$LABEL-macos.zip" stage
+          for program in tinyclient chatd mediad tinyclient-login; do
+            test "$("stage/tinyclient.app/Contents/MacOS/$program" --version)" = "$program $VERSION"
+          done
 
   publish-macos:
     needs: [macos]
@@ -314,10 +337,9 @@ jobs:
           path: dist/*
 
   macos-x86_64:
-    needs: [macos]
     if: github.event_name == 'push' || inputs.announce == ''
-    runs-on: macos-15-intel
-    timeout-minutes: 90
+    runs-on: macos-26-intel
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
       - name: Name the files
@@ -452,7 +474,6 @@ jobs:
 
   # The APK is a debug build; the iOS app is unsigned and only runs once re-signed.
   phones:
-    needs: [macos]
     if: github.event_name == 'push' || inputs.announce == ''
     runs-on: ubuntu-latest
     timeout-minutes: 300
@@ -487,7 +508,7 @@ jobs:
           if-no-files-found: error
 
   attach-phones:
-    needs: [publish-macos, phones]
+    needs: [publish-linux, phones]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
     runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     concurrency:
