@@ -428,7 +428,9 @@ impl Rest {
         let now = Instant::now();
         let mut refusals = crate::hub::lock(&self.refusals);
         let (recent, paused) = &mut *refusals;
-        recent.push_back((now, (status == 403).then(|| route.to_owned())));
+        // Asking again is what a loop does to a GET. A send held back by a limit is the user's.
+        let rests = status == 403 || route.starts_with("GET");
+        recent.push_back((now, rests.then(|| route.to_owned())));
         while recent.front().is_some_and(|(at, _)| now.duration_since(*at) > REFUSALS_WITHIN) {
             recent.pop_front();
         }
@@ -770,8 +772,14 @@ mod tests {
         assert_eq!(rest.route_paused("GET/channels/2/pins"), None);
         assert_eq!(rest.paused(), None, "the rest of Discord goes on");
 
-        // A rate limit has its own wait: it does not rest the route, but it counts to the flood.
-        for _ in ROUTE_REFUSALS..REFUSALS - 1 {
+        // A read that is rate limited over and over is a loop, and rests too.
+        for _ in 0..ROUTE_REFUSALS {
+            rest.refused("GET/guilds/1/scheduled-events", 429, 0);
+        }
+        assert!(rest.route_paused("GET/guilds/1/scheduled-events").is_some());
+
+        // A limit on a send has its own wait: the route goes on, but it counts to the flood.
+        for _ in 2 * ROUTE_REFUSALS..REFUSALS - 1 {
             rest.refused("POST/channels/1/messages", 429, 0);
         }
         assert_eq!(rest.route_paused("POST/channels/1/messages"), None);

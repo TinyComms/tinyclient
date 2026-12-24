@@ -359,7 +359,7 @@ impl Discord {
         Ok(())
     }
 
-    fn scheduled_event_changed(&self, ev: model::ScheduledEvent) -> Result<(), Failure> {
+    fn scheduled_event_changed(&self, mut ev: model::ScheduledEvent) -> Result<(), Failure> {
         let guild = ev.guild_id.clone();
         if guild.is_empty() || ev.id.is_empty() {
             return Ok(());
@@ -378,6 +378,8 @@ impl Discord {
             let prev = info.events.get(&ev.id);
             let was_status = prev.map_or(0, |s| s.event.status);
             let interested = prev.is_some_and(|s| s.interested);
+            // The socket leaves the count out.
+            ev.user_count = ev.user_count.or(prev.and_then(|s| s.event.user_count));
             if matches!(ev.status, 3 | 4) {
                 info.events.remove(&ev.id);
             } else {
@@ -451,12 +453,16 @@ impl Discord {
                 .get_mut(&change.guild_id)
                 .and_then(|info| info.events.get_mut(&change.guild_scheduled_event_id))
             {
+                // Our own click was counted when Discord took it (`event_interest`).
+                let counted = change.user_id == me && stored.interested == added;
                 if change.user_id == me {
                     stored.interested = added;
                 }
-                let count = stored.event.user_count.unwrap_or(0);
-                stored.event.user_count = Some(if added { count.saturating_add(1) } else { count.saturating_sub(1) });
-                true
+                if !counted {
+                    let count = stored.event.user_count.unwrap_or(0);
+                    stored.event.user_count = Some(if added { count.saturating_add(1) } else { count.saturating_sub(1) });
+                }
+                !counted
             } else {
                 false
             }

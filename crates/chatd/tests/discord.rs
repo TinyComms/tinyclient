@@ -11158,6 +11158,17 @@ fn create_space_posts_guild_handles_templates_icon_and_refusals() {
 }
 
 #[test]
+fn a_refused_event_list_is_not_asked_for_with_every_refresh() {
+    let world = World::start();
+    world.discord.forbidden.lock().unwrap().push("/guilds/4000/scheduled-events".to_owned());
+    for _ in 0..30 {
+        assert!(matches!(world.ask(Request::Events { space: world.key("4000") }), Response::Events { .. }));
+    }
+    assert_eq!(world.discord.requests_to("GET", "/guilds/4000/scheduled-events").len(), 1);
+    assert_eq!(world.required(), "");
+}
+
+#[test]
 fn scheduled_events_list_interest_and_gateway_updates() {
     let world = World::start();
     let space = world.key("4000");
@@ -11230,31 +11241,39 @@ fn scheduled_events_list_interest_and_gateway_updates() {
         1
     );
 
-    // Re-listing preserves our interested flag for event 9001.
-    world.discord.script(
-        "/guilds/4000/scheduled-events",
-        200,
-        json!([
-            {
-                "id": "9001",
-                "guild_id": "4000",
-                "channel_id": "4201",
-                "name": "Weekly Standup",
-                "scheduled_start_time": "2026-10-20T18:00:00+00:00",
-                "status": 1,
-                "entity_type": 2,
-                "user_count": 6
-            }
-        ]),
+    // The socket reports our own click too: it is counted once. An edit from there keeps the count.
+    world.discord.push(
+        "GUILD_SCHEDULED_EVENT_USER_ADD",
+        json!({"guild_id": "4000", "guild_scheduled_event_id": "9001", "user_id": "1000"}),
     );
-    match world.ask(Request::Events { space: space.clone() }) {
-        Response::Events { events, .. } => {
-            assert_eq!(events.len(), 1);
-            assert!(events[0].interested);
-            assert_eq!(events[0].count, 6);
-        }
+    world.discord.push(
+        "GUILD_SCHEDULED_EVENT_USER_ADD",
+        json!({"guild_id": "4000", "guild_scheduled_event_id": "9001", "user_id": "2001"}),
+    );
+    world.discord.push(
+        "GUILD_SCHEDULED_EVENT_UPDATE",
+        json!({
+            "id": "9001",
+            "guild_id": "4000",
+            "channel_id": "4201",
+            "name": "Weekly Sync",
+            "scheduled_start_time": "2026-10-20T18:00:00+00:00",
+            "status": 1,
+            "entity_type": 2
+        }),
+    );
+    // Asked for again and again, as the shell does with every message, the list comes from
+    // memory: Discord was asked once.
+    let listed = wait("the edited event", || match world.ask(Request::Events { space: space.clone() }) {
+        Response::Events { events, .. } => events.into_iter().find(|event| event.name == "Weekly Sync"),
         other => panic!("expected Response::Events, got {other:?}"),
+    });
+    assert!(listed.interested);
+    assert_eq!(listed.count, 7);
+    for _ in 0..20 {
+        assert!(matches!(world.ask(Request::Events { space: space.clone() }), Response::Events { events, .. } if events.len() == 2));
     }
+    assert_eq!(world.discord.requests_to("GET", "/guilds/4000/scheduled-events").len(), 1);
 
     world.discord.script("/guilds/4000/scheduled-events/9001/users/@me", 204, json!(null));
     assert_eq!(

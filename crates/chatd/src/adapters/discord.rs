@@ -455,6 +455,8 @@ struct GuildInfo {
     emojis: Vec<Pickable>,
     stickers: Vec<Pickable>,
     events: HashMap<String, StoredEvent>,
+    /// When Discord was last asked for `events`. READY and the socket keep them between.
+    events_asked: Option<Instant>,
     /// True when at least one visible channel in this guild permits `CREATE_INSTANT_INVITE`.
     can_invite: bool,
 }

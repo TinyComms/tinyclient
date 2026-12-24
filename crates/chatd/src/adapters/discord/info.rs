@@ -44,6 +44,8 @@ struct NotePayload {
 /// Recent message searches kept in memory per account, so the same scope and words are not
 /// asked twice in a session.
 const REMEMBERED_SEARCHES: usize = 32;
+/// How long a server's events are answered from memory before Discord is asked again.
+const EVENTS_FOR: Duration = Duration::from_secs(600);
 
 /// Discord thread-member flags: 2 all messages, 4 mentions, 8 nothing.
 pub(super) fn thread_notify_word(flags: u32) -> Option<&'static str> {
@@ -2136,38 +2138,54 @@ impl Discord {
     }
 
     /// Lists scheduled and active events for a Discord server (`GET /guilds/{guild}/scheduled-events?with_user_count=true`).
+    ///
+    /// The shell asks whenever its list of servers is read again, so with every message that
+    /// arrives anywhere. READY and the socket keep the events current: Discord is asked for
+    /// what they lack (who is interested) once in [`EVENTS_FOR`], whatever it answered.
     pub(super) fn events(&self, guild: &str) -> Result<Vec<protocol::SpaceEvent>, Refusal> {
-        if !crate::hub::lock(&self.state).guilds.contains_key(guild) {
-            return Err(refused("This server is gone."));
+        let due = {
+            let mut state = crate::hub::lock(&self.state);
+            let info = state.guilds.get_mut(guild).ok_or_else(|| refused("This server is gone."))?;
+            let due = info.events_asked.is_none_or(|at| at.elapsed() >= EVENTS_FOR);
+            if due {
+                info.events_asked = Some(Instant::now());
+            }
+            due
+        };
+        let mut fetched: Option<Vec<model::ScheduledEvent>> = None;
+        if due {
+            let answer = self.call("GET", &format!("/guilds/{guild}/scheduled-events?with_user_count=true"), None);
+            match answer.map_err(|why| why.reason()).and_then(|answer| serde_json::from_str(&answer).map_err(|err| err.to_string())) {
+                Ok(events) => fetched = Some(events),
+                Err(why) => self.log("events", why),
+            }
         }
-        let answer = self
-            .call("GET", &format!("/guilds/{guild}/scheduled-events?with_user_count=true"), None)
-            .map_err(refusal)?;
-        let fetched: Vec<model::ScheduledEvent> = serde_json::from_str(&answer).map_err(refused)?;
         let mut covers = Vec::new();
         let stored_list: Vec<super::StoredEvent> = {
             let mut state = crate::hub::lock(&self.state);
             let Some(info) = state.guilds.get_mut(guild) else {
                 return Err(refused("This server is gone."));
             };
-            let prev_interest: std::collections::HashMap<String, bool> = info
-                .events
-                .iter()
-                .map(|(id, stored)| (id.clone(), stored.interested))
-                .collect();
-            info.events.clear();
-            for mut ev in fetched {
-                if !matches!(ev.status, 1 | 2) {
-                    continue;
+            if let Some(fetched) = fetched {
+                let prev_interest: std::collections::HashMap<String, bool> = info
+                    .events
+                    .iter()
+                    .map(|(id, stored)| (id.clone(), stored.interested))
+                    .collect();
+                info.events.clear();
+                for mut ev in fetched {
+                    if !matches!(ev.status, 1 | 2) {
+                        continue;
+                    }
+                    if ev.guild_id.is_empty() {
+                        ev.guild_id = guild.to_owned();
+                    }
+                    if let Some(hash) = ev.image.as_deref().filter(|h| !h.is_empty()) {
+                        covers.push(model::event_cover(&ev.id, hash));
+                    }
+                    let interested = prev_interest.get(&ev.id).copied().unwrap_or(false);
+                    info.events.insert(ev.id.clone(), super::StoredEvent { event: ev, interested });
                 }
-                if ev.guild_id.is_empty() {
-                    ev.guild_id = guild.to_owned();
-                }
-                if let Some(hash) = ev.image.as_deref().filter(|h| !h.is_empty()) {
-                    covers.push(model::event_cover(&ev.id, hash));
-                }
-                let interested = prev_interest.get(&ev.id).copied().unwrap_or(false);
-                info.events.insert(ev.id.clone(), super::StoredEvent { event: ev, interested });
             }
             info.events.values().cloned().collect()
         };
