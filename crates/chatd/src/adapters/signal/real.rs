@@ -16,8 +16,8 @@ use super::wire::{
     MessageRequestAction, OwnCard, Peer, PersonProfile, Pointer, Quote, QuotedAttachment, SafetyNumber, Sticker,
     StickerEntry, StickerPackInfo, StorageAccount, StorageContact, StorageGroup, StorageSnapshot, StorageStickerPack,
     StoryContext,
-    StoryDistributionList, StoryMessageData, StoryText, Text, TransferOutcome, TransferProgress, TurnServer, Wire, LONG_TEXT,
-    TEXT_LIMIT,
+    StoryDistributionList, StoryMessageData, StoryText, Text, Timer, TransferOutcome, TransferProgress, TurnServer, Wire,
+    LONG_TEXT, TEXT_LIMIT,
 };
 use super::{group_delta, GroupRevisions, GroupSnap, GroupStep, MemberSnap, Saved};
 use futures::StreamExt;
@@ -581,6 +581,115 @@ async fn carry_text(manager: &Signal, text: String, at: u64) -> Result<(String, 
     Ok((text, Vec::new()))
 }
 
+/// A sticker's bytes on Signal, and the sticker as a message carries it. Its pack id and key are
+/// checked for shape before anything is uploaded, so an id or key that is not well formed costs
+/// no upload (#1134).
+async fn upload_sticker(
+    manager: &Signal,
+    pack_id: &str,
+    pack_key: &str,
+    sticker_id: u32,
+    emoji: &str,
+    bytes: Vec<u8>,
+    content_type: String,
+) -> Result<data_message::Sticker, Fault> {
+    let id_bytes = unhex(pack_id)
+        .filter(|b| b.len() == 16)
+        .ok_or_else(|| Fault::Refused("Invalid sticker pack id.".to_owned()))?;
+    let key_bytes = unhex(pack_key)
+        .filter(|b| b.len() == 32)
+        .ok_or_else(|| Fault::Refused("Invalid sticker pack key.".to_owned()))?;
+    let spec = AttachmentSpec {
+        content_type: if content_type.is_empty() { "image/webp".to_owned() } else { content_type },
+        length: bytes.len(),
+        file_name: Some("sticker.webp".to_owned()),
+        ..AttachmentSpec::default()
+    };
+    let uploaded = manager.upload_attachment(spec, bytes).await.map_err(fault)?;
+    let pointer = uploaded.map_err(|err| attachment_refused("sticker", &err))?;
+    Ok(data_message::Sticker {
+        pack_id: Some(id_bytes),
+        pack_key: Some(key_bytes),
+        sticker_id: Some(sticker_id),
+        data: Some(pointer),
+        emoji: (!emoji.is_empty()).then(|| emoji.to_owned()),
+    })
+}
+
+/// Which of the wire loop's two roads a send takes.
+#[derive(Debug, PartialEq, Eq)]
+enum Road {
+    /// `Session::send` on the wire loop itself, under the ordinary wait. Nothing that comes here
+    /// has to upload, but a sticker with no bytes and a story's photo, which go as before.
+    Inline,
+    /// A spawned arm of the loop: it uploads off the loop and hands what it built to
+    /// `ready_sends`, which sends it only while the window still waits.
+    Spawned,
+}
+
+/// The road a send takes, said once: the wire loop picks its arm by it and `Wire::send` waits
+/// by it. A file, a text that uploads (a long one, or one with a picture in its preview), a
+/// long edit and a sticker with bytes go off the loop, where their upload does not hold it
+/// up; everything else stays on it.
+fn road_of(body: &Body) -> Road {
+    // Every kind of send is named, and none falls through: a new kind has to choose its road
+    // here, and cannot upload on the loop by default.
+    match body {
+        Body::Files { .. } => Road::Spawned,
+        // A text too long for one body is uploaded as Signal's own attachment, and so is the
+        // picture of a preview.
+        Body::Text { text, previews, .. }
+            if long_text_parts(text).is_some()
+                || previews.iter().any(|p| p.image.as_ref().is_some_and(|b| !b.is_empty())) =>
+        {
+            Road::Spawned
+        }
+        Body::Edit { text, .. } if long_text_parts(text).is_some() => Road::Spawned,
+        // A sticker with bytes uploads them, as a file does.
+        Body::Sticker { bytes, .. } if !bytes.is_empty() => Road::Spawned,
+        Body::Text { .. } | Body::Edit { .. } => Road::Inline,
+        // A sticker with no bytes, and a story, are sent on the loop as before: #1144 has the
+        // story with a photo.
+        Body::Sticker { .. } | Body::PostStory { .. } => Road::Inline,
+        Body::React { .. }
+        | Body::Delete { .. }
+        | Body::Timer { .. }
+        | Body::DeleteForMe { .. }
+        | Body::Poll { .. }
+        | Body::PollVote { .. }
+        | Body::PollEnd { .. }
+        | Body::Contact { .. }
+        | Body::Pin { .. }
+        | Body::Unpin { .. }
+        | Body::StoryReply { .. }
+        | Body::StoryReact { .. }
+        | Body::Call(_)
+        | Body::GroupCallUpdate { .. } => Road::Inline,
+    }
+}
+
+/// How long the caller of `Wire::send` waits for `body`: an answer, or an upload and then a send.
+fn wait_for(body: &Body) -> Duration {
+    match road_of(body) {
+        Road::Inline => ANSWER,
+        Road::Spawned => SEND_UPLOAD_TIMEOUT,
+    }
+}
+
+/// The message that carries `sticker`: the quote it answers, its timer, the group it goes to,
+/// and when. Made here for both roads of the wire loop, so they cannot differ.
+fn sticker_message(sticker: data_message::Sticker, quote: Option<Quote>, timer: Timer, group_v2: Option<GroupContextV2>, at: u64) -> ContentBody {
+    ContentBody::DataMessage(DataMessage {
+        sticker: Some(sticker),
+        quote: quoted(quote),
+        timestamp: Some(at),
+        group_v2,
+        expire_timer: (timer.seconds > 0).then_some(timer.seconds),
+        expire_timer_version: (timer.version > 0).then_some(timer.version),
+        ..Default::default()
+    })
+}
+
 impl Real {
     pub fn open(saved: &Saved) -> Result<Real, String> {
         let vault = open_vault(saved)?;
@@ -703,17 +812,11 @@ impl Wire for Real {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Fault::Net("closed".into()));
         }
-        // A send that uploads waits for an upload: a file, or a text too long for one body, as a
-        // message or as an edit. Both are handed to the wire loop's `ready_sends` and sent only
-        // while this reply is open, so one that outlives the wait is not sent after it. A short
-        // text with a preview's picture is uploaded off the loop too, under the ordinary wait, as
-        // before.
-        let uploads = match &body {
-            Body::Files { .. } => true,
-            Body::Text { text, .. } | Body::Edit { text, .. } => long_text_parts(text).is_some(),
-            _ => false,
-        };
-        let timeout = if uploads { SEND_UPLOAD_TIMEOUT } else { ANSWER };
+        // The wait follows the road (`road_of`): a send that uploads goes off the wire loop, into
+        // a spawned arm, and is handed to the loop's `ready_sends`, which sends it only while
+        // this reply is open, so one that outlives the wait is not sent after it. Nothing else
+        // waits longer than an answer.
+        let timeout = wait_for(&body);
         let (answer, answered, caller_closed) = SendReply::channel();
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
@@ -2463,6 +2566,14 @@ impl Session {
                 if answer.is_closed() {
                     return;
                 }
+                // The road is read once, here and in the caller's wait (`road_of`): a body on the
+                // inline road is sent on the loop, and every body that passes the return above
+                // has a spawned arm below, so the loop keeps taking messages while the upload
+                // runs.
+                if road_of(&body) == Road::Inline {
+                    let res = self.send(&to, body).await;
+                    return answer.send(res);
+                }
                 match body {
                     Body::Files { text, quote, ranges, files, timer } => {
                         let at = now_ms();
@@ -2532,13 +2643,10 @@ impl Session {
                             let _ = ready_tx.send(ReadySend { to, content, at, answer });
                         });
                     }
-                    // A long text is uploaded as Signal's own attachment, so it takes this path
-                    // with or without a preview's picture: off the wire loop, and sent by the loop
-                    // only while the window still waits.
-                    Body::Text { text, quote, ranges, timer, previews }
-                        if previews.iter().any(|p| p.image.as_ref().is_some_and(|b| !b.is_empty()))
-                            || long_text_parts(&text).is_some() =>
-                    {
+                    // A text with a picture in its preview, or one too long for a body, is
+                    // uploaded: off the wire loop, and sent by the loop only while the window
+                    // still waits.
+                    Body::Text { text, quote, ranges, timer, previews } => {
                         let at = now_ms();
                         let group_v2 = match self.group_context(&to) {
                             Ok(ctx) => ctx,
@@ -2596,11 +2704,9 @@ impl Session {
                         });
                     }
                     // An edit too long for one body is uploaded as a long message is, so it takes
-                    // the guarded path of a file: off the wire loop, and sent by the loop only
-                    // while the window still waits for it.
-                    Body::Edit { target, text, ranges, timer }
-                        if long_text_parts(&text).is_some() =>
-                    {
+                    // the path of a file: off the wire loop, and sent by the loop only while the
+                    // window still waits for it.
+                    Body::Edit { target, text, ranges, timer } => {
                         let at = now_ms();
                         let group_v2 = match self.group_context(&to) {
                             Ok(ctx) => ctx,
@@ -2634,10 +2740,38 @@ impl Session {
                             let _ = ready_tx.send(ReadySend { to, content, at, answer });
                         });
                     }
-                    other => {
-                        let res = self.send(&to, other).await;
-                        answer.send(res);
+                    // A sticker with bytes uploads them as a file does (#1134): off the wire
+                    // loop, and sent by the loop only while the window still waits for it.
+                    Body::Sticker { pack_id, pack_key, sticker_id, emoji, bytes, content_type, quote, timer } => {
+                        let at = now_ms();
+                        let group_v2 = match self.group_context(&to) {
+                            Ok(ctx) => ctx,
+                            Err(err) => return answer.send(Err(err)),
+                        };
+                        let manager = self.manager.clone();
+                        let ready_tx = self.ready_sends.clone();
+                        tokio::task::spawn_local(async move {
+                            // Nothing is uploaded for a window that stopped waiting.
+                            if answer.is_closed() {
+                                return;
+                            }
+                            let sticker = match upload_sticker(&manager, &pack_id, &pack_key, sticker_id, &emoji, bytes, content_type).await {
+                                Ok(sticker) => sticker,
+                                Err(refused) => return answer.send(Err(refused)),
+                            };
+                            // Nothing is handed to the loop for a window that stopped waiting.
+                            // The loop asks again before it sends.
+                            if answer.is_closed() {
+                                return;
+                            }
+                            let content = sticker_message(sticker, quote, timer, group_v2, at);
+                            let _ = ready_tx.send(ReadySend { to, content, at, answer });
+                        });
                     }
+                    // No other body comes this far: `road_of` sends every other one back onto the
+                    // loop above. Should one ever get here, the caller is answered, and not left
+                    // to wait for the window to give up.
+                    _ => answer.send(Err(Fault::Refused("That message could not be sent.".to_owned()))),
                 }
             }
             Ask::Typing { to, started } => {
@@ -3737,13 +3871,19 @@ impl Session {
     }
 
     async fn send(&mut self, to: &Peer, body: Body) -> Result<u64, Fault> {
+        // The inline road of the wire loop: `ask` calls this for a body `road_of` keeps on the
+        // loop, and for no other. A file, a text that uploads (too long for a body, or with a
+        // picture in its preview), an edit too long for a body and a sticker with bytes never
+        // come here, and nothing they upload is uploaded on the loop. What still is: a sticker
+        // with no bytes, and a story's photo.
         let at = now_ms();
         let group_v2 = self.group_context(to)?;
         let content = match body {
             Body::Text { text, quote, ranges, timer, previews } => {
-                // Nothing is uploaded on this path. A text with a preview's picture, or one too
-                // long for a body, takes a spawned arm of the wire loop, which uploads it off
-                // the loop; only a text that needs no upload comes here.
+                // Nothing is uploaded here. A text with a picture in its preview, or one too long
+                // for a body, is left by `road_of` to a spawned arm of the wire loop, which
+                // uploads it off the loop; only a text that needs no upload comes here. So the
+                // text is the body whole, and nothing is attached.
                 let mut proto_previews = Vec::with_capacity(previews.len());
                 for p in previews {
                     proto_previews.push(presage::proto::Preview {
@@ -3754,11 +3894,10 @@ impl Session {
                         image: None,
                     });
                 }
-                let (body, attachments) = carry_text(&self.manager, text, at).await?;
                 ContentBody::DataMessage(DataMessage {
-                    body: Some(body),
+                    body: Some(text),
                     body_ranges: proto_ranges(&ranges),
-                    attachments,
+                    attachments: Vec::new(),
                     quote: quoted(quote),
                     preview: proto_previews,
                     group_v2,
@@ -3767,52 +3906,10 @@ impl Session {
                     ..Default::default()
                 })
             }
-            Body::Files { text, quote, ranges, files, timer } => {
-                // A long caption goes first and the way a long message does, before the files are
-                // read, so a refusal of it costs no upload.
-                let (body, mut attachments) = carry_text(&self.manager, text, at).await?;
-                for file in files {
-                    let name = file.name.clone();
-                    let gif = file.gif || file.mime == "image/gif";
-                    let voice = file.voice;
-                    let thumb = file.thumb;
-                    let spec = AttachmentSpec {
-                        content_type: file.mime,
-                        length: file.bytes.len(),
-                        file_name: Some(name.clone()),
-                        width: (file.width > 0).then_some(file.width),
-                        height: (file.height > 0).then_some(file.height),
-                        blur_hash: file.blurhash,
-                        voice_note: voice.then_some(true),
-                        ..AttachmentSpec::default()
-                    };
-                    let uploaded = self.manager.upload_attachment(spec, file.bytes).await.map_err(fault)?;
-                    let mut pointer = uploaded.map_err(|err| attachment_refused(&name, &err))?;
-                    if !thumb.is_empty() {
-                        pointer.thumbnail = Some(thumb);
-                    }
-                    if gif {
-                        // SignalService.proto AttachmentPointer.Flags.GIF.
-                        pointer.flags = Some(pointer.flags.unwrap_or(0) | super::wire::FLAG_GIF);
-                    }
-                    if voice {
-                        // SignalService.proto AttachmentPointer.Flags.VOICE_MESSAGE.
-                        pointer.flags = Some(pointer.flags.unwrap_or(0) | super::wire::FLAG_VOICE_MESSAGE);
-                    }
-                    attachments.push(pointer);
-                }
-                ContentBody::DataMessage(DataMessage {
-                    body: (!body.is_empty()).then_some(body),
-                    body_ranges: proto_ranges(&ranges),
-                    attachments,
-                    quote: quoted(quote),
-                    timestamp: Some(at),
-                    group_v2,
-                    expire_timer: (timer.seconds > 0).then_some(timer.seconds),
-                    expire_timer_version: (timer.version > 0).then_some(timer.version),
-                    ..Default::default()
-                })
-            }
+            // Never reached: a file send always takes the spawned road, so `road_of` never lets
+            // it onto this one. Nothing is uploaded on the loop for it, and nothing is sent
+            // without its files.
+            Body::Files { .. } => return Err(Fault::Refused("The files could not be sent.".to_owned())),
             Body::React { author, target, emoji, remove } => ContentBody::DataMessage(DataMessage {
                 reaction: Some(data_message::Reaction {
                     emoji: Some(emoji),
@@ -3843,14 +3940,15 @@ impl Session {
                 return Ok(at);
             }
             Body::Edit { target, text, ranges, timer } => {
-                // An edit is carried the same way: Signal drops an edit whose body is too long too.
-                let (body, attachments) = carry_text(&self.manager, text, at).await?;
+                // Nothing is uploaded here either: an edit too long for a body is left by
+                // `road_of` to a spawned arm of the wire loop, which uploads it off the loop, as
+                // Signal drops an edit whose body is too long. So nothing is attached.
                 ContentBody::EditMessage(EditMessage {
                     target_sent_timestamp: Some(target),
                     data_message: Some(DataMessage {
-                        body: Some(body),
+                        body: Some(text),
                         body_ranges: proto_ranges(&ranges),
-                        attachments,
+                        attachments: Vec::new(),
                         timestamp: Some(at),
                         group_v2,
                         expire_timer: (timer.seconds > 0).then_some(timer.seconds),
@@ -3936,35 +4034,11 @@ impl Session {
                 })
             }
             Body::Sticker { pack_id, pack_key, sticker_id, emoji, bytes, content_type, quote, timer } => {
-                let id_bytes = unhex(&pack_id)
-                    .filter(|b| b.len() == 16)
-                    .ok_or_else(|| Fault::Refused("Invalid sticker pack id.".to_owned()))?;
-                let key_bytes = unhex(&pack_key)
-                    .filter(|b| b.len() == 32)
-                    .ok_or_else(|| Fault::Refused("Invalid sticker pack key.".to_owned()))?;
-                let spec = AttachmentSpec {
-                    content_type: if content_type.is_empty() { "image/webp".to_owned() } else { content_type },
-                    length: bytes.len(),
-                    file_name: Some("sticker.webp".to_owned()),
-                    ..AttachmentSpec::default()
-                };
-                let uploaded = self.manager.upload_attachment(spec, bytes).await.map_err(fault)?;
-                let pointer = uploaded.map_err(|err| attachment_refused("sticker", &err))?;
-                ContentBody::DataMessage(DataMessage {
-                    sticker: Some(data_message::Sticker {
-                        pack_id: Some(id_bytes),
-                        pack_key: Some(key_bytes),
-                        sticker_id: Some(sticker_id),
-                        data: Some(pointer),
-                        emoji: (!emoji.is_empty()).then_some(emoji),
-                    }),
-                    quote: quoted(quote),
-                    timestamp: Some(at),
-                    group_v2,
-                    expire_timer: (timer.seconds > 0).then_some(timer.seconds),
-                    expire_timer_version: (timer.version > 0).then_some(timer.version),
-                    ..Default::default()
-                })
+                // Only a sticker with no bytes comes here: `road_of` leaves one with bytes to a
+                // spawned arm of the wire loop, which uploads them off the loop (#1134). This one
+                // is carried as before, and uploaded here: there is nothing in it.
+                let sticker = upload_sticker(&self.manager, &pack_id, &pack_key, sticker_id, &emoji, bytes, content_type).await?;
+                sticker_message(sticker, quote, timer, group_v2, at)
             }
             Body::StoryReply { story_author, story_sent, text, ranges, timer } => {
                 let author_bin = Uuid::parse_str(&story_author).ok().map(|u| u.as_bytes().to_vec());
@@ -5446,6 +5520,155 @@ mod tests {
         closed.store(true, Ordering::Release);
         drop(rx);
         assert!(reply.is_closed());
+    }
+
+    /// A file as a send carries it.
+    fn file() -> super::super::wire::File {
+        super::super::wire::File {
+            name: "photo.jpg".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            bytes: vec![0xff, 0xd8, 0xff],
+            width: 0,
+            height: 0,
+            thumb: Vec::new(),
+            blurhash: None,
+            gif: false,
+            voice: false,
+        }
+    }
+
+    /// Files, with no caption.
+    fn files() -> Body {
+        Body::Files { text: String::new(), quote: None, ranges: Vec::new(), files: vec![file()], timer: Timer::default() }
+    }
+
+    /// A message's text, with the previews a link leaves beside it.
+    fn text(text: &str, previews: Vec<LinkPreview>) -> Body {
+        Body::Text { text: text.to_owned(), quote: None, ranges: Vec::new(), timer: Timer::default(), previews }
+    }
+
+    /// An edit of the message sent at 1, to say `text`.
+    fn edit(text: &str) -> Body {
+        Body::Edit { target: 1, text: text.to_owned(), ranges: Vec::new(), timer: Timer::default() }
+    }
+
+    /// A link preview, with a picture or without one.
+    fn preview(image: Option<Vec<u8>>) -> LinkPreview {
+        LinkPreview { url: "https://example.com/".to_owned(), image, ..LinkPreview::default() }
+    }
+
+    /// A sticker of an installed pack, with `bytes` or with none.
+    fn sticker(bytes: Vec<u8>) -> Body {
+        Body::Sticker {
+            pack_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            pack_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            sticker_id: 7,
+            emoji: "frog".to_owned(),
+            bytes,
+            content_type: "image/webp".to_owned(),
+            quote: None,
+            timer: Timer::default(),
+        }
+    }
+
+    /// A sticker as a message carries it once its bytes are on Signal.
+    fn uploaded_sticker() -> data_message::Sticker {
+        data_message::Sticker {
+            pack_id: Some(vec![0x11; 16]),
+            pack_key: Some(vec![0x22; 32]),
+            sticker_id: Some(7),
+            data: Some(presage::proto::AttachmentPointer { content_type: Some("image/webp".to_owned()), ..Default::default() }),
+            emoji: Some("frog".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_send_that_uploads_takes_a_spawned_arm_of_the_wire_loop() {
+        let long_text = "x".repeat(2_049);
+        assert_eq!(road_of(&files()), Road::Spawned);
+        assert_eq!(road_of(&text(&long_text, vec![])), Road::Spawned);
+        assert_eq!(road_of(&text("Dear all", vec![preview(Some(vec![0xff, 0xd8]))])), Road::Spawned);
+        assert_eq!(road_of(&edit(&long_text)), Road::Spawned);
+        assert_eq!(road_of(&sticker(vec![0x52, 0x49, 0x46, 0x46])), Road::Spawned);
+    }
+
+    #[test]
+    fn a_send_that_uploads_nothing_stays_on_the_wire_loop() {
+        let aci = "9d0652a3-dcc3-4d11-975f-74d61598733f";
+        // A text that fits a body: with no preview, and with previews that carry no picture.
+        assert_eq!(road_of(&text("Dear all", vec![])), Road::Inline);
+        assert_eq!(road_of(&text("Dear all", vec![preview(None), preview(Some(Vec::new()))])), Road::Inline);
+        assert_eq!(road_of(&edit("Dear all")), Road::Inline);
+        // A sticker with no bytes.
+        assert_eq!(road_of(&sticker(Vec::new())), Road::Inline);
+        // Everything else `Body` has.
+        assert_eq!(road_of(&Body::React { author: aci.to_owned(), target: 1, emoji: "thumbsup".to_owned(), remove: false }), Road::Inline);
+        assert_eq!(road_of(&Body::Delete { target: 1 }), Road::Inline);
+        assert_eq!(road_of(&Body::Timer { timer: Timer::default() }), Road::Inline);
+        assert_eq!(road_of(&Body::DeleteForMe { author: aci.to_owned(), target: 1 }), Road::Inline);
+        assert_eq!(
+            road_of(&Body::Poll { question: "Noon or one?".to_owned(), options: vec!["Noon".to_owned(), "One".to_owned()], multiple: false, timer: Timer::default() }),
+            Road::Inline
+        );
+        assert_eq!(road_of(&Body::PollVote { author: aci.to_owned(), target: 1, indexes: vec![0], serial: 1 }), Road::Inline);
+        assert_eq!(road_of(&Body::PollEnd { target: 1 }), Road::Inline);
+        assert_eq!(road_of(&Body::Contact { contact: protocol::SharedContact::default(), timer: Timer::default() }), Road::Inline);
+        assert_eq!(road_of(&Body::Pin { author: aci.to_owned(), target: 1, duration_secs: None }), Road::Inline);
+        assert_eq!(road_of(&Body::Unpin { author: aci.to_owned(), target: 1 }), Road::Inline);
+        assert_eq!(
+            road_of(&Body::StoryReply { story_author: aci.to_owned(), story_sent: 1, text: "Nice".to_owned(), ranges: Vec::new(), timer: Timer::default() }),
+            Road::Inline
+        );
+        assert_eq!(road_of(&Body::StoryReact { story_author: aci.to_owned(), story_sent: 1, emoji: "thumbsup".to_owned(), remove: false }), Road::Inline);
+        // A story with text only. One with a photo uploads it on the loop, as a sticker did
+        // before: nothing passes a file today, and #1144 has it.
+        assert_eq!(
+            road_of(&Body::PostStory { recipients: vec![aci.to_owned()], group_id: None, text: Some(StoryText::default()), file: None, allows_replies: false }),
+            Road::Inline
+        );
+        assert_eq!(road_of(&Body::Call(CallSignal::Busy { id: 1 })), Road::Inline);
+        assert_eq!(road_of(&Body::GroupCallUpdate { era_id: None }), Road::Inline);
+    }
+
+    #[test]
+    fn the_wait_follows_the_road() {
+        let long_text = "x".repeat(2_049);
+        // What uploads waits for an upload, whatever kind of send it is.
+        assert_eq!(wait_for(&files()), SEND_UPLOAD_TIMEOUT);
+        assert_eq!(wait_for(&text(&long_text, vec![])), SEND_UPLOAD_TIMEOUT);
+        assert_eq!(wait_for(&text("Dear all", vec![preview(Some(vec![0xff, 0xd8]))])), SEND_UPLOAD_TIMEOUT);
+        assert_eq!(wait_for(&edit(&long_text)), SEND_UPLOAD_TIMEOUT);
+        assert_eq!(wait_for(&sticker(vec![0x52, 0x49, 0x46, 0x46])), SEND_UPLOAD_TIMEOUT);
+        // The rest waits for an answer, and no longer.
+        assert_eq!(wait_for(&text("Dear all", vec![])), ANSWER);
+        assert_eq!(wait_for(&edit("Dear all")), ANSWER);
+        assert_eq!(wait_for(&sticker(Vec::new())), ANSWER);
+    }
+
+    #[test]
+    fn a_sticker_message_is_its_sticker_and_what_every_message_carries_and_nothing_else() {
+        let at: u64 = 1_700_000_000_000;
+        let group_v2 = GroupContextV2 { master_key: Some(vec![0x33; 32]), revision: Some(4), group_change: None };
+        let ContentBody::DataMessage(message) = sticker_message(uploaded_sticker(), None, Timer { seconds: 60, version: 2 }, Some(group_v2.clone()), at) else {
+            panic!("a sticker goes as a data message");
+        };
+        let mut expected = DataMessage::default();
+        expected.sticker = Some(uploaded_sticker());
+        expected.timestamp = Some(at);
+        expected.group_v2 = Some(group_v2);
+        expected.expire_timer = Some(60);
+        expected.expire_timer_version = Some(2);
+        assert_eq!(message, expected);
+
+        // The message it answers is quoted on it; with no timer and no group, neither is on it.
+        let quote = Quote { sent: 5, author: "9d0652a3-dcc3-4d11-975f-74d61598733f".to_owned(), text: "See this".to_owned(), ..Quote::default() };
+        let ContentBody::DataMessage(answer) = sticker_message(uploaded_sticker(), Some(quote), Timer::default(), None, at) else {
+            panic!("a sticker goes as a data message");
+        };
+        let quote = answer.quote.expect("the message answered is quoted");
+        assert_eq!((quote.id, quote.text, quote.author_aci), (Some(5), Some("See this".to_owned()), Some("9d0652a3-dcc3-4d11-975f-74d61598733f".to_owned())));
+        assert_eq!(answer.sticker, Some(uploaded_sticker()));
+        assert_eq!((answer.group_v2, answer.expire_timer, answer.expire_timer_version), (None, None, None));
     }
 
     /// Seals `plain` the way the Storage Service keeps an item: `iv (12 bytes) || ciphertext || tag`.
