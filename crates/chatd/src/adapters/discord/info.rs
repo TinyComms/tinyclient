@@ -2139,9 +2139,10 @@ impl Discord {
 
     /// Lists scheduled and active events for a Discord server (`GET /guilds/{guild}/scheduled-events?with_user_count=true`).
     ///
-    /// The shell asks whenever its list of servers is read again, so with every message that
-    /// arrives anywhere. READY and the socket keep the events current: Discord is asked for
-    /// what they lack (who is interested) once in [`EVENTS_FOR`], whatever it answered.
+    /// The shell asks whenever its list of servers is read again, which a message in a stored
+    /// conversation it does not list causes, on any network. READY and the socket keep the
+    /// events current: Discord is asked for what they lack (who is interested) once in
+    /// [`EVENTS_FOR`], whatever it answered.
     pub(super) fn events(&self, guild: &str) -> Result<Vec<protocol::SpaceEvent>, Refusal> {
         let due = {
             let mut state = crate::hub::lock(&self.state);
