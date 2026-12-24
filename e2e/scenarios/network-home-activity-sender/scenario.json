@@ -1,0 +1,16 @@
+{
+  "id": "network-home-activity-sender",
+  "title": "A network's home activity names who sent each channel's newest message",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "Phone layouts do not show the desktop network home activity view; the desktop home carries the proof.",
+    "ios": "Phone layouts do not show the desktop network home activity view; the desktop home carries the proof."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

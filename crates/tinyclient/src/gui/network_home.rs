@@ -130,6 +130,18 @@ fn by_day(rows: &[Rc<Conversation>], day_of: impl Fn(i64) -> Day) -> Vec<(Day, V
     groups
 }
 
+/// The newest line of a timeline row, led by who spoke in a channel or group; a direct row's
+/// title already names the person.
+fn activity_line(c: &Conversation) -> String {
+    if c.preview.is_empty() {
+        return String::new();
+    }
+    match super::sidebar::chat::sender(c) {
+        Some(who) => format!("{who}: {}", c.preview),
+        None => c.preview.clone(),
+    }
+}
+
 /// The conversations that need me: mentions first, then unread people, each once.
 fn needs_attention(rows: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
     let mentioned = rows.iter().filter(|c| c.mentions > 0);
@@ -445,6 +457,8 @@ impl Shell {
         if self.network_home_state.logged.replace(seen) != seen {
             tracing::info!("tinyclient: network home: {} with {} in its timeline", network.word(), timeline.len());
             tracing::info!("tinyclient: network home: {} under {} shows {} of {} in its timeline", network.word(), filter.label().to_lowercase(), shown.len(), timeline.len());
+            let named = shown.iter().filter(|c| !c.preview.is_empty() && super::sidebar::chat::sender(c).is_some()).count();
+            tracing::info!("tinyclient: network home: {} under {} names who spoke on {named} of {} rows", network.word(), filter.label().to_lowercase(), shown.len());
         }
         let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Activity", Some(shown.len()))).child(chips);
         if shown.is_empty() {
@@ -529,7 +543,7 @@ impl Shell {
                             )
                             .child(div().flex_1().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(place)),
                     )
-                    .when(!c.preview.is_empty(), |col| col.child(div().min_w_0().truncate().type_small().text_color(theme::text_soft()).child(c.preview.clone()))),
+                    .when(!c.preview.is_empty(), |col| col.child(div().min_w_0().truncate().type_small().text_color(theme::text_soft()).child(activity_line(c)))),
             )
             .child(div().flex_none().type_small().text_color(theme::text_faint()).child(crate::view::age(now, c.updated)))
             .children(badge.map(|(count, mention)| {
@@ -752,6 +766,27 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].action, LiveAction::Handoff(huddle.key.clone()));
         assert_eq!(live[0].detail, "Huddle · 2 in it");
+    }
+
+    #[test]
+    fn a_channel_row_names_who_spoke() {
+        let channel = with(&row("c", ConversationKind::Channel, 1), |c| {
+            c.preview = "Hello".into();
+            c.preview_from = "Dita Novak".into();
+        });
+        assert_eq!(activity_line(&channel), "Dita: Hello");
+        let mine = with(&channel, |c| {
+            c.preview_mine = true;
+            c.preview_from.clear();
+        });
+        assert_eq!(activity_line(&mine), "You: Hello");
+        let direct = with(&row("d", ConversationKind::Direct, 1), |c| {
+            c.preview = "Hello".into();
+            c.preview_from = "Dita Novak".into();
+        });
+        assert_eq!(activity_line(&direct), "Hello", "a direct row's title already names the person");
+        let silent = with(&channel, |c| c.preview.clear());
+        assert_eq!(activity_line(&silent), "");
     }
 
     #[test]
