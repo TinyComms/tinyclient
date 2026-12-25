@@ -6,7 +6,8 @@
 //! driver that lost the output) is an `Err`, and the share falls back to GDI for that frame.
 //! Windows only; a window share stays on `PrintWindow`.
 
-use super::{par_rows, Rgba};
+use super::{par_rows, room, Rgba};
+use std::sync::OnceLock;
 pub(super) const NOT_DRAWN: &str = "The screen has not drawn yet.";
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
@@ -164,38 +165,23 @@ impl Duplicator {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|_| "The frame could not be read.")?;
             let (width, height, pitch) = (desc.Width as usize, desc.Height as usize, mapped.RowPitch as usize);
-            let mut pixels = Vec::new();
+            let mut pixels = room(width * height * 4);
+            // The last row may end before its pitch does.
+            let rows = |bytes: usize| std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (height - 1) + width * bytes);
             let bgra = match desc.Format {
                 DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
-                    // The last row may end before its pitch does.
-                    let from = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (height - 1) + width * 4);
-                    pixels = vec![0; width * height * 4];
+                    let from = rows(4);
                     par_rows(&mut pixels, width * 4, |row, line| line.copy_from_slice(&from[row * pitch..][..width * 4]));
                     matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
                 }
                 DXGI_FORMAT_R10G10B10A2_UNORM => {
-                    for row in 0..height {
-                        let from = std::slice::from_raw_parts((mapped.pData as *const u8).add(row * pitch), width * 4);
-                        for chunk in from.chunks_exact(4) {
-                            let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                            let r = (((packed & 0x3ff) * 255 + 511) / 1023) as u8;
-                            let g = ((((packed >> 10) & 0x3ff) * 255 + 511) / 1023) as u8;
-                            let b = ((((packed >> 20) & 0x3ff) * 255 + 511) / 1023) as u8;
-                            pixels.extend_from_slice(&[b, g, r, 255]);
-                        }
-                    }
+                    let from = rows(4);
+                    par_rows(&mut pixels, width * 4, |row, line| ten_bit_row(&from[row * pitch..], line));
                     true
                 }
                 DXGI_FORMAT_R16G16B16A16_FLOAT => {
-                    for row in 0..height {
-                        let from = std::slice::from_raw_parts((mapped.pData as *const u8).add(row * pitch), width * 8);
-                        for chunk in from.chunks_exact(8) {
-                            let r = linear_to_srgb_u8(f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
-                            let g = linear_to_srgb_u8(f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]])));
-                            let b = linear_to_srgb_u8(f16_to_f32(u16::from_le_bytes([chunk[4], chunk[5]])));
-                            pixels.extend_from_slice(&[b, g, r, 255]);
-                        }
-                    }
+                    let from = rows(8);
+                    par_rows(&mut pixels, width * 4, |row, line| half_float_row(&from[row * pitch..], line));
                     true
                 }
                 _ => {
@@ -206,6 +192,24 @@ impl Duplicator {
             self.context.Unmap(staging, 0);
             Ok(Rgba { width: desc.Width, height: desc.Height, pixels, bgra })
         }
+    }
+}
+
+fn ten_bit_row(from: &[u8], to: &mut [u8]) {
+    for (from, to) in from.chunks_exact(4).zip(to.chunks_exact_mut(4)) {
+        let packed = u32::from_le_bytes([from[0], from[1], from[2], from[3]]);
+        let byte = |shift: u32| (((packed >> shift & 0x3ff) * 255 + 511) / 1023) as u8;
+        to.copy_from_slice(&[byte(20), byte(10), byte(0), 255]);
+    }
+}
+
+fn half_float_row(from: &[u8], to: &mut [u8]) {
+    // Every half there is: the curve costs a power each, eleven million of them a 1440p frame.
+    static SRGB: OnceLock<Vec<u8>> = OnceLock::new();
+    let srgb = SRGB.get_or_init(|| (0..=u16::MAX).map(|bits| linear_to_srgb_u8(f16_to_f32(bits))).collect());
+    for (from, to) in from.chunks_exact(8).zip(to.chunks_exact_mut(4)) {
+        let byte = |at: usize| srgb[usize::from(u16::from_le_bytes([from[at], from[at + 1]]))];
+        to.copy_from_slice(&[byte(4), byte(2), byte(0), 255]);
     }
 }
 
@@ -244,4 +248,20 @@ fn linear_to_srgb_u8(v: f32) -> u8 {
     let c = v.min(1.0);
     let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
     (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_rows_become_bgra() {
+        let mut to = [0; 8];
+        // Red at 1.0 (white for SDR) over it and at none, green at 0.5, blue brighter than white.
+        let halves = [0x3c00u16, 0x3800, 0x4400, 0x3c00, 0, 0xbc00, 0x7c00, 0];
+        half_float_row(&halves.map(u16::to_le_bytes).concat(), &mut to);
+        assert_eq!(to, [255, 188, 255, 255, 0, 0, 0, 255]);
+        ten_bit_row(&[1023u32 | 512 << 10, 1023 << 20].map(u32::to_le_bytes).concat(), &mut to);
+        assert_eq!(to, [0, 128, 255, 255, 255, 0, 0, 255]);
+    }
 }

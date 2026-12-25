@@ -84,6 +84,8 @@ const POLL: Duration = Duration::from_millis(1);
 /// stopped answering its queue would hold the share frozen forever, every frame a skip.
 /// The Err is what the share's failover swaps OpenH264 in on.
 const STALLED: Duration = Duration::from_secs(2);
+/// The most one wait for the next frame adds to that: longer than a frame at any rate.
+const PAUSE: Duration = Duration::from_millis(400);
 /// The NV12 stride promised to the encoder, the width rounded up as the hardware wants it.
 const STRIDE_ALIGN: usize = 16;
 /// The profiles the SFU is told to expect, as Media Foundation names them:
@@ -636,10 +638,13 @@ pub struct Encoder {
     pps: Option<Vec<u8>>,
     /// Frames that went in and whose bits have not come out.
     held: u32,
-    /// When the transform last handed bytes over: a driver that stays silent for
-    /// [`STALLED`] while frames are still offered is hung, and its words fail the encode,
-    /// which is what the share's failover swaps OpenH264 in on.
-    answered: Instant,
+    /// How long frames have been offered with no bytes handed back: a driver that stays silent
+    /// for [`STALLED`] is hung, and its words fail the encode, which is what the share's failover
+    /// swaps OpenH264 in on. A pause between two frames counts for `PAUSE` at most: the capture,
+    /// or the whole machine, may have stood still, and says nothing about the driver.
+    silent: Duration,
+    /// The last frame offered.
+    offered: Instant,
     /// COM and Media Foundation, held so they outlive the transform and are let go after
     /// it (the field after the transform's own).
     _platform: Platform,
@@ -696,7 +701,8 @@ impl Encoder {
             sps,
             pps,
             held: 0,
-            answered: Instant::now(),
+            silent: Duration::ZERO,
+            offered: Instant::now(),
             _platform: platform,
         };
         // The first input slot is usually open before the first frame; wait a moment
@@ -724,8 +730,10 @@ impl Encoder {
         if ask.key {
             self.pending_key = true;
         }
+        self.silent += self.offered.elapsed().min(PAUSE);
+        self.offered = Instant::now();
         self.drain()?;
-        if self.wants_input && (self.held < HELD_MOST || self.answered.elapsed() > HOLDING) {
+        if self.wants_input && (self.held < HELD_MOST || self.silent > HOLDING) {
             if std::mem::take(&mut self.pending_key) {
                 self.mft.force_key();
             }
@@ -739,7 +747,7 @@ impl Encoder {
         }
         match self.next_out() {
             Some(encoded) => Ok(encoded),
-            None if self.answered.elapsed() >= STALLED => Err("the hardware encoder has sent no bits for two seconds, with frames going in.".to_owned()),
+            None if self.silent >= STALLED => Err("the hardware encoder has sent no bits for two seconds, with frames going in.".to_owned()),
             // A keyframe asked for is with the transform, or first in line for it.
             None => Ok(Encoded { key: ask.key, ..Encoded::default() }),
         }
@@ -772,7 +780,7 @@ impl Encoder {
         if bytes.is_empty() {
             return None;
         }
-        self.answered = Instant::now();
+        self.silent = Duration::ZERO;
         Some(Encoded { bytes, key, at: Some(Duration::from_micros(taken.at_100ns.max(0) as u64 / 10)) })
     }
 
@@ -1292,7 +1300,7 @@ pub(crate) mod tests {
     pub(crate) fn hung() -> (Beside, impl Fn() -> usize) {
         let shared = SharedFake::new(baseline_fake());
         let mut encoder = opened(shared.clone());
-        encoder.answered = Instant::now() - STALLED;
+        encoder.silent = STALLED;
         let mut beside = Beside::around(move || Ok(encoder)).unwrap();
         beside.encode(&Arc::new(planes()), &Ask::default()).expect("handed over, and not waited for");
         let until = Instant::now() + Duration::from_secs(5);
@@ -1437,7 +1445,11 @@ pub(crate) mod tests {
         let mut encoder = opened(SharedFake::new(baseline_fake()));
         let skip = encoder.encode(&planes(), &Ask::default()).expect("fresh silence is a skip, not a failure");
         assert!(skip.bytes.is_empty(), "the empty frame before the stall goes out as a skip");
-        encoder.answered = Instant::now() - STALLED;
+        // The machine stood still for four seconds with a frame in the driver, as one did in a
+        // real share under load. The driver is asked for the next frame, not given up on.
+        encoder.offered = Instant::now() - STALLED * 2;
+        encoder.encode(&planes(), &Ask::default()).expect("a pause in the frames is not the driver's silence");
+        encoder.silent = STALLED;
         let Err(why) = encoder.encode(&planes(), &Ask::default()) else {
             panic!("two seconds of silence with frames going in is a hung driver");
         };
@@ -1483,13 +1495,14 @@ pub(crate) mod tests {
         assert!(encoder.next_out().is_none() && !encoder.owes());
 
         shared.0.lock().unwrap().after_give = None;
-        encoder.answered = Instant::now() + Duration::from_secs(60); // However slow this machine is.
         for n in 3..9 {
+            encoder.offered = Instant::now(); // However slow this machine is.
+            encoder.silent = Duration::ZERO;
             assert!(encoder.encode(&planes(), &ask(n)).unwrap().bytes.is_empty());
         }
         assert!(encoder.owes());
         assert_eq!(shared.with(|fake| fake.given.len()), 2 + HELD_MOST as usize, "the rest were skipped");
-        encoder.answered = Instant::now() - HOLDING * 2;
+        encoder.silent = HOLDING * 2;
         encoder.encode(&planes(), &ask(9)).unwrap();
         assert_eq!(shared.with(|fake| fake.given.len()), 3 + HELD_MOST as usize, "one that only holds on is fed again");
     }

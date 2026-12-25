@@ -44,6 +44,26 @@ pub fn frame_thread() {
     worker_thread();
 }
 
+/// The calling thread's priority, for a thread it splits its work with. Windows starts every thread
+/// at normal, so a [`frame_thread`] would wait for helpers that wait for the rest of the machine.
+/// Elsewhere a new thread has it already.
+#[derive(Clone, Copy)]
+pub struct Priority(#[cfg(windows)] i32);
+
+impl Priority {
+    pub fn mine() -> Priority {
+        Priority(
+            #[cfg(windows)]
+            windows::priority(),
+        )
+    }
+
+    pub fn take(self) {
+        #[cfg(windows)]
+        windows::set_priority(self.0);
+    }
+}
+
 /// The system timer at 1 ms for as long as this is held.
 pub struct FineTimer {
     #[cfg(windows)]
@@ -74,7 +94,7 @@ impl Drop for FineTimer {
 mod windows {
     use std::cell::Cell;
     use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-    use windows_sys::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
+    use windows_sys::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
 
     thread_local! {
         static PROMOTED: Cell<bool> = const { Cell::new(false) };
@@ -101,17 +121,23 @@ mod windows {
     }
 
     pub fn below_normal() {
+        set_priority(THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    pub fn priority() -> i32 {
         // SAFETY: the pseudo-handle of this thread needs no closing.
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+
+    pub fn set_priority(priority: i32) {
+        // SAFETY: as in `priority`. A value Windows does not know is refused.
         unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            SetThreadPriority(GetCurrentThread(), priority);
         }
     }
 
     pub fn above_normal() {
-        // SAFETY: as in `below_normal`.
-        unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        }
+        set_priority(THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
     pub fn fine_timer(on: bool) -> bool {

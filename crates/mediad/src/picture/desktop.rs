@@ -453,13 +453,17 @@ impl Selfie {
         self.worker.as_mut()
     }
 
-    /// Paints this grab, unless the last was painted less than [`super::SELF_VIEW_EVERY`] ago
-    /// or the worker is still finishing the previous JPEG.
+    /// Paints this grab of my share, unless one was painted less than
+    /// [`super::SHARE_VIEW_EVERY`] ago.
     fn shoot(&mut self, grabbed: Rgba) {
+        if self.at.is_some_and(|at| at.elapsed() < super::SHARE_VIEW_EVERY) {
+            return super::done_with(grabbed.pixels);
+        }
         self.shoot_mirrored(grabbed, false, Instant::now());
     }
 
-    /// Paints this grab, optionally mirrored horizontally (for the local camera self-view only).
+    /// Paints this grab, unless the last was painted less than [`super::SELF_VIEW_EVERY`] ago or
+    /// the worker is still finishing the previous JPEG. Mirrored for the local camera self-view.
     fn shoot_mirrored(&mut self, grabbed: Rgba, mirror: bool, now: Instant) {
         if self.at.is_some_and(|at| now.saturating_duration_since(at) < super::SELF_VIEW_EVERY) {
             return;
@@ -995,7 +999,10 @@ impl Painters {
                             }
                             mine.store(false, Ordering::Release);
                         }
-                        Job::Forget => ring = None,
+                        Job::Forget => {
+                            ring = None;
+                            super::done_with(Vec::new());
+                        }
                     }
                 }
             });

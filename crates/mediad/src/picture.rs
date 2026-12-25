@@ -85,9 +85,12 @@ pub(crate) fn camera_chosen() -> Option<String> {
 /// The size my own camera or share preview is shown to me at: crisp up to 720p so a resized
 /// in-chat preview or stage tile stays sharp, and 1:1 with a 720p webcam capture.
 pub const SELF_VIEW: (u32, u32) = (1280, 720);
-/// How often my own camera or share preview is painted for me (~60 fps ceiling, matching
-/// remote `PAINT_EVERY`, so local video stays as smooth as the capture).
+/// How often my own camera preview is painted for me (~60 fps ceiling, so local video stays as
+/// smooth as the capture).
 pub const SELF_VIEW_EVERY: Duration = Duration::from_millis(16);
+/// The same for my own share. The screen itself is in front of me, and at 60 a second its preview
+/// took as much of the processor as the rest of the share.
+pub const SHARE_VIEW_EVERY: Duration = Duration::from_millis(100);
 pub mod convert;
 /// Built everywhere, so host tests drive it with `platform::fake`.
 pub mod phone;
@@ -580,10 +583,14 @@ pub fn i420(src: &[u8], src_w: u32, src_h: u32, width: u32, height: u32, bgra: b
         let (first, y_band, u_band, v_band) = bands.pop().expect("one band");
         scale.band(first, y_band, u_band, v_band);
     } else {
+        let priority = crate::rt::Priority::mine();
         std::thread::scope(|scope| {
             for (first, y_band, u_band, v_band) in bands {
                 let scale = &scale;
-                scope.spawn(move || scale.band(first, y_band, u_band, v_band));
+                scope.spawn(move || {
+                    priority.take();
+                    scale.band(first, y_band, u_band, v_band);
+                });
             }
         });
     }
@@ -711,10 +718,12 @@ fn par_rows(out: &mut [u8], row_bytes: usize, work: impl Fn(usize, &mut [u8]) + 
         return;
     }
     let per = rows.div_ceil(threads).max(1);
+    let priority = crate::rt::Priority::mine();
     std::thread::scope(|scope| {
         for (band, lines) in out.chunks_mut(per * row_bytes).enumerate() {
             let work = &work;
             scope.spawn(move || {
+                priority.take();
                 for (at, line) in lines.chunks_exact_mut(row_bytes).enumerate() {
                     work(band * per + at, line);
                 }
@@ -723,15 +732,42 @@ fn par_rows(out: &mut [u8], row_bytes: usize, work: impl Fn(usize, &mut [u8]) + 
     });
 }
 
-/// One BGRA pixel from limited-range BT.601 Y'CbCr, the matrix [`rgb`] uses.
+/// One BGRA pixel from limited-range BT.601 Y'CbCr, the matrix [`rgb`] uses. Whole, not byte by
+/// byte: the compiler then does many at once, which takes a 1440p picture from 31 ms of a core to 5.
 #[inline(always)]
-fn put_bgra(pixel: &mut [u8], y: u8, u: u8, v: u8) {
-    let c = i32::from(y) - 16;
+fn bgra([y, u, v]: [u8; 3]) -> [u8; 4] {
+    let c = 298 * (i32::from(y) - 16) + 128;
     let (u, v) = (i32::from(u) - 128, i32::from(v) - 128);
-    pixel[0] = ((298 * c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-    pixel[1] = ((298 * c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-    pixel[2] = ((298 * c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-    pixel[3] = 255;
+    let byte = |value: i32| (value >> 8).clamp(0, 255) as u32;
+    (byte(c + 516 * u) | byte(c - 100 * u - 208 * v) << 8 | byte(c + 409 * v) << 16 | 255 << 24).to_le_bytes()
+}
+
+thread_local! {
+    static SPARE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Room for a picture of `len` bytes: the last one this thread was [`done_with`], if there is one.
+/// Fresh memory costs a page fault every 4 KB, so for a 1440p picture more than filling it does.
+fn room(len: usize) -> Vec<u8> {
+    let mut bytes = SPARE.take();
+    bytes.resize(len, 0);
+    bytes
+}
+
+pub(crate) fn done_with(picture: Vec<u8>) {
+    SPARE.set(picture);
+}
+
+/// One row of pixels: `chroma` gives Cb and Cr for each two of them.
+#[inline(always)]
+fn bgra_row(line: &mut [u8], luma: &[u8], chroma: impl Iterator<Item = (u8, u8)> + Clone) {
+    if let (true, Some(&y), Some((u, v))) = (luma.len() % 2 == 1, luma.last(), chroma.clone().nth(luma.len() / 2)) {
+        line[(luma.len() - 1) * 4..].copy_from_slice(&bgra([y, u, v]));
+    }
+    for ((pair, y), (u, v)) in line.chunks_exact_mut(8).zip(luma.chunks_exact(2)).zip(chroma) {
+        pair[..4].copy_from_slice(&bgra([y[0], u, v]));
+        pair[4..].copy_from_slice(&bgra([y[1], u, v]));
+    }
 }
 
 /// I420 planes, each with its own row stride, as tightly packed BGRA8. `None` when a plane is
@@ -749,13 +785,11 @@ pub fn i420_to_bgra(y: &[u8], u: &[u8], v: &[u8], strides: (usize, usize, usize)
     {
         return None;
     }
-    let mut out = vec![0u8; width * height * 4];
+    let mut out = room(width * height * 4);
     par_rows(&mut out, width * 4, |row, line| {
         let luma = &y[row * strides.0..row * strides.0 + width];
         let (cu, cv) = (&u[(row / 2) * strides.1..], &v[(row / 2) * strides.2..]);
-        for (col, pixel) in line.chunks_exact_mut(4).enumerate() {
-            put_bgra(pixel, luma[col], cu[col / 2], cv[col / 2]);
-        }
+        bgra_row(line, luma, cu.iter().copied().zip(cv.iter().copied()));
     });
     Some(out)
 }
@@ -769,13 +803,11 @@ pub fn nv12_to_bgra(data: &[u8], width: usize, height: usize) -> Option<Vec<u8>>
         return None;
     }
     let (luma, chroma) = data.split_at(luma_len);
-    let mut out = vec![0u8; width * height * 4];
+    let mut out = room(width * height * 4);
     par_rows(&mut out, width * 4, |row, line| {
         let ys = &luma[row * width..(row + 1) * width];
         let uv = &chroma[(row / 2) * chroma_w * 2..];
-        for (col, pixel) in line.chunks_exact_mut(4).enumerate() {
-            put_bgra(pixel, ys[col], uv[(col / 2) * 2], uv[(col / 2) * 2 + 1]);
-        }
+        bgra_row(line, ys, uv.chunks_exact(2).map(|pair| (pair[0], pair[1])));
     });
     Some(out)
 }
@@ -1275,6 +1307,13 @@ mod tests {
         assert_eq!(nv12_to_bgra(&nv12, 4, 2).unwrap(), expect);
         assert!(nv12_to_bgra(&nv12[..nv12.len() - 1], 4, 2).is_none(), "a short picture is refused, not read past");
         assert!(i420_to_bgra(&planes.y, &planes.u[..1], &planes.v, (4, 2, 2), 4, 2).is_none());
+    }
+
+    #[test]
+    fn a_picture_of_odd_width_has_its_last_column() {
+        let nv12 = [&[235u8; 3 * 2][..], &[128; 4]].concat();
+        assert_eq!(nv12_to_bgra(&nv12, 3, 2).unwrap(), [255; 3 * 2 * 4]);
+        assert_eq!(i420_to_bgra(&nv12[..6], &[128; 2], &[128; 2], (3, 2, 2), 3, 2).unwrap(), [255; 3 * 2 * 4]);
     }
 
     #[test]

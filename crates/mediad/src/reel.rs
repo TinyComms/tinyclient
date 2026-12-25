@@ -1253,7 +1253,9 @@ pub(crate) fn into_ring(ring: &mut Option<BgraRing>, raw: &Raw, most: (u32, u32)
         *ring = None;
         *ring = BgraRing::create(width, height).map_err(|err| tracing::warn!("mediad: no picture ring: {err}")).ok();
     }
-    match ring.as_mut()?.write(&bgra, width, height) {
+    let written = ring.as_mut()?.write(&bgra, width, height);
+    picture::done_with(bgra);
+    match written {
         Ok((path, _)) => Some((path, width, height)),
         Err(err) => {
             tracing::warn!("mediad: picture ring write failed: {err}");
