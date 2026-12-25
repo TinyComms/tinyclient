@@ -5,7 +5,7 @@
 
 use crate::audio::{level, open_call, open_fresh, route_moved, Audio, AudioError, Fresh, Health, Retired};
 use crate::pick::{Backoff, Verdict, Watch};
-use crate::cue::Playing;
+use crate::cue::Clip;
 use crate::hear::{self, Ear, Limiter};
 use crate::process::Processor;
 use crate::stats::{Arrivals, Counts, Meter};
@@ -1002,10 +1002,10 @@ fn fade_down(frame: &mut [i16; FRAME_SAMPLES]) {
     }
 }
 
-/// Everyone's voices summed, to the speaker: the user's voice level, then a cue on top. What is
+/// Everyone's voices summed, to the speaker: the user's voice level, then the cues on top. What is
 /// played is also the echo canceller's reference. Gives the level of the voices alone, for the
 /// meter.
-pub(crate) fn mixdown(mix: &[i32; FRAME_SAMPLES], controls: &Controls, cue: &mut Option<Playing>, audio: &mut Audio, processor: &mut Processor, limiter: &mut Limiter) -> u8 {
+pub(crate) fn mixdown(mix: &[i32; FRAME_SAMPLES], controls: &Controls, cues: &mut Vec<Clip>, audio: &mut Audio, processor: &mut Processor, limiter: &mut Limiter) -> u8 {
     let tuning = controls.tuning();
     // V5: everyone's voice, before anything else is added; then held under full scale.
     let mut scaled = [0i32; FRAME_SAMPLES];
@@ -1018,13 +1018,11 @@ pub(crate) fn mixdown(mix: &[i32; FRAME_SAMPLES], controls: &Controls, cue: &mut
     let heard = level(&mixed);
     // A cue goes on after deafen: undeafening is heard, as is the test sound.
     if let Some(next) = controls.take_cue() {
-        *cue = Some(Playing::new(next, f32::from(tuning.cues.min(100)) / 100.));
+        // One still ringing gives way: cut off it clicks, and a burst of them would pile up.
+        cues.iter_mut().for_each(Clip::fade);
+        cues.push(Clip::cue(next, tuning.cues));
     }
-    if let Some(playing) = cue {
-        if !playing.mix(&mut mixed) {
-            *cue = None;
-        }
-    }
+    cues.retain_mut(|cue| cue.mix(&mut mixed));
     // A soundboard clip respects deafen; a cue does not.
     controls.mix_clips(&mut mixed);
     audio.play(&mixed);
@@ -1032,20 +1030,33 @@ pub(crate) fn mixdown(mix: &[i32; FRAME_SAMPLES], controls: &Controls, cue: &mut
     heard
 }
 
-/// The longest a hang-up waits for a cue to finish: the one that says we were put out.
+/// The longest a hang-up waits for a cue to be heard. What still rings then is faded out.
 const CUE_DRAIN: Duration = Duration::from_millis(400);
+/// Ticks after that: the fade, and what the speaker's cushion still holds, which closing the
+/// device would drop.
+const CUE_FLUSH: usize = 7;
 
 /// After hanging up: plays out a cue asked for at the end (`Disconnected`), and nothing else,
 /// before the devices go.
-pub(crate) fn finish_cue(controls: &Controls, cue: &mut Option<Playing>, audio: &mut Audio) {
-    if !controls.hangup.load(Ordering::Relaxed) {
+pub(crate) fn finish_cue(controls: &Controls, cues: &mut Vec<Clip>, audio: &mut Audio) {
+    if !controls.hangup.load(Ordering::Relaxed) || (cues.is_empty() && !controls.cue_waiting()) {
         return;
     }
     let until = Instant::now() + CUE_DRAIN;
     let (mut processor, mut limiter) = (Processor::new(), Limiter::default());
-    while (cue.is_some() || controls.cue_waiting()) && Instant::now() < until {
-        mixdown(&[0; FRAME_SAMPLES], controls, cue, audio, &mut processor, &mut limiter);
-        thread::sleep(TICK);
+    let mut next = Instant::now();
+    let mut tick = |cues: &mut Vec<Clip>| {
+        mixdown(&[0; FRAME_SAMPLES], controls, cues, audio, &mut processor, &mut limiter);
+        // The deadline is absolute, so a late wake shortens the next wait and the cue keeps time.
+        next += TICK;
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+    };
+    while (!cues.is_empty() || controls.cue_waiting()) && Instant::now() < until {
+        tick(cues);
+    }
+    cues.iter_mut().for_each(Clip::fade);
+    for _ in 0..CUE_FLUSH {
+        tick(cues);
     }
 }
 
@@ -1131,8 +1142,8 @@ struct Loop {
     ticks: u64,
     keepalive: u32,
     levels: (u8, u8),
-    /// The cue being played under the voices.
-    cue: Option<Playing>,
+    /// The cues being played under the voices.
+    cues: Vec<Clip>,
     /// Opens devices away from this thread.
     devices: Devices,
     processor: Processor,
@@ -1340,7 +1351,7 @@ impl Loop {
                 }
             }
         }
-        mixdown(&mix, &self.setup.controls, &mut self.cue, &mut self.setup.audio, &mut self.processor, &mut self.limiter)
+        mixdown(&mix, &self.setup.controls, &mut self.cues, &mut self.setup.audio, &mut self.processor, &mut self.limiter)
     }
 
     /// Once a second: what does not need 20 ms timing. Device reopen is not in here.
@@ -1394,7 +1405,7 @@ impl Loop {
             self.say(false);
         }
         self.pictures.finish();
-        finish_cue(&self.setup.controls, &mut self.cue, &mut self.setup.audio);
+        finish_cue(&self.setup.controls, &mut self.cues, &mut self.setup.audio);
         for (ssrc, stream) in &mut self.streams {
             stream.log_playout(&format_args!("ssrc {ssrc}"), true);
         }
@@ -1510,7 +1521,7 @@ mod discord_tests {
             ticks: 0,
             keepalive: 0,
             levels: (0, 0),
-            cue: None,
+            cues: Vec::new(),
             devices: Devices::start(false),
             processor: Processor::new(),
             limiter: Limiter::default(),
@@ -1684,7 +1695,7 @@ pub fn run(mut setup: Setup) -> Audio {
         ticks: 0,
         keepalive: 0,
         levels: (0, 0),
-        cue: None,
+        cues: Vec::new(),
         devices,
         processor: Processor::new(),
         limiter: Limiter::default(),

@@ -1775,7 +1775,7 @@ pub struct Tuning {
     pub voice: u8,
     /// Our microphone counts as speech from this level (`audio::level`) up.
     pub gate: u8,
-    /// The cues' volume. At 100 a cue peaks at -20 dBFS.
+    /// The cues' volume. At 100 a cue plays as mastered, about as loud as speech.
     pub cues: u8,
     /// Our microphone's soft gain before processing. 100 is as captured; 0 is silence.
     #[serde(default = "tuning_input_default")]

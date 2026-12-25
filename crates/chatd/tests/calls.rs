@@ -684,7 +684,7 @@ fn the_test_sound_outside_a_call_plays_on_a_mediad_of_its_own_that_then_exits() 
     let bytes = std::fs::read(&played).unwrap();
     let peak = bytes.as_chunks::<2>().0.iter().map(|&pair| i16::from_le_bytes(pair).saturating_abs()).max().unwrap_or(0);
     let db = 20. * (f64::from(peak) / 32767.).log10();
-    assert!((db + 20.).abs() < 1., "the join cue at 100 % peaks at -20 dBFS, not {db}");
+    assert!((-12. ..=-8.).contains(&db), "the join cue at 100 % plays as mastered, not at {db} dBFS");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -712,7 +712,7 @@ fn the_person_leaving_hears_the_leave_cue() {
         .chunks_exact(2)
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
         .rev()
-        .take(24_000)
+        .take(60_000)
         .collect();
     let peak = tail.iter().map(|sample| sample.saturating_abs()).max().unwrap_or(0);
     assert!(peak > 1000, "the leave cue is the last thing played, peak {peak}");

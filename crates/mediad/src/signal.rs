@@ -13,7 +13,7 @@
 //!   peer's Signal Safety Number.
 
 use crate::audio::{level, Audio};
-use crate::cue::Playing;
+use crate::cue::Clip;
 use crate::hear::{Ear, Limiter};
 use crate::media::{self, announce, finish_cue, listen, mixdown, Devices, Gate, Send as MicSend, Stream, MICROPHONE_DENIED};
 use crate::opus::Encoder;
@@ -402,7 +402,7 @@ pub fn run(mut link: Link, user_id: String, peer_id: String, controls: Arc<Contr
     let mut peer_stream = Stream::new();
     let mut video = Video::new(controls.clone());
     let mut meter = Meter::own_path(if link.relay_only { CallPath::Relay } else { CallPath::Udp });
-    let mut cue: Option<Playing> = None;
+    let mut cues: Vec<Clip> = Vec::new();
     let mut connected = false;
     let mut announced = false;
     let mut ticks: u64 = 0;
@@ -711,7 +711,7 @@ pub fn run(mut link: Link, user_id: String, peer_id: String, controls: Arc<Contr
                     out::send(&MediaResponse::Speaking { user_id: peer_id.clone(), speaking });
                 }
             }
-            let output_level = mixdown(&mix, &controls, &mut cue, a, &mut processor, &mut limiter);
+            let output_level = mixdown(&mix, &controls, &mut cues, a, &mut processor, &mut limiter);
             if ticks.is_multiple_of(5) && controls.metering() && (input_level, output_level) != levels {
                 levels = (input_level, output_level);
                 out::send(&MediaResponse::Levels { input: input_level, output: output_level });
@@ -739,7 +739,7 @@ pub fn run(mut link: Link, user_id: String, peer_id: String, controls: Arc<Contr
     }
 
     if let Some(ref mut a) = audio {
-        finish_cue(&controls, &mut cue, a);
+        finish_cue(&controls, &mut cues, a);
     }
 }
 
