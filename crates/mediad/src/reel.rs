@@ -122,7 +122,7 @@ pub(crate) enum Raw {
 }
 
 impl Raw {
-    fn size(&self) -> (u32, u32) {
+    pub(crate) fn size(&self) -> (u32, u32) {
         match self {
             Raw::Frame(frame) => (frame.width, frame.height),
             Raw::Planar { width, height, .. } => (*width as u32, *height as u32),
@@ -131,7 +131,7 @@ impl Raw {
     }
 
     /// The picture as tightly packed BGRA8 at its own size. `None` for one that is not whole.
-    fn to_bgra(&self) -> Option<Vec<u8>> {
+    pub(crate) fn to_bgra(&self) -> Option<Vec<u8>> {
         match self {
             Raw::Frame(frame) => {
                 if !frame.is_whole() || frame.width == 0 || frame.height == 0 {
@@ -1235,45 +1235,46 @@ impl Reel {
 // Showing a picture: BGRA8 into the ring file
 // ---------------------------------------------------------------------------
 
+/// `raw`, shrunk to fit inside `most`, into the next slot of `ring`: what the window is told, and
+/// the size it was written at. A picture the ring cannot hold makes a new one.
+pub(crate) fn into_ring(ring: &mut Option<BgraRing>, raw: &Raw, most: (u32, u32)) -> Option<(String, u32, u32)> {
+    let (mut width, mut height) = raw.size();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut bgra = raw.to_bgra()?;
+    if width > most.0 || height > most.1 {
+        let (w, h) = picture::fit(width, height, most.0, most.1);
+        bgra = picture::scale_bgra(&bgra, width, height, w, h);
+        (width, height) = (w, h);
+    }
+    if !ring.as_ref().is_some_and(|ring| ring.fits(width, height)) {
+        // The old file goes with its ring, before the new one is made.
+        *ring = None;
+        *ring = BgraRing::create(width, height).map_err(|err| tracing::warn!("mediad: no picture ring: {err}")).ok();
+    }
+    match ring.as_mut()?.write(&bgra, width, height) {
+        Ok((path, _)) => Some((path, width, height)),
+        Err(err) => {
+            tracing::warn!("mediad: picture ring write failed: {err}");
+            None
+        }
+    }
+}
+
 /// Turns the pictures that are due into [`PlayerEvent::Frame`]s whose path names a slot of one
 /// ring file (`bgra://<path>#<offset>:<width>x<height>`), made once and written in place.
 #[derive(Default)]
 struct Presenter {
     ring: Option<BgraRing>,
-    /// Frames written to rings before the current one, so a frame's generation only grows.
-    base: u64,
     generation: u64,
 }
 
 impl Presenter {
     fn present(&mut self, raw: &Raw) -> Option<PlayerEvent> {
-        let (width, height) = raw.size();
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let mut bgra = raw.to_bgra()?;
-        let (mut shown_w, mut shown_h) = (width, height);
-        if width > MAX_VIDEO_FRAME.0 || height > MAX_VIDEO_FRAME.1 {
-            (shown_w, shown_h) = picture::fit(width, height, MAX_VIDEO_FRAME.0, MAX_VIDEO_FRAME.1);
-            bgra = picture::scale_bgra(&bgra, width, height, shown_w, shown_h);
-        }
-        if !self.ring.as_ref().is_some_and(|ring| ring.fits(shown_w, shown_h)) {
-            // A new size that no longer fits makes a new ring; the old file goes with its ring.
-            self.ring = None;
-            self.base = self.generation;
-            self.ring = BgraRing::create(shown_w, shown_h).map_err(|err| tracing::warn!("mediad: no picture ring: {err}")).ok();
-        }
-        let ring = self.ring.as_mut()?;
-        match ring.write(&bgra, shown_w, shown_h) {
-            Ok((path, seq)) => {
-                self.generation = self.base + seq;
-                Some(PlayerEvent::Frame { path, width: shown_w, height: shown_h, generation: self.generation })
-            }
-            Err(err) => {
-                tracing::warn!("mediad: picture ring write failed: {err}");
-                None
-            }
-        }
+        let (path, width, height) = into_ring(&mut self.ring, raw, MAX_VIDEO_FRAME)?;
+        self.generation += 1;
+        Some(PlayerEvent::Frame { path, width, height, generation: self.generation })
     }
 }
 

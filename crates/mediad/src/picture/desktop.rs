@@ -4,6 +4,7 @@
 use super::*;
 use crate::{h264, rt, video::Track};
 use crate::platform::VideoFrame;
+use crate::reel::{into_ring, Raw};
 #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 use crate::platform::EncoderConfig as PlatformEncoderConfig;
 #[cfg(target_os = "macos")]
@@ -110,7 +111,7 @@ enum Backend {
     /// Windows Media Foundation's hardware encoders (NVIDIA, Intel, AMD), which take no
     /// download and hardly any CPU.
     #[cfg(windows)]
-    MediaFoundation(mf_encoder::Encoder),
+    MediaFoundation(mf_encoder::Beside),
     #[cfg(target_os = "macos")]
     VideoToolbox(crate::vt_codec::Encoder),
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -144,7 +145,7 @@ impl Backend {
             if mf_encoder::choose(&available) != mf_encoder::Choice::MediaFoundation {
                 return Err(available.unwrap_err());
             }
-            mf_encoder::Encoder::open(width, height, bps, fps, screen).map(Self::MediaFoundation)
+            mf_encoder::Beside::open(width, height, bps, fps, screen).map(Self::MediaFoundation)
         }
         #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         {
@@ -194,7 +195,7 @@ impl Backend {
     /// encoder can take them. A keyframe is asked for when `ask` says so: with the
     /// hardware, ahead of the frame, through the codec properties; with OpenH264, on the
     /// encoder it holds.
-    fn encode(&mut self, planes: &Planes, ask: &Ask) -> Result<Encoded, String> {
+    fn encode(&mut self, planes: &Arc<Planes>, ask: &Ask) -> Result<Encoded, String> {
         match self {
             Self::OpeningOpenH264 { bps, fps, screen } => {
                 *self = Self::open_h264(*bps, *fps, *screen)?;
@@ -206,12 +207,12 @@ impl Backend {
             Backend::VideoToolbox(encoder) => {
                 encoder.tune(ask.bps, ask.fps.round() as u32)?;
                 let bytes = encoder.encode(&super::convert::nv12(planes), ask.key)?;
-                Ok(Encoded { key: h264::is_key(&bytes), bytes })
+                Ok(Encoded { key: h264::is_key(&bytes), bytes, at: None })
             }
             #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
             Backend::Ffmpeg(encoder) => {
                 let bytes = encoder.encode(&super::convert::nv12(planes), ask.key, ask.bps, ask.fps.round() as u32)?;
-                Ok(Encoded { key: h264::is_key(&bytes), bytes })
+                Ok(Encoded { key: h264::is_key(&bytes), bytes, at: None })
             }
             Backend::OpenH264 { encoder, begun, bps, fps } => {
                 if *begun {
@@ -239,11 +240,11 @@ impl Backend {
                     encoder.force_intra_frame();
                 }
                 let stamp = Timestamp::from_millis(ask.at.as_millis() as u64);
-                let encoded = encoder.encode_at(planes, stamp).map_err(|err| err.to_string())?;
+                let encoded = encoder.encode_at(&**planes, stamp).map_err(|err| err.to_string())?;
                 let key = matches!(encoded.frame_type(), FrameType::IDR | FrameType::I);
                 let bytes = encoded.to_vec();
                 *begun = true;
-                Ok(Encoded { bytes, key })
+                Ok(Encoded { bytes, key, at: None })
             }
         }
     }
@@ -259,7 +260,7 @@ impl Coded {
         Coded { backend, width, height, bps, fps, screen, takeover: None }
     }
 
-    fn encode(&mut self, planes: &Planes, ask: &Ask) -> Result<Encoded, String> {
+    fn encode(&mut self, planes: &Arc<Planes>, ask: &Ask) -> Result<Encoded, String> {
         let (bps, fps, screen) = (self.bps, self.fps, self.screen);
         self.encode_or(planes, ask, move || Backend::open_h264(bps, fps, screen))
     }
@@ -272,7 +273,7 @@ impl Coded {
     /// arrives is skipped without asking the failed hardware again. The frame that finds
     /// the encoder swaps it in and is forced to a keyframe. A software encoder that cannot
     /// come fails the track in its own words, as it does when a share starts.
-    fn encode_or(&mut self, planes: &Planes, ask: &Ask, software: impl FnMut() -> Result<Backend, String> + Send + 'static) -> Result<Encoded, String> {
+    fn encode_or(&mut self, planes: &Arc<Planes>, ask: &Ask, software: impl FnMut() -> Result<Backend, String> + Send + 'static) -> Result<Encoded, String> {
         if self.takeover.is_none() {
             if matches!(self.backend, Backend::OpenH264 { .. } | Backend::OpeningOpenH264 { .. }) {
                 return self.backend.encode(planes, ask);
@@ -371,7 +372,7 @@ pub struct Outgoing {
 }
 
 enum SelfieJob {
-    Paint { rgb: Vec<u8>, width: u32, height: u32, generation: u64, epoch: u64 },
+    Paint { grabbed: Rgba, mirror: bool, generation: u64, epoch: u64 },
     Forget(Sender<()>),
     #[cfg(test)]
     Flush(Sender<()>),
@@ -393,8 +394,8 @@ impl Drop for SelfieWorker {
     }
 }
 
-/// One of my own pictures written as a JPEG on a background worker thread, so local preview
-/// stays smooth (up to 60 fps) without ever stalling capture or H.264 encoding.
+/// One of my own pictures shrunk and written as a JPEG on a background worker thread, so local
+/// preview stays smooth (up to 60 fps) without ever stalling capture or H.264 encoding.
 #[derive(Default)]
 struct Selfie {
     worker: Option<SelfieWorker>,
@@ -418,7 +419,12 @@ impl Selfie {
                     let mut canvas = Canvas::default();
                     for job in jobs_rx {
                         match job {
-                            SelfieJob::Paint { rgb, width, height, generation, epoch } => {
+                            SelfieJob::Paint { grabbed, mirror, generation, epoch } => {
+                                let (width, height) = fit(grabbed.width, grabbed.height, super::SELF_VIEW.0, super::SELF_VIEW.1);
+                                let mut rgb = super::screens::shrink_smooth(&grabbed, width, height);
+                                if mirror {
+                                    super::mirror_rgb_horizontal(&mut rgb, width, height);
+                                }
                                 if let Some(painted) = canvas.paint(&rgb, width, height, generation) {
                                     let _ = done_tx.send((epoch, painted));
                                 }
@@ -449,12 +455,12 @@ impl Selfie {
 
     /// Paints this grab, unless the last was painted less than [`super::SELF_VIEW_EVERY`] ago
     /// or the worker is still finishing the previous JPEG.
-    fn shoot(&mut self, grabbed: &Rgba) {
+    fn shoot(&mut self, grabbed: Rgba) {
         self.shoot_mirrored(grabbed, false, Instant::now());
     }
 
     /// Paints this grab, optionally mirrored horizontally (for the local camera self-view only).
-    fn shoot_mirrored(&mut self, grabbed: &Rgba, mirror: bool, now: Instant) {
+    fn shoot_mirrored(&mut self, grabbed: Rgba, mirror: bool, now: Instant) {
         if self.at.is_some_and(|at| now.saturating_duration_since(at) < super::SELF_VIEW_EVERY) {
             return;
         }
@@ -465,11 +471,6 @@ impl Selfie {
             return;
         }
         self.at = Some(now);
-        let (width, height) = fit(grabbed.width, grabbed.height, super::SELF_VIEW.0, super::SELF_VIEW.1);
-        let mut rgb = super::screens::shrink_smooth(grabbed, width, height);
-        if mirror {
-            super::mirror_rgb_horizontal(&mut rgb, width, height);
-        }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let epoch = self.epoch;
@@ -477,7 +478,7 @@ impl Selfie {
             let sent = worker
                 .jobs
                 .as_ref()
-                .is_some_and(|tx| tx.send(SelfieJob::Paint { rgb, width, height, generation, epoch }).is_ok());
+                .is_some_and(|tx| tx.send(SelfieJob::Paint { grabbed, mirror, generation, epoch }).is_ok());
             if !sent {
                 worker.busy.store(false, Ordering::Release);
             }
@@ -595,15 +596,15 @@ impl Outgoing {
         };
         let captured = Instant::now();
         let (width, height) = fit(grabbed.width, grabbed.height, quality.max.0, quality.max.1);
-        let planes = i420(&grabbed.pixels, grabbed.width, grabbed.height, width, height, grabbed.bgra);
+        let planes = Arc::new(i420(&grabbed.pixels, grabbed.width, grabbed.height, width, height, grabbed.bgra));
         let converted = Instant::now();
-        // The grab is the whole screen, so the preview costs one shrink a tenth of a second.
-        self.screen_selfie.shoot(&grabbed);
+        let grabbed_size = (grabbed.width, grabbed.height);
+        self.screen_selfie.shoot(grabbed);
         let target_fps = super::share_fps();
         let encoder = coded(&mut self.share, width, height, quality.bps, target_fps as f32, true)?;
         let encoded = encoder.encode(&planes, &ask);
         super::set_outbound_info(width, height, target_fps, encoder.backend.name());
-        self.cost.note(began, captured, converted, Instant::now(), (grabbed.width, grabbed.height), (width, height));
+        self.cost.note(began, captured, converted, Instant::now(), grabbed_size, (width, height));
         encoded
     }
 
@@ -634,20 +635,44 @@ impl Outgoing {
         if super::camera_blur() {
             super::apply_background_blur(&mut grabbed);
         }
-        self.selfie.shoot_mirrored(&grabbed, super::camera_mirror(), Instant::now());
         let profile = super::camera_profile();
         let layer = |slot: &mut Option<Coded>, ask: Option<Ask>, most: (u32, u32), nominal: u32, fps: f32| match ask {
             Some(ask) => {
                 let (width, height) = fit(grabbed.width, grabbed.height, most.0, most.1);
-                let planes = i420(&grabbed.pixels, grabbed.width, grabbed.height, width, height, grabbed.bgra);
+                let planes = Arc::new(i420(&grabbed.pixels, grabbed.width, grabbed.height, width, height, grabbed.bgra));
                 coded(slot, width, height, nominal, fps, false)?.encode(&planes, &ask)
             }
             None => Ok(Encoded::default()),
         };
         let low_profile = profile.low_layer();
-        let high = layer(&mut self.high, high, profile.max, profile.bps, profile.fps as f32)?;
-        let low = layer(&mut self.low, low, low_profile.max, low_profile.bps, low_profile.fps as f32)?;
-        Ok((high, low))
+        let high = layer(&mut self.high, high, profile.max, profile.bps, profile.fps as f32);
+        let low = if high.is_ok() { layer(&mut self.low, low, low_profile.max, low_profile.bps, low_profile.fps as f32) } else { Ok(Encoded::default()) };
+        // Last, so the grab is given away and not copied, and whether or not it could be encoded.
+        self.selfie.shoot_mirrored(grabbed, super::camera_mirror(), Instant::now());
+        Ok((high?, low?))
+    }
+
+    /// Whether an encoder works beside this thread, and hands its frames over in its own time.
+    pub(crate) fn owes(&self) -> bool {
+        [&self.share, &self.high, &self.low].into_iter().flatten().any(|coded| match &coded.backend {
+            #[cfg(windows)]
+            Backend::MediaFoundation(_) => true,
+            _ => false,
+        })
+    }
+
+    /// The next frame such an encoder has out, if any.
+    pub(crate) fn next_out(&mut self, track: Track) -> Option<Encoded> {
+        let slot = match track {
+            Track::Share => &mut self.share,
+            Track::High => &mut self.high,
+            Track::Low => &mut self.low,
+        };
+        match &mut slot.as_mut()?.backend {
+            #[cfg(windows)]
+            Backend::MediaFoundation(encoder) => encoder.next_out(),
+            _ => None,
+        }
     }
 
     pub(crate) fn backend_name(&self, track: Track) -> Option<&'static str> {
@@ -720,12 +745,15 @@ impl HardwareDecoder {
         }
     }
 
-    fn decode(&mut self, annex_b: &[u8]) -> Result<Option<VideoFrame>, String> {
+    /// The picture has no pixels to rely on unless `read`.
+    fn decode(&mut self, annex_b: &[u8], read: bool) -> Result<Option<VideoFrame>, String> {
+        #[cfg(not(windows))]
+        let _ = read;
         match *self {
             #[cfg(test)]
             Self::Refuses => Err("test device stopped responding".into()),
             #[cfg(windows)]
-            Self::MediaFoundation(ref mut decoder) => decoder.decode(annex_b),
+            Self::MediaFoundation(ref mut decoder) => decoder.decode(annex_b, read),
             #[cfg(target_os = "macos")]
             Self::VideoToolbox(ref mut decoder) => decoder.decode(annex_b),
             #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -755,7 +783,15 @@ impl Incoming {
     /// Drops a decoder whose sender changed, so the next frame starts from a keyframe.
     pub fn reset(&mut self) {
         self.decoder = None;
-        self.hardware = None;
+        // Opening one takes 300 ms and more, in which a share stands still.
+        #[cfg(windows)]
+        if let Some(HardwareDecoder::MediaFoundation(ref mut decoder)) = self.hardware {
+            decoder.flush();
+        }
+        #[cfg(not(windows))]
+        {
+            self.hardware = None;
+        }
         self.vp8 = None;
         self.av1 = None;
         self.waiting_for_key = true;
@@ -770,7 +806,7 @@ impl Incoming {
     }
 
     /// Decode every access unit (`H264`, `Vp8`, or `Av1`) so the decoder's reference frames stay
-    /// current. Convert to RGB only when a painter is due.
+    /// current. The colours are the painter's work, so this thread only decodes.
     #[allow(clippy::result_unit_err)]
     pub fn decode(&mut self, codec: crate::video::VideoCodec, data: &[u8], paint: Option<Tag>) -> Result<(), ()> {
         self.last_backend = None;
@@ -783,8 +819,7 @@ impl Incoming {
                 };
                 self.last_backend = Some("VP8");
                 if let Some(tag) = paint {
-                    let (w, h) = (planes.width as u32, planes.height as u32);
-                    self.paint(rgb(&planes), w, h, tag);
+                    self.painters.paint(Raw::Planes(planes), tag);
                 }
                 Ok(())
             }
@@ -798,8 +833,7 @@ impl Incoming {
                 };
                 self.last_backend = Some("AV1");
                 if let Some(tag) = paint {
-                    let (w, h) = (planes.width as u32, planes.height as u32);
-                    self.paint(rgb(&planes), w, h, tag);
+                    self.painters.paint(Raw::Planes(planes), tag);
                 }
                 Ok(())
             }
@@ -848,14 +882,12 @@ impl Incoming {
                 return Ok(());
             }
             self.waiting_for_key = false;
-            let result = match hardware.decode(access_unit) {
+            let result = match hardware.decode(access_unit, paint.is_some()) {
                 Ok(Some(frame)) => {
                     self.pending = 0;
                     self.last_backend = Some(hardware.name());
                     if let Some(tag) = paint {
-                        let (w, h) = (frame.width, frame.height);
-                        let planes = super::convert::planes(&frame, w, h);
-                        self.paint(rgb(&planes), w, h, tag);
+                        self.painters.paint(Raw::Frame(frame), tag);
                     }
                     return Ok(());
                 }
@@ -885,23 +917,11 @@ impl Incoming {
         self.waiting_for_key = false;
         self.last_backend = Some("OpenH264");
         if let Some(tag) = paint {
-            let (w, h) = decoded.dimensions();
-            if w > 0 && h > 0 {
-                let mut colors = vec![0u8; w * h * 3];
-                decoded.write_rgb8(&mut colors);
-                self.paint(colors, w as u32, h as u32, tag);
-            }
+            let (width, height) = decoded.dimensions();
+            let raw = Raw::Planar { width, height, y: decoded.y().to_vec(), u: decoded.u().to_vec(), v: decoded.v().to_vec(), strides: decoded.strides() };
+            self.painters.paint(raw, tag);
         }
         Ok(())
-    }
-
-    fn paint(&mut self, mut colors: Vec<u8>, mut w: u32, mut h: u32, tag: Tag) {
-        if tag.small && (w > SMALL_TILE.0 || h > SMALL_TILE.1) {
-            let (tw, th) = fit(w, h, SMALL_TILE.0, SMALL_TILE.1);
-            colors = scale_rgb(&colors, w, h, tw, th);
-            (w, h) = (tw, th);
-        }
-        self.painters.paint(colors, w, h, tag);
     }
 
     /// The pictures painted since this was last asked.
@@ -915,10 +935,13 @@ impl Incoming {
     }
 }
 
-/// The threads that write each decoded picture as a JPEG for the window, each with a file of
-/// its own. One took 60 ms on a 1080p picture, two frames of a share at 30, so two or three of
-/// them keep up with it; a picture that finds every painter busy is not painted, and the next
-/// one is. Started at the first picture, not at join.
+/// The largest picture the window is given whole; it reads no larger ring slot.
+const WATCHED_MOST: (u32, u32) = (3840, 2160);
+
+/// The threads that turn each decoded picture into the pixels the window draws, each with a ring
+/// file of its own. One takes about 9 ms on a 1440p picture, so it keeps up with 60 a second and
+/// the other covers a slow one; a picture that finds both busy is not painted, and the next one
+/// is. Started at the first picture, not at join.
 #[derive(Default)]
 struct Painters {
     workers: Vec<Worker>,
@@ -936,7 +959,7 @@ struct Worker {
 }
 
 enum Job {
-    Paint { colors: Vec<u8>, width: u32, height: u32, generation: u64, epoch: u64, tag: Tag },
+    Paint { raw: Raw, generation: u64, epoch: u64, tag: Tag },
     /// The file goes.
     Forget,
 }
@@ -953,7 +976,7 @@ impl Painters {
             return;
         }
         let (done_tx, done_rx) = channel();
-        let count = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 3);
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 2);
         for _ in 0..count {
             let (jobs, work) = channel::<Job>();
             let busy = Arc::new(AtomicBool::new(false));
@@ -961,20 +984,20 @@ impl Painters {
             // A thread that could not start takes no jobs: a send to it fails, and the picture
             // is not painted.
             let _ = std::thread::Builder::new().name("mediad-paint".into()).spawn(move || {
-                rt::worker_thread();
-                let mut canvas = Canvas::default();
+                rt::frame_thread();
+                let mut ring = None;
                 for job in work {
                     match job {
-                        Job::Paint { colors, width, height, generation, epoch, tag } => {
-                            if let Some(painted) = canvas.paint(&colors, width, height, generation) {
-                                let _ = done.send(Done { epoch, tag, painted });
+                        Job::Paint { raw, generation, epoch, tag } => {
+                            let most = if tag.small { SMALL_TILE } else { WATCHED_MOST };
+                            if let Some((path, width, height)) = into_ring(&mut ring, &raw, most) {
+                                let _ = done.send(Done { epoch, tag, painted: Painted { path: path.into(), width, height, generation } });
                             }
                             mine.store(false, Ordering::Release);
                         }
-                        Job::Forget => canvas.forget(),
+                        Job::Forget => ring = None,
                     }
                 }
-                canvas.forget();
             });
             self.workers.push(Worker { jobs, busy });
         }
@@ -982,7 +1005,7 @@ impl Painters {
     }
 
     /// Hands the picture to a painter that is free, if any is.
-    fn paint(&mut self, colors: Vec<u8>, width: u32, height: u32, tag: Tag) {
+    fn paint(&mut self, raw: Raw, tag: Tag) {
         self.start();
         let count = self.workers.len();
         for turn in 0..count {
@@ -992,7 +1015,7 @@ impl Painters {
                 continue;
             }
             self.next = (at + 1) % count;
-            let job = Job::Paint { colors, width, height, generation: super::received_generation(), epoch: self.epoch, tag };
+            let job = Job::Paint { raw, generation: super::received_generation(), epoch: self.epoch, tag };
             if worker.jobs.send(job).is_err() {
                 worker.busy.store(false, Ordering::Release);
             }
@@ -1302,38 +1325,51 @@ fn grab(id: Option<&str>, allow_portal: bool) -> Result<Rgba, String> {
 }
 
 /// A scratch probe supplies a picture before opening any screen or camera. The wide blocks
-/// survive the regular low camera layer, H.264 compression, and the viewer's JPEG paint.
+/// survive the regular low camera layer, H.264 compression, and the viewer's paint. `pattern`
+/// is small and counts its frames; `pattern-1440p` is a whole screen with text scrolling at the
+/// bottom, and counts milliseconds, so a viewer on the same machine reads each picture's age.
 fn test_pattern() -> Option<Rgba> {
     use std::sync::{atomic::AtomicU16, OnceLock};
-    if crate::out::var_os("TINYCLIENT_DIR").is_none()
-        || crate::out::var_os("TINYCLIENT_MEDIAD_AUDIO").is_none()
-        || crate::out::var("TINYCLIENT_MEDIAD_PICTURE").as_deref() != Some("pattern")
-    {
+    if crate::out::var_os("TINYCLIENT_DIR").is_none() || crate::out::var_os("TINYCLIENT_MEDIAD_AUDIO").is_none() {
         return None;
     }
+    let whole = match crate::out::var("TINYCLIENT_MEDIAD_PICTURE").as_deref() {
+        Some("pattern") => false,
+        Some("pattern-1440p") => true,
+        _ => return None,
+    };
     static STARTED: OnceLock<Instant> = OnceLock::new();
     static FRAME: AtomicU16 = AtomicU16::new(0);
     let (counter, seconds) = if crate::out::var_os("TINY_VIDEO_FREEZE_PATTERN").is_some() {
         (0, 0)
     } else {
-        (FRAME.fetch_add(1, Ordering::Relaxed), STARTED.get_or_init(Instant::now).elapsed().as_secs())
+        let seconds = STARTED.get_or_init(Instant::now).elapsed().as_secs();
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_millis() as u16);
+        (if whole { clock } else { FRAME.fetch_add(1, Ordering::Relaxed) }, seconds)
     };
     let color = [[224, 48, 48, 255], [48, 80, 224, 255], [48, 192, 64, 255]][(seconds % 3) as usize];
-    const WIDTH: usize = 320;
-    const HEIGHT: usize = 192;
-    let mut pixels = Vec::with_capacity(WIDTH * HEIGHT * 4);
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let pixel = if y < HEIGHT / 4 {
-                let level = if counter & (1 << (x * 16 / WIDTH)) == 0 { 0 } else { 255 };
-                [level, level, level, 255]
-            } else {
-                color
-            };
-            pixels.extend_from_slice(&pixel);
-        }
+    let (width, height) = if whole { (2560, 1440) } else { (320, 192) };
+    let bits: Vec<u8> = (0..width).flat_map(|x| {
+        let level = if counter & (1 << (x * 16 / width)) == 0 { 0 } else { 255 };
+        [level, level, level, 255]
+    }).collect();
+    let plain = color.repeat(width);
+    // Made once: a real screen costs a copy, not a drawing.
+    static TEXT: OnceLock<Vec<u8>> = OnceLock::new();
+    let (scroll, page) = (usize::from(counter) / 4 % 1024, height / 4);
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for y in 0..if whole { height - page } else { height } {
+        pixels.extend_from_slice(if y < height / 4 { &bits } else { &plain });
     }
-    Some(Rgba { width: WIDTH as u32, height: HEIGHT as u32, pixels, bgra: false })
+    if whole {
+        let text = TEXT.get_or_init(|| (0..(1024 + page) * width).flat_map(|at| {
+            let (x, line) = (at % width / 2, at / width / 2);
+            let ink = line % 10 < 7 && x.wrapping_mul(2_654_435_761 ^ line) % 7 < 3;
+            if ink { [20, 20, 20, 255] } else { [245, 245, 245, 255] }
+        }).collect());
+        pixels.extend_from_slice(&text[scroll * width * 4..][..page * width * 4]);
+    }
+    Some(Rgba { width: width as u32, height: height as u32, pixels, bgra: false })
 }
 
 /// Wayland shares only through its portal. XWayland's root is not the user's desktop.
@@ -1659,7 +1695,7 @@ mod tests {
 
     #[test]
     fn a_pinned_feed_gets_a_newer_generation_even_on_a_less_busy_slot() {
-        // Hold the JPEG jobs so the last frame on the old slot can finish after the move.
+        // Hold the paint jobs so the last frame on the old slot can finish after the move.
         fn slot() -> (Painters, Receiver<Job>) {
             let (jobs, rx) = channel();
             let worker = Worker { jobs, busy: Arc::new(AtomicBool::new(false)) };
@@ -1667,7 +1703,7 @@ mod tests {
         }
         fn submit((painters, rx): &mut (Painters, Receiver<Job>), small: bool) -> u64 {
             let tag = Tag { user: "ada".into(), kind: protocol::PictureKind::Camera, small };
-            painters.paint(vec![0; 12], 2, 2, tag);
+            painters.paint(Raw::Planes(i420(&[0; 16], 2, 2, 2, 2, true)), tag);
             let Job::Paint { generation, .. } = rx.try_recv().unwrap() else { panic!("missing paint job") };
             painters.workers[0].busy.store(false, Ordering::Release);
             generation
@@ -1710,6 +1746,21 @@ mod tests {
         assert!(incoming.decoder.is_none());
     }
 
+    /// A frame's bits, waited for as a share never does.
+    fn coded_now(backend: &mut Backend, planes: Planes, ask: &Ask) -> Vec<Encoded> {
+        let mut all = vec![backend.encode(&Arc::new(planes), ask).expect("encode")];
+        #[cfg(windows)]
+        if let Backend::MediaFoundation(encoder) = backend {
+            let until = Instant::now() + Duration::from_millis(120);
+            while all.last().is_none_or(|coded| coded.at != Some(ask.at)) && Instant::now() < until {
+                std::thread::sleep(Duration::from_micros(500));
+                all.extend(encoder.next_out());
+            }
+        }
+        all.retain(|coded| !coded.bytes.is_empty());
+        all
+    }
+
     #[test]
     #[ignore = "native smoke test requires both H.264 GPU codecs"]
     fn desktop_hardware_round_trip_emits_prompt_idrs() {
@@ -1732,24 +1783,128 @@ mod tests {
                 requested = Some(n);
             }
             let ask = Ask { key, bps, fps, at: Duration::from_millis(n * 33) };
-            let encoded = encoder.encode(&planes, &ask).expect("encode with hardware");
-            if encoded.bytes.is_empty() {
-                continue;
-            }
-            if h264::split(&encoded.bytes).iter().any(|unit| unit[0] & 31 == 5) {
-                if let Some(since) = requested.take() {
-                    assert!(n - since <= 8, "keyframe was late");
-                    keyframes += 1;
+            for encoded in coded_now(&mut encoder, planes, &ask) {
+                if h264::split(&encoded.bytes).iter().any(|unit| unit[0] & 31 == 5) {
+                    if let Some(since) = requested.take() {
+                        assert!(n - since <= 8, "keyframe was late");
+                        keyframes += 1;
+                    }
                 }
-            }
-            if let Some(frame) = decoder.decode(&encoded.bytes).expect("decode with hardware") {
-                assert_eq!((frame.width, frame.height), (width, height));
-                assert!(frame.is_whole());
-                painted += 1;
+                if let Some(frame) = decoder.decode(&encoded.bytes, true).expect("decode with hardware") {
+                    assert_eq!((frame.width, frame.height), (width, height));
+                    assert!(frame.is_whole());
+                    painted += 1;
+                }
             }
         }
         assert_eq!(keyframes, 2);
         assert!(painted > 30, "only {painted} frames decoded");
+    }
+
+    /// A viewer that starts over, or turns to another share, keeps its open decoder: the next
+    /// picture is there at once and whole, whatever its size.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native smoke test requires both H.264 GPU codecs"]
+    fn a_reset_viewer_decodes_another_size_at_once() {
+        let mut incoming = Incoming::default();
+        for (turn, (width, height)) in [(2560u32, 1440u32), (1280, 720), (2560, 1440)].into_iter().enumerate() {
+            let shade = 60 + 50 * turn as u8;
+            let mut encoder = Backend::hardware(width, height, 4_000_000, 60., true).expect("hardware encoder");
+            let mut seen = Vec::new();
+            let mut slowest = Duration::ZERO;
+            for n in 0..10 {
+                let (y, c) = ((width * height) as usize, (width * height / 4) as usize);
+                let planes = Planes { width: width as usize, height: height as usize, y: vec![shade; y], u: vec![128; c], v: vec![128; c] };
+                let ask = Ask { key: n == 0, bps: 4_000_000, fps: 60., at: Duration::from_millis(n * 17) };
+                for coded in coded_now(&mut encoder, planes, &ask) {
+                    let began = Instant::now();
+                    incoming.decode_h264(&coded.bytes, None).expect("decodes");
+                    slowest = slowest.max(began.elapsed());
+                    let Some(HardwareDecoder::MediaFoundation(decoder)) = &incoming.hardware else { panic!("fell back to software") };
+                    seen.push(decoder.showing());
+                }
+            }
+            eprintln!("{width}x{height}: {} frames, slowest {slowest:?}, {seen:?}", seen.len());
+            assert_eq!(seen.last(), Some(&(width, height)));
+            incoming.reset();
+        }
+    }
+
+    /// A tall page of text-like strokes, colour and photo-like noise, 2560 wide, scrolled eight
+    /// rows a frame: what a share at its hardest looks like, without touching a real screen.
+    fn scrolling_page(frames: usize) -> (Vec<u8>, usize) {
+        const STEP: usize = 8 * 2560 * 4;
+        let rows = 1440 + frames * 8;
+        let mut page = vec![255u8; 2560 * rows * 4];
+        let mut seed = 0x2545_f491u32;
+        for (at, pixel) in page.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (at % 2560, at / 2560);
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if x > 1700 {
+                let shade = ((x / 3 + y / 2) % 256) as u8;
+                pixel.copy_from_slice(&[shade.wrapping_add((seed % 24) as u8), 255 - shade, shade / 2, 255]);
+            } else if y % 20 < 13 && (x / 2).wrapping_mul(2_654_435_761 ^ (y / 2)) % 7 < 3 {
+                pixel.copy_from_slice(&[40, 30, if y % 60 < 20 { 200 } else { 30 }, 255]);
+            }
+        }
+        (page, STEP)
+    }
+
+    /// Where a 1440p frame's time goes, sender and viewer, and how close to the screen it looks.
+    /// `cargo test --release -p mediad --lib a_1440p_share_fits -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark; needs both H.264 GPU codecs and a release build"]
+    fn a_1440p_share_fits_inside_a_frame_at_60() {
+        let frames = 240;
+        let (page, step) = scrolling_page(frames);
+        let size = 2560 * 1440 * 4;
+        let bps = Quality::of(protocol::ShareQuality::Best).bps;
+        let mut backend = Backend::hardware(2560, 1440, bps, 60., true).expect("hardware encoder");
+        let mut decoder = HardwareDecoder::open().expect("hardware decoder");
+        let mut ring = None;
+        let mut spent: std::collections::BTreeMap<&str, Vec<f32>> = Default::default();
+        let mut time = |name: &'static str, began: Instant| spent.entry(name).or_default().push(began.elapsed().as_secs_f32() * 1000.);
+        let (mut bytes, mut out, mut late, mut keys, mut psnr) = (0, 0, 0, Vec::new(), Vec::new());
+        let mut lumas = std::collections::HashMap::new();
+        for n in 0..frames {
+            let grabbed = page[n * step..n * step + size].to_vec();
+            let began = Instant::now();
+            let planes = i420(&grabbed, 2560, 1440, 2560, 1440, true);
+            time("send: to I420", began);
+            let began = Instant::now();
+            let ask = Ask { key: n == 0 || n == 150, bps, fps: 60., at: Duration::from_micros(n as u64 * 16_667) };
+            lumas.insert(ask.at, planes.y.clone());
+            let encoded = coded_now(&mut backend, planes, &ask);
+            time("send: encode", began);
+            for coded in encoded {
+                out += 1;
+                bytes += coded.bytes.len();
+                if coded.key {
+                    keys.push((n, coded.bytes.len() / 1000));
+                }
+                late += usize::from(coded.at != Some(ask.at));
+                let began = Instant::now();
+                let frame = decoder.decode(&coded.bytes, true).expect("decode");
+                time("view: decode", began);
+                if let Some(frame) = frame {
+                    let luma: Vec<u8> = lumas.remove(&coded.at.unwrap_or(ask.at)).expect("a capture of its time");
+                    let wrong: u64 = luma.iter().zip(&frame.data).map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum();
+                    psnr.push((10. * (255. * 255. * luma.len() as f64 / wrong.max(1) as f64).log10()) as u32);
+                    let began = Instant::now();
+                    into_ring(&mut ring, &Raw::Frame(frame), WATCHED_MOST).expect("painted");
+                    time("view: painted", began);
+                }
+            }
+        }
+        eprintln!("{out} of {frames} frames out, {late} late, {:.1} Mb/s at 60, keyframes (KB) {keys:?}", bytes as f32 * 8. * 60. / frames as f32 / 1e6);
+        eprintln!("luma PSNR every 100 ms, dB {:?}", psnr.iter().step_by(6).collect::<Vec<_>>());
+        for (name, mut each) in spent {
+            each.sort_by(f32::total_cmp);
+            eprintln!("{name:<34} median {:>6.1} ms   p95 {:>6.1} ms", each[each.len() / 2], each[each.len() * 95 / 100]);
+        }
     }
 
     /// The hardware failing mid-share hands the load of OpenH264 to a worker: the frame
@@ -1765,7 +1920,7 @@ mod tests {
 
         let (hardware, given) = mf_encoder::tests::hung();
         let mut coded = Coded::with(Backend::MediaFoundation(hardware), 4, 4, SHARE_BPS, 30., true);
-        let planes = i420(&[255u8; 4 * 4 * 4], 4, 4, 4, 4, false);
+        let planes = Arc::new(i420(&[255u8; 4 * 4 * 4], 4, 4, 4, 4, false));
 
         let frames = std::thread::current().id();
         let loads = Arc::new(AtomicUsize::new(0));
@@ -1820,7 +1975,7 @@ mod tests {
     fn a_self_view_is_shrunk_to_the_corner_size_painted_at_a_steady_rate_and_let_go() {
         let mut outgoing = Outgoing::default();
         let now = Instant::now();
-        outgoing.screen_selfie.shoot_mirrored(&screen(), false, now);
+        outgoing.screen_selfie.shoot_mirrored(screen(), false, now);
         outgoing.screen_selfie.flush();
         let first = outgoing.share_view().expect("the first grab is painted at once");
         assert_eq!((first.width, first.height), super::super::SELF_VIEW);
@@ -1828,7 +1983,7 @@ mod tests {
         assert!(outgoing.share_view().is_none(), "taken once");
         assert!(outgoing.self_view().is_none(), "the camera's slot is a different one");
 
-        outgoing.screen_selfie.shoot_mirrored(&screen(), false, now);
+        outgoing.screen_selfie.shoot_mirrored(screen(), false, now);
         outgoing.screen_selfie.flush();
         assert!(outgoing.share_view().is_none(), "a grab inside the interval is not painted");
 
@@ -1836,7 +1991,7 @@ mod tests {
         let mut tick = now;
         for _ in 0..super::CANVAS_RING {
             tick += SELF_VIEW_EVERY;
-            outgoing.screen_selfie.shoot_mirrored(&screen(), false, tick);
+            outgoing.screen_selfie.shoot_mirrored(screen(), false, tick);
             outgoing.screen_selfie.flush();
             next = outgoing.share_view().unwrap();
         }
@@ -1850,8 +2005,8 @@ mod tests {
     #[test]
     fn a_call_that_ends_while_sharing_leaves_no_picture_of_the_screen_behind() {
         let mut outgoing = Outgoing::default();
-        outgoing.screen_selfie.shoot(&screen());
-        outgoing.selfie.shoot(&screen());
+        outgoing.screen_selfie.shoot(screen());
+        outgoing.selfie.shoot(screen());
         outgoing.screen_selfie.flush();
         outgoing.selfie.flush();
         let files = [outgoing.share_view().unwrap().path, outgoing.self_view().unwrap().path];
@@ -1995,7 +2150,7 @@ mod tests {
                 let value = ((at * 2654435761 + n * 40503) >> 7) as u8;
                 pixel.copy_from_slice(&[value, value / 2, 255 - value, 255]);
             }
-            let planes = i420(&rgba, width as u32, height as u32, width as u32, height as u32, false);
+            let planes = Arc::new(i420(&rgba, width as u32, height as u32, width as u32, height as u32, false));
             let bps = if n < 45 { CAMERA_HIGH_BPS } else { CAMERA_LOW_BPS };
             let ask = Ask { key: n == 30, bps, at: Duration::from_millis(n as u64 * 66), fps: FULL_FPS };
             let encoded = outgoing.encode(&planes, &ask).unwrap();
@@ -2072,7 +2227,7 @@ impl RoundEncoder {
         Ok(Self { backend: Backend::open_h264(400_000, protocol::ROUND_FPS as f32, false)? })
     }
 
-    pub(crate) fn encode(&mut self, planes: &Planes, at: Duration, key: bool) -> Result<Encoded, String> {
+    pub(crate) fn encode(&mut self, planes: &Arc<Planes>, at: Duration, key: bool) -> Result<Encoded, String> {
         let ask = Ask { key, bps: 400_000, at, fps: protocol::ROUND_FPS as f32 };
         self.backend.encode(planes, &ask)
     }

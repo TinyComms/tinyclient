@@ -42,7 +42,7 @@ use crate::stats::Meter;
 use crate::video::{self, Rates, Received, Track, Video, Wants, Word};
 use crate::{out, rt, FRAME, FRAME_SAMPLES};
 use mio::net::{TcpStream, UdpSocket};
-use mio::{Events, Interest, Poll, Token};
+use mio::{Events, Interest, Poll, Token, Waker};
 use protocol::{CallFailure, CallPath, Cue, MediaResponse, TinyOffer, TinyPicture, TinySlot};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind};
@@ -270,6 +270,32 @@ fn frame_sequence(timestamp: u64) -> u16 {
 /// The level from which someone else's frame counts as speech, as in a Discord call.
 const VOICE: u8 = 25;
 const UDP: Token = Token(0);
+/// The capture thread has a frame to send.
+const FRAME_READY: Token = Token(usize::MAX);
+/// What the system may hold of a call's packets. Its own 64 KB is less than one keyframe of a
+/// 1440p share, and what does not fit is lost.
+const SOCKET_BUFFER: usize = 2 << 20;
+/// Paced packets sent before the loop looks at its sockets and its tick again.
+const BURST: usize = 64;
+
+/// str0m's pacer lets go of one packet for each timeout it is given, and says it is due again a
+/// microsecond later until the burst it allows is spent. Left to the loop's next turn, a
+/// millisecond away, that held a call to about 9 Mb/s. True when it was given its timeout, so
+/// there may be more to send.
+fn paced(rtc: &mut Rtc, due: Instant, now: Instant, sent: &mut usize) -> bool {
+    *sent += 1;
+    due <= now + Duration::from_micros(100) && *sent <= BURST && rtc.handle_input(Input::Timeout(due.max(now))).is_ok()
+}
+
+fn bind_udp() -> io::Result<UdpSocket> {
+    let bound = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
+    let buffers = socket2::SockRef::from(&bound);
+    if let Err(err) = buffers.set_recv_buffer_size(SOCKET_BUFFER).and_then(|()| buffers.set_send_buffer_size(SOCKET_BUFFER)) {
+        tracing::warn!("mediad: the call's socket keeps the system's buffers: {err}");
+    }
+    bound.set_nonblocking(true)?;
+    Ok(UdpSocket::from_std(bound))
+}
 /// The discard port, which an active TCP candidate advertises (RFC 6544).
 const ACTIVE_PORT: u16 = 9;
 /// Receive slots held at most, whatever a server sends.
@@ -352,7 +378,7 @@ impl Offer {
         if udp {
             // Every interface: the candidate names the one that reaches the server, and a
             // reply that comes back on another is still ours.
-            let bound = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
+            let bound = bind_udp()?;
             let local = SocketAddr::new(ip, bound.local_addr()?.port());
             rtc.add_local_candidate(candidate(Candidate::host(local, "udp"))?);
             (socket, local_udp) = (Some(bound), Some(local));
@@ -990,11 +1016,13 @@ impl Call {
 
     /// Polls str0m until it asks for a timeout. `None` once this connection is over.
     fn drain(&mut self) -> Option<Instant> {
+        let mut sent = 0;
         loop {
             if !self.link.rtc.is_alive() {
                 return None;
             }
             match self.link.rtc.poll_output().ok()? {
+                Output::Timeout(at) if paced(&mut self.link.rtc, at, Instant::now(), &mut sent) => {}
                 Output::Timeout(at) => return Some(at),
                 Output::Transmit(transmit) => self.transmit(transmit.proto, transmit.destination, &transmit.contents),
                 Output::Event(event) => self.event(event),
@@ -1880,7 +1908,7 @@ impl Call {
                 }
             }
             let queued = self.packets.len();
-            for event in &events {
+            for event in events.iter().filter(|event| event.token() != FRAME_READY) {
                 self.receive(event.token(), event.is_writable());
             }
             self.turns.looked(Instant::now(), self.packets.len() > queued);
@@ -1949,6 +1977,11 @@ pub fn run(link: Link, user_id: String, controls: Arc<Controls>) {
         tracing::warn!("mediad: the Opus encoder or the poller could not be made");
         out::fail(CallFailure::Engine, ENGINE);
     };
+    match Waker::new(poll.registry(), FRAME_READY) {
+        Ok(waker) => _ = controls.frame_ready.set(waker),
+        // A frame then waits for the next packet or tick.
+        Err(err) => tracing::warn!("mediad: the capture thread cannot wake the call: {err}"),
+    }
     let mut call = Call {
         controls: controls.clone(),
         user_id,
@@ -2322,6 +2355,8 @@ mod tests {
         /// As [`Call::transmit`] does with no video to send.
         no_padding: bool,
         pictures: Vec<MediaData>,
+        /// When each of those was whole on the other side.
+        arrived: Vec<Instant>,
     }
 
     impl Wire {
@@ -2332,8 +2367,10 @@ mod tests {
             peer.handle_input(Input::Timeout(now)).unwrap();
             let mut to_peer = Vec::new();
             let mut to_link = Vec::new();
+            let mut sent = 0;
             loop {
                 match link.rtc.poll_output().unwrap() {
+                    Output::Timeout(at) if paced(&mut link.rtc, at, now, &mut sent) => {}
                     Output::Timeout(_) => break,
                     Output::Transmit(transmit) => {
                         if self.no_padding && is_padding(&transmit.contents) {
@@ -2350,7 +2387,10 @@ mod tests {
                 match peer.poll_output().unwrap() {
                     Output::Timeout(_) => break,
                     Output::Transmit(transmit) => to_link.push(transmit.contents.to_vec()),
-                    Output::Event(Event::MediaData(data)) if data.mid == link.share_mid() => self.pictures.push(data),
+                    Output::Event(Event::MediaData(data)) if data.mid == link.share_mid() => {
+                        self.pictures.push(data);
+                        self.arrived.push(now);
+                    }
                     Output::Event(_) => {}
                 }
             }
@@ -2389,7 +2429,7 @@ mod tests {
         let incoming = str0m::change::SdpOffer::from_sdp_string(offer.sdp()).unwrap();
         let answer = peer.sdp_api().accept_offer(incoming).unwrap();
         let mut link = offer.accept(&answer.to_sdp_string()).unwrap();
-        let mut wire = Wire { now: Instant::now(), ours, theirs, sent: Vec::new(), events: Vec::new(), estimates: Vec::new(), no_padding: false, pictures: Vec::new() };
+        let mut wire = Wire { now: Instant::now(), ours, theirs, sent: Vec::new(), events: Vec::new(), estimates: Vec::new(), no_padding: false, pictures: Vec::new(), arrived: Vec::new() };
         for _ in 0..3000 {
             wire.step(&mut link, &mut peer);
             if wire.events.iter().any(|event| event == "Connected") {
@@ -2472,10 +2512,11 @@ mod tests {
             images.extend(screen.painted());
         }
         let image = &images.last().expect("a real received image must be produced").1;
-        let decoded = image::ImageReader::open(&image.path).unwrap().decode().unwrap().to_rgb8();
+        let decoded = crate::picture::read_slot(image.path.to_str().unwrap()).expect("a whole picture");
+        let decoded = image::DynamicImage::ImageRgba8(decoded).to_rgb8();
         if let Some(folder) = std::env::var_os("TINYCLIENT_VIDEO_PROOF_FOLDER") {
             std::fs::create_dir_all(&folder).unwrap();
-            std::fs::copy(&image.path, std::path::PathBuf::from(folder).join("received-screen.jpg")).unwrap();
+            decoded.save(std::path::PathBuf::from(folder).join("received-screen.jpg")).unwrap();
         }
         assert!(decoded.pixels().any(|pixel| pixel.0.iter().any(|channel| *channel > 32)), "the received desktop must not be black");
         eprintln!("screen proof: {frames} encoded, {received} received, {}x{}, {encoded_bytes} encoded bytes, elapsed {:?}", image.width, image.height, began.elapsed());
@@ -2512,6 +2553,39 @@ mod tests {
         assert!(span > Duration::from_millis(100), "the keyframe was spread out: {span:?}");
         assert!(video.iter().filter(|at| **at == video[0]).count() < video.len() / 4, "and not one burst");
         assert!(!wire.estimates.is_empty(), "the feedback gave an estimate");
+    }
+
+    /// How long each frame of a share at 60 took to be whole on the other side of a perfect link,
+    /// in milliseconds: a keyframe of `key` bytes, then frames that come to `bps`.
+    fn delays(bps: u64, key: usize, seconds: u64, start_bps: u64) -> Vec<u64> {
+        let (mut link, mut peer, mut wire) = sharing();
+        link.rtc.bwe().reset(Bitrate::bps(start_bps));
+        link.rtc.bwe().set_desired_bitrate(Bitrate::bps((bps + 96_000) * 100 / 85));
+        let share = link.share_mid();
+        let pt = link.rtc.writer(share).unwrap().payload_params().next().unwrap().pt();
+        let each = (bps / 8 / 60) as usize;
+        let mut written = Vec::new();
+        for n in 0..seconds * 60 {
+            let frame = if n == 0 { annex_b(key, 0x65) } else { annex_b(each, 0x41) };
+            written.push(wire.now);
+            link.rtc.writer(share).unwrap().write(pt, wire.now, MediaTime::new(n * 1500, Frequency::NINETY_KHZ), frame).unwrap();
+            wire.run(&mut link, &mut peer, if n % 3 == 0 { 16 } else { 17 });
+        }
+        wire.run(&mut link, &mut peer, 4000);
+        assert_eq!(wire.arrived.len(), written.len(), "nothing is lost on this link");
+        written.iter().zip(&wire.arrived).map(|(from, to)| (*to - *from).as_millis() as u64).collect()
+    }
+
+    /// One packet a turn of the loop held a call to about 9 Mb/s: a keyframe put a share a third
+    /// of a second behind, and at 12 Mb/s it fell further behind for as long as it ran.
+    #[test]
+    fn a_share_leaves_as_fast_as_it_is_made() {
+        for bps in [8_000_000, 12_000_000] {
+            let each = delays(bps, 400_000, 4, START_BPS);
+            assert!(each[0] < 300, "{bps}: the keyframe took {} ms", each[0]);
+            let late = each[60..].iter().max().unwrap();
+            assert!(*late < 17, "{bps}: a frame a second in took {late} ms");
+        }
     }
 
     fn talk(link: &mut Link, peer: &mut Rtc, wire: &mut Wire, ms: u64) {

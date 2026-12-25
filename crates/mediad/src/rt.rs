@@ -18,8 +18,7 @@ pub fn tick_thread() {
     windows::promote("Audio");
 }
 
-/// Puts the calling thread below the tick: video's capture, codecs and files, which may run late
-/// and may not make the tick do so.
+/// Puts the calling thread below the tick: work that may run late and may not make the tick do so.
 pub fn worker_thread() {
     #[cfg(windows)]
     windows::below_normal();
@@ -33,6 +32,16 @@ pub fn worker_thread() {
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
+}
+
+/// The threads a frame of a call passes through in its 16 ms: capture, encoder, decoder, painter.
+/// Above what else the machine is doing, or a build or a game takes the frames, and still well
+/// under the audio threads, which MMCSS runs. Elsewhere a [`worker_thread`].
+pub fn frame_thread() {
+    #[cfg(windows)]
+    windows::above_normal();
+    #[cfg(not(windows))]
+    worker_thread();
 }
 
 /// The system timer at 1 ms for as long as this is held.
@@ -65,7 +74,7 @@ impl Drop for FineTimer {
 mod windows {
     use std::cell::Cell;
     use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-    use windows_sys::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    use windows_sys::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
 
     thread_local! {
         static PROMOTED: Cell<bool> = const { Cell::new(false) };
@@ -95,6 +104,13 @@ mod windows {
         // SAFETY: the pseudo-handle of this thread needs no closing.
         unsafe {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+
+    pub fn above_normal() {
+        // SAFETY: as in `below_normal`.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
 

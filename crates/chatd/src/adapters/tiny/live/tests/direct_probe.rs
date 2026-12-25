@@ -42,6 +42,11 @@ fn real_direct_call_round_trip() {
 }
 
 fn run_peers(test: &str, video: bool) -> tempfile::TempDir {
+    run_peers_with(test, video.then_some("pattern"), "tcp")
+}
+
+fn run_peers_with(test: &str, picture: Option<&str>, ice: &str) -> tempfile::TempDir {
+    let video = picture.is_some();
     let fixture = std::env::var_os("TINY_DIRECT_CALL_FIXTURE").expect("TINY_DIRECT_CALL_FIXTURE private JSON");
     let out = tempfile::tempdir().expect("probe artifacts");
     let mut children = Children(Vec::new());
@@ -53,12 +58,12 @@ fn run_peers(test: &str, video: bool) -> tempfile::TempDir {
             .env("TINY_DIRECT_CALL_OUT", out.path())
             .env("TINYCLIENT_DIR", out.path().join(format!("{side}-data")))
             .env("TINYCLIENT_MEDIAD_AUDIO", "tone")
-            .env("TINYCLIENT_MEDIAD_ICE", "tcp")
+            .env("TINYCLIENT_MEDIAD_ICE", ice)
             .env("TINYCLIENT_MEDIAD_SINK", out.path().join(format!("{side}.pcm")))
             .stdout(Stdio::from(std::fs::File::create(out.path().join(format!("{side}.log"))).unwrap()))
             .stderr(Stdio::from(std::fs::File::create(out.path().join(format!("{side}.err"))).unwrap()));
-        if video {
-            command.env("TINYCLIENT_MEDIAD_PICTURE", "pattern").env("TINYCLIENT_LOG_LEVEL", "info");
+        if let Some(picture) = picture {
+            command.env("TINYCLIENT_MEDIAD_PICTURE", picture).env("TINYCLIENT_LOG_LEVEL", std::env::var("TINYCLIENT_LOG_LEVEL").unwrap_or("info".into()));
         }
         protocol::launch::no_console(&mut command);
         children.0.push(command.spawn().expect("probe child"));
@@ -278,6 +283,93 @@ fn prove_one_video_at_a_time(
     }
 }
 
+/// How many different pictures of a 1440p share at 60 a viewer gets in ten seconds, and how old
+/// each is: from the sender's screen read to the pixels the window reads, through the server.
+/// `TINY_SHARE_ICE=udp` for the way a call normally goes.
+#[test]
+#[ignore = "a benchmark; needs a disposable real server, two owned synthetic sessions, both GPU codecs and a release build"]
+fn real_share_at_1440p60() {
+    run_peers_with("real_share_rate_peer", Some("pattern-1440p"), &std::env::var("TINY_SHARE_ICE").unwrap_or("tcp".into()));
+}
+
+#[test]
+#[ignore = "child of real_share_at_1440p60"]
+fn real_share_rate_peer() {
+    with_mediad();
+    let (side, out, fixture, other, saved) = probe_identity();
+    let other_id = fixture[other]["user_id"].as_str().expect("other user's id");
+    let (running, _ctx) = real_client(&saved);
+    wait_for("live connection and media capability", || running.link().0 == Link::Connected && !running.live.seats_only());
+    let id = if side == "owner" {
+        let (status, body) = super::super::super::asked("POST", &saved, "/v1/rooms",
+            Some(json!({"name": "Rate", "video_enabled": true}))).expect("create Rate room");
+        assert_eq!(status, 201, "create Rate room");
+        let id = body["id"].as_str().expect("room id").to_owned();
+        std::fs::write(out.join("room"), &id).unwrap();
+        flag(&out, "created");
+        id
+    } else {
+        wait_for("room created", || flagged(&out, "created"));
+        std::fs::read_to_string(out.join("room")).unwrap()
+    };
+    assert_eq!(running.ask_within(WAIT, |reply| Ask::Join { room_id: id.clone(), reply }), Ok(()));
+    let call = || running.hub.calls.describe().0.filter(|call| call.conversation == running.key(&id));
+    wait_for("both in the room, end to end protected", || call().is_some_and(|call| call.security.is_some_and(|security|
+        security.mode == protocol::SecurityMode::EndToEnd && security.members.iter().any(|member| member.user_id == other_id))));
+    if side == "owner" {
+        running.hub.calls.request(&running.hub, &MediaRequest::ShareSend { on: true, screen: None,
+            quality: Some(protocol::ShareQuality::Best), show_cursor: None, sound: None, preview: None, resolution: None, fps: None }).unwrap();
+        wait_for("viewer measured", || flagged(&out, "measured"));
+        assert_eq!(running.ask(|reply| Ask::Leave { reply }), Ok(()));
+        super::super::super::asked("DELETE", &saved, &format!("/v1/rooms/{id}"), None).expect("delete Rate room");
+        return;
+    }
+    let picture = || call().and_then(|call| call.pictures.into_iter().find(|p| p.user_id == other_id && p.kind == PictureKind::Share));
+    wait_for("sender shares", || call().is_some_and(|call| call.participants.iter().any(|who| who.id == other_id && who.sharing)));
+    let watched = Instant::now();
+    assert_eq!(running.ask(|reply| Ask::Watch {
+        sources: vec![protocol::WatchSource { user_id: other_id.into(), kind: PictureKind::Share, size: protocol::WatchSize::Large }], reply,
+    }), Ok(()));
+    wait_for("first picture", || picture().is_some());
+    println!("share-rate: first picture {} ms after watching", watched.elapsed().as_millis());
+    // The rate opens up as the estimate does.
+    std::thread::sleep(Duration::from_secs(8));
+    let (began, mut last, mut generation) = (Instant::now(), Instant::now(), 0);
+    let (mut ages, mut gaps, mut size) = (Vec::new(), Vec::new(), (0, 0));
+    while began.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_micros(500));
+        let Some(p) = picture().filter(|p| p.generation != generation) else { continue };
+        generation = p.generation;
+        let Some(sent) = clock_in(&p) else { continue };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u16;
+        size = (p.width, p.height);
+        ages.push(now.wrapping_sub(sent));
+        gaps.push(last.elapsed().as_millis() as u16);
+        last = Instant::now();
+    }
+    flag(&out, "measured");
+    ages.sort();
+    gaps.sort();
+    let at = |all: &[u16], percent: usize| all.get(all.len() * percent / 100).copied().unwrap_or_default();
+    println!("share-rate: {}x{} at {:.1} pictures a second; age median {} ms, p95 {} ms; gap median {} ms, p95 {} ms, longest {} ms",
+        size.0, size.1, ages.len() as f32 / 10., at(&ages, 50), at(&ages, 95), at(&gaps, 50), at(&gaps, 95), gaps.last().unwrap_or(&0));
+    assert_eq!(size, (2560, 1440));
+    assert!(ages.len() > 500, "{} pictures in ten seconds", ages.len());
+}
+
+/// The clock in the top blocks of `pattern-1440p`, read from one row of the slot.
+fn clock_in(picture: &protocol::CallPicture) -> Option<u16> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (file, slot) = picture.path.strip_prefix("bgra://")?.rsplit_once('#')?;
+    let at: u64 = slot.split_once(':')?.0.parse().ok()?;
+    let (width, height) = (picture.width as usize, u64::from(picture.height));
+    let mut row = vec![0u8; width * 4];
+    let mut file = std::fs::File::open(file).ok()?;
+    file.seek(SeekFrom::Start(at + 32 + height / 8 * width as u64 * 4)).ok()?;
+    file.read_exact(&mut row).ok()?;
+    Some((0..16).filter(|bit| row[width * (2 * bit + 1) / 32 * 4] > 127).fold(0, |clock, bit| clock | 1 << bit))
+}
+
 /// Change the viewer's selection while the other end keeps publishing both tracks.
 /// Read the JPEGs that the window consumes, including the ones in thumbnail slots.
 fn prove_dual_video(
@@ -364,10 +456,19 @@ fn prove_codec_stats(running: &Running, label: &str, sending: bool) {
     }
 }
 
-/// Decode the same JPEG the window reads. The blocks are read from their centers to avoid
-/// JPEG and scaling edge artifacts.
-fn pattern_counter(picture: &protocol::CallPicture, bytes: &[u8]) -> Option<u16> {
-    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.to_rgb8();
+/// The same ring slot the window reads (`gui::playing::read_bgra_slot`): a 32-byte header, then
+/// the BGRA pixels. A slot being rewritten starts with zeros.
+fn seen(picture: &protocol::CallPicture) -> Option<image::RgbImage> {
+    let (file, slot) = picture.path.strip_prefix("bgra://")?.rsplit_once('#')?;
+    let at: usize = slot.split_once(':')?.0.parse().ok()?;
+    let bytes = std::fs::read(file).ok()?;
+    let slot = bytes.get(at..at + 32 + picture.width as usize * picture.height as usize * 4)?;
+    let rgb = slot[32..].chunks_exact(4).flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]).collect();
+    slot.starts_with(b"TCBG").then(|| image::RgbImage::from_raw(picture.width, picture.height, rgb))?
+}
+
+/// The blocks are read from their centers to avoid coding and scaling edge artifacts.
+fn pattern_counter(picture: &protocol::CallPicture, image: &image::RgbImage) -> Option<u16> {
     let (w, h) = image.dimensions();
     if (w, h) != (picture.width, picture.height) || w < 32 || h < 16 {
         return None;
@@ -396,25 +497,25 @@ fn prove_moving_picture(label: &str, picture: impl Fn() -> Option<protocol::Call
     if let Some(dir) = &evidence {
         std::fs::create_dir_all(dir).expect("create viewer evidence directory");
     }
-    // A replaced file is a missed sample, so try the next generation. Keep only the actual
-    // byte stream we decoded, never a second read of a path the painter may have replaced.
+    // A replaced slot is a missed sample, so try the next generation. Keep only the picture we
+    // read, never a second read of a slot the painter may have replaced.
     let sample = |p: &protocol::CallPicture, index| {
-        let bytes = std::fs::read(&p.path).ok()?;
-        let counter = pattern_counter(p, &bytes)?;
+        let image = seen(p)?;
+        let counter = pattern_counter(p, &image)?;
         if let Some(dir) = &evidence {
-            std::fs::write(dir.join(format!("{index:04}.jpg")), bytes).expect("save viewer JPEG");
+            image.save(dir.join(format!("{index:04}.jpg"))).expect("save the viewer's picture");
         }
         Some(counter)
     };
     let mut first = None;
-    wait_for_within(&format!("{label}: first decoded pattern JPEG"), Duration::from_secs(10), || {
+    wait_for_within(&format!("{label}: first decoded pattern picture"), Duration::from_secs(10), || {
         first = picture().and_then(|p| sample(&p, 0).map(|counter| (p.generation, counter)));
         first.is_some()
     });
     let (mut generation, first_counter) = first.unwrap();
     let mut advances = 0;
     let mut counter_advanced = false;
-    wait_for_within(&format!("{label}: ten new JPEG generations and a changing pattern counter"), Duration::from_secs(5), || {
+    wait_for_within(&format!("{label}: ten new picture generations and a changing pattern counter"), Duration::from_secs(5), || {
         if let Some(p) = picture().filter(|p| p.generation > generation) {
             if let Some(counter) = sample(&p, advances + 1) {
                 generation = p.generation;

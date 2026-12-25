@@ -289,7 +289,8 @@ impl Default for CameraSettings {
     }
 }
 
-/// The picture on screen: a JPEG written by mediad, and removed once the next one is written.
+/// The picture on screen: a slot of mediad's ring file (`bgra://…`), written again a few pictures
+/// later, or a JPEG that is removed once the next one is written.
 /// The window reads it into an image of its own (`gui/tiny/feed.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallPicture {
