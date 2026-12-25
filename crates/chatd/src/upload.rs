@@ -47,8 +47,8 @@
 //!
 //! Which files may be read: a regular file anywhere the user can pick one, or the shell's
 //! `outbox/` (pasted pixels). Never chatd's own directory (the store, sessions, the media cache),
-//! never `~/Library` or a hidden directory in the home directory (keychains, keys, other apps'
-//! secrets), never a device, a folder or a symlink inside `outbox/`, and never a path whose real
+//! never `~/Library` or a home directory folder that holds keys, sign-ins or other apps' data
+//! ([`SECRET_FOLDERS`]), never a device, a folder or a symlink inside `outbox/`, and never a path whose real
 //! place is any of those.
 
 use crate::adapters::Context;
@@ -84,6 +84,12 @@ const TOLD_EVERY: Duration = Duration::from_millis(250);
 const ANSWER_KEPT: u64 = 1024 * 1024;
 /// Cancels that came before their upload began, kept until it does.
 const EARLY_CANCELS: usize = 64;
+
+/// Folders in the home directory that hold keys and sign-ins, or on Linux every program's data.
+/// Any other hidden folder is an ordinary one: people keep projects and notes in them.
+const SECRET_FOLDERS: [&str; 13] = [
+    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store", ".pki", ".mozilla", ".thunderbird", ".config", ".local", ".var",
+];
 
 /// One file of a send, opened.
 pub struct Source {
@@ -595,7 +601,7 @@ pub fn allowed(path: &str) -> Result<(PathBuf, bool), String> {
         return Err(refused());
     }
     if !in_outbox && forbidden(&real) {
-        return Err(refused());
+        return Err("is in a folder that holds app data or passwords. Copy it somewhere else to send it.".to_owned());
     }
     if real.is_dir() {
         return Err("is a folder. Folders can't be sent. Zip it first.".to_owned());
@@ -627,15 +633,11 @@ fn forbidden(real: &Path) -> bool {
     let Ok(inside) = real.strip_prefix(&home) else {
         return false;
     };
-    let mut parts = inside.components();
-    let first = parts.next().map(|part| part.as_os_str().to_string_lossy().into_owned());
-    // A hidden directory (`~/.ssh`, `~/.config`), not a hidden file the user picked.
-    let hidden_dir = first.as_deref().is_some_and(|first| first.starts_with('.')) && parts.next().is_some();
-    hidden_dir || first.as_deref() == Some("Library")
+    inside.starts_with("Library") || SECRET_FOLDERS.iter().any(|dir| inside.starts_with(dir))
 }
 
 /// Windows's places a file to send never comes from, mirroring `forbidden`'s Unix ones: tinyclient's
-/// own folder, the system's secrets (`System32\config` for `/etc`), the profile's hidden folders
+/// own folder, the system's secrets (`System32\config` for `/etc`), the profile's `SECRET_FOLDERS`
 /// (`%USERPROFILE%\.ssh`), and AppData for `~/Library`, whose credentials, DPAPI keys and browser
 /// profiles are named again in case AppData is moved. Paths compare case-insensitively, as
 /// Windows does.
@@ -664,7 +666,7 @@ mod windows_places {
         /// The temporary folder, inside AppData\Local: what Explorer unpacks from a zip to send
         /// lands there.
         temp: Vec<String>,
-        /// `%USERPROFILE%`, for its hidden folders.
+        /// `%USERPROFILE%`, for its `SECRET_FOLDERS`.
         profile: Option<String>,
     }
 
@@ -716,9 +718,7 @@ mod windows_places {
             let Some(inside) = self.profile.as_deref().and_then(|profile| real.strip_prefix(profile)).and_then(|rest| rest.strip_prefix('\\')) else {
                 return false;
             };
-            // A hidden folder (`.ssh`, `.aws`), not a hidden file the user picked.
-            let mut parts = inside.split('\\').filter(|part| !part.is_empty());
-            parts.next().is_some_and(|first| first.starts_with('.')) && parts.next().is_some()
+            super::SECRET_FOLDERS.iter().any(|dir| under(inside, dir))
         }
     }
 }
@@ -935,6 +935,7 @@ mod tests {
             r"C:\WINDOWS\system32\CONFIG\SAM",
             r"C:\Users\Me\.ssh\id_ed25519",
             r"c:/users/me/.aws/credentials",
+            r"C:\Users\Me\.config\gh\hosts.yml",
             r"C:\Users\Me\AppData\Local\Google\Chrome\User Data\Default\Cookies",
             r"C:\Users\Me\AppData\Roaming\Microsoft\Protect\S-1-5\key",
             r"D:\moved\microsoft\credentials\blob",
@@ -946,12 +947,27 @@ mod tests {
         for sent in [
             r"\\?\C:\Users\Me\Documents\notes.txt",
             r"C:\Users\Me\.bashrc",
+            r"C:\Users\Me\.t3\worktrees\site\docs\HOSTING.md",
+            r"C:\Users\Me\.sshnotes\hosts.md",
             r"C:\Users\Me\AppDataX\notes.txt",
             r"C:\Users\Me\AppData\Local\Temp\Temp1_photos.zip\cat.png",
             r"C:\Windows\System32\configuration.txt",
             r"\\?\UNC\server\share\report.pdf",
         ] {
             assert!(!places.refuse(sent), "{sent} may be sent");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_hidden_home_folder_may_be_sent_and_keys_may_not() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let home = home.canonicalize().unwrap_or(home);
+        for refused in [".ssh/id_ed25519", ".config/gh/hosts.yml", ".local/share/keyrings/login.keyring", "Library/Keychains/login.keychain-db"] {
+            assert!(forbidden(&home.join(refused)), "{refused} is refused");
+        }
+        for sent in [".bashrc", ".t3/worktrees/site/docs/HOSTING.md", ".sshnotes/hosts.md", "Documents/notes.txt"] {
+            assert!(!forbidden(&home.join(sent)), "{sent} may be sent");
         }
     }
 

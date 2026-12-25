@@ -1,0 +1,12 @@
+{
+  "id": "send-from-hidden-folder",
+  "title": "A document in a hidden folder of the home directory is sent, and a key in .ssh is refused in words that say why",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run desktop chatd, and a phone's file picker hands over a copy.",
+    "ios": "The phone proof build does not run desktop chatd, and a phone's file picker hands over a copy."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}
