@@ -1925,7 +1925,7 @@ fn vp8_and_av1_frames_decode_and_paint_pictures() {
         }) {
             assert_eq!(kind, protocol::PictureKind::Camera);
             assert_eq!((width, height), (64, 48));
-            assert!(std::path::Path::new(&path).is_file(), "painted JPEG missing: {path}");
+            assert!(mediad::picture::read_slot(&path).is_some(), "painted picture missing: {path}");
             painted.insert(user_id, path);
         }
     }
@@ -2096,7 +2096,7 @@ fn two_remote_cameras_and_one_go_live_stream_paint_all_three_simultaneously() {
         if let MediaResponse::Picture { path, user_id, kind, .. } = mediad.event_serving(&mut voice_peer, "three pictures", |e| {
             matches!(e, MediaResponse::Picture { path, .. } if !path.is_empty())
         }) {
-            assert!(std::path::Path::new(&path).is_file(), "painted JPEG missing: {path}");
+            assert!(mediad::picture::read_slot(&path).is_some(), "painted picture missing: {path}");
             seen.insert((user_id, kind));
         }
     }

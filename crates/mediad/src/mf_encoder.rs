@@ -13,10 +13,9 @@
 //! `CODECAPI_AVEncVideoForceKeyFrame`, a frame is a keyframe only when its sample says
 //! `MFSampleExtension_CleanPoint`, and the output is normalized to the Annex B byte stream
 //! the SFU and the OpenH264 decoder take. A frame whose bits are not out yet comes back as
-//! an empty [`Encoded`], which the share already treats as a skip; they leave on a later
-//! frame's pump. The first frame may wait the encoder's warmup for its bits; every later
-//! one waits a far shorter moment, so a driver that holds frames back never stalls the
-//! capture thread. A driver that stops sending bits altogether is called hung after
+//! an empty [`Encoded`], which the share already treats as a skip, and is handed over as soon
+//! as it is out ([`Encoder::next_out`]). The share holds the encoder as a [`Beside`], on a thread
+//! of its own. A driver that stops sending bits altogether is called hung after
 //! [`STALLED`], as an Err the share swaps OpenH264 in on, the way every other refusal of
 //! the hardware runs.
 //!
@@ -36,14 +35,15 @@
 
 use std::collections::VecDeque;
 use std::ptr::null_mut;
-use std::sync::OnceLock;
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_BOOL};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-    CODECAPI_AVLowLatencyMode,
+    CODECAPI_AVEncVideoMaxQP, CODECAPI_AVLowLatencyMode,
     IMFActivate, ICodecAPI, IMFMediaEventGenerator, IMFMediaType, IMFTransform, MFVideoInterlace_Progressive,
     MF_E_NO_EVENTS_AVAILABLE, MF_EVENT_FLAG_NO_WAIT, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE,
     MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
@@ -63,14 +63,20 @@ use windows::Win32::System::Variant::{VT_BOOL, VT_UI4, VARIANT, VariantInit};
 
 use crate::picture::{Ask, Encoded, Planes};
 
-/// How long the first frame waits for the machine's encoder to answer, which is the one
-/// frame that may cover a driver's warmup. Hardware encoders in low latency answer inside
-/// a frame's time; when one does not, the frame goes out empty and its bits leave on the
-/// next pump, the way a skip already does.
+/// How long an encoder just opened may take to ask for its first frame.
 const ANSWER_WAIT: Duration = Duration::from_millis(120);
-/// How long every frame after the first waits for its own bits: far less than a frame's
-/// time, so a slow driver or a lookahead holds the capture thread no longer than this.
-const OUTPUT_WAIT: Duration = Duration::from_millis(10);
+/// Ten minutes at 60 a second: a keyframe goes to whoever asks for one (`force_key`), and one
+/// a second on its own would eat half of what a 1440p share may send.
+const GOP: u32 = 36_000;
+/// The coarsest a screen is coded, of H.264's 51. Past it small text is a smear for the two
+/// seconds after every keyframe; at it a hard frame costs more bits, and the share pays in
+/// frames (`Debt` in `video`).
+const SCREEN_MOST_QP: u32 = 42;
+/// Frames in the transform at once. It opens input slots as fast as it can hold frames, so one
+/// that cannot keep up would fill them and answer every frame that much later.
+const HELD_MOST: u32 = 3;
+/// A transform that holds more than that on purpose is known by its silence, and fed again.
+const HOLDING: Duration = Duration::from_millis(100);
 /// How often the event queue is looked at while waiting for that answer.
 const POLL: Duration = Duration::from_millis(1);
 /// How long the transform may go without a byte out while frames are still offered,
@@ -78,6 +84,8 @@ const POLL: Duration = Duration::from_millis(1);
 /// stopped answering its queue would hold the share frozen forever, every frame a skip.
 /// The Err is what the share's failover swaps OpenH264 in on.
 const STALLED: Duration = Duration::from_secs(2);
+/// The most one wait for the next frame adds to that: longer than a frame at any rate.
+const PAUSE: Duration = Duration::from_millis(400);
 /// The NV12 stride promised to the encoder, the width rounded up as the hardware wants it.
 const STRIDE_ALIGN: usize = 16;
 /// The profiles the SFU is told to expect, as Media Foundation names them:
@@ -267,6 +275,8 @@ enum Event {
 struct Taken {
     bytes: Vec<u8>,
     clean: Option<u32>,
+    /// The time of the frame these bits are of, as it was given.
+    at_100ns: i64,
 }
 
 /// A frame is a keyframe only when the sample says it is a clean point, and says it
@@ -290,8 +300,9 @@ trait Mft: Send {
     /// The input ask: NV12 at the promised stride, whole frames, at the size and rate.
     fn set_input_type(&mut self, width: usize, height: usize, stride: usize, frame: usize, fps: f32) -> Result<(), String>;
     /// The codec properties settled for the stream: CBR at `bps`, low latency, no B
-    /// pictures, periodic GOP. A refusal is said in the log and lived with, never a failure.
-    fn configure(&mut self, bps: u32, fps: f32);
+    /// pictures, a keyframe only when asked, and a screen never blurred past reading. A
+    /// refusal is said in the log and lived with, never a failure.
+    fn configure(&mut self, bps: u32, screen: bool);
     /// Sequence header (SPS/PPS Annex B) advertised by the output media type, if any.
     fn sequence_header(&self) -> Option<Vec<u8>> {
         None
@@ -425,11 +436,10 @@ impl Mft for RealMft {
         }
     }
 
-    fn configure(&mut self, bps: u32, fps: f32) {
+    fn configure(&mut self, bps: u32, screen: bool) {
         let Some(codec) = &self.codec else {
             return;
         };
-        let gop = (fps.round() as u32).saturating_mul(2).clamp(30, 120);
         // Both rates are said twice on purpose: once on the output type, which the
         // MFT reads as it opens, and once through the codec properties, which the
         // rate control holds for the frames after. A refusal is logged and lived
@@ -452,8 +462,13 @@ impl Mft for RealMft {
             if let Err(err) = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &counted(0)) {
                 tracing::debug!("mediad: the hardware encoder took no B picture count: {err}");
             }
-            if let Err(err) = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &counted(gop)) {
+            if let Err(err) = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &counted(GOP)) {
                 tracing::debug!("mediad: the hardware encoder took no GOP size: {err}");
+            }
+            if screen {
+                if let Err(err) = codec.SetValue(&CODECAPI_AVEncVideoMaxQP, &counted(SCREEN_MOST_QP)) {
+                    tracing::debug!("mediad: the hardware encoder took no limit on blur: {err}");
+                }
             }
         }
     }
@@ -540,7 +555,8 @@ impl Mft for RealMft {
             contiguous.Lock(&mut data, None, Some(&mut length)).map_err(|err| format!("the encoded frame could not be read: {err}"))?;
             let bytes = annex_b(std::slice::from_raw_parts(data, length as usize));
             contiguous.Unlock().map_err(|err| format!("the encoded frame could not be let go: {err}"))?;
-            Ok(Some(Taken { bytes, clean }))
+            let at_100ns = sample.GetSampleTime().unwrap_or_default();
+            Ok(Some(Taken { bytes, clean, at_100ns }))
         }
     }
 
@@ -620,13 +636,15 @@ pub struct Encoder {
     /// Cached SPS and PPS parameter sets so forced keyframes always carry them for late viewers.
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
-    /// Whether a frame has gone in yet: the first may wait the encoder's warmup for its
-    /// bits, every later one waits at most [`OUTPUT_WAIT`].
-    fed: bool,
-    /// When the transform last handed bytes over: a driver that stays silent for
-    /// [`STALLED`] while frames are still offered is hung, and its words fail the encode,
-    /// which is what the share's failover swaps OpenH264 in on.
-    answered: Instant,
+    /// Frames that went in and whose bits have not come out.
+    held: u32,
+    /// How long frames have been offered with no bytes handed back: a driver that stays silent
+    /// for [`STALLED`] is hung, and its words fail the encode, which is what the share's failover
+    /// swaps OpenH264 in on. A pause between two frames counts for `PAUSE` at most: the capture,
+    /// or the whole machine, may have stood still, and says nothing about the driver.
+    silent: Duration,
+    /// The last frame offered.
+    offered: Instant,
     /// COM and Media Foundation, held so they outlive the transform and are let go after
     /// it (the field after the transform's own).
     _platform: Platform,
@@ -656,6 +674,8 @@ impl Encoder {
 
         let mut mft = source.activate()?;
         mft.unlock()?;
+        // Before the types: NVENC answers yes to a GOP set after them, and keeps its own.
+        mft.configure(bps, screen);
         let kept = mft.set_output_type(width, height, bps, fps, screen)?
             .ok_or_else(|| "the hardware encoder would not say which H.264 profile it encodes.".to_owned())?;
         if kept != BASELINE && kept != CONSTRAINED_BASELINE {
@@ -666,7 +686,6 @@ impl Encoder {
             .map(|header| crate::h264::extract_param_sets(&header))
             .unwrap_or((None, None));
         mft.set_input_type(width, height, stride, frame, fps)?;
-        mft.configure(bps, fps);
         mft.begin()?;
         let mut encoder = Encoder {
             mft,
@@ -681,8 +700,9 @@ impl Encoder {
             pending_key: false,
             sps,
             pps,
-            fed: false,
-            answered: Instant::now(),
+            held: 0,
+            silent: Duration::ZERO,
+            offered: Instant::now(),
             _platform: platform,
         };
         // The first input slot is usually open before the first frame; wait a moment
@@ -710,33 +730,39 @@ impl Encoder {
         if ask.key {
             self.pending_key = true;
         }
+        self.silent += self.offered.elapsed().min(PAUSE);
+        self.offered = Instant::now();
         self.drain()?;
-        if self.wants_input {
+        if self.wants_input && (self.held < HELD_MOST || self.silent > HOLDING) {
             if std::mem::take(&mut self.pending_key) {
                 self.mft.force_key();
             }
-            // The ask's clock is milliseconds; Media Foundation's is 100 nanoseconds.
-            let at = (ask.at.as_millis() as i64).saturating_mul(10_000);
+            // Media Foundation's clock is 100 nanoseconds.
+            let at = (ask.at.as_micros() as i64).saturating_mul(10);
             let lasting = (10_000_000.0 / self.fps.max(1.0)) as i64;
             self.mft.give(planes, self.stride, self.frame, at, lasting)?;
             self.wants_input = false;
-            let first = !self.fed;
-            self.fed = true;
-            // A bounded moment for this frame's own bits when nothing is queued yet.
-            let until = Instant::now() + if first { ANSWER_WAIT } else { OUTPUT_WAIT };
-            while self.pending.is_empty() && Instant::now() < until {
-                self.drain()?;
-                if self.pending.is_empty() {
-                    std::thread::sleep(POLL);
-                }
-            }
+            self.held += 1;
+            self.drain()?;
         }
-        let Some(taken) = self.pending.pop_front() else {
-            if self.answered.elapsed() >= STALLED {
-                return Err("the hardware encoder has sent no bits for two seconds, with frames going in.".to_owned());
-            }
-            return Ok(Encoded::default());
-        };
+        match self.next_out() {
+            Some(encoded) => Ok(encoded),
+            None if self.silent >= STALLED => Err("the hardware encoder has sent no bits for two seconds, with frames going in.".to_owned()),
+            // A keyframe asked for is with the transform, or first in line for it.
+            None => Ok(Encoded { key: ask.key, ..Encoded::default() }),
+        }
+    }
+
+    /// Whether a frame's bits are still to come, or out and not handed over.
+    pub fn owes(&self) -> bool {
+        self.held > 0 || !self.pending.is_empty()
+    }
+
+    /// The oldest frame that is out and not yet handed over.
+    pub fn next_out(&mut self) -> Option<Encoded> {
+        // A transform that failed says so to the next `encode`.
+        let _ = self.drain();
+        let taken = self.pending.pop_front()?;
         let bytes = crate::h264::sanitize_annex_b(&taken.bytes);
         let (sps, pps) = crate::h264::extract_param_sets(&bytes);
         if sps.is_some() {
@@ -752,13 +778,10 @@ impl Encoder {
             bytes
         };
         if bytes.is_empty() {
-            if self.answered.elapsed() >= STALLED {
-                return Err("the hardware encoder has sent no bits for two seconds, with frames going in.".to_owned());
-            }
-            return Ok(Encoded::default());
+            return None;
         }
-        self.answered = Instant::now();
-        Ok(Encoded { bytes, key })
+        self.silent = Duration::ZERO;
+        Some(Encoded { bytes, key, at: Some(Duration::from_micros(taken.at_100ns.max(0) as u64 / 10)) })
     }
 
     /// Everything the event queue holds now, without waiting: each output sample is queued
@@ -768,6 +791,7 @@ impl Encoder {
             match event {
                 Event::HaveOutput => {
                     if let Some(taken) = self.mft.take()? {
+                        self.held = self.held.saturating_sub(1);
                         if !taken.bytes.is_empty() {
                             self.pending.push_back(taken);
                         }
@@ -783,6 +807,96 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         self.mft.end();
+    }
+}
+
+/// An [`Encoder`] on a thread of its own. The capture thread hands a frame over, reads the next
+/// screen, and collects the bits as they come out. One thread for both could not hold a 1440p
+/// share at 60: reading, converting and encoding a frame take all of its 16 ms.
+pub struct Beside {
+    frames: SyncSender<(Arc<Planes>, Ask)>,
+    out: Receiver<Result<Encoded, String>>,
+    /// A keyframe asked for with a frame that was skipped.
+    key: bool,
+    /// Why the encoder ended, for the next frame offered.
+    ended: Option<String>,
+}
+
+impl Beside {
+    /// As [`Encoder::open`].
+    pub fn open(width: u32, height: u32, bps: u32, fps: f32, screen: bool) -> Result<Beside, String> {
+        Self::around(move || Encoder::open(width, height, bps, fps, screen))
+    }
+
+    /// COM belongs to a thread, so the encoder is opened, driven and closed on its own.
+    fn around(open: impl FnOnce() -> Result<Encoder, String> + Send + 'static) -> Result<Beside, String> {
+        let (frames, work) = sync_channel::<(Arc<Planes>, Ask)>(1);
+        let (tell, out) = channel();
+        let (opened, answer) = channel();
+        std::thread::Builder::new()
+            .name("mediad-encode".into())
+            .spawn(move || {
+                crate::rt::frame_thread();
+                let mut encoder = match open() {
+                    Ok(encoder) => encoder,
+                    Err(why) => {
+                        let _ = opened.send(Err(why));
+                        return;
+                    }
+                };
+                let _ = opened.send(Ok(()));
+                loop {
+                    // A frame in the transform comes out on its own time; with none, nothing will.
+                    let next = if encoder.owes() { work.recv_timeout(POLL) } else { work.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+                    let mut coded = match next {
+                        Ok((planes, ask)) => match encoder.encode(&planes, &ask) {
+                            Ok(coded) => Some(coded).filter(|coded| !coded.bytes.is_empty()),
+                            Err(why) => {
+                                let _ = tell.send(Err(why));
+                                return;
+                            }
+                        },
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    };
+                    while let Some(done) = coded.or_else(|| encoder.next_out()) {
+                        let _ = tell.send(Ok(done));
+                        coded = None;
+                    }
+                }
+            })
+            .map_err(|err| format!("the hardware encoder's thread could not start: {err}"))?;
+        answer.recv().map_err(|_| "the hardware encoder's thread ended as it opened.".to_owned())??;
+        Ok(Beside { frames, out, key: false, ended: None })
+    }
+
+    /// Hands one frame over and does not wait for it. What comes back is an earlier frame, if one
+    /// is out, and otherwise empty. A frame that finds the encoder still busy with the last one
+    /// is skipped; the keyframe it was to be is the next one's. An encoder that failed says so
+    /// here, a frame or two after the one it failed on.
+    pub fn encode(&mut self, planes: &Arc<Planes>, ask: &Ask) -> Result<Encoded, String> {
+        let behind = self.next_out();
+        if let Some(why) = self.ended.take() {
+            return Err(why);
+        }
+        let ask = Ask { key: ask.key || self.key, ..*ask };
+        self.key = match self.frames.try_send((planes.clone(), ask)) {
+            Ok(()) => false,
+            Err(TrySendError::Full(_)) => ask.key,
+            Err(TrySendError::Disconnected(_)) => return Err("the hardware encoder's thread ended.".to_owned()),
+        };
+        Ok(behind.unwrap_or(Encoded { key: ask.key, ..Encoded::default() }))
+    }
+
+    /// The oldest frame that is out and not yet handed over.
+    pub fn next_out(&mut self) -> Option<Encoded> {
+        match self.out.try_recv().ok()? {
+            Ok(coded) => Some(coded),
+            Err(why) => {
+                self.ended = Some(why);
+                None
+            }
+        }
     }
 }
 
@@ -920,9 +1034,7 @@ fn annex_b(bytes: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cell::RefCell;
     use std::collections::VecDeque;
-    use std::rc::Rc;
 
     use super::*;
     use windows::Win32::Media::MediaFoundation::eAVEncH264VProfile_Main;
@@ -1052,7 +1164,7 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn configure(&mut self, bps: u32, _fps: f32) {
+        fn configure(&mut self, bps: u32, _screen: bool) {
             self.configured = Some(bps);
         }
 
@@ -1065,12 +1177,13 @@ pub(crate) mod tests {
             Ok(self.events.pop_front())
         }
 
-        fn give(&mut self, planes: &Planes, _stride: usize, _frame: usize, _at_100ns: i64, _lasting_100ns: i64) -> Result<(), String> {
+        fn give(&mut self, planes: &Planes, _stride: usize, _frame: usize, at_100ns: i64, _lasting_100ns: i64) -> Result<(), String> {
             self.given.push((planes.width, planes.height));
             // The input slot reopens behind the frame taken in, the way the machine's
             // encoders answer.
             self.events.push_back(Event::NeedInput);
             if let Some(taken) = self.after_give.clone() {
+                let taken = Taken { at_100ns, ..taken };
                 self.events.push_back(Event::HaveOutput);
                 self.outputs.push_back(taken);
             }
@@ -1098,61 +1211,61 @@ pub(crate) mod tests {
     /// The fake the test keeps a handle into: every ask of the encoder lands in the one
     /// fake both sides see.
     #[derive(Clone)]
-    struct SharedFake(Rc<RefCell<FakeMft>>);
+    struct SharedFake(Arc<std::sync::Mutex<FakeMft>>);
 
     impl SharedFake {
         fn new(fake: FakeMft) -> SharedFake {
-            SharedFake(Rc::new(RefCell::new(fake)))
+            SharedFake(Arc::new(std::sync::Mutex::new(fake)))
         }
 
         fn with<R>(&self, read: impl FnOnce(&FakeMft) -> R) -> R {
-            read(&self.0.borrow())
+            read(&self.0.lock().unwrap())
         }
     }
 
     impl Mft for SharedFake {
         fn unlock(&mut self) -> Result<(), String> {
-            self.0.borrow_mut().unlock()
+            self.0.lock().unwrap().unlock()
         }
 
         fn set_output_type(&mut self, width: usize, height: usize, bps: u32, fps: f32, screen: bool) -> Result<Option<u32>, String> {
-            self.0.borrow_mut().set_output_type(width, height, bps, fps, screen)
+            self.0.lock().unwrap().set_output_type(width, height, bps, fps, screen)
         }
 
         fn set_input_type(&mut self, width: usize, height: usize, stride: usize, frame: usize, fps: f32) -> Result<(), String> {
-            self.0.borrow_mut().set_input_type(width, height, stride, frame, fps)
+            self.0.lock().unwrap().set_input_type(width, height, stride, frame, fps)
         }
 
-        fn configure(&mut self, bps: u32, fps: f32) {
-            self.0.borrow_mut().configure(bps, fps)
+        fn configure(&mut self, bps: u32, screen: bool) {
+            self.0.lock().unwrap().configure(bps, screen)
         }
 
         fn begin(&mut self) -> Result<(), String> {
-            self.0.borrow_mut().begin()
+            self.0.lock().unwrap().begin()
         }
 
         fn event(&mut self) -> Result<Option<Event>, String> {
-            self.0.borrow_mut().event()
+            self.0.lock().unwrap().event()
         }
 
         fn give(&mut self, planes: &Planes, stride: usize, frame: usize, at_100ns: i64, lasting_100ns: i64) -> Result<(), String> {
-            self.0.borrow_mut().give(planes, stride, frame, at_100ns, lasting_100ns)
+            self.0.lock().unwrap().give(planes, stride, frame, at_100ns, lasting_100ns)
         }
 
         fn take(&mut self) -> Result<Option<Taken>, String> {
-            self.0.borrow_mut().take()
+            self.0.lock().unwrap().take()
         }
 
         fn tune(&mut self, bps: u32) -> bool {
-            self.0.borrow_mut().tune(bps)
+            self.0.lock().unwrap().tune(bps)
         }
 
         fn force_key(&mut self) {
-            self.0.borrow_mut().force_key()
+            self.0.lock().unwrap().force_key()
         }
 
         fn end(&mut self) {
-            self.0.borrow_mut().end()
+            self.0.lock().unwrap().end()
         }
     }
 
@@ -1184,11 +1297,18 @@ pub(crate) mod tests {
     /// An encoder whose driver has gone silent for [`STALLED`], so its next frame is the
     /// Err the share's failover runs on, and a count of the frames it has been offered:
     /// for the share's own test of that failover, in `picture::desktop`.
-    pub(crate) fn hung() -> (Encoder, impl Fn() -> usize) {
+    pub(crate) fn hung() -> (Beside, impl Fn() -> usize) {
         let shared = SharedFake::new(baseline_fake());
         let mut encoder = opened(shared.clone());
-        encoder.answered = Instant::now() - STALLED;
-        (encoder, move || shared.with(|fake| fake.given.len()))
+        encoder.silent = STALLED;
+        let mut beside = Beside::around(move || Ok(encoder)).unwrap();
+        beside.encode(&Arc::new(planes()), &Ask::default()).expect("handed over, and not waited for");
+        let until = Instant::now() + Duration::from_secs(5);
+        while beside.ended.is_none() && Instant::now() < until {
+            assert!(beside.next_out().is_none());
+            std::thread::sleep(POLL);
+        }
+        (beside, move || shared.with(|fake| fake.given.len()))
     }
 
     fn baseline_fake() -> FakeMft {
@@ -1254,7 +1374,7 @@ pub(crate) mod tests {
         assert!(clean_point_is_key(Some(1)));
         for (clean, nal, key) in [(Some(1u32), 0x65u8, true), (Some(0u32), 0x41u8, false), (None, 0x41u8, false), (None, 0x65u8, true)] {
             let mut fake = baseline_fake();
-            fake.after_give = Some(Taken { bytes: vec![0, 0, 0, 1, nal, 0x88], clean });
+            fake.after_give = Some(Taken { bytes: vec![0, 0, 0, 1, nal, 0x88], clean, at_100ns: 0 });
             let mut encoder = opened(SharedFake::new(fake));
             let encoded = encoder.encode(&planes(), &Ask::default()).expect("the fake encoder answers");
             assert_eq!(encoded.key, key, "clean point {clean:?}, nal {nal:#x}");
@@ -1268,7 +1388,7 @@ pub(crate) mod tests {
     #[test]
     fn an_open_encoder_takes_frames_and_holds_the_asks() {
         let mut fake = baseline_fake();
-        fake.after_give = Some(Taken { bytes: vec![0, 0, 0, 1, 0x65], clean: Some(1) });
+        fake.after_give = Some(Taken { bytes: vec![0, 0, 0, 1, 0x65], clean: Some(1), at_100ns: 0 });
         let shared = SharedFake::new(fake);
         let mut encoder = opened(shared.clone());
 
@@ -1325,7 +1445,11 @@ pub(crate) mod tests {
         let mut encoder = opened(SharedFake::new(baseline_fake()));
         let skip = encoder.encode(&planes(), &Ask::default()).expect("fresh silence is a skip, not a failure");
         assert!(skip.bytes.is_empty(), "the empty frame before the stall goes out as a skip");
-        encoder.answered = Instant::now() - STALLED;
+        // The machine stood still for four seconds with a frame in the driver, as one did in a
+        // real share under load. The driver is asked for the next frame, not given up on.
+        encoder.offered = Instant::now() - STALLED * 2;
+        encoder.encode(&planes(), &Ask::default()).expect("a pause in the frames is not the driver's silence");
+        encoder.silent = STALLED;
         let Err(why) = encoder.encode(&planes(), &Ask::default()) else {
             panic!("two seconds of silence with frames going in is a hung driver");
         };
@@ -1338,8 +1462,8 @@ pub(crate) mod tests {
         let mut fake = baseline_fake();
         fake.events.push_back(Event::HaveOutput);
         fake.events.push_back(Event::HaveOutput);
-        fake.outputs.push_back(Taken { bytes: vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88], clean: Some(1) });
-        fake.outputs.push_back(Taken { bytes: vec![0, 0, 0, 1, 0x41, 0x9a, 0x11], clean: Some(0) });
+        fake.outputs.push_back(Taken { bytes: vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88], clean: Some(1), at_100ns: 0 });
+        fake.outputs.push_back(Taken { bytes: vec![0, 0, 0, 1, 0x41, 0x9a, 0x11], clean: Some(0), at_100ns: 0 });
         let mut encoder = opened(SharedFake::new(fake));
         let first = encoder.encode(&planes(), &Ask::default()).unwrap();
         assert!(first.key);
@@ -1347,6 +1471,61 @@ pub(crate) mod tests {
         let second = encoder.encode(&planes(), &Ask::default()).unwrap();
         assert!(!second.key);
         assert_eq!(second.bytes, vec![0, 0, 0, 1, 0x41, 0x9a, 0x11]);
+    }
+
+    /// The capture thread does not wait for the transform: a frame's bits are collected when they
+    /// are out, and an overloaded transform is given no more than it can hold.
+    #[test]
+    fn frames_are_collected_as_they_come_out_and_never_pile_up() {
+        let shared = SharedFake::new(baseline_fake());
+        let mut encoder = opened(shared.clone());
+        let ask = |n: u64| Ask { at: Duration::from_millis(n * 16), ..Ask::default() };
+        let delta = |name, at_100ns| Taken { bytes: vec![0, 0, 0, 1, 0x41, name], clean: Some(0), at_100ns };
+        assert!(encoder.encode(&planes(), &ask(1)).unwrap().bytes.is_empty(), "not out in time");
+        {
+            let mut fake = shared.0.lock().unwrap();
+            fake.outputs.push_back(delta(1, 160_000));
+            fake.events.push_back(Event::HaveOutput);
+            fake.after_give = Some(delta(2, 0));
+        }
+        let first = encoder.encode(&planes(), &ask(2)).unwrap();
+        assert_eq!((first.bytes[5], first.at), (1, Some(Duration::from_millis(16))), "the late frame goes first, with its own time");
+        let second = encoder.next_out().expect("and this frame's own bits right behind it");
+        assert_eq!((second.bytes[5], second.at), (2, Some(Duration::from_millis(32))));
+        assert!(encoder.next_out().is_none() && !encoder.owes());
+
+        shared.0.lock().unwrap().after_give = None;
+        for n in 3..9 {
+            encoder.offered = Instant::now(); // However slow this machine is.
+            encoder.silent = Duration::ZERO;
+            assert!(encoder.encode(&planes(), &ask(n)).unwrap().bytes.is_empty());
+        }
+        assert!(encoder.owes());
+        assert_eq!(shared.with(|fake| fake.given.len()), 2 + HELD_MOST as usize, "the rest were skipped");
+        encoder.silent = HOLDING * 2;
+        encoder.encode(&planes(), &ask(9)).unwrap();
+        assert_eq!(shared.with(|fake| fake.given.len()), 3 + HELD_MOST as usize, "one that only holds on is fed again");
+    }
+
+    /// Beside the capture thread nothing is waited for: a frame's bits are collected later, each
+    /// at its own time, and a keyframe asked of a skipped frame is not forgotten.
+    #[test]
+    fn an_encoder_beside_the_capture_gives_every_frame_back_in_order() {
+        let mut fake = baseline_fake();
+        fake.after_give = Some(Taken { bytes: vec![0, 0, 0, 1, 0x41, 0x9a], clean: Some(0), at_100ns: 0 });
+        let shared = SharedFake::new(fake);
+        let encoder = opened(shared.clone());
+        let mut beside = Beside::around(move || Ok(encoder)).unwrap();
+        let frame = Arc::new(planes());
+        let mut out = Vec::new();
+        for n in 1..=20 {
+            out.extend(Some(beside.encode(&frame, &Ask { key: n == 5, at: Duration::from_millis(n * 16), ..Ask::default() }).unwrap()));
+            std::thread::sleep(POLL * 4);
+            out.extend(std::iter::from_fn(|| beside.next_out()));
+        }
+        let times: Vec<_> = out.iter().filter(|coded| !coded.bytes.is_empty()).map(|coded| coded.at.unwrap()).collect();
+        assert!(times.len() >= 15 && times.is_sorted(), "{times:?}");
+        assert_eq!(shared.with(|fake| fake.keys_forced), 1);
     }
 
     #[test]
@@ -1362,6 +1541,7 @@ pub(crate) mod tests {
                 0, 0, 0, 1, 0x65, 0x88, 0x84,
             ],
             clean: Some(1),
+            at_100ns: 0,
         });
         let shared = SharedFake::new(fake);
         let mut encoder = opened(shared.clone());
@@ -1371,7 +1551,7 @@ pub(crate) mod tests {
         assert!(!first.bytes.windows(5).any(|w| w == [0, 0, 0, 1, 0x0c]), "Filler stripped");
 
         // Second keyframe is a bare IDR (as hardware MFTs often emit on PLI).
-        shared.0.borrow_mut().after_give = Some(Taken { bytes: vec![0, 0, 0, 1, 0x65, 0xaa, 0xbb], clean: Some(1) });
+        shared.0.lock().unwrap().after_give = Some(Taken { bytes: vec![0, 0, 0, 1, 0x65, 0xaa, 0xbb], clean: Some(1), at_100ns: 0 });
         let second = encoder.encode(&planes(), &Ask { key: true, ..Ask::default() }).unwrap();
         assert!(second.key);
         assert!(second.bytes.windows(5).any(|w| w == [0, 0, 0, 1, 0x67]), "cached SPS prepended");
@@ -1389,7 +1569,7 @@ pub(crate) mod tests {
         let _ = encoder.encode(&planes(), &Ask { key: true, ..Ask::default() }).unwrap();
         assert_eq!(shared.with(|f| f.keys_forced), 0, "not forced while input is busy");
         // Now NeedInput arrives on the next call (without ask.key set).
-        shared.0.borrow_mut().events.push_back(Event::NeedInput);
+        shared.0.lock().unwrap().events.push_back(Event::NeedInput);
         let _ = encoder.encode(&planes(), &Ask::default()).unwrap();
         assert_eq!(shared.with(|f| f.keys_forced), 1, "deferred keyframe fired on next give");
     }

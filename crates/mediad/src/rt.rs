@@ -18,8 +18,7 @@ pub fn tick_thread() {
     windows::promote("Audio");
 }
 
-/// Puts the calling thread below the tick: video's capture, codecs and files, which may run late
-/// and may not make the tick do so.
+/// Puts the calling thread below the tick: work that may run late and may not make the tick do so.
 pub fn worker_thread() {
     #[cfg(windows)]
     windows::below_normal();
@@ -32,6 +31,36 @@ pub fn worker_thread() {
     #[cfg(target_os = "macos")]
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+/// The threads a frame of a call passes through in its 16 ms: capture, encoder, decoder, painter.
+/// Above what else the machine is doing, or a build or a game takes the frames, and still well
+/// under the audio threads, which MMCSS runs. Elsewhere a [`worker_thread`].
+pub fn frame_thread() {
+    #[cfg(windows)]
+    windows::above_normal();
+    #[cfg(not(windows))]
+    worker_thread();
+}
+
+/// The calling thread's priority, for a thread it splits its work with. Windows starts every thread
+/// at normal, so a [`frame_thread`] would wait for helpers that wait for the rest of the machine.
+/// Elsewhere a new thread has it already.
+#[derive(Clone, Copy)]
+pub struct Priority(#[cfg(windows)] i32);
+
+impl Priority {
+    pub fn mine() -> Priority {
+        Priority(
+            #[cfg(windows)]
+            windows::priority(),
+        )
+    }
+
+    pub fn take(self) {
+        #[cfg(windows)]
+        windows::set_priority(self.0);
     }
 }
 
@@ -65,7 +94,7 @@ impl Drop for FineTimer {
 mod windows {
     use std::cell::Cell;
     use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-    use windows_sys::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    use windows_sys::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
 
     thread_local! {
         static PROMOTED: Cell<bool> = const { Cell::new(false) };
@@ -92,10 +121,23 @@ mod windows {
     }
 
     pub fn below_normal() {
+        set_priority(THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    pub fn priority() -> i32 {
         // SAFETY: the pseudo-handle of this thread needs no closing.
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+
+    pub fn set_priority(priority: i32) {
+        // SAFETY: as in `priority`. A value Windows does not know is refused.
         unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            SetThreadPriority(GetCurrentThread(), priority);
         }
+    }
+
+    pub fn above_normal() {
+        set_priority(THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
     pub fn fine_timer(on: bool) -> bool {

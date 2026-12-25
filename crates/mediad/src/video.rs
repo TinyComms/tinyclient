@@ -36,17 +36,27 @@ const RELAXED: u32 = 45;
 /// Forced keyframes on one layer, at most this often. A keyframe costs ten or more frames' worth
 /// of bits, and every watcher's trouble asks for one.
 const KEY_EVERY: Duration = Duration::from_secs(1);
-/// Encoded frames waiting for the tick. It takes them every 20 ms.
+/// Encoded frames waiting for the call's loop, which is woken for each.
 const ENCODED: usize = 4;
-/// Received frames waiting to be decoded: three seconds at the rate anyone sends.
-const RECEIVED: usize = 45;
-/// The picture on screen is replaced at most this often: sixty a second. Each one is a JPEG
-/// written for the window to read by one of a few painter threads; when every painter is busy
-/// the frame is decoded and not painted, which is the real bound (about 20 to 30 a second at
-/// 1080p on a desktop).
-const PAINT_EVERY: Duration = Duration::from_millis(16);
-/// Small multi-stream tiles paint at up to 30 fps (320×180 JPEGs are tiny and paint off-thread).
+/// Received frames waiting to be decoded: a second and a half at 60. Decoding through a burst this
+/// long takes a fraction of it; starting again takes a keyframe.
+const RECEIVED: usize = 90;
+/// Pictures are painted at least this far apart. Half a frame at 60, since frames sent evenly do
+/// not come evenly, and one skipped for coming early is a stutter. When every painter is busy the
+/// frame is decoded and not painted.
+const PAINT_EVERY: Duration = Duration::from_millis(8);
+/// The same while more than `BEHIND` frames wait: after a stall they come all at once, and the
+/// newest is the one to paint.
+const PAINT_EVERY_BEHIND: Duration = Duration::from_millis(50);
+/// Frames sent evenly still come two and three together.
+const BEHIND: usize = 5;
+/// Small multi-stream tiles paint at up to 30 fps.
 const PAINT_EVERY_SMALL: Duration = Duration::from_millis(33);
+/// How long the decode thread waits for a frame before it looks whether a painter finished: while
+/// one is at work, and otherwise. A picture in flight longer than `PAINT_WITHIN` is not waited for.
+const LOOK_EVERY: Duration = Duration::from_millis(2);
+const LULL: Duration = Duration::from_millis(16);
+const PAINT_WITHIN: Duration = Duration::from_millis(50);
 /// How long a hang-up waits for each thread to finish what it is doing. A camera read is the
 /// longest of it. The process is exiting anyway: this is so a file is not left behind.
 const STOP_WITHIN: Duration = Duration::from_millis(300);
@@ -315,8 +325,8 @@ fn rtp_time(since: Duration) -> u64 {
 }
 
 /// When the next capture is due. A fixed deadline: the period does not stretch by what the work
-/// cost. Encoding that cannot make its deadline slows the rate a step (the full rate over two,
-/// then three, then four), and gets it back a step at a time once it plainly could.
+/// cost. Work that takes a quarter longer than its round slows the rate a step (the full rate over
+/// two, then three, then four), and gets it back a step at a time once it plainly could.
 struct Schedule {
     next: Instant,
     /// Frames a second when encoding keeps up: what is wanted now runs at.
@@ -382,8 +392,11 @@ impl Schedule {
     fn done_with_wait(&mut self, began: Instant, ended: Instant, waited: Duration) {
         let work = ended.saturating_duration_since(began).saturating_sub(waited);
         let period = self.period();
-        self.over = if work > period { self.over + 1 } else { 0 };
-        self.easy = if work * 3 < period { self.easy + 1 } else { 0 };
+        // A quarter over still gives more frames, back to back, than a step down would.
+        self.over = if work * 4 > period * 5 { self.over + 1 } else { 0 };
+        // The work fits the next rate up, with a fifth of that round to spare.
+        let faster = Duration::from_secs(1) * (self.slower - 1).max(1) / self.full.max(1);
+        self.easy = if work * 5 < faster * 4 { self.easy + 1 } else { 0 };
         if self.over >= OVERRUN && self.slower < SLOWEST {
             self.slower += 1;
             self.over = 0;
@@ -432,9 +445,36 @@ impl KeyGate {
     }
 }
 
+/// The most a share may run over its rate before frames wait.
+const DEBT_MOST_MS: u64 = 250;
+
+/// What the share has sent over its rate. A keyframe costs many frames' worth, and a picture the
+/// encoder may blur no further costs what it costs: frames sent on top would only queue in the
+/// network, so they wait, and the share loses frames rather than falling behind.
+#[derive(Default)]
+struct Debt {
+    bits: u64,
+    at: Option<Instant>,
+}
+
+impl Debt {
+    fn room(&mut self, bps: u32, now: Instant) -> bool {
+        let bps = u64::from(bps);
+        let passed = self.at.replace(now).map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        // A fifth over the rate, which is itself short of the estimate (`SPEND_PERCENT`): an
+        // encoder holding its rate exactly still pays a keyframe off.
+        self.bits = self.bits.saturating_sub((passed.as_secs_f64() * bps as f64 * 1.2) as u64);
+        self.bits <= bps * DEBT_MOST_MS / 1000
+    }
+}
+
 /// Encoders and their capture. `Outgoing`, or a stand-in for a test.
 pub trait Source {
     fn encoder_backend(&self, _track: Track) -> Option<&'static str> { None }
+    /// Whether an encoder works beside this thread, and hands its frames over in its own time.
+    fn owes(&self) -> bool { false }
+    /// The next frame such an encoder has out, for this track.
+    fn next_out(&mut self, _track: Track) -> Option<Encoded> { None }
     fn share(&mut self, ask: Ask) -> Result<Encoded, String>;
     /// High then low. A layer with no `Ask` is stopped, and comes back empty.
     fn camera(&mut self, high: Option<Ask>, low: Option<Ask>)
@@ -460,6 +500,16 @@ impl Source for Outgoing {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn encoder_backend(&self, track: Track) -> Option<&'static str> {
         self.backend_name(track)
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn owes(&self) -> bool {
+        Outgoing::owes(self)
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn next_out(&mut self, track: Track) -> Option<Encoded> {
+        Outgoing::next_out(self, track)
     }
 
     fn self_view(&mut self) -> Option<Painted> {
@@ -512,19 +562,19 @@ struct Orders {
 #[derive(Default)]
 struct Tally {
     since: Option<Instant>,
+    asked: u32,
     frames: u32,
-    skipped: u32,
     bytes: u64,
 }
 
 impl Tally {
-    fn note(&mut self, track: Track, bps: u32, bytes: usize, at: Instant) {
+    fn note(&mut self, track: Track, asked: Option<Ask>, bytes: usize, at: Instant) {
         let since = *self.since.get_or_insert(at);
+        self.asked += u32::from(asked.is_some());
         self.frames += u32::from(bytes > 0);
-        self.skipped += u32::from(bytes == 0);
         self.bytes += bytes as u64;
-        if at.saturating_duration_since(since) >= Duration::from_secs(1) {
-            tracing::debug!(?track, bps, frames = self.frames, skipped = self.skipped, kbps = self.bytes * 8 / 1000, "encoded");
+        if let Some(ask) = asked.filter(|_| at.saturating_duration_since(since) >= Duration::from_secs(1)) {
+            tracing::debug!(?track, bps = ask.bps, asked = self.asked, frames = self.frames, kbps = self.bytes * 8 / 1000, "encoded");
             *self = Tally::default();
         }
     }
@@ -538,6 +588,7 @@ struct Capture<S> {
     /// Share, high, low.
     gates: [KeyGate; 3],
     tallies: [Tally; 3],
+    debt: Debt,
     epoch: Option<Instant>,
 }
 
@@ -556,25 +607,31 @@ impl<S: Source> Capture<S> {
         })
     }
 
-    /// Seals one layer and hands it to the tick. False once the tick is gone.
-    fn hand(
-        &mut self,
-        track: Track,
-        asked: Option<Ask>,
-        coded: Encoded,
-        rtp: u64,
-        at: Instant,
-    ) -> bool {
-        let wanted_key = asked.is_some_and(|ask| ask.key);
-        if let Some(ask) = asked {
-            self.tallies[track as usize].note(track, ask.bps, coded.bytes.len(), at);
+    /// Hands the tick one layer, and whatever its encoder has out behind it. False once the tick
+    /// is gone.
+    fn hand(&mut self, track: Track, asked: Option<Ask>, coded: Encoded, rtp: u64, at: Instant) -> bool {
+        let mut alive = self.hand_one(track, asked, coded, rtp, at);
+        while alive {
+            let Some(behind) = self.source.next_out(track) else { break };
+            alive = self.hand_one(track, None, behind, rtp, at);
         }
+        alive
+    }
+
+    /// Seals one frame and hands it to the tick. False once the tick is gone.
+    fn hand_one(&mut self, track: Track, asked: Option<Ask>, coded: Encoded, rtp: u64, at: Instant) -> bool {
+        let rtp = coded.at.map_or(rtp, rtp_time);
+        let wanted_key = asked.is_some_and(|ask| ask.key);
+        self.tallies[track as usize].note(track, asked, coded.bytes.len(), at);
         if coded.bytes.is_empty() {
             // The encoder skipped the frame, to keep to its rate. A skipped keyframe is still owed.
-            if wanted_key {
+            if wanted_key && !coded.key {
                 self.gate(track).force();
             }
             return true;
+        }
+        if track == Track::Share {
+            self.debt.bits += coded.bytes.len() as u64 * 8;
         }
         let Some(payload) = self.controls.e2ee(|e2ee| e2ee.seal_video(&coded.bytes)) else {
             // Held back: nobody will have this frame, so whoever is watching needs a fresh start.
@@ -588,14 +645,37 @@ impl<S: Source> Capture<S> {
         if coded.key {
             tracing::debug!(?track, wanted_key, bytes = coded.bytes.len(), "keyframe handed to the tick");
         }
-        self.tell
+        let told = self
+            .tell
             .send(Word::Frame {
                 track,
                 payload,
                 rtp,
                 at,
             })
-            .is_ok()
+            .is_ok();
+        if let Some(waker) = self.controls.frame_ready.get() {
+            let _ = waker.wake();
+        }
+        told
+    }
+
+    /// Sends the frames still in an encoder as they come out, until the next round is due. The
+    /// capture does not wait for them, so encoding beside it costs the rate nothing. False once
+    /// the tick is gone.
+    fn collect(&mut self, at: Instant, until: Instant) -> bool {
+        let rtp = self.epoch.map_or(0, |epoch| rtp_time(at.saturating_duration_since(epoch)));
+        while self.source.owes() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+            for track in [Track::Share, Track::High, Track::Low] {
+                while let Some(coded) = self.source.next_out(track) {
+                    if !self.hand_one(track, None, coded, rtp, at) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// One round: a capture for each thing wanted, with one clock. False once the tick is gone.
@@ -604,7 +684,8 @@ impl<S: Source> Capture<S> {
         let since = at.saturating_duration_since(epoch);
         let rtp = rtp_time(since);
         if wants.share {
-            if let Some(ask) = self.ask(Track::Share, wants.rates.share, since, at, fps) {
+            let room = self.debt.room(wants.rates.share, at);
+            if let Some(ask) = room.then(|| self.ask(Track::Share, wants.rates.share, since, at, fps)).flatten() {
                 let shared = self.source.share(ask);
                 let alive = match shared {
                     Ok(coded) => self.hand(Track::Share, Some(ask), coded, rtp, at),
@@ -709,7 +790,7 @@ fn wait(
 }
 
 fn capture<S: Source>(mut work: Capture<S>, orders: &Orders) {
-    rt::worker_thread();
+    rt::frame_thread();
     picture::warm();
     let mut seen = Wants::default();
     let mut schedule = Schedule::new(Instant::now());
@@ -754,6 +835,9 @@ fn capture<S: Source>(mut work: Capture<S>, orders: &Orders) {
         }
         let waited = work.source.camera_wait();
         schedule.done_with_wait(began, Instant::now(), waited);
+        if !work.collect(began, schedule.next) {
+            return;
+        }
     }
 }
 
@@ -847,6 +931,11 @@ impl Inbox {
         self.arrived.notify_one();
     }
 
+    /// More waits than frames that merely came together: the decoder is catching up.
+    fn is_behind(&self) -> bool {
+        lock(&self.queue).frames.len() > BEHIND
+    }
+
     /// The next thing in, waiting up to `wait` for one.
     fn take(&self, wait: Duration) -> Take {
         let mut queue = lock(&self.queue);
@@ -922,6 +1011,8 @@ struct Decode<P, F> {
     small: bool,
     wait_key: bool,
     painted: Option<Instant>,
+    /// A painter was given a picture that has not come back.
+    in_flight: bool,
     cost: DecodeCost,
 }
 
@@ -1001,7 +1092,13 @@ impl<P: Screen, F: FnMut(MediaResponse)> Decode<P, F> {
         if frame.key {
             self.wait_key = false;
         }
-        let interval = if self.small { PAINT_EVERY_SMALL } else { PAINT_EVERY };
+        let interval = if self.inbox.is_behind() {
+            PAINT_EVERY_BEHIND
+        } else if self.small {
+            PAINT_EVERY_SMALL
+        } else {
+            PAINT_EVERY
+        };
         let paint = self
             .painted
             .is_none_or(|at| at.elapsed() >= interval)
@@ -1017,6 +1114,7 @@ impl<P: Screen, F: FnMut(MediaResponse)> Decode<P, F> {
             Ok(()) => {
                 if painting {
                     self.painted = Some(began);
+                    self.in_flight = true;
                 }
             }
             Err(()) => self.lost("did not decode", &frame),
@@ -1027,6 +1125,7 @@ impl<P: Screen, F: FnMut(MediaResponse)> Decode<P, F> {
     /// Every picture painted since last asked goes to the window.
     fn flush(&mut self) {
         for (tag, painted) in self.screen.painted() {
+            self.in_flight = false;
             lock(&self.controls.video_stats)
                 .rendered_slot(painted.width, painted.height, !self.small, Instant::now());
             (self.show)(MediaResponse::Picture {
@@ -1050,7 +1149,8 @@ impl<P: Screen, F: FnMut(MediaResponse)> Decode<P, F> {
                 self.inbox.want_key.store(true, Ordering::Relaxed);
                 retry = Instant::now();
             }
-            match self.inbox.take(PAINT_EVERY) {
+            let painting = self.in_flight && self.painted.is_some_and(|at| at.elapsed() < PAINT_WITHIN);
+            match self.inbox.take(if painting { LOOK_EVERY } else { LULL }) {
                 Take::Stop => break,
                 // The painters finish after the frame that fed them: what they finished is
                 // shown as soon as there is a lull.
@@ -1134,6 +1234,7 @@ fn start_capture<S: Source>(
                 tell,
                 gates: Default::default(),
                 tallies: Default::default(),
+                debt: Default::default(),
                 epoch: None,
             };
             capture(work, &theirs);
@@ -1165,7 +1266,7 @@ fn start_decode_slot<P: Screen>(
     let theirs = inbox.clone();
     out::spawn(std::thread::Builder::new().name("video-in".to_owned()), move || {
             let _ended: Sender<()> = ended;
-            rt::worker_thread();
+            rt::frame_thread();
             picture::warm();
             Decode {
                 screen: make(),
@@ -1175,6 +1276,7 @@ fn start_decode_slot<P: Screen>(
                 small,
                 wait_key: true,
                 painted: None,
+                in_flight: false,
                 cost: DecodeCost::default(),
             }
             .run();
@@ -1661,6 +1763,8 @@ mod tests {
         closed: u32,
         /// Paints a picture of my camera and of my share with every round, as a desktop does.
         painting: bool,
+        /// What the share's encoder has out behind the frame it hands over.
+        behind: VecDeque<Encoded>,
     }
 
     fn painted(name: &str) -> Painted {
@@ -1671,10 +1775,15 @@ mod tests {
         Encoded {
             bytes: vec![name, ask.key as u8],
             key: ask.key,
+            at: None,
         }
     }
 
     impl Source for Fake {
+        fn next_out(&mut self, track: Track) -> Option<Encoded> {
+            if track == Track::Share { self.behind.pop_front() } else { None }
+        }
+
         fn share(&mut self, ask: Ask) -> Result<Encoded, String> {
             self.share.push(ask);
             if let Some(words) = self.refuse.clone() {
@@ -1719,6 +1828,7 @@ mod tests {
                 tell,
                 gates: Default::default(),
                 tallies: Default::default(),
+                debt: Default::default(),
                 epoch: None,
             },
             words,
@@ -1771,6 +1881,42 @@ mod tests {
             (low, low_at),
             "h and l of one capture share their RTP time"
         );
+    }
+
+    /// A keyframe worth 400 ms of the rate holds the frames behind it back for a moment, and
+    /// an encoder that then keeps to its rate is held back no more.
+    #[test]
+    fn a_share_over_its_rate_loses_frames_instead_of_falling_behind() {
+        let mut debt = Debt::default();
+        let start = Instant::now();
+        let mut sent = Vec::new();
+        for n in 0..120u32 {
+            if debt.room(8_000_000, start + Duration::from_micros(16_667) * n) {
+                debt.bits += if n == 0 { 3_200_000 } else { 133_000 };
+                sent.push(n);
+            }
+        }
+        assert_eq!(sent[..2], [0, 8], "the keyframe is paid down first");
+        assert!(sent.len() > 105, "only {} of 120 frames went", sent.len());
+        // Three times the rate, for good: two frames in five, and never far behind.
+        let sent = (0..600u32).filter(|n| {
+            let room = debt.room(1_500_000, start + Duration::from_secs(10) + Duration::from_micros(16_667) * *n);
+            debt.bits += if room { 75_000 } else { 0 };
+            room
+        }).count();
+        assert!((220..=260).contains(&sent), "{sent} of 600 frames went");
+        assert!(debt.bits < 1_500_000 / 2);
+    }
+
+    #[test]
+    fn a_late_frame_is_sent_with_the_one_behind_it_each_at_its_own_time() {
+        let (mut capture, words) = work(Arc::default());
+        let start = Instant::now();
+        assert!(capture.round(&wanting(true, false), start, 60.));
+        capture.source.behind.push_back(Encoded { bytes: vec![9], key: false, at: Some(Duration::from_millis(20)) });
+        assert!(capture.round(&wanting(true, false), start + Duration::from_millis(16), 60.));
+        let times: Vec<u64> = words.try_iter().filter_map(|word| match word { Word::Frame { rtp, .. } => Some(rtp), _ => None }).collect();
+        assert_eq!(times, [0, 1440, 1800]);
     }
 
     fn views(words: &Receiver<Word>) -> Vec<(bool, Option<String>)> {
@@ -2111,6 +2257,7 @@ mod tests {
             small: false,
             wait_key: true,
             painted: None,
+            in_flight: false,
             cost: DecodeCost::default(),
         };
         (decode, shown)

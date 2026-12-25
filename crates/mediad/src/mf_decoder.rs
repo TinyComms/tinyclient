@@ -78,6 +78,8 @@ pub(crate) struct Decoder {
     time: i64,
     alloc_output: bool,
     output_size: u32,
+    /// The next pictures are only for the ones after them: they stay on the GPU.
+    unread: bool,
     _platform: Platform,
 }
 
@@ -112,6 +114,11 @@ impl Decoder {
         let platform = mf_encoder::platform()?;
         unsafe { Self::start(platform, false, true, codec) }
             .map_err(|e| format!("open Media Foundation {codec:?} playback decoder: {e}"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn showing(&self) -> (u32, u32) {
+        self.aperture.as_ref().map_or(self.size, |area| (area.width, area.height))
     }
 
     pub(crate) fn flush(&mut self) {
@@ -183,6 +190,7 @@ impl Decoder {
                 time: 0,
                 alloc_output: false,
                 output_size: 0,
+                unread: false,
                 _platform: platform,
             };
             if codec == Codec::H264 {
@@ -228,13 +236,17 @@ impl Decoder {
     }
 
     /// One access unit in, the newest frame it released (if any) out. For the call's receive path,
-    /// which shows the latest picture and has no use for a clock.
+    /// which shows the latest picture and has no use for a clock. One nobody will see (`read` is
+    /// false) comes back with no pixels: bringing them off the GPU is most of a frame's time, and
+    /// a viewer catching up has none.
     pub(crate) fn decode(
         &mut self,
         annex_b: &[u8],
+        read: bool,
     ) -> std::result::Result<Option<VideoFrame>, String> {
         let time = self.time;
         self.time += 333_333;
+        self.unread = !read;
         Ok(self.decode_frames(annex_b, time)?.pop())
     }
 
@@ -303,7 +315,11 @@ impl Decoder {
                 match result {
                     Ok(()) => {
                         let sample = sample.ok_or_else(invalid)?;
-                        let mut frame = self.read_frame(&sample)?;
+                        let mut frame = if self.unread {
+                            VideoFrame { width: self.size.0, height: self.size.1, format: PixelFormat::Nv12, data: Vec::new(), timestamp_us: 0 }
+                        } else {
+                            self.read_frame(&sample)?
+                        };
                         frame.timestamp_us = sample.GetSampleTime().map_or(0, |t| (t / 10).max(0) as u64);
                         frames.push(frame);
                     }

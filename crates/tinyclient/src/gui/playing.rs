@@ -20,12 +20,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// passes in about this long.
 const TICK: Duration = Duration::from_millis(200);
 
-/// The first four bytes of a slot of `mediad --play`'s raw picture ring (`TCBG`).
+/// The first four bytes of a slot of mediad's raw picture ring (`TCBG`).
 const BGRA_MAGIC: [u8; 4] = *b"TCBG";
 /// A slot's header: magic, width, height and byte length (`u32`, little-endian), a sequence
 /// number (`u64`) and eight reserved bytes. The BGRA8 pixels follow.
 const BGRA_HEADER: usize = 32;
-/// The most pixel bytes a slot may claim: a 4K picture, well past what mediad writes.
+/// The most pixel bytes a slot may claim: a 4K picture, the largest mediad writes.
 const BGRA_MAX: usize = 3840 * 2160 * 4;
 
 /// `(width, height, sequence)` from a slot's header, when it is a whole one.
@@ -65,10 +65,11 @@ fn read_bgra_slot(descriptor: &str) -> Option<(u32, u32, Vec<u8>)> {
     (after == head).then_some((width, height, pixels))
 }
 
-/// One video playback picture as a GPUI `RenderImage` (BGRA), off the main thread. A raw ring
+/// One video picture, played or received in a call, as a GPUI `RenderImage` (BGRA), off the main thread. A raw ring
 /// slot (`bgra://…`) is the pixels as they are: `RenderImage` takes BGRA in an `RgbaImage`'s
-/// buffer, so nothing is decoded or swapped. A JPEG (the older frame, and a call's) is decoded.
-fn decode_video_frame(path: &str) -> Option<Arc<RenderImage>> {
+/// buffer, so nothing is decoded or swapped. A JPEG (my own preview in a call, and a phone's) is decoded.
+/// `None` for one mediad has since replaced: the newer one is on its way.
+pub(in crate::gui) fn decode_video_frame(path: &str) -> Option<Arc<RenderImage>> {
     if path.starts_with("bgra://") {
         let (width, height, pixels) = read_bgra_slot(path)?;
         let image = image::RgbaImage::from_raw(width, height, pixels)?;

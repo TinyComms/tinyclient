@@ -1,16 +1,15 @@
-//! The picture being watched. mediad writes each frame as a JPEG (pixels would not fit through
-//! chatd's frames, which also carry every other change), and each gets a path of its own. Drawn
-//! by path, GPUI keeps every one of them until told otherwise, as much as 37 MB a second at
-//! 720p. So a frame is read off the main thread into one [`RenderImage`], drawn by that image,
+//! The picture being watched. mediad writes each frame's pixels to a file (they would not fit
+//! through chatd's frames, which also carry every other change): a received one to a slot of a
+//! ring file, my own preview and a phone's as a JPEG of its own. Drawn by path, GPUI would keep
+//! every one of them until told otherwise. So a frame is read off the main thread into one [`RenderImage`], drawn by that image,
 //! and let go of as soon as the next one is in. A frame that comes while one is being read is
 //! only remembered, so a window that cannot keep up skips frames and does not queue them.
 
+use crate::gui::playing::decode_video_frame;
 use crate::gui::state::Shell;
 use gpui::{Context, RenderImage};
-use image::RgbaImage;
 use protocol::{Call, PictureKind};
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::Arc;
 
 /// What the picture's frames are doing, whatever `I` holds a frame.
@@ -59,7 +58,7 @@ impl<I> Feed<I> {
     /// A read finished. What comes back is the frame it replaced, or itself if nobody wants it
     /// any more, and the next file to read.
     fn landed(&mut self, generation: u64, image: Option<I>) -> (Option<I>, Option<(u64, String)>) {
-        // The user can stop and resume (or change sources) while a JPEG is being decoded.
+        // The user can stop and resume (or change sources) while a frame is being read.
         // A completion from the previous feed must not paint over the new one.
         if self.reading != Some(generation) {
             return (image, None);
@@ -88,24 +87,6 @@ impl<I> Feed<I> {
         self.reading = Some(newest.0);
         Some(newest)
     }
-}
-
-/// A JPEG as the BGRA GPUI draws.
-fn bgra(jpeg: &[u8]) -> Option<RgbaImage> {
-    let mut pixels = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
-        .ok()?
-        .into_rgba8();
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Some(pixels)
-}
-
-/// One frame from its file. mediad removes a file once the next is written, so one the window
-/// fell behind on may be gone, and the newer one is on its way.
-fn frame(path: &Path) -> Option<Arc<RenderImage>> {
-    let pixels = bgra(&std::fs::read(path).ok()?)?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
 /// Which of the three feeds: the picture being watched, my own camera, or my own share.
@@ -206,7 +187,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let image = cx
                 .background_executor()
-                .spawn(async move { frame(Path::new(&path)) })
+                .spawn(async move { decode_video_frame(&path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(feed) = this.call_state.feeds.get_mut(&key) else {
@@ -233,7 +214,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let image = cx
                 .background_executor()
-                .spawn(async move { frame(Path::new(&path)) })
+                .spawn(async move { decode_video_frame(&path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let (gone, next) = this.feed_of(which).landed(generation, image);
@@ -324,19 +305,13 @@ mod tests {
 
     #[test]
     fn a_jpeg_arrives_as_bgra() {
-        let mut jpeg = Vec::new();
-        let red = image::RgbImage::from_pixel(16, 16, image::Rgb([250, 0, 0]));
-        red.write_to(
-            &mut std::io::Cursor::new(&mut jpeg),
-            image::ImageFormat::Jpeg,
-        )
-        .unwrap();
-        let pixels = bgra(&jpeg).unwrap();
-        let pixel = pixels.get_pixel(8, 8).0;
-        assert!(
-            pixel[2] > 200 && pixel[0] < 60,
-            "red is in the third byte: {pixel:?}"
-        );
-        assert!(bgra(b"not a jpeg").is_none());
+        let path = std::env::temp_dir().join(format!("tinyclient-feed-{}.jpg", std::process::id()));
+        image::RgbImage::from_pixel(16, 16, image::Rgb([250, 0, 0])).save(&path).unwrap();
+        let frame = decode_video_frame(path.to_str().unwrap()).unwrap();
+        let pixel = &frame.as_bytes(0).unwrap()[..4];
+        assert!(pixel[2] > 200 && pixel[0] < 60, "red is in the third byte: {pixel:?}");
+        std::fs::write(&path, b"not a jpeg").unwrap();
+        assert!(decode_video_frame(path.to_str().unwrap()).is_none());
+        let _ = std::fs::remove_file(path);
     }
 }

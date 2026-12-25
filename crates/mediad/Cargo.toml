@@ -39,6 +39,8 @@ str0m = { version = "=0.24.1", default-features = false, features = ["rust-crypt
 # Readiness on the call's UDP socket and its ICE-TCP streams. No runtime; already in the tree
 # through chatd's tokio.
 mio = { version = "1", features = ["os-poll", "net"] }
+# Room in the call's socket for a share's bursts. Already in the tree through tokio.
+socket2 = "0.6"
 # Reading voice messages and audio files for `--play`: the containers (Ogg, WebM, MP4, WAV) and
 # every codec but Opus, which goes to the libopus above. Pure Rust, so no system library and
 # the same on every platform; it lives here so neither the window nor chatd links a codec.

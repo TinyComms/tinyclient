@@ -92,6 +92,9 @@ pub(crate) type Devices = (Option<String>, Option<String>);
 #[derive(Default)]
 pub struct Controls {
     pub(crate) video_stats: Mutex<crate::video_stats::Meter>,
+    /// Wakes the call's loop for an encoded frame, where the loop has one. Without, the frame
+    /// waits for the loop's next packet or tick.
+    pub(crate) frame_ready: std::sync::OnceLock<mio::Waker>,
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
     /// chatd closed our stdin.

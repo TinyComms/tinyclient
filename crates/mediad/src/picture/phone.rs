@@ -85,7 +85,7 @@ fn encode(coded: &mut Coded, planes: &Planes, key: bool) -> Result<Encoded, Stri
     if bytes.is_empty() {
         return Err(CODEC_LATER.to_owned());
     }
-    Ok(Encoded { bytes, key })
+    Ok(Encoded { bytes, key, at: None })
 }
 
 /// The encoders and the captures of what a call sends. Built on the first picture.

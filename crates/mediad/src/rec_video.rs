@@ -139,7 +139,7 @@ pub fn run(path: PathBuf, input: Option<String>) -> io::Result<()> {
     record(path, told, name, |at, key| {
         let rgba = cam.grab()?;
         let square = crop_square(&rgba)?;
-        let planes = picture::i420(&square.pixels, square.width, square.height, ROUND_SIDE, ROUND_SIDE, square.bgra);
+        let planes = std::sync::Arc::new(picture::i420(&square.pixels, square.width, square.height, ROUND_SIDE, ROUND_SIDE, square.bgra));
         let encoded = encoder.encode(&planes, at, key)?;
         let preview = picture::rgb(&planes);
         Ok(Some(Shot { annex: encoded.bytes, preview }))
