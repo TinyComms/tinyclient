@@ -47,7 +47,7 @@ jobs:
 
   windows:
     if: github.event_name == 'push' || inputs.announce == ''
-    runs-on: [self-hosted, windows, x64, tinycomms, tinyclient]
+    runs-on: windows-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
