@@ -324,19 +324,14 @@ from any conversation. The OS then applies Focus, its own mute and the app's sou
 
 ### The sounds
 
-- Five message sounds: "Pebble", "Drop", "Tap", "Chime", "Glass". Two rings: "Soft ring",
-  "Classic ring". Synthesised by a script in the repo (sine and FM with short envelopes), so the
-  licence is ours and they can be rebuilt.
-- Message sounds at most 0.5 s, peak −14 dBFS, no energy under 300 Hz (laptop speakers) and
-  none above 6 kHz (not shrill). Rings at most 4 s, peak −10 dBFS.
-- CAF, IMA4, mono, 22.05 kHz, since nothing in them is above 6 kHz: about 11.7 KB a second.
-  The seven files are 114 KB (`packaging/sounds`, rendered by `packaging/sounds/render.sh`). At
-  44.1 kHz the 8 s of rings alone would pass the 160 KB budget.
-- The ring stops when the notification is withdrawn (caller gave up, answered elsewhere,
-  declined). A 4 s cap keeps an unwithdrawable sound short. A longer looping ring is Later,
-  after checking that `removeDeliveredNotifications` cuts a playing sound.
-- Cues are generated, not stored: at 100 % of S10 a cue peaks at −20 dBFS, under normal speech,
-  so a cue never covers a voice.
+- What they are, note by note, and the rules they keep: design 09 §8. In short: one warm family, each
+  ringing out to silence, all as loud as each other.
+- Rendered by a script in the repo (`packaging/sounds/synth_ui.py`), so the licence is ours and
+  they can be rebuilt. Felt, Grove and Mist are recordings.
+- macOS also carries seven of them as CAF files for the notification itself: 122 KB of 160 KB.
+- A ring stops when the notification is withdrawn (caller gave up, answered elsewhere, declined).
+- Cues sit under speech at the default 50 % of S10, about 5 dB lower than a voice. At 100 % they
+  are about as loud as one.
 
 ### Volume
 
@@ -510,7 +505,7 @@ notification delivered by the system, read with `log stream --predicate 'subsyst
 - S2 to S4: the posted sound is one of Pebble, Drop, Tap, Chime, Glass, the two rings, or None. "System alert sound" is not a choice in 0.2.35.
 - S5 and S6: not in 0.2.35. No Settings row or conversation-side control was found that writes them. chatd will honor a stored account or conversation sound if one exists.
 - S7 to S9: each off, cause the event: no cue frames; on, exactly one cue of the right kind.
-- S10: at 0 % a cue produces silent frames; at 100 % its peak is −20 dBFS ±1 dB in the mix log.
+- S10: at 0 % a cue produces silent frames; at 100 % it plays as mastered (design 09 §8).
 - S11: press: the sound plays once on the alert device (`AudioObjectGetPropertyData` on the
   playing device equals the system output device); after 2 s the shell has no audio unit.
 - S12: with V2 set to a USB device, press: mediad opens that device, plays, exits within 3 s.

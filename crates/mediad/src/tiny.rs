@@ -29,7 +29,7 @@
 //! A path that dies is noticed from what comes back, not from voice: see [`SILENT`].
 
 use crate::audio::{level, Audio};
-use crate::cue::Playing;
+use crate::cue::Clip;
 use crate::framing::Conn;
 use crate::hear::{Ear, Limiter};
 use crate::media::{self, announce, finish_cue, listen, mixdown, Devices, Gate, Send, Stream, MICROPHONE_DENIED};
@@ -840,7 +840,7 @@ struct Call {
     slots: HashMap<String, Slot>,
     ticks: u64,
     levels: (u8, u8),
-    cue: Option<Playing>,
+    cues: Vec<Clip>,
     processor: Processor,
     limiter: Limiter,
     meter: Meter,
@@ -1758,7 +1758,7 @@ impl Call {
                 }
             }
         }
-        mixdown(&mix, &self.controls, &mut self.cue, audio, &mut self.processor, &mut self.limiter)
+        mixdown(&mix, &self.controls, &mut self.cues, audio, &mut self.processor, &mut self.limiter)
     }
 
     /// The 20 ms of a call whose devices are open. False when the call cannot go on.
@@ -1892,7 +1892,7 @@ impl Call {
             out::send(&MediaResponse::Speaking { user_id: self.user_id.clone(), speaking: false });
         }
         if let Some(audio) = &mut self.audio {
-            finish_cue(&self.controls, &mut self.cue, audio);
+            finish_cue(&self.controls, &mut self.cues, audio);
         }
         for (mid, slot) in &mut self.slots {
             slot.stream.log_playout(&format_args!("slot {mid}"), true);
@@ -1973,7 +1973,7 @@ pub fn run(link: Link, user_id: String, controls: Arc<Controls>) {
         slots: HashMap::new(),
         ticks: 0,
         levels: (0, 0),
-        cue: None,
+        cues: Vec::new(),
         processor: Processor::new(),
         limiter: Limiter::default(),
         meter: Meter::own_path(CallPath::Unknown),

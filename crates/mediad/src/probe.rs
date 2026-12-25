@@ -10,7 +10,7 @@
 //! turned on.
 
 use crate::audio::{level, Audio};
-use crate::cue::Playing;
+use crate::cue::Clip;
 use crate::permission::{microphone as microphone_access, Microphone};
 use crate::process::Processor;
 use crate::session::Controls;
@@ -57,7 +57,7 @@ pub fn run() {
     let (mut want_input, mut want_output) = (None, None);
     let mut metering: Option<Instant> = None;
     let (mut microphone, mut speaker): (Option<Audio>, Option<Audio>) = (None, None);
-    let mut playing: Option<Playing> = None;
+    let mut playing: Option<Clip> = None;
     let mut processor = Processor::new();
     let mut loopback = false;
     let mut drained = Instant::now();
@@ -145,7 +145,7 @@ pub fn run() {
         }
 
         if let Some(cue) = controls.take_cue() {
-            playing = Some(Playing::new(cue, f32::from(controls.tuning().cues.min(100)) / 100.));
+            playing = Some(Clip::cue(cue, controls.tuning().cues));
         }
         if let Some(cue) = &mut playing {
             play = true;

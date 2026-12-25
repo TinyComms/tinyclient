@@ -34,7 +34,7 @@
 //!      so large group voice chats stay bounded, and joins muted by default.
 
 use crate::audio::{level, Audio};
-use crate::cue::Playing;
+use crate::cue::Clip;
 use crate::hear::Limiter;
 use crate::media::{self, announce, finish_cue, listen, mixdown, Devices, Gate, Send as GateSend, Stream};
 use crate::opus::{Decoder as OpusDecoder, Encoder};
@@ -610,7 +610,7 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
     let mut processor = Processor::new();
     let mut limiter = Limiter::default();
     let mut meter = Meter::new(CallPath::Udp);
-    let mut cue: Option<Playing> = None;
+    let mut cues: Vec<Clip> = Vec::new();
     let mut video = Video::new(controls.clone());
     let mut sending_camera = false;
     let mut sending_share = false;
@@ -943,7 +943,7 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
         if let Some(speaking) = remote_stream.hear(loud) {
             out::send(&MediaResponse::Speaking { user_id: join.peer_id.clone(), speaking });
         }
-        let output_level = mixdown(&mix, &controls, &mut cue, &mut audio, &mut processor, &mut limiter);
+        let output_level = mixdown(&mix, &controls, &mut cues, &mut audio, &mut processor, &mut limiter);
         levels = (levels.0.max(input_level), levels.1.max(output_level));
 
         if ticks % 5 == 0 && controls.metering() {
@@ -956,7 +956,7 @@ pub fn run_direct(join: TelegramCallJoin, controls: Arc<Controls>) {
         }
     }
 
-    finish_cue(&controls, &mut cue, &mut audio);
+    finish_cue(&controls, &mut cues, &mut audio);
 }
 
 // ---------------------------------------------------------------------------
@@ -1627,7 +1627,7 @@ pub fn run_group(mut link: GroupLink, user_id: String, controls: Arc<Controls>) 
     let mut processor = Processor::new();
     let mut limiter = Limiter::default();
     let mut meter = Meter::new(CallPath::Udp);
-    let mut cue: Option<Playing> = None;
+    let mut cues: Vec<Clip> = Vec::new();
 
     let mut ssrc_map: HashMap<u32, String> = HashMap::new();
     // The participant SSRC each audio receive m-line expects, by its place in `recv_mids`.
@@ -2011,7 +2011,7 @@ pub fn run_group(mut link: GroupLink, user_id: String, controls: Arc<Controls>) 
                 }
             }
         }
-        let output_level = mixdown(&mix, &controls, &mut cue, audio_ref, &mut processor, &mut limiter);
+        let output_level = mixdown(&mix, &controls, &mut cues, audio_ref, &mut processor, &mut limiter);
         levels = (levels.0.max(input_level), levels.1.max(output_level));
 
         if ticks % 5 == 0 && controls.metering() {
@@ -2025,7 +2025,7 @@ pub fn run_group(mut link: GroupLink, user_id: String, controls: Arc<Controls>) 
     }
 
     if let Some(mut audio_ref) = audio {
-        finish_cue(&controls, &mut cue, &mut audio_ref);
+        finish_cue(&controls, &mut cues, &mut audio_ref);
     }
 }
 
@@ -2125,7 +2125,7 @@ pub fn run_rtmp_viewer(channel_id: String, controls: Arc<Controls>) {
     video.watch_slot(0, false);
     let mut processor = Processor::new();
     let mut limiter = Limiter::default();
-    let mut cue: Option<Playing> = None;
+    let mut cues: Vec<Clip> = Vec::new();
     let mut opus_queue: VecDeque<Vec<u8>> = VecDeque::new();
     let mut tick_at = Instant::now() + TICK;
 
@@ -2179,10 +2179,10 @@ pub fn run_rtmp_viewer(channel_id: String, controls: Arc<Controls>) {
                 }
             }
         }
-        let _ = mixdown(&mix, &controls, &mut cue, &mut audio, &mut processor, &mut limiter);
+        let _ = mixdown(&mix, &controls, &mut cues, &mut audio, &mut processor, &mut limiter);
     }
 
-    finish_cue(&controls, &mut cue, &mut audio);
+    finish_cue(&controls, &mut cues, &mut audio);
 }
 
 fn next_tick(tick_at: Instant, now: Instant) -> Instant {

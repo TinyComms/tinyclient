@@ -168,7 +168,7 @@ pub fn run() -> Result<(), String> {
 
     let bytes = std::fs::read(&sink).unwrap_or_default();
     let mut tail = bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>();
-    let start = tail.len().saturating_sub(24_000);
+    let start = tail.len().saturating_sub(60_000);
     tail.drain(..start);
     let peak = tail.iter().map(|sample| sample.saturating_abs()).max().unwrap_or(0);
     let _ = std::fs::remove_dir_all(&dir);

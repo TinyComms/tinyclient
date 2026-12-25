@@ -267,46 +267,49 @@ Per-conversation settings live with the conversation and are mirrored in Sounds 
 
 ## 8. The sounds
 
-All are generated from code by one synthesiser, so the licence is the repository's (MIT): no samples, no third-party presets, no fonts of sounds. The synthesiser is `mediad`'s cue module: sine and two-operator FM voices, ADSR envelopes, a 4-pole (two 2-pole sections) 300 Hz high-pass and 6 kHz low-pass, all deterministic; one 2-pole section let Chime's upper FM sidebands through at 2 %. `cargo run -p mediad --example sounds -- <dir>` renders the seven bundled sounds to WAV; `afconvert -f caff -d ima4 -c 1` encodes them; `packaging/sounds/render.sh` does both. The CAF files are committed in `packaging/sounds` as `tinyclient-<name>.caf`, prefixed so they cannot collide with system sounds, and go into the app's Resources when notifications post them. A macOS test (`crates/mediad/tests/sounds.rs`) renders the WAVs again and compares their SHA-256 to `packaging/sounds/SHA256SUMS`, so the files cannot drift from the code; other platforms' maths libraries may round a sample differently. Nothing is rendered at build time. The three sounds added later (Marimba, Bell, Ripple) and every file a person adds are played by chatd through `mediad --sound`, not by a notification, so no file is committed for them.
+All but three are rendered by one script, `packaging/sounds/synth_ui.py`, so the licence is the repository's (MIT): no samples, no third-party presets. Felt, Grove and Mist are recordings (`packaging/sounds/notification-presets.md`) put in the same room at the same level. The files are 48 kHz stereo Vorbis in `crates/mediad/assets/sounds`, compiled into mediad and played as mastered: mediad does not scale, filter or trim them.
 
-**Rate and size.** Every sound is 22.05 kHz mono IMA4, about 11.7 KB a second, because nothing is above 6 kHz. Correction to the product doc: at 44.1 kHz the 8 s of rings alone are about 187 KB, past the 160 KB budget. At 22.05 kHz, with afconvert's padding and info chunks stripped, the seven files total 114 KB.
+They are one family: soft mallets on tuned bars, in one small room, in D pentatonic. Something arriving rises, something leaving falls, a switch is a short damped tap. Four rules make them pleasant, and the script and `mediad::cue`'s tests hold every file to them:
 
-**Message and mention sounds.** At most 0.5 s, peak −14 dBFS, 300 Hz to 6 kHz. Rendered to a −14.5 dBFS ceiling, since IMA4 lifts a peak by up to 0.4 dB, and to an average of −32 dBFS (RMS) ±2 dB, so changing sound does not change loudness. A test decodes the committed files and checks peak and band on what plays. They differ by contour, not only timbre, so each is recognisable on a laptop speaker.
+- **It rings out.** Each note decays to silence by itself, over at least 80 ms from 20 to 45 dB under its loudest moment. A note cut off while it is still loud is what makes a sound cheap.
+- **It is warm.** Fundamentals from 250 Hz to 1.3 kHz carry it; what is above 3 kHz is at least 25 dB under the whole.
+- **It is levelled by loudness, not by peak.** The loudest 100 ms (BS.1770) of a message or a ring is −17 LUFS and of a call cue −16 to −18, so changing the sound does not change how loud it is. The ring back is 3 dB lower, a viewer's cue 3 to 4, a push-to-talk key 8. No peak is above −6 dBFS.
+- **Nothing clicks.** A cue that starts while another rings fades the older one out over 40 ms. Hanging up waits at most 400 ms for the last cue, fades what is left, and lets the speaker's cushion empty before the device closes.
 
-| Name | Character | Recipe | Length |
-|---|---|---|---|
-| Pebble (default) | soft, low | One sine at E5 (659 Hz) with a −12 dB octave partial; 5 ms attack, exponential decay to −60 dB at 300 ms; pitch falls 3% | 0.35 s |
-| Drop | round, falling | Sine gliding 1,200 → 620 Hz over 60 ms, then 160 ms decay | 0.25 s |
-| Tap | dry, short | FM, carrier 1,000 Hz, ratio 1.41, index 2 → 0 over 30 ms; 2 ms attack, 90 ms decay | 0.12 s |
-| Chime | bright, two notes | FM bell, ratio 1:3.5, index 1.5 → 0.2; G5 then C6 (784, 1,047 Hz) 90 ms apart, each decaying over 350 ms | 0.5 s |
-| Glass | clear, high | Sine A6 (1,760 Hz) plus an inharmonic partial at 2.76× (4,858 Hz, −10 dB), 3 ms attack, 400 ms decay | 0.45 s |
-| Marimba | warm, wooden | FM at E5 then B5, ratio 4 with the index closing 0.9 → 0.08 over 250 ms, 2 ms attack, 260 ms decay; the second note lands under the first's tail | 0.42 s |
-| Bell | deep, ringing | FM bell at A5, ratio 1.41, index 1.6 → 0.1 over 500 ms, over a quiet octave hum and a twelfth; 4 ms attack, 550 ms decay | 0.5 s |
-
-Marimba, Bell and Ripple have no committed file: chatd plays them through `mediad --sound`, so they
-are heard on every platform, including macOS, where the notification is posted silent for them.
-
-**Rings.** At most 4 s, peak −10 dBFS (rendered to −10.5), 300 Hz to 6 kHz, not looped by the
-notification itself (product: until withdrawal is proven to cut a playing sound). An incoming ring
-is repeated by chatd with a 1.5 s breath until it stops; the ring back repeats S4 with 2 s.
-
-| Name | Character | Recipe |
+| Message sound | Character | Recipe |
 |---|---|---|
-| Soft ring (default) | two gentle rises | C5, E5, G5 (523, 659, 784 Hz) sines 120 ms apart, each 10 ms attack and 600 ms decay; the rise at 0.0 and again at 2.0 s; silence to 4.0 s |
-| Classic ring | a phone, quieter | 440 + 480 Hz, amplitude-modulated at 20 Hz with 60% depth (a trill, not a buzz); bursts of 1.0 s at 0.0 and 2.0 s, 30 ms fades; 4.0 s |
-| Ripple | three soft drops | FM pings at A5, E5 and A4, 0.55 s apart, each with a 2.76× water partial and a 2.2 s decay; no file, played by chatd |
+| Pebble (default) | soft, low | Mallet, A4 lightly then D5, 62 ms apart |
+| Drop | round, falling | A round tone falling a fifth to B4, and its echo |
+| Tap | dry, short | One damped mallet, D5 |
+| Chime | bright, two notes | Glass, A5 then D6 |
+| Glass | clear, high | Glass, E6 over a quiet A5 |
+| Marimba | warm, wooden | Mallet, D4 A4 D5 |
+| Bell | deep, ringing | Bell at A4 over its hum |
 
-**In-call cues.** Not files: generated in mediad's mix at call time, peak −20 dBFS at 100 % of S10, so a cue sits under speech. 10 ms raised-cosine fades so nothing clicks.
-
-| Cue | Recipe | Length |
+| Ring | Character | Recipe |
 |---|---|---|
-| Someone joins / leaves | Two sines, E5 → A5 (659 → 880 Hz) / A5 → E5, 90 ms each | 180 ms |
-| I mute / unmute | One tick, sine 440 / 880 Hz, 60 ms decay | 60 ms |
-| I deafen / undeafen | Two ticks, one after the other (60 ms each), 440 / 880 Hz | 120 ms |
-| Connection lost / back | Two sines, A4 → E4 (440 → 330 Hz) / E4 → A4, 125 ms each | 250 ms |
-| Test sound (S12) | The join cue | 180 ms |
+| Soft ring (default) | two gentle rises | A4 D5 F#5 D5, then B4 D5 A5 F#5, over a pad; 3.2 s |
+| Classic ring | a phone, quieter | Two short glass trills, E5 and A5; 3.2 s |
+| Ripple | three soft drops | A5, E5, A4, each with its echo, in a larger room; 3.2 s |
+| Ring back | calmer than a ring | D4 A4 E5, then D4 A4 D5 more quietly; 3.6 s |
 
-Acceptance for the set, by unit test on the WAVs: lengths and peaks within the limits; under 1% of energy below 300 Hz or above 6 kHz; total CAF size under 160 KB.
+A ring is one bar and loops without a gap until chatd stops it.
+
+| Cue | Recipe |
+|---|---|
+| Someone joins / leaves | A4 → D5 over a breath of F#4 / D5 → A4, softer |
+| I am moved / put out | A4 B4 E5 across the room / D5 A4 D4 |
+| I mute / unmute | Damped taps, A4 → E4 / E4 → A4 |
+| I deafen / undeafen | Three damped taps, A4 E4 B3 / B3 E4 B4 |
+| Connection lost / back | A4 → F4, outside the key / F4 A4 D5, home again |
+| Screen share starts / stops | D4 A4 D5 F#5, opening wide / F#5 D5 A4 |
+| Camera on / off | Glass, B4 → F#5 / F#5 → B4 |
+| Viewer joins / leaves | Glass, quieter, E5 → A5 / A5 → E5 |
+| Push-to-talk on / off | One very short tap, A4 / E4 |
+| Recording started | Bell at A4, twice |
+| Test sound (S12) | The join cue |
+
+**macOS.** Seven message sounds and rings also ride the notification, so Focus and the alert device apply to them: `packaging/sounds/tinyclient-<name>.caf`, 22.05 kHz mono IMA4, 122 KB of a 160 KB budget. `cargo run -p mediad --example sounds -- bundle packaging/sounds` makes them from the Vorbis files; a macOS test compares their hashes to `packaging/sounds/SHA256SUMS`. The rest are played by chatd through `mediad --sound`, as all are on Windows and Linux.
 
 ## 9. Motion
 

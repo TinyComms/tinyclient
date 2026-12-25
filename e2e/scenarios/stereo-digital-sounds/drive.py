@@ -8,10 +8,15 @@ outputs:
      (`L != R`, stereo difference energy > 0), clean amplitude, and click-free loop boundaries.
      (Fails on base `main`, where `alert::render` duplicates mono into both channels so L == R.)
   2. `soft_ring --repeat 0 --for 7` streams 2+ full cycles via chunked streaming without truncating.
+  3. The message sounds, and the join, leave and mute cues as a call plays them at the default
+     volume, ring out to silence and are as loud as each other. (Fails where a note is cut off
+     while still loud, or where a cue is 10 dB under a message.)
 
 Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR.
 """
 
+import json
+import math
 import os
 import struct
 import subprocess
@@ -70,6 +75,39 @@ def run_sound(binary, args, sink_path, timeout_s=20):
         return None, "timeout"
 
 
+def run_cue(binary, cue, sink_path):
+    """Plays one call cue at the default 50 %, the way chatd's "Play test sound" asks for it."""
+    env = os.environ.copy()
+    env["TINYCLIENT_MEDIAD_AUDIO"] = "null"
+    env["TINYCLIENT_MEDIAD_SINK"] = sink_path
+    tune = {"media": "tune", "voice": 100, "gate": 25, "cues": 50, "joins": True, "mine": True, "connection": True}
+    kwargs = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+    proc = subprocess.Popen([binary, "test"], env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+    try:
+        for request in (tune, {"media": "cue", "cue": cue}):
+            body = json.dumps(request).encode()
+            proc.stdin.write(struct.pack(">I", len(body)) + body)
+            proc.stdin.flush()
+        # It leaves by itself a moment after the cue.
+        return proc.wait(timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        proc.kill()
+        return None
+
+
+def ringing(path):
+    """The loudest 100 ms in dBFS, and the seconds it takes to fall from 20 to 45 dB under its peak."""
+    data = open(path, "rb").read()
+    samples = struct.unpack("<%dh" % (len(data) // 2), data[: len(data) // 2 * 2])
+    power = [sum(s * s for s in samples[at : at + 480]) / 480 / 32768.0**2 for at in range(0, len(samples) - 480, 480)]
+    if not power or max(power) == 0:
+        return -99.0, 0.0
+    db = [10 * math.log10(p / max(power) + 1e-12) for p in power]
+    last = lambda under: max(i for i, level in enumerate(db) if level > -under) * 0.005
+    loudest = max(sum(power[at : at + 20]) / 20 for at in range(max(1, len(power) - 19)))
+    return 10 * math.log10(loudest), last(45) - last(20)
+
+
 def analyze_stereo_pcm(path):
     data = open(path, "rb").read()
     frame_count = len(data) // 4
@@ -114,7 +152,7 @@ def main():
         ("ringback", 2.5, 5.0, 5.0),
         ("classic_ring", 2.5, 5.0, 5.0),
         ("ripple", 2.5, 5.0, 5.0),
-        ("pebble", 0.10, 0.60, 0.5),
+        ("pebble", 0.10, 0.80, 0.5),
     ]:
         sink = os.path.join(OUT, f"{word}.pcm")
         code, err = run_sound(binary, [word, "100"], sink, timeout_s=15)
@@ -143,6 +181,13 @@ def main():
             f"soft_ring --repeat 0 streams multiple stereo cycles without truncation ({frames / RATE:.2f}s vs 1x={one / RATE:.2f}s)",
             ok,
         )
+
+    # Every one as a person hears it at the default volumes: 70 % for a message, 50 % in a call.
+    for name, cue in [("pebble", None), ("chime", None), ("joined", True), ("left", True), ("muted", True)]:
+        sink = os.path.join(OUT, f"heard_{name}.pcm")
+        code = run_cue(binary, name, sink) if cue else run_sound(binary, [name, "70"], sink)[0]
+        loud, out = ringing(sink) if code == 0 and os.path.isfile(sink) else (-99.0, 0.0)
+        step(f"{name} rings out and is easy to hear (code={code}, {loud:.1f} dBFS, {out:.2f}s from -20 to -45 dB)", loud > -28 and out >= 0.08)
 
     return 1 if FAILED else 0
 

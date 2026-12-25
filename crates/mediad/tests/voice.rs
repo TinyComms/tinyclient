@@ -945,7 +945,7 @@ fn mute_sends_a_trail_of_silence_and_then_nothing_and_deafen_plays_nothing() {
 }
 
 #[test]
-fn a_mute_is_heard_as_one_quiet_cue_at_the_chosen_volume_and_not_at_all_when_switched_off() {
+fn a_mute_is_heard_as_one_cue_at_the_chosen_volume_and_not_at_all_when_switched_off() {
     let mut fake = Fake::new();
     let played_to = sink("cues");
     let mut mediad = Mediad::start("null", Some(&played_to));
@@ -958,16 +958,17 @@ fn a_mute_is_heard_as_one_quiet_cue_at_the_chosen_volume_and_not_at_all_when_swi
     sleep(Duration::from_millis(200));
 
     assert_eq!(mediad.ask(MediaRequest::Audio { muted: true, deafened: false }), MediaResponse::Done);
-    sleep(Duration::from_millis(300));
+    sleep(Duration::from_millis(900));
     // S8 off: unmuting is silent. The test sound still plays, at half the volume.
     assert_eq!(mediad.ask(MediaRequest::Tune(Tuning { mine: false, cues: 50, ..loud })), MediaResponse::Done);
     assert_eq!(mediad.ask(MediaRequest::Audio { muted: false, deafened: false }), MediaResponse::Done);
     sleep(Duration::from_millis(300));
     assert_eq!(mediad.ask(MediaRequest::Cue { cue: Cue::Test }), MediaResponse::Done);
-    sleep(Duration::from_millis(400));
+    sleep(Duration::from_millis(1400));
     assert_eq!(mediad.hang_up().0.code(), Some(0));
 
-    // Sounds are where nothing is silent; the null microphone and no peer leave only cues.
+    // Sounds are where nothing is silent, 100 ms apart: a decay dips under the threshold and back.
+    // The null microphone and no peer leave only cues.
     let pcm = played(&played_to);
     let mut heard: Vec<(usize, usize, i16)> = Vec::new();
     for (at, sample) in pcm.iter().enumerate() {
@@ -975,7 +976,7 @@ fn a_mute_is_heard_as_one_quiet_cue_at_the_chosen_volume_and_not_at_all_when_swi
             continue;
         }
         match heard.last_mut() {
-            Some((_, end, peak)) if at - *end < 960 => {
+            Some((_, end, peak)) if at - *end < 2 * 4_800 => {
                 *end = at;
                 *peak = (*peak).max(sample.saturating_abs());
             }
@@ -985,11 +986,13 @@ fn a_mute_is_heard_as_one_quiet_cue_at_the_chosen_volume_and_not_at_all_when_swi
     assert_eq!(heard.len(), 2, "the mute cue and the test sound, nothing for the unmute: {heard:?}");
     let db = |peak: i16| 20. * (f64::from(peak) / 32767.).log10();
     let (mute, test) = (heard[0], heard[1]);
-    assert!((db(mute.2) + 20.).abs() < 1., "at 100 % a cue peaks at -20 dBFS, not {}", db(mute.2));
-    assert!((db(test.2) + 26.).abs() < 1., "at 50 % it is 6 dB lower, not {}", db(test.2));
-    // Stereo: twice the samples of the 140 ms double-click mute cue and of the 260 ms test cue.
-    assert!((mute.1 - mute.0) <= 2 * 48 * 150, "the mute cue lasts {} samples", mute.1 - mute.0);
-    assert!((test.1 - test.0) > 2 * 48 * 150, "the test sound lasts {} samples", test.1 - test.0);
+    let mastered = |cue| mediad::cue::cue_stereo(cue, 48_000).iter().fold(0f32, |peak, s| peak.max(s.abs()));
+    let full = |cue| 20. * f64::from(mastered(cue)).log10();
+    assert!((db(mute.2) - full(Cue::Muted)).abs() < 1., "at 100 % a cue plays as mastered, not at {}", db(mute.2));
+    assert!((db(test.2) - full(Cue::Test) + 6.).abs() < 1., "at 50 % it is 6 dB lower, not {}", db(test.2));
+    // Stereo: twice the samples of the mute's half second and of the longer test sound.
+    assert!((mute.1 - mute.0) <= 2 * 48 * 550, "the mute cue lasts {} samples", mute.1 - mute.0);
+    assert!((test.1 - test.0) > 2 * 48 * 550, "the test sound lasts {} samples", test.1 - test.0);
     let _ = std::fs::remove_file(played_to);
 }
 

@@ -1,6 +1,5 @@
 //! `mediad --sound <word> <percent> [speaker] [--repeat <gap ms>] [--for <seconds>]`: one
-//! notification sound, once or ringing, for chatd. A bundled sound is rendered from
-//! `cue::sound` at the device rate, the same code the bundled files are rendered from, so
+//! notification sound, once or ringing, for chatd. A bundled sound is compiled in (`cue`), so
 //! nothing is read from disk. A custom sound (`custom:<id>`) is decoded from the user's sounds
 //! directory. The process exits when it has played, when chatd kills it (a ring that stopped),
 //! or at the limit a repeating sound is given.
@@ -23,7 +22,8 @@ use std::time::{Duration, Instant};
 
 /// The longest sound a picker may add, in seconds.
 pub const LONGEST: f64 = 30.;
-/// The peak an imported file is brought to: the same ceiling a message sound has.
+/// The peak an imported file is brought to. Under a message sound's: recordings are denser, so
+/// louder at the same peak.
 const IMPORT_PEAK_DB: f64 = -14.;
 /// How much of a repeat is kept playing ahead: enough that a busy moment cannot leave a hole.
 const AHEAD: Duration = Duration::from_millis(500);
