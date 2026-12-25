@@ -543,8 +543,9 @@ fn a_send_naming_a_file_outside_where_the_user_picks_is_refused_before_anything_
         let asked = Request::Send { conversation: telegram.clone(), client_id: client_id.clone(), text: "look".to_owned(), reply_to: None, with: with_file(path) };
         let answer = chatd.ask(asked);
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let why = ["is not a file tinyclient can send.", "is in a folder that holds app data or passwords. Copy it somewhere else to send it."];
         assert!(
-            matches!(&answer, Response::Error { code: ErrorCode::Refused, detail } if detail == &format!("{name} is not a file tinyclient can send.")),
+            matches!(&answer, Response::Error { code: ErrorCode::Refused, detail } if why.iter().any(|why| detail == &format!("{name} {why}"))),
             "{path:?}: {answer:?}"
         );
         assert!(chatd.message(&telegram, &client_id).is_none(), "{path:?} stored nothing");
