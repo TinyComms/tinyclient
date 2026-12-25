@@ -680,7 +680,7 @@ fn the_test_sound_outside_a_call_plays_on_a_mediad_of_its_own_that_then_exits() 
     assert_eq!(mediads(), 1);
     until("the test mediad to exit", || mediads() == 0);
     std::env::remove_var("TINYCLIENT_MEDIAD_SINK");
-    assert!(pressed.elapsed() < Duration::from_secs(4), "{:?}", pressed.elapsed());
+    assert!(pressed.elapsed() < Duration::from_secs(3), "{:?}", pressed.elapsed());
     let bytes = std::fs::read(&played).unwrap();
     let peak = bytes.as_chunks::<2>().0.iter().map(|&pair| i16::from_le_bytes(pair).saturating_abs()).max().unwrap_or(0);
     let db = 20. * (f64::from(peak) / 32767.).log10();

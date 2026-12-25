@@ -21,8 +21,8 @@ use std::sync::mpsc::{channel, TryRecvError};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(20);
-/// Idle this long, the test is over. Well inside the 3 s the product allows.
-const IDLE: Duration = Duration::from_millis(1500);
+/// Idle this long, the test is over. With the test sound and [`DRAIN`], inside the 3 s the product allows.
+const IDLE: Duration = Duration::from_millis(750);
 /// A meter left on stops by itself.
 pub const METER_LIMIT: Duration = Duration::from_secs(30);
 /// How long the speaker stays open after a cue, for the device to play what it holds.
