@@ -1044,9 +1044,12 @@ pub(crate) fn finish_cue(controls: &Controls, cues: &mut Vec<Clip>, audio: &mut 
     }
     let until = Instant::now() + CUE_DRAIN;
     let (mut processor, mut limiter) = (Processor::new(), Limiter::default());
+    let mut next = Instant::now();
     let mut tick = |cues: &mut Vec<Clip>| {
         mixdown(&[0; FRAME_SAMPLES], controls, cues, audio, &mut processor, &mut limiter);
-        thread::sleep(TICK);
+        // The deadline is absolute, so a late wake shortens the next wait and the cue keeps time.
+        next += TICK;
+        thread::sleep(next.saturating_duration_since(Instant::now()));
     };
     while (!cues.is_empty() || controls.cue_waiting()) && Instant::now() < until {
         tick(cues);

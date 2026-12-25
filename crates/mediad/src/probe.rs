@@ -173,11 +173,13 @@ pub fn run() {
         } else if now - busy > IDLE {
             return;
         }
+        // A tick woken late is caught up, or the sound plays slowed down. A loaded Mac wakes this
+        // thread 100 ms late; much later than that the machine slept, and the time is let go.
         next += TICK;
-        let wait = next.saturating_duration_since(Instant::now());
-        if wait.is_zero() {
-            next = Instant::now();
+        let now = Instant::now();
+        if now > next + 10 * TICK {
+            next = now;
         }
-        std::thread::sleep(wait);
+        std::thread::sleep(next.saturating_duration_since(now));
     }
 }
