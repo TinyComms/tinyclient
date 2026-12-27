@@ -39,7 +39,7 @@ pub(in crate::gui) fn provider_words(provider: &str) -> (String, bool) {
 
 pub(in crate::gui::tiny) fn signin(shell: &Shell, facts: &Facts, window: &mut Window, cx: &mut Context<Shell>) -> AnyElement {
     let community = facts.community;
-    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head("Sign-in & account", "Manage your profile, display name, picture, passkeys, sessions, and account on this server."));
+    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head("Manage your profile, display name, picture, passkeys, sessions, and account on this server."));
     let (provider, unknown) = provider_words(&community.provider);
     let host = protocol::join_host(&community.origin);
     let groups = community.members.iter().filter(|member| member.joined_via.as_deref() == Some("groups")).count();
@@ -103,6 +103,7 @@ pub(in crate::gui::tiny) fn signin(shell: &Shell, facts: &Facts, window: &mut Wi
                         .px(px(14.))
                         .py(px(14.))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(12.))
                         .border_b_1()
@@ -116,7 +117,7 @@ pub(in crate::gui::tiny) fn signin(shell: &Shell, facts: &Facts, window: &mut Wi
                                 .on_click(cx.listener(|this, _, _, cx| this.tiny_pick_avatar(cx)))
                                 .child(Avatar::new(&facts.key(facts.me), &name, 48.).image_at(facts.picture(facts.me)).build()),
                         )
-                        .child(div().flex_1().min_w_0().flex().flex_col().child(div().type_title().text_color(theme::text()).child(name.clone())).child(
+                        .child(div().flex_1().min_w(px(180.)).flex().flex_col().child(div().type_title().text_color(theme::text()).child(name.clone())).child(
                             div().type_small().text_color(theme::text_soft()).child(if unknown {
                                 "Signed in through the server's provider".to_owned()
                             } else {

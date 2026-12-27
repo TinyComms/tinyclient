@@ -1749,6 +1749,11 @@ pub const CONTROL: f32 = 28.;
 pub const BRAND_MARK: f32 = 56.;
 /// Place rows: channels, servers, folders, menu items.
 pub const ROW_ONE: f32 = 28.;
+
+/// A pressable one-line row on a page: a thumb's height on a phone.
+pub fn row_one() -> f32 {
+    if super::phone::active() { super::phone::tokens::TOUCH } else { ROW_ONE }
+}
 /// Person rows inside a pane: members, switcher, a menu's header. Avatar 24.
 #[allow(dead_code)]
 pub const ROW_MID: f32 = 36.;

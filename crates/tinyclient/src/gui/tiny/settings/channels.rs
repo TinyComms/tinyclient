@@ -419,7 +419,7 @@ pub(in crate::gui::tiny) fn channels(shell: &Shell, facts: &Facts, window: &mut 
         .flex()
         .flex_col()
         .gap(px(24.))
-        .child(page_head("Channels", if facts.may.layout { "Channels and the categories that hold them. Drag to change the order." } else { "The server's channels." }));
+        .child(page_head(if facts.may.layout { "Channels and the categories that hold them. Drag to change the order." } else { "The server's channels." }));
     let mut tools = div().flex().items_center().gap(px(8.));
     if facts.may.make_room {
         let category = match &draft.sel {

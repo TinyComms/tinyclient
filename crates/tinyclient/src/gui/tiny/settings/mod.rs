@@ -324,13 +324,8 @@ impl Fields {
 }
 
 /// A page's title and the sentence under it.
-pub(in crate::gui::tiny) fn page_head(title: &'static str, about: &'static str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(div().type_headline().text_color(theme::text()).child(title))
-        .when(!about.is_empty(), |head| head.child(div().whitespace_normal().type_ui().text_color(theme::text_soft()).child(about)))
+pub(in crate::gui::tiny) fn page_head(about: &'static str) -> Div {
+    div().whitespace_normal().type_ui().text_color(theme::text_soft()).child(about)
 }
 
 /// A labelled section of a page.
@@ -822,7 +817,7 @@ impl Shell {
                     .into_any_element()
             };
             return div().flex().flex_col().items_start().gap(px(12.))
-                .child(page_head(shown.label(), "This list couldn't be refreshed."))
+                .child(page_head("This list couldn't be refreshed."))
                 .child(retry)
                 .into_any_element();
         }

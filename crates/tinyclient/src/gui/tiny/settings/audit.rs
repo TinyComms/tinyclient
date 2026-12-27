@@ -497,7 +497,7 @@ pub(in crate::gui::tiny) fn audit(shell: &Shell, facts: &Facts, window: &mut Win
     };
     let draft = &overlay.audit;
     let queries = community.has(TINY_FEATURE_AUDIT_QUERY);
-    let mut page = div().flex().flex_col().gap(px(20.)).child(page_head("Audit log", "What was done on this server, by whom, and why."));
+    let mut page = div().flex().flex_col().gap(px(20.)).child(page_head("What was done on this server, by whom, and why."));
     if queries {
         let person = draft.actor.as_ref().map_or("Anyone".to_owned(), |id| model::name_by_id(community, id));
         let kind = KINDS.iter().find(|(_, prefix)| *prefix == draft.kind).map_or("Everything", |(words, _)| *words);

@@ -56,7 +56,7 @@ pub(in crate::gui::tiny) fn privacy(shell: &Shell, facts: &Facts, window: &mut W
     let owner = tiny_setup::may_choose(community);
     let server = community.server.clone().unwrap_or_default();
     let about = if owner { "What this server keeps about its members. You can change it here." } else { "What this server keeps about its members. Only the owner can change it." };
-    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head("Privacy", about));
+    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head(about));
     if !owner {
         return page.child(section("What this server keeps").child(members_view(&server))).into_any_element();
     }

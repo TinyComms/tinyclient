@@ -280,7 +280,7 @@ pub(in crate::gui::tiny) fn roles(shell: &Shell, facts: &Facts, window: &mut Win
         return div().into_any_element();
     };
     let draft = &overlay.roles;
-    let mut page = div().flex().flex_col().gap(px(24.)).child(page_head("Roles", "Who can do what. A role higher in the list outranks those below it: drag to change the order."));
+    let mut page = div().flex().flex_col().gap(px(24.)).child(page_head("Who can do what. A role higher in the list outranks those below it: drag to change the order."));
     if !community.has(TINY_FEATURE_ROLES) {
         return page
             .child(kit::note("icons/info.svg", theme::text_faint(), "This server is older than roles: people are owners, admins or members. Update tinyserver for roles of your own."))

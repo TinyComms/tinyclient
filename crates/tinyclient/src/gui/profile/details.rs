@@ -1069,7 +1069,7 @@ fn conversation_about(
             sections = sections.child(
                 div()
                     .id("details-requests")
-                    .h(px(theme::ROW_ONE))
+                    .h(px(theme::row_one()))
                     .mt(px(if first { 12. } else { 8. }))
                     .mx(px(-8.))
                     .px(px(8.))
@@ -1316,7 +1316,7 @@ fn conversation_members(
             sections = sections.child(
                 div()
                     .id("details-members")
-                    .h(px(theme::ROW_ONE))
+                    .h(px(theme::row_one()))
                     .mx(px(-8.))
                     .px(px(8.))
                     .rounded(px(theme::R_CONTROL))
@@ -1445,7 +1445,7 @@ fn conversation_extras(mut body: Div, row: &Conversation, info: Option<&protocol
             let show_app = !tab.app.is_empty() && !tab.app.eq_ignore_ascii_case(&tab.name);
             let mut row = div()
                 .id(("details-tab", ix))
-                .h(px(theme::ROW_ONE))
+                .h(px(theme::row_one()))
                 .mx(px(-8.))
                 .px(px(8.))
                 .rounded(px(theme::R_CONTROL))
@@ -1486,7 +1486,7 @@ fn conversation_extras(mut body: Div, row: &Conversation, info: Option<&protocol
 fn invite_link_row(row: &Conversation, ix: usize, url: &str, can_revoke: bool, cx: &mut Context<InfoPane>) -> Div {
     let copy = url.to_owned();
     let mut line = div()
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .flex()
         .items_center()
         .gap(px(8.))
@@ -1519,7 +1519,7 @@ fn invite_link_row(row: &Conversation, ix: usize, url: &str, can_revoke: bool, c
 /// Approve and Deny, as a Signal group's requester has.
 fn join_request_row(ix: usize, request: &protocol::JoinRequest, conversation: &Key, cx: &mut Context<InfoPane>) -> Div {
     let mut line = div()
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .flex()
         .items_center()
         .gap(px(8.))

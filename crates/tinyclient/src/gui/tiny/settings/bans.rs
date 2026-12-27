@@ -2,7 +2,7 @@
 //! first. A ban holds every identity the person signed in with, so neither an invite, a sign-in
 //! group nor signing in again lets them back until it ends.
 
-use super::kit::{self, cell, table_head, table_row};
+use super::kit::{self, cell, column, columns, table_head, table_row};
 use super::page_head;
 use crate::gui::components::{button, Avatar, ButtonKind};
 use crate::gui::state::Shell;
@@ -43,7 +43,7 @@ pub(in crate::gui::tiny) fn bans(shell: &Shell, facts: &Facts, window: &mut Wind
         .flex()
         .flex_col()
         .gap(px(20.))
-        .child(page_head("Bans", "People kept out of this server. A ban holds whatever they sign in with, so an invite, a sign-in group or a new sign-in won't let them back."));
+        .child(page_head("People kept out of this server. A ban holds whatever they sign in with, so an invite, a sign-in group or a new sign-in won't let them back."));
     page = page.child(div().flex().items_center().gap(px(8.)).child(kit::search(&fields.ban_search, 260., window, cx)).child(div().flex_1()).child(
         div().type_small().text_color(theme::text_faint()).child(match community.bans.len() {
             1 => "1 ban".to_owned(),
@@ -68,9 +68,8 @@ pub(in crate::gui::tiny) fn bans(shell: &Shell, facts: &Facts, window: &mut Wind
         let key = facts.key(&ban.user_id);
         table =
             table.child(
-                table_row(SharedString::from(format!("tiny-bans-row-{}", ban.user_id)), false)
-                    .when(ix + 1 == rows.len(), |row| row.border_b_0())
-                    .child(
+                columns(
+                    table_row(SharedString::from(format!("tiny-bans-row-{}", ban.user_id)), false).when(ix + 1 == rows.len(), |row| row.border_b_0()),
                         div().flex_1().min_w_0().flex().items_center().gap(px(10.)).child(Avatar::new(&key, &name, 32.).image_at(facts.picture(&ban.user_id)).build()).child(
                             div()
                                 .flex_1()
@@ -82,29 +81,23 @@ pub(in crate::gui::tiny) fn bans(shell: &Shell, facts: &Facts, window: &mut Wind
                                     column.child(div().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(ban.email.clone()))
                                 }),
                         ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(160.))
+                    vec![
+                        column(160.)
                             .whitespace_normal()
                             .type_small()
                             .text_color(if ban.reason.is_empty() { theme::text_faint() } else { theme::text_soft() })
                             .child(if ban.reason.is_empty() { "No reason given".to_owned() } else { ban.reason.clone() }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(116.))
+                        column(116.)
                             .flex()
                             .flex_col()
                             .child(div().truncate().type_small().text_color(theme::text_soft()).child(when))
                             .child(div().truncate().type_small().text_color(theme::text_faint()).child(format!("by {by}"))),
-                    )
-                    .child(cell(76., until, if ban.expires_at.is_none() { theme::text() } else { theme::text_soft() }))
-                    .child(div().flex_none().w(px(64.)).flex().justify_end().child(
+                        cell(76., until, if ban.expires_at.is_none() { theme::text() } else { theme::text_soft() }),
+                    ],
+                    Some(div().flex_none().w(px(64.)).flex().justify_end().child(
                         button(("tiny-bans-unban", ix), ButtonKind::Ghost, "Unban").on_click(cx.listener(move |this, _, window, cx| this.tiny_open_modal(Modal::Unban(id.clone()), window, cx))),
                     )),
+                ),
             );
     }
     if rows.is_empty() {

@@ -94,7 +94,7 @@ pub fn connection_row(id: impl Into<ElementId>, conn: &protocol::ProfileConnecti
     let clickable = !conn.url.is_empty();
     div()
         .id(id)
-        .h(px(theme::ROW_ONE))
+        .h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .rounded(px(theme::R_CONTROL))
@@ -245,7 +245,7 @@ pub fn label(words: &'static str) -> Div {
 pub fn foot_action(id: impl Into<ElementId>, icon: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(theme::ROW_ONE))
+        .h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .rounded(px(theme::R_CONTROL))
@@ -265,7 +265,7 @@ pub fn fact(id: impl Into<ElementId>, icon: &'static str, words: impl Into<Share
     let soft: SharedString = soft.into();
     div()
         .id(id)
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .py(px(5.))
@@ -292,7 +292,7 @@ pub fn fact_inline(id: impl Into<ElementId>, icon: &'static str, words: String, 
     )]);
     div()
         .id(id)
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .py(px(5.))
@@ -313,7 +313,7 @@ pub fn fact_inline_art(id: impl Into<ElementId>, path: String, words: String, so
     )]);
     div()
         .id(id)
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .py(px(5.))
@@ -336,7 +336,7 @@ pub fn fact_inline_art(id: impl Into<ElementId>, path: String, words: String, so
 pub fn place_row(id: impl Into<ElementId>, space: &protocol::Key, name: &str, icon: Option<&protocol::MediaFile>) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(theme::ROW_ONE))
+        .h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .rounded(px(theme::R_CONTROL))
@@ -469,7 +469,7 @@ pub fn notifications_row(control: impl IntoElement) -> Div {
 /// A setting's name left and its control right, wrapping cleanly when narrow.
 pub fn setting_row(words: &'static str, control: impl IntoElement) -> Div {
     div()
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .flex()
         .flex_wrap()
         .items_center()
@@ -502,7 +502,7 @@ pub fn open_in(id: impl Into<ElementId>, network: Network) -> Stateful<Div> {
 pub fn open_in_labeled(id: impl Into<ElementId>, network: Network, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(theme::ROW_ONE))
+        .h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .rounded(px(theme::R_CONTROL))

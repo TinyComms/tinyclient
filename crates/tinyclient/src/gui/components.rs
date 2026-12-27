@@ -450,7 +450,7 @@ fn opaque(fill: Rgba) -> Rgba {
 fn button_box() -> Div {
     div()
         .flex_none()
-        .h(px(theme::CONTROL))
+        .h(px(if super::phone::active() { 36. } else { theme::CONTROL }))
         .px(px(12.))
         .rounded(px(theme::R_CONTROL))
         .flex()
