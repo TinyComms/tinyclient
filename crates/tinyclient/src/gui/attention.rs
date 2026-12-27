@@ -29,10 +29,19 @@ pub(super) fn note_window(window: gpui::AnyWindowHandle) {
 /// The window in front of the person: shown if it was closed into the tray, restored if it was
 /// minimised. For whatever asks for the window by name: a clicked notification, a link or a
 /// quick action a second launch handed over, the Show Window command.
+///
+/// Raising runs after this update of the app: Windows sends the restored window its move, size and
+/// focus messages before the call returns, and each one is an update of the app itself.
 pub(in crate::gui) fn come_forward(cx: &mut gpui::App) {
     #[cfg(any(windows, target_os = "macos"))]
-    notifier::taskbar::raise();
+    after_update(cx, notifier::taskbar::raise);
     cx.activate(true);
+}
+
+/// Runs `act` once the app is no longer being updated, before anything queued after it.
+#[cfg(any(windows, target_os = "macos", test))]
+fn after_update(cx: &mut gpui::App, act: impl FnOnce() + 'static) {
+    cx.spawn(async move |_| act()).detach();
 }
 
 /// `--open=<key as JSON>`: chatd started the window for a clicked notification.
@@ -138,6 +147,17 @@ fn demand_attention(cx: &mut Context<Shell>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gui-shot")]
+    #[gpui::test]
+    fn the_window_is_raised_when_its_messages_can_reach_the_app(cx: &mut gpui::TestAppContext) {
+        let moved = std::rc::Rc::new(Cell::new(false));
+        let (seen, message) = (moved.clone(), cx.to_async());
+        // What a restored window does: its procedure updates the app before the raise returns.
+        cx.update(|cx| after_update(cx, move || message.update(|_| seen.set(true))));
+        cx.run_until_parked();
+        assert!(moved.get());
+    }
 
     #[test]
     fn the_button_flashes_only_for_more_while_in_the_background() {

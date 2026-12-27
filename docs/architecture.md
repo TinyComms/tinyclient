@@ -57,7 +57,7 @@ Seven adapters ship, one per `Network::ALL`, started from `adapters::start`: Dis
 | `Shared {conversation, kind, before, limit, search}` | `Shared {items, more, complete, total}` | store; with `search`, `Command::SearchShared` |
 | `Relate {person, action}`, `SetPresence {account, presence, status}` | `Ok` | `Command::Relate` / `SetPresence`. Discord does both. An adapter that does not answers `Unsupported`. |
 | `Watch(Watching)` | `Watching {people, typists}` | hub; `Command::Watch` |
-| `Messages {conversation, page, limit}` | `Messages {messages, last_read, older, newer}` | store; `Command::Backfill` / `History` / `HistoryAfter` / `HistoryAround` |
+| `Messages {conversation, page, limit}` | `Messages {messages, last_read, older, newer}` (`older` on `Newest` and `Around` is also true when the network holds more than is stored) | store; `Command::Backfill` / `History` / `HistoryAfter` / `HistoryAround` |
 | `MarkRead {conversation, message_id}` | `Ok` | store; `Command::MarkRead` |
 | `Send {.., with}`, `Retry`, `Discard`, `CancelSend`, `Typing` | `Sent {message}` (pending, files listed); `Ok` | store; `Command::Send`, or `SendWith` when `with` is not plain; `CancelSend`; `Typing` |
 | `Catalog {account, kind, space, query, cursor}` | `Catalog {items, cursor}` (≤ 200, kept 5 min) | `Command::Catalog` |

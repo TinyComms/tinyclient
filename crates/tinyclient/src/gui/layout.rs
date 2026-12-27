@@ -550,7 +550,7 @@ impl Shell {
             self.close_discord_settings(cx);
             return true;
         }
-        if self.discord_admin.modal.take().is_some() || self.layout_state.link_ask.take().is_some() {
+        if self.discord_admin.close() || self.layout_state.link_ask.take().is_some() {
             cx.notify();
             return true;
         }

@@ -1,0 +1,14 @@
+{
+  "id": "forms-take-return",
+  "title": "A person opens Create channel, types its name and presses Return, and Escape closes the next one",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The form is the same view and handler on every desktop. The driver finds the server's menu through Windows UI Automation.",
+    "linux": "The form is the same view and handler on every desktop. The driver finds the server's menu through Windows UI Automation.",
+    "android": "The phone has no Return and Escape keys to fill a form with.",
+    "ios": "The phone has no Return and Escape keys to fill a form with."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

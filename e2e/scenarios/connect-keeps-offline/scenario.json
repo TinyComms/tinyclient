@@ -1,10 +1,10 @@
 {
   "id": "connect-keeps-offline",
-  "title": "A failed connect marks cached accounts offline so chats still show",
+  "title": "A session that cannot be read keeps cached chats and asks for a sign-in",
   "platforms": ["windows", "linux", "macos"],
   "not_applicable": {
-    "android": "The phone proof build does not run desktop chatd. The same connect check marks accounts offline.",
-    "ios": "The phone proof build does not run desktop chatd. The same connect check marks accounts offline."
+    "android": "The phone proof build does not run desktop chatd. The same connect check asks for a sign-in.",
+    "ios": "The phone proof build does not run desktop chatd. The same connect check asks for a sign-in."
   },
   "needs": [],
   "release": false,

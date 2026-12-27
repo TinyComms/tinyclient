@@ -4,7 +4,7 @@
 use super::components::place::{anchor, placed, Layer, Place};
 use super::components::{button, button_disabled, glyph, icon_button, menu, menu_item_check, segment, segmented, ButtonKind};
 use super::input::TextInput;
-use super::state::Shell;
+use super::state::{focus_field, Shell};
 use super::theme::{self, Type};
 use crate::client::ask;
 use gpui::{
@@ -190,6 +190,13 @@ impl Shell {
         let role_color = cx.new(|cx| TextInput::new("#RRGGBB", cx));
         let role_emoji = cx.new(|cx| TextInput::new("Emoji", cx));
         let channel_search = cx.new(|cx| TextInput::new("Search channels…", cx));
+        if tab == Tab::Overview {
+            self.form(&[&name, &description], Self::save_discord_overview, cx);
+        }
+        self.form_keys(&[&event_name, &event_desc, &event_location], Self::save_discord_event, cx);
+        self.form_keys(&[&role_name, &role_color, &role_emoji], Self::save_discord_role, cx);
+        // Deleting or giving away a server takes its own button; Return does neither.
+        self.form_keys(&[&confirm_name, &transfer_owner_id, &mfa_code, &channel_search], |_, _| {}, cx);
         self.discord_settings.open = Some(Open {
             space: space.clone(),
             space_name,
@@ -873,7 +880,7 @@ impl Shell {
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         this.close_discord_settings(cx);
                     }))
-                    .child(panel),
+                    .child(super::components::focus_scope(panel)),
             )
             .priority(Layer::Modal as usize)
             .into_any_element(),
@@ -1429,6 +1436,7 @@ impl Shell {
         name_in.update(cx, |input, cx| input.set_text(&name, cx));
         color_in.update(cx, |input, cx| input.set_text(&color, cx));
         emoji_in.update(cx, |input, cx| input.set_text(&emoji, cx));
+        focus_field(&name_in, cx);
         cx.notify();
     }
 

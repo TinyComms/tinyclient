@@ -107,6 +107,8 @@ const LOST_GRACE: Duration = Duration::from_secs(2);
 /// A file looked for in the store and not found is not looked for again this soon: the shell is
 /// told at once that it is gone.
 const LOST_AGAIN: Duration = Duration::from_secs(20);
+/// Files given up that are remembered as such: at least this many, the latest.
+const GONE_KEPT: usize = 2048;
 
 /// Which workers take a piece of work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -951,9 +953,11 @@ impl Files {
 /// cached attachments of the watched chat, then across this account for documents. Each owner is
 /// asked of Telegram again, and its files named: they go straight to the front. If the file
 /// is still not known the shell is told it failed, so a viewer never shows "Downloading…"
-/// for ever.
+/// for ever. One given up once is only told so again: it is not looked for until a page names it or
+/// the user asks for it again.
 fn look_for_lost(ctx: Context, held: Arc<Mutex<Held>>, home: Arc<Mutex<Weak<Account>>>, inbox: Receiver<Lost>) {
     let mut tried: HashMap<(Option<Key>, String), Instant> = HashMap::new();
+    let mut gone: Recent<()> = Recent::new(GONE_KEPT);
     while let Ok(lost) = inbox.recv() {
         if ctx.pause(LOST_GRACE.saturating_sub(lost.at.elapsed())) {
             return;
@@ -962,29 +966,44 @@ fn look_for_lost(ctx: Context, held: Arc<Mutex<Held>>, home: Arc<Mutex<Weak<Acco
         tried.retain(|_, at| at.elapsed() < LOST_AGAIN);
         let known = |id: &str| lock(&held).places.get(id).is_some();
         let open: Vec<String> = lost.ids.iter()
-            .filter(|id| !known(id) && (lost.retry || !tried.contains_key(&(lost.conversation.clone(), (*id).clone()))))
+            .filter(|id| !known(id) && worth_a_look(id, &lost, &gone, &tried))
             .cloned().collect();
+        let mut answered = false;
         if !open.is_empty() {
             tried.extend(open.iter().map(|id| ((lost.conversation.clone(), id.clone()), Instant::now())));
-            refresh_missing(&account, lost.conversation.as_ref(), &open);
+            answered = refresh_missing(&account, lost.conversation.as_ref(), &open);
         }
         for id in lost.ids {
             match (known(&id), lost.span) {
                 // Named now: an ask for the whole file went ahead with it, a window is asked again.
                 (true, Some(span)) => drop(account.files.asked_span(std::slice::from_ref(&id), span, lost.conversation.clone())),
                 (true, None) => {}
-                (false, span) => give_up(&account, &held, &id, span.is_some()),
+                (false, span) => {
+                    give_up(&account, &held, &id, span.is_some());
+                    if answered && open.contains(&id) {
+                        tracing::warn!("chatd: Telegram: file {id}: no message names it");
+                        gone.insert(id, ());
+                    }
+                }
             }
         }
     }
 }
 
+/// Whether a file nothing names is looked for: not one given up already, nor one just looked for
+/// here, unless the user asked for it again.
+fn worth_a_look(id: &str, lost: &Lost, gone: &Recent<()>, tried: &HashMap<(Option<Key>, String), Instant>) -> bool {
+    lost.retry || (gone.get(id).is_none() && !tried.contains_key(&(lost.conversation.clone(), id.to_owned())))
+}
+
 /// Refresh the owning messages in bounded batches, even if the user already left this chat.
-fn refresh_missing(account: &Arc<Account>, chat: Option<&Key>, ids: &[String]) {
+/// False when the store or Telegram could not say, so another look may find more.
+fn refresh_missing(account: &Arc<Account>, chat: Option<&Key>, ids: &[String]) -> bool {
     let watch = chat.map(|key| key.id.as_str());
     let Ok(groups) = account.ctx.hub.store().media_owners(&account.ctx.account, watch, ids) else {
-        return;
+        return false;
     };
+    let mut answered = true;
     for (channel, owners) in groups {
         let Some((who, _)) = Who::parse(&channel) else { continue };
         let owners: Vec<i32> = owners.iter().filter_map(|id| id.parse().ok()).collect();
@@ -993,6 +1012,7 @@ fn refresh_missing(account: &Arc<Account>, chat: Option<&Key>, ids: &[String]) {
                 Ok(raw) => raw,
                 Err(fault) => {
                     tracing::warn!("chatd: Telegram: files: look again: {fault}");
+                    answered = false;
                     continue;
                 }
             };
@@ -1003,6 +1023,7 @@ fn refresh_missing(account: &Arc<Account>, chat: Option<&Key>, ids: &[String]) {
             account.files.want(wants);
         }
     }
+    answered
 }
 
 /// Nothing here, in Telegram or in the store names this file: the shell is told it failed.
@@ -1012,7 +1033,6 @@ fn give_up(account: &Account, held: &Mutex<Held>, id: &str, video: bool) {
     let known = ctx.hub.store().media(&ctx.account, &[id.to_owned()]).unwrap_or_default().into_iter().next();
     let mut file = known.map_or_else(|| protocol::MediaFile::new(id, MediaKind::File), |(file, _)| file);
     file.failed = Some(if video { "Telegram did not send the video." } else { "Telegram did not send the file." }.to_owned());
-    tracing::warn!("chatd: Telegram: file {id}: no message names it");
     ctx.hub.changed(Change::Media { account: ctx.account.clone(), file });
 }
 
@@ -1875,6 +1895,17 @@ mod tests {
         assert!(report_progress(MediaKind::Video, &mut last, start + Duration::from_secs(2)));
         assert!(!report_progress(MediaKind::Video, &mut last, start + Duration::from_millis(2100)));
         assert!(!report_progress(MediaKind::Image, &mut last, start + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn a_file_given_up_is_not_looked_for_again_until_the_user_asks() {
+        let mut lost = Lost { at: Instant::now(), ids: vec!["a1".into()], span: None, conversation: None, retry: false };
+        let (mut gone, tried) = (Recent::new(4), HashMap::new());
+        assert!(worth_a_look("a1", &lost, &gone, &tried));
+        gone.insert("a1".to_owned(), ());
+        assert!(!worth_a_look("a1", &lost, &gone, &tried));
+        lost.retry = true;
+        assert!(worth_a_look("a1", &lost, &gone, &tried));
     }
 
     #[test]

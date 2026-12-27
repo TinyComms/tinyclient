@@ -40,11 +40,27 @@ pub fn ask_within(request: &Request, read: Option<Duration>) -> io::Result<Respo
     if crate::gui::shot_demo::on() {
         return crate::gui::shot_demo::answer(request);
     }
-    let mut stream = ChatStream::connect(&chat_sock_path())?;
-    stream.set_read_timeout(read)?;
-    let _ = stream.set_write_timeout(Some(WRITE));
-    write_frame(&mut stream, request)?;
-    read_frame(&mut stream)
+    let answer = || {
+        let mut stream = ChatStream::connect(&chat_sock_path())?;
+        stream.set_read_timeout(read)?;
+        let _ = stream.set_write_timeout(Some(WRITE));
+        write_frame(&mut stream, request)?;
+        read_frame(&mut stream)
+    };
+    answer().map_err(plain)
+}
+
+/// The same error in words a person can be shown, for the many places that show it as it is. The
+/// system's own text goes to the log, once for as long as it stays the same.
+fn plain(err: io::Error) -> io::Error {
+    static LOGGED: Mutex<String> = Mutex::new(String::new());
+    let raw = err.to_string();
+    let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+    if *logged != raw {
+        tracing::warn!(class = failure_class(&err), "chatd did not answer: {raw}");
+        *logged = raw;
+    }
+    io::Error::new(err.kind(), known_words(&err).unwrap_or("Something went wrong inside tinyclient. Try again."))
 }
 
 /// A blocking socket wait must not occupy GPUI's limited background worker pool.
@@ -92,7 +108,7 @@ impl IpcPool {
     fn submit(self: &Arc<Self>, job: IpcJob) -> io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.queue.len() >= self.max_queued {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "too many in-flight IPC requests"));
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "tinyclient is still busy with other requests. Try again in a moment."));
         }
         state.queue.push_back(job);
         let need_worker = state.idle == 0 && state.workers < self.max_workers;
@@ -150,7 +166,7 @@ impl IpcPool {
         self.submit(Box::new(move || {
             let _ = send.send(work());
         }))?;
-        receive.await.map_err(|_| io::Error::other("the request worker stopped"))?
+        receive.await.map_err(|_| io::Error::other("Something went wrong inside tinyclient. Try again."))?
     }
 }
 
@@ -192,18 +208,25 @@ pub fn failure_class(err: &io::Error) -> &'static str {
     }
 }
 
+/// The sentence for a failure whose cause is known from its kind.
+fn known_words(err: &io::Error) -> Option<&'static str> {
+    if is_gone(err) {
+        Some("tinyclient's background service isn't running. It is being started again; try again in a moment.")
+    } else if is_slow(err) {
+        Some("That took too long. Try again.")
+    } else if is_other_version(err) {
+        Some(OTHER_ANSWER)
+    } else {
+        None
+    }
+}
+
 /// What a failed request says to the user, in place of the system's error text (C14).
 /// A fallback names `op` and a short ref. The log line with that ref has the real error.
 pub fn trouble_words(op: &'static str, err: &io::Error) -> String {
-    if is_gone(err) {
+    if let Some(words) = known_words(err) {
         tracing::warn!(op, class = failure_class(err), "action failed");
-        "tinyclient's background service isn't running. It is being started again; try again in a moment.".to_owned()
-    } else if is_slow(err) {
-        tracing::warn!(op, class = failure_class(err), "action failed");
-        "That took too long. Try again.".to_owned()
-    } else if is_other_version(err) {
-        tracing::warn!(op, class = failure_class(err), "action failed");
-        OTHER_ANSWER.to_owned()
+        words.to_owned()
     } else {
         with_ref(op, failure_class(err), &err.to_string(), &format!("Couldn't {}. Try again.", action_phrase(op)))
     }
@@ -448,6 +471,18 @@ mod tests {
             assert!(!words.contains("chatd") && !words.contains("os error") && words.ends_with('.'), "{words}");
         }
         assert!(is_slow(&io::Error::from(io::ErrorKind::WouldBlock)) && !is_gone(&io::Error::from(io::ErrorKind::TimedOut)));
+    }
+
+    #[test]
+    fn a_failed_request_shows_no_system_text_and_keeps_its_kind() {
+        for code in [2, 5, 61, 232, 10054] {
+            let raw = io::Error::from_raw_os_error(code);
+            let (kind, text) = (raw.kind(), raw.to_string());
+            let shown = plain(raw);
+            assert_eq!(shown.kind(), kind);
+            let words = shown.to_string();
+            assert!(!words.contains("os error") && !words.contains(&text) && words.ends_with('.'), "{words}");
+        }
     }
 
     #[test]

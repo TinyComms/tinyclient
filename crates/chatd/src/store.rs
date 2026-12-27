@@ -35,6 +35,8 @@ pub const KEEP_MESSAGES: u32 = 2_000;
 pub const KEEP_DAYS: i64 = 90;
 /// The note, before a conversation's id, naming the message its network says it starts with.
 pub const HISTORY_START: &str = "history-start:";
+/// The note, before a conversation's id, that its network holds more than its newest page.
+pub const HISTORY_MORE: &str = "history-more:";
 /// Retention deletes only what its network serves again. Signal's servers keep no history,
 /// so the rows here are this computer's only copy and stay until the user clears them.
 const SERVED_AGAIN: &str = "network != 'signal'";

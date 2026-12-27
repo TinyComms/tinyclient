@@ -421,6 +421,20 @@ fn sealed_cache_survives_state_save_lag_and_rejects_mismatched_replay() {
         matches!(after.get("m1"), Some(Read::Opened(o)) if o.text == "lagged state history"),
         "sealed cache must serve history when the ratchet snapshot lags"
     );
+    // The same bytes under a row the cache does not know: the first read here spends the key,
+    // and the copy can then never open. It is tried once, not on every read of the page.
+    let copy = Row { id: "m2", ..row };
+    let fresh = restarted.read(&id, std::slice::from_ref(&copy));
+    assert!(matches!(fresh.get("m2"), Some(Read::Opened(_))));
+    let replay = Row { id: "m3", ..row };
+    let refused = restarted.read(&id, std::slice::from_ref(&replay));
+    assert!(matches!(refused.get("m3"), Some(Read::Undecryptable)));
+    // An engine that would open it shows whether the engine is asked again.
+    std::fs::write(b_dir.join(STATE), &before).unwrap();
+    restarted.engine = Engine::open(Box::new(FileStore::new(&b_dir)), state_key.clone(), STATE).unwrap();
+    let again = restarted.read(&id, std::slice::from_ref(&replay));
+    assert!(matches!(again.get("m3"), Some(Read::Undecryptable)),
+        "a message whose key is spent was tried again");
     let other = UserId::random().unwrap().to_string();
     let mismatched = Row {
         id: "m1",

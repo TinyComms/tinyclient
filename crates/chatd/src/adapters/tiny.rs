@@ -234,7 +234,7 @@ fn safe_id(id: &str) -> bool {
 
 /// Said when a saved session would send its token over plain http to a server off the person's
 /// own network and they never agreed to it.
-const PLAIN_HTTP_REFUSED: &str = "This server is reached over plain http, off your own network, and you have not agreed to that. Sign in again to choose.";
+pub(super) const PLAIN_HTTP_REFUSED: &str = "This server is reached over plain http, off your own network, and you have not agreed to that. Sign in again to choose.";
 
 /// Whether a session may be used: its server is reached over https, or is on this computer or a
 /// network of the person's own, or they confirmed plain http at sign-in. Anything else would send

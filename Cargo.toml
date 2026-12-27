@@ -115,7 +115,7 @@ gpui_ce_ios = { path = "vendor/gpui_ce_ios" }
 # opened on macOS. The gpui-ce repository's main branch already lets go of the lock first; 0.3.0
 # was published from a commit that does not. Drop this when a gpui_ce_macos release does.
 gpui_ce_macos = { path = "vendor/gpui_ce_macos" }
-# gpui_ce_windows 0.3.0 with three fixes, each marked "tinyclient patch". In `DirectXAtlas`, the
+# gpui_ce_windows 0.3.0 with four fixes, each marked "tinyclient patch". In `DirectXAtlas`, the
 # subpixel (ClearType) atlas was R8G8B8A8 while the rasterizer fills it with BGRA bytes, so the
 # shader swapped red and blue coverage: on an ordinary RGB panel text had blue fringes on the
 # left of each stem and orange on the right, and every glyph's subpixel position was mirrored,
@@ -127,8 +127,10 @@ gpui_ce_macos = { path = "vendor/gpui_ce_macos" }
 # Telegram's own app draws them, through "Segoe UI Symbol", the one Windows face that covers the
 # plane. It is first in the list. Also in `new_inner`: the interface face is Segoe UI Variable
 # Text where Windows has it (11; 10 keeps Segoe UI), with a real Medium, and its optical size
-# follows the logical font size. Drop this when a gpui_ce_windows release makes the subpixel
-# atlas BGRA, takes the plane fonts and Segoe UI Variable, and turns on optical sizing.
+# follows the logical font size. In `set_display`: a window that lands on another monitor tells
+# the app once the running update ends; it told it at once and the app aborted on a second borrow.
+# Drop this when a gpui_ce_windows release makes the subpixel atlas BGRA, takes the plane fonts
+# and Segoe UI Variable, turns on optical sizing, and defers the display callback.
 gpui_ce_windows = { path = "vendor/gpui_ce_windows" }
 # grammers-mtproto 0.10.0 with two fixes, each marked "tinyclient patch". In `correct_time_offset`:
 # when Telegram said our clock was ahead, the offset was corrected but new message IDs still counted

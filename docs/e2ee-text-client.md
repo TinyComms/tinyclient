@@ -55,7 +55,8 @@ that account here (a new device) reads them. "Erase" deletes the directory and t
 - **Reading.** Rows of an encrypted conversation are opened (or read from the cache) oldest epoch
   first; an edit is folded into its target if the target's author sent it. The server's `body` is
   never read for such a row. What does not open reads "Can't be decrypted on this device" with
-  `Seal::Undecryptable`. A row that did not open because this device was not in the group (or its
+  `Seal::Undecryptable`. A row whose key this device already used and deleted (`Error::KeySpent`)
+  is tried once a run, not on each read, and still opens if a sibling's copy arrives. A row that did not open because this device was not in the group (or its
   epoch) yet is read again on the conversation's next `e2ee.handshake`, which reloads the newest
   page, so it opens without another message. A plaintext conversation is `Encryption::Plain` until this device is
   ready and the server allows encryption: it then asks `POST /v1/conversations/{id}/e2ee`. Older

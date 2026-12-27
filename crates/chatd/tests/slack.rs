@@ -1084,6 +1084,11 @@ impl Fake {
                 "ok": true,
                 "drafts": []
             }))),
+            // The web client's draft calls carry an id of their own and a file list, and Slack
+            // takes a draft's time back with seven decimals only.
+            "drafts.create" | "drafts.update" if param("client_msg_id").is_empty() || param("file_ids").is_empty() => return refused("invalid_arguments"),
+            "drafts.update" | "drafts.delete" if param("client_last_updated_ts").split_once('.').is_none_or(|(_, part)| part.len() != 7) => return refused("invalid_arguments"),
+            "drafts.create" if param("blocks").contains("refuse this") => return refused("invalid_arguments"),
             "drafts.create" => Some(json!({
                 "ok": true,
                 "draft": {
@@ -6593,6 +6598,14 @@ fn slack_drafts_sync_create_update_delete_and_live_events() {
         let row = world.conversation(&general)?;
         row.draft.is_empty().then_some(())
     });
+
+    // 4. A draft whose arguments Slack refuses is the last one sent, not one of many.
+    let calls = world.fake.calls(ALPHA, "drafts.create").len();
+    assert_eq!(world.ask(Request::SetDraft { conversation: general.clone(), text: "refuse this".into() }), Response::Ok);
+    world.until("refused drafts.create called", || (world.fake.calls(ALPHA, "drafts.create").len() == calls + 1).then_some(()));
+    assert_eq!(world.ask(Request::SetDraft { conversation: general.clone(), text: "refuse this too".into() }), Response::Ok);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(world.fake.calls(ALPHA, "drafts.create").len(), calls + 1, "a refused draft was sent again");
 }
 
 #[test]

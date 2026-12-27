@@ -359,6 +359,9 @@ struct State {
     /// Last written custom emoji note values (`name` -> stored note value), so `emoji.list`
     /// skips unchanged entries instead of issuing thousands of redundant SQLite writes.
     emoji_cache: HashMap<String, String>,
+    /// Slack refused a draft's arguments: the next draft would be refused the same way, so none
+    /// is sent again until chatd restarts. Drafts stay on this device.
+    drafts_refused: bool,
 }
 
 /// Remote draft metadata tracked so subsequent edits call `drafts.update` and clears call `drafts.delete`.
@@ -1208,6 +1211,11 @@ impl Slack {
         if let Some((name, words)) = DEMANDS.iter().find(|(name, _)| *name == error) {
             self.state().halted = Some((*name).to_owned());
             self.ctx.attention(words);
+        }
+        if error == "invalid_arguments" {
+            // A bug of ours. Slack names the argument, and the error alone names not even the call.
+            let named = body["response_metadata"]["messages"].to_string();
+            tracing::warn!("chatd: Slack: {method}: {}", redact(&named.chars().take(300).collect::<String>()));
         }
         Err(Fault::Slack(error.to_owned()))
     }
@@ -3396,22 +3404,24 @@ impl Slack {
     fn sync_draft(&self, conversation_id: &str, text: &str) -> Result<(), Failure> {
         let now = crate::hub::now();
         self.state().local_draft_at.insert(conversation_id.to_owned(), now);
+        if self.state().drafts_refused {
+            return Ok(());
+        }
         if text.trim().is_empty() {
             let existing = self.state().drafts.remove(conversation_id);
             if let Some(draft) = existing {
+                let updated = draft_ts(&draft.client_last_updated_ts);
                 let _ = self.api(
                     "drafts.delete",
-                    &[
-                        ("draft_id", draft.id.as_str()),
-                        ("client_last_updated_ts", draft.client_last_updated_ts.as_str()),
-                    ],
+                    &[("draft_id", draft.id.as_str()), ("client_last_updated_ts", updated.as_str())],
                 );
             }
             return Ok(());
         }
         let blocks = draft_blocks_json(text);
         let destinations = draft_destinations_json(conversation_id);
-        let ts_now = format!("{now}.000000");
+        let ts_now = draft_ts(&now.to_string());
+        let nonce = client_msg_id(&std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_nanos()).to_string());
         let existing = self.state().drafts.get(conversation_id).cloned();
         let response = match existing {
             Some(ref draft) => self.api(
@@ -3421,7 +3431,8 @@ impl Slack {
                     ("blocks", blocks.as_str()),
                     ("destinations", destinations.as_str()),
                     ("client_last_updated_ts", ts_now.as_str()),
-                    ("is_from_composer", "false"),
+                    ("client_msg_id", nonce.as_str()),
+                    ("file_ids", "[]"),
                 ],
             ),
             None => self.api(
@@ -3429,10 +3440,15 @@ impl Slack {
                 &[
                     ("blocks", blocks.as_str()),
                     ("destinations", destinations.as_str()),
-                    ("is_from_composer", "false"),
+                    ("client_msg_id", nonce.as_str()),
+                    ("file_ids", "[]"),
+                    ("is_from_composer", "true"),
                 ],
             ),
         };
+        if matches!(&response, Err(Fault::Slack(error)) if error == "invalid_arguments") {
+            self.state().drafts_refused = true;
+        }
         let body = response?;
         let returned = &body["draft"];
         let id = returned["id"]
@@ -3525,6 +3541,12 @@ impl Slack {
         self.ctx.draft(&conv_id, &text)?;
         Ok(())
     }
+}
+
+/// A draft's timestamp as Slack takes it back: seconds and seven decimals.
+fn draft_ts(ts: &str) -> String {
+    let (seconds, rest) = ts.split_once('.').unwrap_or((ts, ""));
+    format!("{seconds}.{rest:0<7}")
 }
 
 /// Builds Slack `rich_text` blocks JSON for a plain-text draft.

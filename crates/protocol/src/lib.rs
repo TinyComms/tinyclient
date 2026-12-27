@@ -5106,7 +5106,8 @@ pub enum Response {
         messages: Vec<Message>,
         /// Where the user had read to when asked.
         last_read: Option<String>,
-        /// The cache holds messages older than the first one here.
+        /// The cache holds messages older than the first one here, or, on `Newest` and `Around`,
+        /// the network does and `Before` will ask it.
         older: bool,
         /// The cache holds messages newer than the last one here.
         newer: bool,

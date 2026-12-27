@@ -1726,7 +1726,7 @@ fn a_comments_reactions_document_is_asked_and_its_file_lands_for_the_chip_like_a
     });
     let seen: Vec<(&str, &str)> = reacted.reactions.iter().map(|reaction| (reaction.emoji.as_str(), reaction.file.as_ref().map_or("", |file| file.id.as_str()))).collect();
     assert_eq!(seen, vec![("👍", ""), (":emoji:", "e5002")]);
-    assert!(world.called("GetCustomEmojiDocuments 5002") > before, "{:#?}", world.calls());
+    world.until("the reaction's document to be asked for", || (world.called("GetCustomEmojiDocuments 5002") > before).then_some(()));
 
     // The file lands whole under the name the reaction carries, as any reaction's does.
     let landed = world.until("the comment's reaction picture on disk", || {

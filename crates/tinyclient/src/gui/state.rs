@@ -4,11 +4,12 @@
 
 use super::app::{self, service::Service};
 use super::autostart;
+use super::input::{InputEvent, InputKey, TextInput};
 use super::layout::{self, Slots};
 use super::sidebar::{self, pages::PAGE, Mode};
 use super::{call, composer, conversation, people};
 use crate::client::{ask, ask_async};
-use gpui::{Context, FocusHandle, Subscription, Task, Window};
+use gpui::{App, AppContext as _, Context, Entity, FocusHandle, Focusable, Subscription, Task, Window};
 use protocol::{
     AccountKey, AccountStatus, AppCommand, Call, Change, CommandKind, Conversation, ErrorCode, Group, Key, Link,
     MediaFile, Network, NetworkStatus, Occupants, Page, Relation, Request, Response, Space,
@@ -33,6 +34,41 @@ const MEDIA_KEPT: usize = 2000;
 pub const TROUBLE_SHOWN: Duration = Duration::from_secs(5);
 /// A burst of conversation changes is read once. The home already waits this long.
 const LIST_QUIET: Duration = Duration::from_millis(150);
+
+/// Gives a field of the main window the keys.
+pub(super) fn focus_field(field: &Entity<TextInput>, cx: &mut App) {
+    let focus = field.focus_handle(cx);
+    in_main_window(cx, move |window, cx| window.focus(&focus, cx));
+}
+
+/// Return in any of `fields` is `submit` and Escape is `close`.
+fn field_keys<V: 'static>(fields: &[&Entity<TextInput>], submit: fn(&mut V, &mut Context<V>), close: fn(&mut V, &mut Context<V>), cx: &mut Context<V>) {
+    for field in fields {
+        cx.subscribe(*field, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Submit) {
+                submit(this, cx);
+            }
+        })
+        .detach();
+        cx.subscribe(*field, move |this, _, key: &InputKey, cx| {
+            if *key == InputKey::Escape {
+                close(this, cx);
+            }
+        })
+        .detach();
+    }
+}
+
+/// Runs `act` in the main window once what is happening now is done with it: the window that a
+/// click or a key was sent to cannot be reached again until then.
+fn in_main_window(cx: &mut App, act: impl FnOnce(&mut Window, &mut App) + 'static) {
+    cx.defer(move |cx| {
+        let main = cx.default_global::<super::MainWindowHost>().window.map(gpui::AnyWindowHandle::from);
+        if let Some(window) = main.or_else(|| cx.active_window()) {
+            let _ = window.update(cx, |_, window, cx| act(window, cx));
+        }
+    });
+}
 
 /// What a sign-in that did not finish says under its row (`08-first-run-settings.md`, section
 /// 2). `None` when the user closed the window: the screen is exactly as before.
@@ -517,6 +553,34 @@ impl Shell {
             if let Err(word) = cx.background_executor().spawn(async { autostart::apply(true) }).await {
                 tracing::warn!("tinyclient: {word}");
             }
+        })
+        .detach();
+    }
+
+    /// Makes `fields` one form: Return in any of them is `submit`, which says itself what is
+    /// missing, and Escape closes the dialog they are in.
+    pub(in crate::gui) fn form_keys(&mut self, fields: &[&Entity<TextInput>], submit: fn(&mut Shell, &mut Context<Shell>), cx: &mut Context<Self>) {
+        let close: fn(&mut Shell, &mut Context<Shell>) = |this, cx| {
+            if !this.close_dialog(None, cx) {
+                this.close_discord_admin(cx);
+            }
+        };
+        field_keys(fields, submit, close, cx);
+    }
+
+    /// [`Shell::form_keys`] for a form that is a dialog of its own: its first field has the keys as
+    /// it opens, and the window has them back when it goes.
+    pub(in crate::gui) fn form(&mut self, fields: &[&Entity<TextInput>], submit: fn(&mut Shell, &mut Context<Shell>), cx: &mut Context<Self>) {
+        self.form_keys(fields, submit, cx);
+        let Some(first) = fields.first() else { return };
+        focus_field(first, cx);
+        cx.observe_release(*first, |this, _, cx| {
+            let shell = this.focus.clone();
+            in_main_window(cx, move |window, cx| {
+                if window.focused(cx).is_none() {
+                    window.focus(&shell, cx);
+                }
+            });
         })
         .detach();
     }
@@ -1393,6 +1457,44 @@ mod tests {
 
     fn key(id: &str) -> Key {
         Key { network: Network::Discord, account: "me".into(), id: id.into() }
+    }
+
+    /// A form as a dialog holds one: a view with its fields, and what Return and Escape did.
+    #[cfg(feature = "gui-shot")]
+    struct Form {
+        name: Entity<TextInput>,
+        about: Entity<TextInput>,
+        said: Vec<&'static str>,
+    }
+
+    #[cfg(feature = "gui-shot")]
+    impl gpui::Render for Form {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            use gpui::ParentElement as _;
+            gpui::div().child(self.name.clone()).child(self.about.clone())
+        }
+    }
+
+    #[cfg(feature = "gui-shot")]
+    #[gpui::test]
+    fn a_form_opens_in_its_first_field_and_takes_return_and_escape(cx: &mut gpui::TestAppContext) {
+        cx.update(super::super::input::bind_keys);
+        let (form, cx) = cx.add_window_view(|_, cx| {
+            let (name, about) = (cx.new(|cx| TextInput::new("Name", cx)), cx.new(|cx| TextInput::new("About", cx)));
+            field_keys(&[&name, &about], |form: &mut Form, _| form.said.push("submit"), |form, _| form.said.push("close"), cx);
+            Form { name, about, said: Vec::new() }
+        });
+        cx.update(|window, _| window.activate());
+        cx.run_until_parked();
+        // As a click opens one: from inside an update of the window.
+        cx.update(|_, cx| focus_field(&form.read(cx).name.clone(), cx));
+        cx.run_until_parked();
+        cx.simulate_input("general");
+        cx.simulate_keystrokes("enter escape");
+        form.update(cx, |form, cx| {
+            assert_eq!(form.name.read(cx).text(), "general", "the first field has the keys as the form opens");
+            assert_eq!(form.said, ["submit", "close"]);
+        });
     }
 
     #[test]
