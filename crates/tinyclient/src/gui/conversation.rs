@@ -435,6 +435,8 @@ pub struct Pane {
     history_miss: Option<HistoryMiss>,
     /// Where the network check for the newest messages stands, and when that state began.
     check: Option<(HistoryCheck, Instant)>,
+    /// The last history indicator state logged from this pane, so a redraw does not log again.
+    history_logged: Option<&'static str>,
     /// Refreshes on their way. A change that arrives meanwhile is read once they land.
     refreshing: u32,
     /// Files the pane asked chatd for that are not on disk yet, and not known to have failed.
@@ -718,6 +720,7 @@ impl Pane {
             older_failed: None,
             history_miss: None,
             check: None,
+            history_logged: None,
             refreshing: 0,
             fetching: HashSet::new(),
             busy: busy::Busy::default(),
@@ -1254,6 +1257,7 @@ impl Pane {
         self.older_failed = None;
         self.history_miss = None;
         self.check = None;
+        self.history_logged = None;
         self.refreshing = 0;
         self.fetching.clear();
         self.busy.reset();
@@ -4224,6 +4228,11 @@ impl Render for Pane {
         let waiting = self.loading_older || self.loading_newer || self.refreshing > 0 || checking;
         let now = Instant::now();
         let verdict = self.busy.present(surface, waiting, self.check, now);
+        let drawn_check = busy::drawn_history_state(self.check.map(|(state, _)| state), waiting, &verdict);
+        if let Some(words) = drawn_check.filter(|_| drawn_check != self.history_logged) {
+            self.history_logged = drawn_check;
+            tracing::info!("tinyclient: messages: {words}");
+        }
         if let Some(wake) = verdict.wake {
             let deadline = Instant::now() + wake;
             if self.busy_timer.is_none_or(|pending| deadline < pending) {

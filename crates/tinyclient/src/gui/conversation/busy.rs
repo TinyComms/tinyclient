@@ -65,6 +65,25 @@ pub fn check_failed(check: Option<(HistoryCheck, Instant)>, now: Instant) -> boo
     }
 }
 
+/// What the pane draws for the history check now, as logged for the lab. `None` when nothing
+/// of it is on screen or when the network does not report a check at all.
+pub fn drawn_history_state(check: Option<HistoryCheck>, waiting: bool, presentation: &Presentation) -> Option<&'static str> {
+    let check = check?;
+    if presentation.note {
+        return Some("check failed shown");
+    }
+    match check {
+        HistoryCheck::Checking => matches!(presentation.status, Some(Status::Background) | Some(Status::Loading)).then_some("checking shown"),
+        HistoryCheck::Current => match presentation.status {
+            Some(Status::Background) => Some("checking shown"),
+            Some(Status::Loading) => None,
+            _ if waiting => None,
+            _ => Some("current"),
+        },
+        HistoryCheck::Failed => None,
+    }
+}
+
 pub fn mark(status: Status) -> Stateful<Div> {
     let still = crate::gui::app::reduce_motion();
     if status == Status::Background {
@@ -355,6 +374,55 @@ mod tests {
         assert_eq!(busy.present(Surface::Blank, true, current, at(start, 5_000)).status, Some(Status::Loading), "not Empty while still re-reading");
         let settled = busy.present(Surface::Blank, false, current, at(start, 5_100));
         assert_eq!((settled.status, settled.note), (Some(Status::Empty), false), "Empty once the re-read finishes and the pane is still blank");
+    }
+
+    #[test]
+    fn the_drawn_history_state_logs_only_what_is_on_screen_and_only_for_reported_checks() {
+        let start = Instant::now();
+        let checking = Some((HistoryCheck::Checking, start));
+        let current = Some((HistoryCheck::Current, at(start, 500)));
+        let failed = Some((HistoryCheck::Failed, start));
+
+        let mut busy = Busy::default();
+        assert_eq!(drawn_history_state(None, false, &busy.present(Surface::History, false, None, start)), None);
+        assert_eq!(drawn_history_state(Some(HistoryCheck::Checking), true, &busy.present(Surface::History, true, checking, start)), None);
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Checking), true, &busy.present(Surface::History, true, checking, at(start, 400))),
+            Some("checking shown")
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Current), false, &busy.present(Surface::History, false, current, at(start, 500))),
+            Some("checking shown"),
+            "the line is still held"
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Current), false, &busy.present(Surface::History, false, current, at(start, 1_001))),
+            Some("current")
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Failed), true, &busy.present(Surface::History, true, failed, start)),
+            Some("check failed shown")
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Failed), true, &busy.present(Surface::Hidden, true, failed, start)),
+            None,
+            "a hidden surface draws no note"
+        );
+        let mut blank = Busy::default();
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Current), true, &blank.present(Surface::Blank, true, current, at(start, 400))),
+            None,
+            "a generic loading pane before the check settles logs nothing"
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Current), false, &blank.present(Surface::Blank, false, current, at(start, 500))),
+            Some("current")
+        );
+        let mut overdue = Busy::default();
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Checking), true, &overdue.present(Surface::History, true, checking, at(start, 15_000))),
+            Some("check failed shown")
+        );
     }
 
     #[test]

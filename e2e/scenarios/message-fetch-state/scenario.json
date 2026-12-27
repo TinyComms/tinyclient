@@ -1,0 +1,16 @@
+{
+  "id": "message-fetch-state",
+  "title": "An open conversation shows when its newest messages are being checked, then current, and when the check failed",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The phone driver bridges the app and a desktop core; this scenario starts the desktop chatd and window against a loopback Mattermost server.",
+    "ios": "The phone driver bridges the app and a desktop core; this scenario starts the desktop chatd and window against a loopback Mattermost server."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}
