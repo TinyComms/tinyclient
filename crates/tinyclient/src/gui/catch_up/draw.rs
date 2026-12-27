@@ -395,7 +395,6 @@ impl Shell {
     /// One block of text. A link that needs no question opens; anything else a message can do
     /// (ask about a link, open a spoiler, show a person) is the open conversation's to do.
     fn catch_up_rich(&self, c: &Conversation, message: &Message, block: usize, inline: &Inline, color: gpui::Rgba, cx: &mut Context<Self>) -> Rich {
-        let me = self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&c.key.account())).map(|account| account.me.clone()).unwrap_or_default();
         let hot: Vec<Option<String>> = inline.runs.iter().map(|run| run.link.clone()).collect();
         let this = cx.weak_entity();
         let (images, edge) = (&self.catch_up_state.emoji, self.catch_up_state.emoji_edge.get());
@@ -407,8 +406,6 @@ impl Shell {
             color: color.into_color(),
             hovered: None,
             revealed: &|_| false,
-            me: &me,
-            mentions_me: message.mentions_me,
             emoji: &mut emoji,
             selection: None,
             dragging: false,

@@ -38,7 +38,8 @@ pub(super) struct PaidReactConfirm {
 }
 
 /// How far the toolbar rises above its row, and how wide the strip it can occupy is.
-const TOOLBAR_RISE: f32 = 14.;
+/// High enough that the row's time, at the right of its first line, can still be read and rested on.
+const TOOLBAR_RISE: f32 = 24.;
 const TOOLBAR_REACH: f32 = 320.;
 /// How long a phone's press must hold still before the message's actions come up. Long enough
 /// that a scroll never reads as one, short enough that the actions feel like an answer.
@@ -112,7 +113,7 @@ fn toolbar_box(row: Bounds<Pixels>, viewport: Bounds<Pixels>) -> Bounds<Pixels> 
     let offset = toolbar_offset(f32::from(row.top()), f32::from(viewport.top()));
     let top = row.top() + px(offset);
     let bottom = if offset < 0. {
-        row.top() + px(TOOLBAR_RISE + 8.)
+        row.top() + px(TOOLBAR_H - TOOLBAR_RISE + 8.)
     } else {
         top + px(TOOLBAR_H)
     };

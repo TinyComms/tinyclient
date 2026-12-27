@@ -236,14 +236,9 @@ pub fn presence_row(line: &PresenceLine, surface: Rgba, lines: usize) -> Option<
     )
 }
 
-/// A section's label, 28 high with the words at its foot (24 when first).
-pub fn label(words: &'static str, first: bool) -> Div {
-    div()
-        .h(px(if first { theme::SECTION_FIRST } else { theme::SECTION }))
-        .pb(px(6.))
-        .flex()
-        .items_end()
-        .child(crate::gui::components::section_label(words, None))
+/// A section's heading: a quiet word in the page's own size, with its room above.
+pub fn label(words: &'static str) -> Div {
+    div().pt(px(20.)).pb(px(8.)).type_body().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(words)
 }
 
 /// A quiet row at the pane's foot: glyph 16, words, hover fill, as "Open in Slack" is drawn.
@@ -497,11 +492,6 @@ pub fn skeleton() -> Div {
         .child(bar(0.9))
         .child(bar(0.5))
         .child(div().mt(px(8.)).h(px(88.)).flex().gap(px(2.)).children((0..3).map(|_| div().flex_1().bg(theme::hover()))))
-}
-
-/// The hairline between groups of the pane.
-pub fn rule() -> Div {
-    div().h(px(1.)).bg(theme::hairline())
 }
 
 /// "Open in Discord" (or a custom label like "Manage in Teams") with the network's icon and an arrow out.

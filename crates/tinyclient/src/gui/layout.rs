@@ -685,6 +685,7 @@ impl Shell {
     fn right_pane(&self, width: f32, replaces: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let pane = self.layout_state.right.as_ref()?;
         let back_to = self.snapshot.as_ref().and_then(|s| s.open.as_ref()).map(|open| open.title.clone());
+        let pictured = pane.kind == RightKind::Info && !super::phone::active() && self.info_pictured(cx);
         // The window's own buttons end this strip at the window's right edge, on Windows and a
         // client-drawn Linux frame. The close dismisses the pane, which is an app action, so it
         // leads the strip, at the other end from that cluster, and never trails the title: there
@@ -748,20 +749,20 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.pop_out_open_thread(cx))),
                 )
             })
-            .child(title)
-            .children(heading);
+            .when(!pictured, |row| row.child(title).children(heading));
         let strip = drags_window(div())
             .relative()
             .h(px(TOP_BAR))
             .flex_none()
             .overflow_hidden()
-            .border_b_1()
-            .border_color(theme::hairline())
             .child(row);
         let resizable = !replaces;
         // No fill of its own: it lies on its sheet, whose rounded corners a fill would cover (GPUI
         // clips to rectangles).
-        let page = div().size_full().flex().flex_col().child(strip).child(div().flex_1().min_h_0().child((pane.body)(self, window, cx)));
+        let page = div().size_full().flex().flex_col();
+        let body = div().flex_1().min_h_0().child((pane.body)(self, window, cx));
+        // Over a picture the strip is only its buttons: the picture says whose pane it is.
+        let page = if pictured { page.relative().child(body).child(strip.absolute().top_0().left_0().right_0()) } else { page.child(strip).child(body) };
         Some(
             div()
                 .relative()
