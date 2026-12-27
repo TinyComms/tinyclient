@@ -46,8 +46,8 @@ or move; Kick removes, Roles is Owner / Admin / Member.
   dot, name, unread badge. Clicking a row, or choosing Message in a person menu, opens the
   conversation in the ordinary pane without leaving the server. The same conversations stay in
   People and the Inbox.
-- **Categories** fold, under the text channels. Header 34 (24 for the first): a 12 chevron and the name in capitals,
-  11/600 `text_faint`, `text_soft` on hover; folded, the room count follows. A `+` on hover
+- **Categories** fold, under the text channels. Header 34 (24 for the first): a 12 chevron and the name as it was typed,
+  11/500 `text_faint`, `text_soft` on hover; folded, the room count follows. A `+` on hover
   creates a channel in it. A server without categories has one header, "Voice channels", for its rooms.
 - **Voice channel row,** 28: volume glyph 16 (`positive` when I am in it), name 13
   (`text_soft` when empty, 500 when mine), a 12 radio glyph when push to talk is required, and
@@ -142,8 +142,8 @@ or move; Kick removes, Roles is Owner / Admin / Member.
 - **Moved by a moderator:** the call goes on in the new room, a toast says "Moved to Raid night
   by a moderator" wherever I am, and the dock says it for 4 s. (`call.moved` does not say who;
   when it does, the name goes in place of "a moderator".)
-- **Member list,** 248, `sidebar` fill, hairline at its left: a search field, then groups with
-  a header `MODERATOR — 2` (a dot in the role colour): owners, then the roles shown
+- **Member list,** 248, on `canvas`, hairline at its left: a search field, then groups with
+  a header `Moderator` and its count `2` beside it (a dot in the role colour): owners, then the roles shown
   separately by rank, then everyone else online, then Offline at 45 % opacity. Rows 44: avatar
   32 with presence, name 13/500 in the role colour, a crown for owners, `You`; a second line
   says where they sit, or `Timed out` in `warning`. It hides when the pane would go under 440.
@@ -237,7 +237,7 @@ its top.
 - **Bans:** search; table — avatar, name and email, the reason (wrapping), banned when and by
   whom, until (`For good` or relative), Unban (asks).
 - **Channels:** Create channel (in the picked one's category) and Create category; a tree —
-  `NO CATEGORY` (a drop target), then each category (grip, name in capitals, room count) and its
+  `No category` (a drop target), then each category (grip, name, room count) and its
   rooms (volume glyph, name, push-to-talk and lock glyphs when they have overrides). Drag as in
   the column (`TinyLayout`). A channel's editor: name, topic, user limit as `−  8  +` with No
   limit, bitrate as a 280 slider 16–128 in steps of 8 with a tick at 64 and words for it

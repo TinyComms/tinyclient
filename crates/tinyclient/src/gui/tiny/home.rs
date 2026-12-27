@@ -16,7 +16,7 @@
 use super::model::{self, May, RoleTier};
 use super::settings::{self, audit_collapse, audit_icon, audit_sentence, Page as SettingsPage};
 use super::Page;
-use crate::gui::components::{button, button_disabled, button_with_icon, glyph, icon_button, tip, Avatar, ButtonKind, Shape};
+use crate::gui::components::{button, button_disabled, button_with_icon, glyph, icon_button, section_label, tip, Avatar, ButtonKind, Shape};
 use crate::gui::state::Shell;
 use crate::gui::phone;
 use crate::gui::theme::{self, Type};
@@ -402,17 +402,6 @@ fn now() -> i64 {
 // ---------------------------------------------------------------------------------------------
 // Drawing.
 
-pub(super) fn heading(words: &'static str, count: Option<usize>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .type_micro()
-        .text_color(theme::text_faint())
-        .child(if phone::active() { words.to_owned() } else { words.to_uppercase() })
-        .children(count.filter(|_| !phone::active()).map(|count| div().text_color(theme::text_faint()).child(format!("— {count}"))))
-}
-
 fn tone_color(tone: Tone) -> gpui::Rgba {
     match tone {
         Tone::Accent => theme::accent_text(),
@@ -547,7 +536,7 @@ impl Shell {
         if count == 0 {
             return None;
         }
-        let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Happening now", Some(count)));
+        let mut section = div().flex().flex_col().gap(px(8.)).child(section_label("Happening now", Some(count)));
         let mut card = settings::card();
         let mut first = true;
         for room in rooms {
@@ -681,7 +670,7 @@ impl Shell {
                     .child(glyph("icons/chevron-right.svg", 14., theme::text_faint())),
             );
         }
-        div().flex().flex_col().gap(px(8.)).child(heading("Needs attention", Some(items.len()))).child(card)
+        div().flex().flex_col().gap(px(8.)).child(section_label("Needs attention", Some(items.len()))).child(card)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -712,7 +701,7 @@ impl Shell {
         }));
         let items = build_timeline(page.community, chats, &page.may, tier, filter);
         log_shown(filter, &items);
-        let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Recent activity", None)).when(offered.len() > 1, |section| section.child(chips));
+        let mut section = div().flex().flex_col().gap(px(8.)).child(section_label("Recent activity", None)).when(offered.len() > 1, |section| section.child(chips));
         if items.is_empty() {
             return section.child(settings::card().px(px(16.)).py(px(16.)).type_ui().text_color(theme::text_soft()).child(if filter == Filter::All {
                 "Nothing here yet. Messages, joins and calls will show up as they happen."
@@ -723,7 +712,7 @@ impl Shell {
         for group in group_by_day(items, at) {
             // Rows sit on the page under their day, lit on hover, with no box around them.
             section = section
-                .child(div().pt(px(8.)).type_micro().text_color(theme::text_faint()).child(if phone::active() { group.label.to_owned() } else { group.label.to_uppercase() }))
+                .child(section_label(group.label, None).pt(px(8.)))
                 .child(div().flex().flex_col().mx(px(-8.)).children(group.items.iter().map(|item| self.tiny_timeline_row(page, item, cx))));
         }
         if page.may.read_audit {
@@ -875,7 +864,7 @@ fn home_welcome(welcome: String) -> gpui::Stateful<Div> {
         .flex_col()
         .gap(px(2.))
         .tooltip(tip(welcome.clone(), None))
-        .child(div().type_micro().text_color(theme::text_faint()).child(if phone::active() { "Welcome" } else { "WELCOME" }))
+        .child(section_label("Welcome", None))
         .child(div().line_clamp(2).type_ui().text_color(theme::text_soft()).child(welcome))
 }
 

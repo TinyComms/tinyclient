@@ -382,10 +382,8 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .truncate()
-            .text_size(theme::sized(11.))
-            .line_height(theme::sized(14.))
-            .font_weight(theme::SEMIBOLD)
-            .child(if phone { name.to_owned() } else { name.to_uppercase() });
+            .type_micro()
+            .child(name.to_owned());
         let mut row = div()
             .id(SharedString::from(format!("tiny-cat-{key}")))
             .group("tiny-cat")

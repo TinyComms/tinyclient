@@ -2305,7 +2305,6 @@ impl Shell {
                         }))
                         .child(glyph("icons/plus.svg", 12., theme::text_faint()))
                 });
-                let label_text = if discord { name.to_uppercase() } else { name.clone() };
                 let content = div()
                     .children(indent(*depth, 4.))
                     .gap(px(4.))
@@ -2315,10 +2314,9 @@ impl Shell {
                         div()
                             .min_w_0()
                             .truncate()
-                            .when(discord, |el| el.text_size(theme::sized(11.)).line_height(theme::sized(14.)).font_weight(theme::SEMIBOLD))
-                            .when(!discord, |el| el.type_micro())
+                            .type_micro()
                             .text_color(if lit { theme::text() } else { theme::text_faint() })
-                            .child(label_text),
+                            .child(name.clone()),
                     )
                     .child(div().flex_1())
                     .children(add_btn)
@@ -2746,6 +2744,8 @@ impl Shell {
         let effective_width = (self.sidebar_state.width.get() - end_pad + 12. - button_width).max(0.);
         let strip = drags_window(div()).h(px(theme::STRIP).max(theme::line(22.) + px(8.))).flex_none().overflow_hidden()
             .pl(px(theme::PANE_PAD)).pr(px(end_pad)).flex().items_center().gap(px(8.))
+            // The conversation's strip has its hairline here: the two titles share a baseline.
+            .when(!super::phone::active(), |bar| bar.pb(px(2.)))
             .when(reveal, |bar| bar.pl(px(4.)).child(self.phone_rail_button(cx)));
         let quiet = |button: Stateful<Div>| button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let back = |id: &'static str, words: String, cx: &mut Context<Self>| {
@@ -2855,12 +2855,12 @@ impl Shell {
                     let words = if count > 99 { "99+".to_owned() } else { count.to_string() };
                     measure(&words, px(11.), theme::MEDIUM) + 4.
                 });
-                // Desktop has a 1 pt sidebar border. The filter track has 2 pt padding per side.
-                let inner = self.sidebar_state.width.get() - if phone { 0. } else { 1. };
+                // The filter track has 2 pt padding per side.
+                let inner = self.sidebar_state.width.get();
                 let inline = inner - theme::PANE_PAD - end_pad - measure("Inbox", theme::sized(16.), theme::SEMIBOLD)
                     - 8. - if fit.mark_all { theme::CONTROL + 8. } else { 0. };
                 let stacked = fit.stacked || names.iter().sum::<f32>() + 6. + 4. > inline;
-                let track = if stacked { inner - 2. * theme::INSET } else { inline };
+                let track = if stacked { inner - 2. * tabs_inset() } else { inline };
                 let (widths, show_counts) = inbox_filter_widths((track - 4.).floor().max(0.), names, numbers);
                 let segments = self.segments_compact(&choices, fit.counts && show_counts, Some(widths), cx, pick);
                 // Fixed label: never use pane_title (flex_1 + truncate) for "Inbox".
@@ -2876,7 +2876,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .child(strip.child(title).child(div().flex_1()).children(mark))
-                        .child(div().flex_none().px(px(theme::INSET)).pb(px(8.)).flex().child(segments));
+                        .child(div().flex_none().px(px(tabs_inset())).pb(px(8.)).flex().child(segments));
                 }
                 strip.child(title).child(div().flex_1().min_w_0().child(segments)).children(mark)
             }
@@ -2957,7 +2957,7 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .child(top)
-                                .child(div().flex_none().px(px(theme::INSET)).pb(px(8.)).flex().child(tabs))
+                                .child(div().flex_none().px(px(tabs_inset())).pb(px(8.)).flex().child(tabs))
                         } else {
                             top.child(self.segments(&choices, effective_width >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
                         }
@@ -3086,7 +3086,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .child(top)
-                .child(div().flex_none().px(px(theme::INSET)).pb(px(8.)).flex().child(tabs))
+                .child(div().flex_none().px(px(tabs_inset())).pb(px(8.)).flex().child(tabs))
         } else {
             top.child(self.segments(&choices, effective_width >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
         }
@@ -3335,7 +3335,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .child(top)
-                .child(div().flex_none().px(px(theme::INSET)).pb(px(8.)).flex().child(tabs))
+                .child(div().flex_none().px(px(tabs_inset())).pb(px(8.)).flex().child(tabs))
         } else {
             top.child(self.segments(&choices, effective_width >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
         }
@@ -7536,9 +7536,8 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(theme::sidebar())
-            // A phone's sidebar is the screen's right edge: no hairline, and it keeps clear of
-            // the status bar and the home indicator.
-            .when(!phone, |sidebar| sidebar.border_r_1().border_color(theme::hairline()))
+            // The content layer draws the edge beside it. A phone's keeps clear of the status bar
+            // and the home indicator.
             .when(phone, |sidebar| sidebar.pt(px(super::phone::tokens::safe_top())).pb(px(super::phone::tokens::safe_bottom())))
             .child(self.title_strip(&self.sidebar_state.mode, window, cx))
             .when(!people && !tiny, |sidebar| sidebar.child(self.jump_strip(cx)))
@@ -7753,6 +7752,11 @@ pub(super) fn inbox_strip_fit(width: f32, phone: bool, text_scale: f32, has_unre
     };
     let mark_all = has_unread && !phone;
     InboxStripFit { stacked, counts, mark_all }
+}
+
+/// The filter track's room at each side: the desktop's stands over the Jump to field, edge to edge.
+fn tabs_inset() -> f32 {
+    if super::phone::active() { theme::INSET } else { theme::PANE_PAD }
 }
 
 /// Minimum widths for All, Unread, Mentions and Activity within the padded track.

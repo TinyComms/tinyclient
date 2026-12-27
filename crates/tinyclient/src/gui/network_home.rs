@@ -7,7 +7,7 @@
 //! without a window.
 
 use super::chrome::{self, End};
-use super::components::{button, button_with_icon, ended_soon_words, glyph, network_icon, scroll::scroll_page, tip, ButtonKind};
+use super::components::{button, button_with_icon, ended_soon_words, glyph, network_icon, scroll::scroll_page, section_label, tip, ButtonKind};
 use super::layout::{drags_window, TOP_BAR};
 use super::sidebar::inbox::{days_ago, Day};
 use super::sidebar::Mode;
@@ -384,7 +384,7 @@ impl Shell {
             });
         }
         if !now_items.is_empty() {
-            let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Happening now", Some(now_items.len())));
+            let mut section = div().flex().flex_col().gap(px(8.)).child(section_label("Happening now", Some(now_items.len())));
             for item in now_items {
                 section = section.child(self.network_home_live(item, cx));
             }
@@ -396,7 +396,7 @@ impl Shell {
         let requests = home.requests + home.friend_requests;
         if !attention.is_empty() || requests > 0 {
             let total = attention.len();
-            let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Needs attention", Some(total)));
+            let mut section = div().flex().flex_col().gap(px(8.)).child(section_label("Needs attention", Some(total)));
             for c in attention.iter().take(ATTENTION_SHOWN) {
                 section = section.child(self.network_home_row("nh-attn", c, now, cx));
             }
@@ -470,7 +470,7 @@ impl Shell {
             let named = shown.iter().filter(|c| !c.preview.is_empty() && super::sidebar::chat::sender(c).is_some()).count();
             tracing::info!("tinyclient: network home: {} under {} names who spoke on {named} of {} rows", network.word(), filter.label().to_lowercase(), shown.len());
         }
-        let mut section = div().flex().flex_col().gap(px(8.)).child(heading("Activity", Some(shown.len()))).child(chips);
+        let mut section = div().flex().flex_col().gap(px(8.)).child(section_label("Activity", Some(shown.len()))).child(chips);
         if shown.is_empty() {
             section = section.child(
                 div()
@@ -491,7 +491,7 @@ impl Shell {
             );
         }
         for (day, members) in by_day(&shown, |at| Day::of(days_ago(now, at))) {
-            section = section.child(div().pt(px(8.)).type_micro().text_color(theme::text_faint()).child(day.label().to_uppercase()));
+            section = section.child(section_label(day.label(), None).pt(px(8.)));
             let mut card = div().flex().flex_col().rounded(px(theme::R_CARD)).bg(theme::raised()).border_1().border_color(theme::hairline()).overflow_hidden();
             for c in &members {
                 card = card.child(self.network_home_row("nh-row", c, now, cx));
@@ -637,17 +637,6 @@ impl Shell {
             this.load_inbox(pages, cx);
         });
     }
-}
-
-fn heading(words: &'static str, count: Option<usize>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .type_micro()
-        .text_color(theme::text_faint())
-        .child(words.to_uppercase())
-        .children(count.map(|count| div().text_color(theme::text_faint()).child(format!("— {count}"))))
 }
 
 #[cfg(test)]

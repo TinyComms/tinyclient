@@ -19,7 +19,7 @@ fn words(text: impl Into<SharedString>) -> Div {
 }
 
 fn label(text: &'static str) -> Div {
-    div().mt(px(16.)).mb(px(6.)).type_micro().text_color(theme::text_faint()).child(if crate::gui::phone::active() { text.to_owned() } else { text.to_uppercase() })
+    crate::gui::components::section_label(text, None).mt(px(16.)).mb(px(6.))
 }
 
 fn step(number: usize, text: &'static str) -> Div {

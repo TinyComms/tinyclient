@@ -236,17 +236,14 @@ pub fn presence_row(line: &PresenceLine, surface: Rgba, lines: usize) -> Option<
     )
 }
 
-/// A section's label: 11/500 capitals in `text_faint`, as the member list's group headers, 28
-/// high with the label at its foot (24 when first).
+/// A section's label, 28 high with the words at its foot (24 when first).
 pub fn label(words: &'static str, first: bool) -> Div {
     div()
         .h(px(if first { theme::SECTION_FIRST } else { theme::SECTION }))
         .pb(px(6.))
         .flex()
         .items_end()
-        .type_micro()
-        .text_color(theme::text_faint())
-        .child(words.to_uppercase())
+        .child(crate::gui::components::section_label(words, None))
 }
 
 /// A quiet row at the pane's foot: glyph 16, words, hover fill, as "Open in Slack" is drawn.

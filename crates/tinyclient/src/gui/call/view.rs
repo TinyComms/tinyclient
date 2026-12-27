@@ -328,8 +328,8 @@ fn stream_button(id: impl Into<gpui::ElementId>, icon: &'static str, words: impl
         .child(glyph(icon, 15., theme::text()))
 }
 
-/// Label at a tile or stream's foot. Screen shares carry the red LIVE mark; webcam tiles show
-/// the person's name pill (including in the compact Strip row) without LIVE.
+/// Label at a tile or stream's foot. Screen shares carry the red "Live" mark; webcam tiles show
+/// the person's name pill (including in the compact Strip row) without it.
 fn caption(words: String, small: bool, live: bool, lift_for_strip: bool) -> Div {
     div()
         .absolute()
@@ -340,7 +340,7 @@ fn caption(words: String, small: bool, live: bool, lift_for_strip: bool) -> Div 
         .items_center()
         .gap(px(6.))
         .when(live, |row| {
-            row.child(chip("LIVE", theme::on_accent(), theme::danger_fill()).font_weight(theme::SEMIBOLD))
+            row.child(chip("Live", theme::on_accent(), theme::danger_fill()).font_weight(theme::SEMIBOLD))
         })
         .when(!small || !live, |row| {
             row.child(
@@ -1817,7 +1817,7 @@ impl Shell {
         if toolbar {
             view = view.child(
                 div().flex_none().w_full().h(px(44.)).px(px(6.)).flex().items_center().gap(px(8.))
-                    .when(stream.share, |row| row.child(chip("LIVE", theme::on_accent(), theme::danger_fill())))
+                    .when(stream.share, |row| row.child(chip("Live", theme::on_accent(), theme::danger_fill())))
                     .when(!stream.share && !direct_auto, |row| row.child(glyph("icons/pin.svg", 14., theme::accent_text())))
                     .child(div().flex_1().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD)
                         .text_color(theme::text()).child(title.clone()))

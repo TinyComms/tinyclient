@@ -75,7 +75,7 @@ list.
 - **Order.** Online section: every state except offline and unknown, A to Z by display name. Everyone: the rest, A to Z.
   (Story 4 wins over the product table's "Slack most recent first".) A person on two networks is two rows. Regrouping after a
   presence change is applied in a batch, at most every 2 s, and never while a row menu is open.
-- **Section header**: 32 px, 11 px semibold uppercase, tracking 0.06 em, `text_faint`, "ONLINE — 7", left padding 20.
+- **Section header**: the one in `polish/01`, with its count: "Online 7".
 - **Row**: 48 px, or 40 when Density is Compact, inset 8 px from the sidebar edges, radius 10, padding 0 10. Avatar 40 with dot, gap 12, then two lines: name
   14 px semibold (plus `BOT` tag), status line 13 px `text_soft`. Trailing: network icon 14 px (all-network view only).
 - **States**: rest (ring `sidebar`), hover (`sidebar_hover`), selected when that person's conversation is open
@@ -89,7 +89,7 @@ list.
   Accept turns the row into a friend in place; nothing is ever sent without a click.
 - **Search.** Every keystroke filters the held lists locally (name and handle, case- and accent-insensitive) under "In your
   lists". After 250 ms without typing and at least 2 characters, each network in scope gets one lookup, at most 25 rows, shown
-  in its own section: "Slack directory · Northwind — 3", "Teams directory", "Telegram", "Discord · members of Riverbend" (the
+  in its own section: "Slack directory · Northwind 3", "Teams directory", "Telegram", "Discord · members of Riverbend" (the
   server last opened; one server per query). While waiting, the section holds one line of words: "Searching Telegram for
   “mar”…". Directory rows show title or handle on line 2 and no dot until the network reports one. Up/Down move, Enter opens,
   Esc clears.

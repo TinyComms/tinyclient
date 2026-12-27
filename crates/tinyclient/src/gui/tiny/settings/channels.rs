@@ -525,7 +525,7 @@ fn tree(facts: &Facts, draft: &Draft, stacked: bool, cx: &mut Context<Shell>) ->
                     .when(!on, |row| row.hover(|style| style.bg(theme::hover())))
                     .on_click(cx.listener(move |this, _, _, cx| this.tiny_channels_select(Some(Sel::Category(pick.clone())), cx)))
                     .when(facts.may.layout, |row| row.child(glyph("icons/grip-vertical.svg", 12., theme::text_faint())))
-                    .child(div().flex_1().min_w_0().truncate().type_micro().text_color(if on { theme::text() } else { theme::text_soft() }).child(name.to_uppercase()))
+                    .child(div().flex_1().min_w_0().truncate().type_micro().text_color(if on { theme::text() } else { theme::text_soft() }).child(name.clone()))
                     .child(div().type_micro().text_color(theme::text_faint()).child(channels.to_string()));
                 if facts.may.layout {
                     let target = id.clone();
@@ -585,7 +585,7 @@ fn tree(facts: &Facts, draft: &Draft, stacked: bool, cx: &mut Context<Shell>) ->
 
 /// The head of the rooms in no category: a place to drop a room out of its category.
 fn loose_header(facts: &Facts, cx: &mut Context<Shell>) -> Stateful {
-    let mut row = div().id("tiny-channels-loose").h(px(26.)).px(px(8.)).rounded(px(theme::R_CONTROL)).flex().items_center().type_micro().text_color(theme::text_faint()).child("NO CATEGORY");
+    let mut row = div().id("tiny-channels-loose").h(px(26.)).px(px(8.)).rounded(px(theme::R_CONTROL)).flex().items_center().type_micro().text_color(theme::text_faint()).child("No category");
     if facts.may.layout {
         row = row.drag_over::<Dragged>(|style, _, _, _| style.bg(theme::accent_soft())).on_drop(cx.listener(|this, dragged: &Dragged, _, cx| this.tiny_dropped_on_category(None, dragged, cx)));
     }

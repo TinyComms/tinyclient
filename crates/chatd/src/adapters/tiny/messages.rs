@@ -2254,6 +2254,9 @@ fn fetch_page(ctx: &Context, saved: &Saved, conversation_id: &str, before: Optio
             if !messages.is_empty() {
                 ctx.history(conversation_id, &messages).map_err(|err| err.to_string())?;
             }
+            if (wires.len() as u32) < limit {
+                ctx.history_starts(conversation_id, &messages, before);
+            }
             if let Some((device, landed)) = deferred_reactions {
                 let mut locked = device.lock().unwrap_or_else(|err| err.into_inner());
                 let (mut applied, mut owed) = (Vec::new(), Vec::new());

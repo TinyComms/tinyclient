@@ -1410,6 +1410,9 @@ fn with_alpha(rgb24: u32, alpha: u8) -> Rgba {
 pub fn rail() -> Rgba { rgb(base().rail) }
 pub fn sidebar() -> Rgba { rgb(base().sidebar) }
 pub fn canvas() -> Rgba { rgb(base().canvas) }
+/// Behind the right pane and the People drawer: the content layer they share with the
+/// conversation, and on a phone the page they are.
+pub fn pane() -> Rgba { if crate::gui::phone::active() { sidebar() } else { canvas() } }
 /// Cards, code, banners, image placeholders, the neutral avatar plate. Opaque.
 pub fn raised() -> Rgba { rgb(base().raised) }
 /// Anything that floats: menu, popover, modal, toast.

@@ -24,7 +24,7 @@ fn line(heading: &str, value: Option<String>, words: impl Into<SharedString>, la
         .flex_col()
         .gap(px(3.))
         .when(!last, |row| row.border_b_1().border_color(theme::hairline()))
-        .child(div().type_micro().text_color(theme::text_faint()).child(heading.to_uppercase()))
+        .child(crate::gui::components::section_label(heading.to_owned(), None))
         .children(value.map(|value| div().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child(value)))
         .when(!words.is_empty(), |row| row.child(div().whitespace_normal().type_small().text_color(theme::text_soft()).child(words.clone())))
 }

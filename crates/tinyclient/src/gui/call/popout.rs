@@ -399,7 +399,7 @@ impl Render for CallPopout {
                         .text_color(theme::on_accent())
                         .type_micro()
                         .font_weight(FontWeight::BOLD)
-                        .child("LIVE")
+                        .child("Live")
                 }))
                 .child(
                     div()

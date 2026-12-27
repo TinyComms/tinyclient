@@ -356,7 +356,8 @@ pub fn menu_separator() -> Div {
     div().flex_none().my(px(4.)).when(crate::gui::phone::active(), |rule| rule.mx(px(12.))).h(px(1.)).bg(theme::hairline())
 }
 
-/// A menu's own label: 24 high, 11/500 `text_faint`, sentence case.
+/// A menu's own label: 28 high, 11/500, sentence case. `text_soft`, since `text_faint` is too
+/// weak on an overlay's fill.
 pub fn menu_label(label: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
@@ -365,8 +366,7 @@ pub fn menu_label(label: impl Into<SharedString>) -> Div {
         .px(px(10.))
         .flex()
         .items_center()
-        .type_small()
-        .font_weight(theme::SEMIBOLD)
+        .type_micro()
         .text_color(theme::text_soft())
         .child(div().min_w_0().truncate().child(label.into()))
 }

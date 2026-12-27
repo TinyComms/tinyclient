@@ -1817,6 +1817,9 @@ impl Discord {
         }
         files.register(&self.ctx)?;
         self.ctx.history(channel, &messages)?;
+        if let (Stretch::Before(before), false) = (&stretch, full) {
+            self.ctx.history_starts(channel, &messages, Some(before));
+        }
         let ids = messages.iter().map(|message| number(&message.id));
         let (Some(oldest), Some(newest)) = (ids.clone().min(), ids.max()) else {
             return Ok(());

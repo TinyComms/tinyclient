@@ -335,7 +335,7 @@ pub(in crate::gui::tiny) fn page_head(title: &'static str, about: &'static str) 
 
 /// A labelled section of a page.
 pub(in crate::gui::tiny) fn section(label: &'static str) -> Div {
-    div().flex().flex_col().gap(px(8.)).child(div().type_micro().text_color(theme::text_faint()).child(label.to_uppercase()))
+    div().flex().flex_col().gap(px(8.)).child(crate::gui::components::section_label(label, None))
 }
 
 /// The unsaved-changes bar at the foot of an edited page. `save` is the button's label and kind.
@@ -672,7 +672,7 @@ impl Shell {
             for page in Page::permitted(facts) {
                 if page.group() != group {
                     group = page.group();
-                    nav_items = nav_items.child(div().h(px(28.)).px(px(8.)).pb(px(4.)).flex().items_end().type_micro().text_color(theme::text_faint()).child(group.to_uppercase()));
+                    nav_items = nav_items.child(div().h(px(28.)).px(px(8.)).pb(px(4.)).flex().items_end().child(crate::gui::components::section_label(group, None)));
                 }
                 let on = page == shown;
                 let danger = page == Page::Danger;
@@ -848,7 +848,7 @@ impl Shell {
         for page in Page::permitted(facts) {
             if page.group() != group {
                 group = page.group();
-                list = list.child(div().py(px(6.)).type_micro().text_color(theme::text_faint()).child(group.to_uppercase()));
+                list = list.child(crate::gui::components::section_label(group, None).py(px(6.)));
             }
             let color = if page == Page::Danger { theme::danger() } else { theme::text() };
             list = list.child(

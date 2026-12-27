@@ -770,7 +770,8 @@ impl Shell {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .bg(theme::sidebar())
+                // No fill of its own: it sits on the content layer, whose rounded corner a fill
+                // would cover (GPUI clips to rectangles).
                 .when(!replaces, |pane| pane.border_l_1().border_color(theme::hairline()))
                 .child(strip)
                 .child(div().flex_1().min_h_0().child((pane.body)(self, window, cx)))
@@ -2588,12 +2589,22 @@ impl Render for Shell {
         } else {
             plan.sidebar.unwrap_or(state.sidebar_width)
         };
+        // The content layer: one sheet over the navigation surface, under the conversation and
+        // whatever stands beside it, its top-left corner rounded where navigation is beside it.
+        // The sheet and its edge are drawn behind and over the panes instead of around them, so
+        // they take no room: the strips stay level with the sidebar's and the window's buttons.
+        let nav = rail + overview + plan.sidebar.unwrap_or(0.);
+        let sheet = || {
+            div().absolute().top_0().right_0().bottom_0().left(px(nav)).when(nav > 0., |sheet| sheet.rounded_tl(px(theme::R_FLOAT)))
+        };
         let main_row = div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
             .flex()
+            .bg(theme::sidebar())
+            .when(!list_alone, |row| row.child(sheet().bg(theme::canvas())))
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -2631,6 +2642,7 @@ impl Render for Shell {
             })
             .children(plan.right.and_then(|(width, replaces)| self.right_pane(width, replaces, window, cx)))
             .children(tiny_drawer.and_then(|(width, replaces)| self.tiny_members_drawer(width, replaces, window, cx)))
+            .when(!list_alone && nav > 0., |row| row.child(sheet().border_t_1().border_l_1().border_color(theme::hairline())))
             .when(floating, |row| {
                 row.child(
                     deferred(
@@ -2655,6 +2667,8 @@ impl Render for Shell {
                                     .top_0()
                                     .left(px(RAIL_WIDTH))
                                     .h_full()
+                                    .border_r_1()
+                                    .border_color(theme::hairline())
                                     .shadow(theme::shadow_pane())
                                     .occlude()
                                     .child(self.sidebar(snapshot, floating_width, window, cx)),

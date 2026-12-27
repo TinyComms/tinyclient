@@ -173,7 +173,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| this.call_phone_open_sheet(Sheet::Devices, cx))),
             )
             .children(security)
-            .child(label("SCREEN SHARE"))
+            .child(label("Screen share"))
             .when(desktop_live, |sheet| sheet.child(
                 row("call-phone-more-share-edit", "icons/monitor-up.svg", "Change screen or quality",
                     Some(format!("{res_label} · {fps} fps · {sq_label}")), Some(chevron()))
@@ -240,7 +240,7 @@ impl Shell {
                         this.open_discord_voice_settings(key.clone(), direct, cx);
                     }))
             }))
-            .child(label("VOICE"))
+            .child(label("Voice"))
             .child(
                 row("call-phone-more-ptt", "icons/hand.svg", "Push to talk", Some(if push { "Hold the button to talk".into() } else { "Your microphone opens when you speak".into() }), Some(switch(push)))
                     .on_click(cx.listener(move |this, _, _, cx| this.call_phone_switch(PUSH_TO_TALK, !push, cx))),
@@ -289,9 +289,9 @@ impl Shell {
         };
         div()
             .child(sheet_title("Audio"))
-            .child(label("PLAYS THROUGH"))
+            .child(label("Plays through"))
             .children(routes)
-            .child(label("MICROPHONE"))
+            .child(label("Microphone"))
             .children(inputs)
             .child(div().px(px(2.)).py(px(4.)).child(self.call_level(call, Side::Input)))
             .child(div().h(px(8.)))

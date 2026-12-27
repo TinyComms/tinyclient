@@ -1430,12 +1430,18 @@ impl Chat {
                     }
                     _ => {}
                 }
+                let start = !found.older
+                    && found.messages.first().is_some_and(|first| {
+                        let note = format!("{}{}", crate::store::HISTORY_START, conversation.id);
+                        self.hub.store().name(&account, &note).ok().flatten().is_some_and(|id| id == first.id)
+                    });
                 Response::Messages {
                     conversation,
                     messages: found.messages,
                     last_read: found.last_read,
                     older: found.older,
                     newer: found.newer,
+                    start,
                 }
             }
             Ok(None) => error(ErrorCode::NotFound, "no such conversation"),
@@ -10724,5 +10730,33 @@ mod tests {
         drop(_active_upload);
         assert!(!crate::blobs::upload::is_active(&account, "cid-active"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The introduction over a conversation's first message needs the network's word: a short
+    /// cache alone is not the start.
+    #[test]
+    fn a_page_is_the_start_of_the_history_only_when_the_network_said_so() {
+        use crate::adapters;
+        use crate::hub::lock;
+        use crate::server::Chat;
+        use crate::store::{ConversationRow, Store};
+        use protocol::{AccountKey, ConversationKind, Key, Message, Network, Page, Request, Response};
+
+        let chat = Chat::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let account = AccountKey { network: Network::Discord, account: "start-acct".into() };
+        let (adapter, ctx, _inbox) = adapters::local(account.clone(), chat.hub.clone());
+        lock(&chat.adapters).insert(account.clone(), adapter);
+        ctx.conversation(&ConversationRow::new("c1", ConversationKind::Direct, "Ada")).unwrap();
+        let page: Vec<Message> = (1..=3).map(|n| Message::plain(&n.to_string(), "ada", "hello", 100 + n, false)).collect();
+        ctx.newest_page("c1", &page, true).unwrap();
+        ctx.history("c1", &page).unwrap();
+        let start = |limit| match chat.handle(Request::Messages { conversation: Key::new(&account, "c1"), page: Page::Newest, limit }) {
+            Response::Messages { start, .. } => start,
+            other => panic!("expected messages, got {other:?}"),
+        };
+        assert!(!start(20), "the network has more than this page");
+        ctx.history_starts("c1", &[], Some("1"));
+        assert!(start(20), "nothing is older than the first message");
+        assert!(!start(2), "a page that does not reach the first message");
     }
 }

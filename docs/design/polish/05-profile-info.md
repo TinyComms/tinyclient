@@ -5,9 +5,9 @@ What the right pane (and its small version, the card) says about a person, a con
 `design/01-system.md` and `polish/01-system.md`. Mockup: `mockups/05-profile-info.html`. Sizes in pt.
 
 ## 1. Pane frame
-300 wide (`PANE`), fill `sidebar`, hairline left. Strip 52 per `07-panes`: title "Profile" (person) or "Details"
+300 wide (`PANE`), on `canvas`, hairline left. Strip 52 per `07-panes`: title "Profile" (person) or "Details"
 (conversation, Space), close `x`; `‹ Members` / `‹ Thread` crumb when pushed. Body scrolls under the strip; padding 16,
-content width 268. The presence ring and every opaque fill use `sidebar`.
+content width 268. The presence ring and every opaque fill use `canvas`.
 
 ## 2. The person: fixed order
 Everything above the first hairline paints in the first frame from the row (`Person`), so it never moves when the

@@ -986,6 +986,7 @@ fn page(key: &Key, page: &Page, limit: u32) -> Response {
         last_read: find(key).and_then(|row| row.last_read.clone()).or_else(|| all.last().map(|m| m.id.clone())),
         older: from > 0,
         newer: to < all.len(),
+        start: from == 0,
     }
 }
 

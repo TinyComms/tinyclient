@@ -752,6 +752,13 @@ impl Pane {
         let metrics = self.metrics;
         let body = match &item {
             Item::Older => self.older_row(cx).into_any_element(),
+            Item::Start => self
+                .shell
+                .upgrade()
+                .zip(self.key().cloned())
+                .and_then(|(shell, key)| shell.update(cx, |shell, cx| shell.conversation_start(&key, metrics, cx)))
+                .unwrap_or_else(div)
+                .into_any_element(),
             Item::Root(message) if self.slack_huddle(message) => self.huddle_card(message, window, cx),
             Item::Root(message) => self.message_row(message, true, true, window, cx),
             Item::Replies(count) => replies_line(*count, metrics).into_any_element(),
@@ -5359,9 +5366,9 @@ impl Pane {
 
         if !invite.code.is_empty() {
             let heading = match state {
-                InviteState::Invalid => "INVITE INVALID",
-                InviteState::Joined => "YOU'RE ALREADY IN THIS SERVER",
-                _ => "YOU'VE BEEN INVITED TO JOIN A SERVER",
+                InviteState::Invalid => "Invite invalid",
+                InviteState::Joined => "You're already in this server",
+                _ => "You've been invited to join a server",
             };
             let title = if !space_name.is_empty() {
                 space_name.clone()
@@ -6390,7 +6397,7 @@ mod tests {
     #[test]
     fn only_my_newest_message_carries_the_mark_and_only_once_sent() {
         let theirs = Rc::new(Message::plain("3", "mara", "hi", 30, false));
-        let window = |messages: Vec<Rc<Message>>, newer| super::super::pages::Window { messages, older: false, newer };
+        let window = |messages: Vec<Rc<Message>>, newer| super::super::pages::Window { messages, older: false, newer, start: None };
         let all = window(vec![mine("1", None), mine("2", None)], false);
         assert_eq!(receipt_for(&all.messages[1], &all, Some(Receipt::Read)), Some(Receipt::Read));
         // Older ones are implied; the conversation says nothing of them.

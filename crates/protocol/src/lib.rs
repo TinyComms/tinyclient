@@ -5100,6 +5100,10 @@ pub enum Response {
         older: bool,
         /// The cache holds messages newer than the last one here.
         newer: bool,
+        /// The network said nothing is older than the first message here: the conversation
+        /// starts with it. `older: false` alone only says the cache holds nothing older.
+        #[serde(default, skip_serializing_if = "is_false")]
+        start: bool,
     },
     /// Answers `Revisions`: earlier wordings, oldest first.
     Revisions {

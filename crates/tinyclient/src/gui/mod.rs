@@ -580,13 +580,12 @@ pub(crate) fn prove_clean_composer() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The lab's composer-format-toolbar driver. Verifies the unified bottom composer toolbar,
+/// The lab's composer-format-toolbar driver. Verifies the row "Aa" opens is closed at first,
 /// per-network formatting actions, empty-caret insertion, active-state detection, and icons.
 pub(crate) fn prove_composer_format_toolbar() -> Result<(), &'static str> {
     composer::format::prove_toolbar()?;
-    let discord_w = composer::unified_toolbar_min_width(protocol::Network::Discord, true, false, true, true);
-    if discord_w >= 550. {
-        return Err("unified Discord toolbar min width exceeded desktop threshold");
+    if app::prefs::Choices::default().format_bar {
+        return Err("the desktop formatting row is open before anyone opened it");
     }
     let registry = gpui::AssetRegistry::from(assets::Assets);
     for group in composer::format::TOOLBAR_GROUPS {

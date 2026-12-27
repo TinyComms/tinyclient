@@ -2,7 +2,7 @@
 """Mattermost composer formatting toolbar and shortcuts format selected text.
 
 Stands up a local Mattermost v4 fixture server, opens its channel in tinyclient,
-waits for the Mattermost composer formatting toolbar to appear, then:
+opens the composer's formatting row with "Aa", then:
 1. Types ``alpha``, selects all, clicks the Bold toolbar button, and sends -> asserts ``**alpha**``.
 2. Types ``beta``, selects all, presses the Italic shortcut (Ctrl/Cmd+I), and sends -> asserts ``*beta*``.
 3. Types ``gamma``, selects all, presses the unsupported Underline shortcut (Ctrl/Cmd+U), and sends -> asserts plain ``gamma``.
@@ -33,8 +33,10 @@ APP = Path(os.environ["E2E_APP_DIR"]).resolve()
 T0 = float(os.environ.get("E2E_T0") or time.time())
 WINDOWS = sys.platform == "win32"
 MACOS = sys.platform == "darwin"
-TOOLBAR = re.compile(
-    rb"mattermost composer: formatting toolbar with ([1-9]\d*) controls at ([0-9.]+),([0-9.]+),([0-9.]+),([0-9.]+)"
+# Written when the row opens or closes: how many controls it has, where "Aa" is and where the card is.
+FORMATTING = re.compile(
+    rb"mattermost composer: formatting (shown|hidden), (\d+) controls, "
+    rb"toggle at ([0-9.]+),([0-9.]+),([0-9.]+),([0-9.]+) in the card at ([0-9.]+),([0-9.]+),([0-9.]+),([0-9.]+)"
 )
 MS = int(time.time() * 1000)
 
@@ -163,6 +165,24 @@ def hotkey(pid, mac_combo, *parts):
     time.sleep(0.35)
 
 
+def formatting(data):
+    """What the app last said of its formatting row: (open, controls, "Aa" bounds, card bounds)."""
+    said = None
+    for path in sorted((data / "logs").glob("tinyclient.log*")) if (data / "logs").exists() else []:
+        for match in FORMATTING.finditer(path.read_bytes()):
+            at = [float(part) for part in match.groups()[2:]]
+            said = match.group(1) == b"shown", int(match.group(2)), at[:4], at[4:]
+    return said
+
+
+def toggle_formatting(pid, data, origin):
+    """Click "Aa" and return what the app says once the row has changed."""
+    before, _, (x, y, w, h), _ = formatting(data)
+    left, top, scale = origin
+    click_at(pid, left + (x + w / 2) * scale, top + (y + h / 2) * scale)
+    return until(lambda: (now := formatting(data)) and now[0] != before and now, seconds=10)
+
+
 def type_word(pid, text):
     if MACOS:
         for ch in text:
@@ -283,13 +303,6 @@ def main():
                 }),
             )
 
-            def find_toolbar():
-                for path in sorted((data / "logs").glob("tinyclient.log*")) if (data / "logs").exists() else []:
-                    m = TOOLBAR.search(path.read_bytes())
-                    if m:
-                        return int(m.group(1)), tuple(float(m.group(i)) for i in range(2, 6))
-                return None
-
             def answers():
                 result = subprocess.run([str(tinyclient), "--text"], cwd=data, env=env, capture_output=True,
                                         timeout=10, creationflags=hidden)
@@ -316,23 +329,24 @@ def main():
                                               stdout=log, stderr=log, stdin=subprocess.DEVNULL)
                     (OUT / "app.pid").write_text(str(window.pid), encoding="utf-8")
 
-                    found = until(find_toolbar, seconds=45)
-                    step("the Mattermost composer renders its 9-control formatting toolbar",
-                         found is not None and found[0] == 9)
-                    _, (card_x, card_y, card_w, card_h) = found
+                    found = until(lambda: formatting(data), seconds=45)
+                    step("the Mattermost composer has \"Aa\" and starts with its formatting row closed",
+                         found is not None and not found[0])
 
                     origin = until(lambda: window_origin_and_scale(window.pid), seconds=15)
                     step("the app window is located on screen", origin is not None)
                     ox, oy, scale = origin
+                    found = toggle_formatting(window.pid, data, origin)
+                    step("\"Aa\" opens the 9-control formatting row", bool(found) and found[1] == 9)
+                    _, _, (_, aa_y, _, aa_h), (card_x, _, card_w, _) = found
 
-                    # Card geometry (desktop Inline toolbar):
-                    # input sits near the top of the card; Bold is the first formatting button
-                    # after 1px border + 6px px + 28px attach button + 9px divider -> center +58px from card left,
-                    # and 1px border + 4px py + 14px half-button -> -19px from card bottom.
+                    # The words share "Aa"'s row. Bold is the first button of the row above it:
+                    # 1 border + 7 pad + half of 28 from the card's left, and its middle is 40 over
+                    # the middle of "Aa" (half of 28, 7 pad, 1 line, 4 pad, half of 28).
                     input_x = ox + (card_x + card_w * 0.5) * scale
-                    input_y = oy + (card_y + 20.0) * scale
-                    bold_x = ox + (card_x + 58.0) * scale
-                    bold_y = oy + (card_y + card_h - 19.0) * scale
+                    input_y = oy + (aa_y + aa_h / 2) * scale
+                    bold_x = ox + (card_x + 22.0) * scale
+                    bold_y = input_y - 40.0 * scale
 
                     # 1. Select text and format with the Bold toolbar button.
                     click_at(window.pid, input_x, input_y)

@@ -3401,7 +3401,24 @@ impl Context {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(conversation_id.to_owned());
+        if !more {
+            self.history_starts(conversation_id, page, None);
+        }
         Ok(())
+    }
+
+    /// The network holds nothing older than `page`: the conversation starts with its oldest
+    /// message, or with `before`, the message an empty page was asked to end at.
+    pub fn history_starts(&self, conversation_id: &str, page: &[Message], before: Option<&str>) {
+        let Some(first) = page.iter().min_by_key(|message| message.sent).map(|message| message.id.as_str()).or(before) else {
+            return;
+        };
+        let note = format!("{}{conversation_id}", crate::store::HISTORY_START);
+        if self.note(&note).as_deref() != Some(first) {
+            self.set_note(&note, first);
+            // The page on screen may already hold it, and nothing else would ask again.
+            self.hub.changed(Change::Messages { conversation: self.key(conversation_id) });
+        }
     }
 
     /// A message is gone. One with a thread hanging off it stays as a tombstone, and replies to

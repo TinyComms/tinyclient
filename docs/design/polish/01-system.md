@@ -37,7 +37,9 @@ The clutter these rules were written against put eight marks on one Inbox row: a
 | Fixed footer | 32 | none | 12 `text_faint`, links `accent_text` | | | "Older conversations are in each network" |
 
 **Section header.** Height 28, label 11/500 `text_faint`, sentence case, at text start (x 16), baseline 8 above the
-first row, so 12 of the 28 is the gap. No count, no rule, no fill. Collapsible: a 12 chevron right of the label, on hover
+first row, so 12 of the 28 is the gap. No rule, no fill. Every label over a group is this one (`section_label`): rows,
+settings, menu headings, member groups. A count, where it helps, is a separate number in the same grey, 6 after the
+words: "Online 7", never "ONLINE — 7". A name someone typed (a category, a role) keeps their capitals. Collapsible: a 12 chevron right of the label, on hover
 and while collapsed; a collapsed header with hidden unread shows the dot in the right slot (ruling 3 still lists the
 rows that need me). The first header in a list is 24. Day headers in the Inbox are this header.
 

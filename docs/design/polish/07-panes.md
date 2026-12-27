@@ -27,19 +27,27 @@ The `STRIP` of `polish/01` (52, hairline below, buttons 28 four apart, 12 from t
   "Reveal in sidebar".
 - **Buttons**: glyph 16 `text_soft`; hover `hover`, held `pressed`, **lit = `selected` + `text` glyph** = "this kind is
   in the pane now". Details sits nearest its pane. In a channel, Members and Details are two values of one switch.
-- **Call / hand-off**: a secondary button 28 (phone 16 + "Call"). Hand-off reads "Huddle in Slack", "Call in Teams"
-  with arrow-up-right 14 after it. In a call the button is the call area's "Leave" (`07-calls.md`), radius 6, no pill.
+- **Call**: a secondary button 28 (phone 16 + "Call"). **Hand-off** is an icon button like its neighbours, four
+  before them: `headphones` in Slack, `external-link` elsewhere. The tooltip and the accessible name say where it goes
+  ("Open huddle in Slack", "Open in Discord"). In a call the button is the call area's "Leave" (`07-calls.md`), radius 6, no pill.
 - **Back/forward** are `text_faint` at 35% when empty; never folded.
 - **Overflow**, by conversation width `C`: ≥ 600 everything; 480–599 the call button drops its label (28 square,
   tooltip keeps the words); < 480 search and threads fold into a `⋯` 28 menu (members and details never fold). The
   subtitle goes before the title shrinks below 96. At `C` = 392 with the panel button the title gets 96.
 
 ## 2. The right pane: one frame, many kinds (frames B, C)
+**Two layers.** The window is a navigation surface and a content layer. The rail and the sidebar are the surface:
+`sidebar`, no line between them unless the Discord overview stands there. The conversation, the right pane and the
+drawer are one sheet of `canvas` over it: top-left radius 10, a hairline along its top and left, flush with the
+window's other edges so the Close button still answers at the very corner. The edge is drawn over the panes and takes
+no room, so strips on both sides share a baseline. With no navigation beside it (a phone) the sheet is square and has
+no hairline. A floating sidebar lies over the sheet, with a hairline at its right.
+
 - **One width for every kind: 300, drag 260–420**, double-click the 6 hit strip resets, remembered. `layout.rs` `RIGHT_WIDTH` / `RIGHT_RANGE` are these numbers. A Tiny server page has its own members column; it is not this pane.
 - **Title strip** (`STRIP`): close `x` 28 leads it, then `[‹ crumb]` title 16/600, no count beside it
   (`polish/01`). The close never trails the title: the window's own buttons end the strip at the
   right, and an `x` beside minimize reads as another window button. When the crumb is drawn it is
-  the way out, so the close is not drawn twice. Hairline below; fill `sidebar`, hairline left.
+  the way out, so the close is not drawn twice. Hairline below, hairline left; no fill of its own, it is on the content layer.
 
   | Kind | Title | Opened by | Base or push |
   |---|---|---|---|

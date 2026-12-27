@@ -139,8 +139,11 @@ All cards: no proxied image means a text-only card. No favicon. Clicking a card 
   it is below the viewport, otherwise to the bottom.
 - **Older messages.** Fetch starts 600 px from the top. A 44 px row "Loading earlier messages…" 12 `text_faint` with a 14 px loader glyph that rotates
   only while the row is on screen. Failure: "Couldn't load earlier messages · Retry". Offline: "Earlier messages need Slack to be online."
-- **Start of conversation.** The header identifies the chat. On phones and desktop alike, the first day divider leads straight into the oldest messages.
-  Threads keep their root and reply count.
+- **Start of conversation.** Once the network has said nothing is older, an introduction stands above the first day divider: 32 above, avatar 64 with
+  presence (a channel's own glyph for a channel), 12, the name 20 semibold `text`, 2, one line 13 `text_soft` of what the row already says ("Direct message on
+  Discord · yusuf.demirci", "Channel in Moss & Lichen"), 8, the topic when there is one, at most three lines. It stands on the messages' left edge; the same
+  on phones. It is never shown on the cache's word alone, never fetches or invents a fact, and is not in threads or previews: threads keep their root and
+  reply count. Without the network's word (Signal, Messages) the first day divider leads straight into the oldest messages.
 - **First load.** After 400 ms, show one small centered loader beside “Loading messages…”. If the cache stays empty and there is no active page request,
   show “No messages to show” after four seconds. A failed open shows Retry. Once messages arrive, any slow background work gets a thin indicator under
   the header, clear of the last message and the composer. Both indicators stay still under Reduce Motion.

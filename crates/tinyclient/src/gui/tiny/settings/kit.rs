@@ -103,7 +103,7 @@ pub(in crate::gui::tiny) fn note(icon: &'static str, tone: Rgba, words: impl Int
 pub(in crate::gui::tiny) fn table_head(columns: &[(&'static str, Option<f32>)]) -> Div {
     let mut head = div().h(px(32.)).px(px(12.)).flex().items_center().gap(px(12.)).border_b_1().border_color(theme::hairline());
     for (label, width) in columns {
-        let cell = div().type_micro().text_color(theme::text_faint()).child(label.to_uppercase());
+        let cell = crate::gui::components::section_label(*label, None);
         head = head.child(match width {
             Some(width) => cell.flex_none().w(px(*width)),
             None => cell.flex_1().min_w_0(),

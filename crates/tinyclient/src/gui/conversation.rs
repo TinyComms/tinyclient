@@ -1520,8 +1520,8 @@ impl Pane {
             cx.notify();
             return;
         }
-        let (messages, last_read, older, newer) = match answer {
-            Ok(Response::Messages { messages, last_read, older, newer, .. }) => (messages, last_read, older, newer),
+        let (messages, last_read, older, newer, start) = match answer {
+            Ok(Response::Messages { messages, last_read, older, newer, start, .. }) => (messages, last_read, older, newer, start),
             other => {
                 if let Purpose::Restore(..) = purpose {
                     // The place is gone from the history: open as if for the first time.
@@ -1578,6 +1578,9 @@ impl Pane {
         let last = self.window.messages.last().cloned();
         if purpose == Purpose::Older && !pinned {
             self.hold = self.held_place();
+        }
+        if start {
+            self.window.start = messages.first().map(|first| first.id.clone());
         }
         self.window.merge(page, messages, older, newer);
         match &purpose {
@@ -1750,6 +1753,7 @@ impl Pane {
         let build = rows::Build {
             last_read: open.last_read.as_deref(),
             older: self.window.older,
+            start: self.window.at_start() && !self.is_thread() && open.kind != ConversationKind::Thread,
             root: open.root.clone(),
         };
         let new = rows::build(&messages, &build, |sent| {
@@ -4072,7 +4076,7 @@ impl Pane {
                     );
                 }
                 if !p.commands.is_empty() {
-                    body = body.child(div().type_micro().text_color(theme::text_faint()).child("SLASH COMMANDS"));
+                    body = body.child(div().type_micro().text_color(theme::text_faint()).child("Slash commands"));
                     for cmd in &p.commands {
                         let line = if cmd.usage.is_empty() {
                             cmd.command.clone()
@@ -4092,7 +4096,7 @@ impl Pane {
                     }
                 }
                 if !p.links.is_empty() {
-                    body = body.child(div().type_micro().text_color(theme::text_faint()).child("LINKS"));
+                    body = body.child(div().type_micro().text_color(theme::text_faint()).child("Links"));
                     let mut links_row = div().flex().flex_wrap().gap(px(6.));
                     for (ix, link) in p.links.iter().enumerate() {
                         let url = link.url.clone();

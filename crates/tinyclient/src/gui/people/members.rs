@@ -4,7 +4,7 @@
 
 use super::presence::Ring;
 use super::{in_call, person_avatar, shown_presence, Hub, Scene};
-use crate::gui::components::{button, empty_state, skeleton, ButtonKind};
+use crate::gui::components::{button, empty_state, section_label, skeleton, ButtonKind};
 use super::info::Subject;
 use crate::gui::pane::Layer;
 use crate::gui::state::Shell;
@@ -453,7 +453,7 @@ impl MemberList {
             .map(|(ix, slot)| match slot {
                 Slot::Header(section) => {
                     let section = &self.sections[section];
-                    header(&format!("{} — {}", section.name, section.count)).into_any_element()
+                    header(&section.name, section.count as usize).into_any_element()
                 }
                 Slot::Member(offset) => match self.member(offset).cloned() {
                     Some(person) => self.row(ix, &person, cx).into_any_element(),
@@ -465,7 +465,7 @@ impl MemberList {
 
     fn row(&self, ix: usize, person: &Rc<Person>, cx: &mut Context<Self>) -> Stateful<Div> {
         let away = shown_presence(&self.hub, person) == Presence::Offline;
-        let ring = Ring::row(theme::sidebar(), false, "member");
+        let ring = Ring::row(theme::pane(), false, "member");
         let talking = person
             .activity
             .as_ref()
@@ -638,7 +638,7 @@ impl MemberList {
     }
 }
 
-fn header(title: &str) -> Div {
+fn header(title: &str, count: usize) -> Div {
     div()
         .w_full()
         .h(px(row()))
@@ -646,9 +646,7 @@ fn header(title: &str) -> Div {
         .pb(px(4.))
         .flex()
         .items_end()
-        .type_micro()
-        .text_color(theme::text_faint())
-        .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
+        .child(section_label(title.to_owned(), Some(count)))
 }
 
 /// A row inside the visible range that has not arrived: its final geometry, standing still.

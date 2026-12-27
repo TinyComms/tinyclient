@@ -341,12 +341,26 @@ fn list_row_in(
     }
 }
 
+/// The one style a section's words have, wherever they stand: 11/500 `text_faint`, in sentence
+/// case, or as typed when a person made the name. A count is a number beside it.
+pub fn section_label(label: impl Into<SharedString>, count: Option<usize>) -> Div {
+    let label = label.into();
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .type_micro()
+        .text_color(theme::text_faint())
+        .child(spoken(gpui::Role::Heading, label.clone()).min_w_0().truncate().child(label))
+        .children(count.map(|count| div().flex_none().font_weight(gpui::FontWeight::NORMAL).child(count.to_string())))
+}
+
 /// A list's section header (`polish/01-system.md` §2): 28 tall (24 for the first in a list),
 /// label 11/500 `text_faint` at the text start, sitting 8 above the first row, so the gap above
 /// it is the group's spacing. No count, no rule, no fill. The caller appends a chevron or a dot
 /// into its right slot when the section folds.
 pub fn section_header(label: impl Into<SharedString>, first: bool) -> Div {
-    let label = label.into();
     let height = if first { theme::SECTION_FIRST } else { theme::SECTION };
     div()
         .flex_none()
@@ -357,9 +371,7 @@ pub fn section_header(label: impl Into<SharedString>, first: bool) -> Div {
         .flex()
         .items_end()
         .gap(px(4.))
-        .type_micro()
-        .text_color(theme::text_faint())
-        .child(spoken(gpui::Role::Heading, label.clone()).min_w_0().truncate().child(label))
+        .child(section_label(label, None))
 }
 
 /// Words a screen reader can reach. Plain text is not in the accessibility tree: only an

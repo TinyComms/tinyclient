@@ -494,7 +494,7 @@ impl Shell {
             .child(words(sentence.to_owned(), theme::text_soft()))
             .children(why_transport(call, &security).into_iter().map(|line| words(line, theme::text_soft())));
         if let Some(code) = call.stream_security.as_ref().map(|stream| stream.code.as_str()).filter(|code| !code.is_empty()) {
-            panel = panel.child(label("THIS STREAM'S CODE")).child(digits(grouped_lines(code, 5, 3)));
+            panel = panel.child(label("This stream's code")).child(digits(grouped_lines(code, 5, 3)));
         }
         if offers_carry_on(&security) && in_call(call) {
             panel = panel.child(
@@ -523,7 +523,7 @@ impl Shell {
         let is_telegram = call.conversation.network == protocol::Network::Telegram && !security.emojis.is_empty();
         let is_signal = call.conversation.network == protocol::Network::Signal;
         if discord && !security.code.is_empty() {
-            panel = panel.child(label("VOICE PRIVACY CODE")).child(digits(grouped_lines(&security.code, 5, 3)));
+            panel = panel.child(label("Voice privacy code")).child(digits(grouped_lines(&security.code, 5, 3)));
         } else if let Some(lines) = signal_safety_lines(call) {
             panel = panel
                 .child(
@@ -696,14 +696,14 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(label("THE SERVER CAN STILL SEE"))
+                .child(label("The server can still see"))
                 .children(SERVER_SEES.iter().map(|seen| words(format!("· {seen}"), theme::text_soft())))
                 .child(words("It cannot hear what is said.".to_owned(), theme::text_soft())),
         );
         if discord || security.members.is_empty() {
             return panel;
         }
-        let mut detail = div().flex().flex_col().gap(px(8.)).child(label("SAFETY NUMBERS"));
+        let mut detail = div().flex().flex_col().gap(px(8.)).child(label("Safety numbers"));
         for member in &security.members {
             let name = member_name(call, &member.user_id);
             let mut row = div()

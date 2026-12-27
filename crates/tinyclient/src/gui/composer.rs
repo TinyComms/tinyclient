@@ -81,7 +81,7 @@ use protocol::{
     Message, MessageKind, Network, OutgoingFile, Page, Person, Pick, RecordRequest, RecordState, ReplyKeyboard, Request, Response,
     SendState, DRAFT_LIMIT,
 };
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -96,9 +96,11 @@ const PEER_AWAY_TTL: Duration = Duration::from_secs(5 * 60);
 /// these are the ones newer than the rows the lists hold.
 const DRAFTS: usize = 64;
 /// The card and the bars that replace it are the same height, so the layout never moves.
-const CARD: f32 = 40.;
+const CARD: f32 = 44.;
+/// The narrowest the field gets beside the controls. Below it they take a line of their own.
+const FIELD_MIN: f32 = 140.;
 
-/// The card's height: 40 on the desktop, 48 on a phone, where a thumb needs the room.
+/// The card's height: 44 on the desktop, 48 on a phone, where a thumb needs the room.
 fn card_height() -> f32 {
     if crate::gui::phone::active() {
         48.
@@ -898,42 +900,11 @@ fn sender_label(network: Network, sender: &protocol::SendAs) -> String {
     sender.label.clone()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FormatLayout {
-    Inline,
-    Separate,
-    Hidden,
-}
-
-fn format_layout(phone: bool, thread: bool, expanded: bool, card_width: f32, inline_width: f32) -> FormatLayout {
-    if phone && !expanded {
-        FormatLayout::Hidden
-    } else if !phone && !thread && card_width >= inline_width {
-        FormatLayout::Inline
-    } else {
-        FormatLayout::Separate
-    }
-}
-
-/// Minimum card width including its border, toolbar padding, and the spacer before Send.
-pub(super) fn unified_toolbar_min_width(
-    network: Network,
-    has_leading: bool,
-    has_sim: bool,
-    has_smile: bool,
-    has_mic: bool,
-) -> f32 {
-    let groups = format::toolbar_groups(network);
-    let buttons: usize = groups.iter().map(Vec::len).sum();
-    let dividers = groups.len().saturating_sub(1);
-    // Dividers are children of the flex row too, with a 1 pt gap on each side.
-    let gaps = (buttons + dividers).saturating_sub(1);
-    let fmt_w = buttons as f32 * theme::CONTROL + gaps as f32 + dividers as f32 * 7.;
-    let left_w = if has_leading { theme::CONTROL + 9. } else { 0. };
-    let sim_w = if has_sim { SEND_AS_WIDTH + 4. } else { 0. };
-    let smile_w = if has_smile { theme::CONTROL + if has_mic { 2. } else { 4. } } else { 0. };
-    let mic_w = if has_mic { theme::CONTROL + 4. } else { 0. };
-    2. + 12. + left_w + fmt_w + 6. + sim_w + smile_w + mic_w + theme::CONTROL
+/// Whether the card's controls sit on the field's own row. `controls` counts the 28 pt buttons.
+/// A card not measured yet takes the row it nearly always ends with.
+fn one_row(card_width: f32, controls: usize, send_as: bool) -> bool {
+    let taken = controls as f32 * (theme::CONTROL + 4.) + if send_as { SEND_AS_WIDTH + 4. } else { 0. } + 16.;
+    card_width <= 0. || card_width - taken >= FIELD_MIN
 }
 
 pub struct Composer {
@@ -942,8 +913,8 @@ pub struct Composer {
     typing: Entity<TypingRow>,
     shell: WeakEntity<Shell>,
     hub: Hub,
-    /// Networks whose formatting toolbar has been logged once, for the lab's drivers.
-    toolbar_said: RefCell<HashSet<Network>>,
+    /// The formatting row's state as last logged, for the lab's drivers.
+    format_said: Rc<Cell<Option<(Network, bool)>>>,
     media_seen: u64,
     thread: bool,
     target: Option<Target>,
@@ -1237,7 +1208,7 @@ impl Composer {
             shell,
             media_seen: hub.media_rev(),
             hub,
-            toolbar_said: RefCell::new(HashSet::new()),
+            format_said: Rc::default(),
             thread,
             target: None,
             drafts: HashMap::new(),
@@ -5479,7 +5450,7 @@ impl Composer {
         )
     }
 
-    /// The 40 pt bar that stands where the card would be.
+    /// The bar that stands where the card would be, at the card's height.
     fn bar(&self, locked: Locked, network: Network, cx: &mut Context<Self>) -> Div {
         if matches!(locked, Locked::NotJoined) {
             let key = self.target.as_ref().map(|t| t.key.clone());
@@ -5663,11 +5634,45 @@ impl Composer {
             }))
     }
 
-    /// Keep the phone's formatting tools out of the way until requested, including in a thread.
-    fn phone_format_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let open = self.phone_format_open;
+    /// The formatting row is shown. A phone opens it for one message; the desktop keeps the choice.
+    fn format_open(&self) -> bool {
+        if crate::gui::phone::active() {
+            self.phone_format_open
+        } else {
+            crate::gui::app::prefs::choices().format_bar
+        }
+    }
+
+    fn toggle_format(&mut self, cx: &mut Context<Self>) {
+        self.actions_menu = false;
+        self.send_menu = false;
+        self.mic_menu = false;
+        self.close_picker(cx);
+        if crate::gui::phone::active() {
+            self.phone_format_open = !self.phone_format_open;
+        } else {
+            let mut choices = crate::gui::app::prefs::choices();
+            choices.format_bar = !choices.format_bar;
+            crate::gui::app::prefs::set_choices(choices);
+            let _ = self.shell.update(cx, |shell, cx| shell.save_prefs(cx));
+            self.focus_next = true;
+            // Threads and pop-out windows follow the same choice.
+            cx.refresh_windows();
+        }
+        cx.notify();
+    }
+
+    /// "Aa" keeps the formatting tools out of the way until requested.
+    fn format_toggle(&self, network: Network, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let open = self.format_open();
+        let phone = crate::gui::phone::active();
+        let said = self.format_said.clone();
+        // Not before the card has a width: the first frame lays the row out without one.
+        let card = self.anchors.card.get().filter(|b| f32::from(b.size.width) > 0.);
+        let controls: usize = format::toolbar_groups(network).iter().map(Vec::len).sum();
         div()
-            .id("phone-format-toggle")
+            .id("format-toggle")
+            .relative()
             .role(gpui::Role::Button)
             .aria_label("Text formatting")
             .aria_expanded(open)
@@ -5680,72 +5685,64 @@ impl Composer {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .text_size(px(16.))
-            .line_height(px(20.))
-            .font_weight(theme::SEMIBOLD)
-            .text_color(if open { theme::accent_text() } else { theme::text_soft() })
-            .when(open, |button| button.bg(theme::accent_soft()))
+            .map(|button| if phone { button.text_size(px(16.)).line_height(px(20.)).font_weight(theme::SEMIBOLD) } else { button.type_ui() })
+            .text_color(if open { theme::text() } else { theme::text_soft() })
+            .when(open, |button| button.bg(theme::selected()))
             .when(!open, |button| button.hover(|style| style.bg(theme::hover())))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.actions_menu = false;
-                this.send_menu = false;
-                this.mic_menu = false;
-                this.close_picker(cx);
-                this.phone_format_open = !this.phone_format_open;
-                cx.notify();
-            }))
+            .when(!phone, |button| button.tooltip(tip(if open { "Hide formatting" } else { "Formatting" }, None)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_format(cx)))
             .child("Aa")
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        let Some(card) = card else { return };
+                        if said.replace(Some((network, open))) != Some((network, open)) {
+                            tracing::info!(
+                                "tinyclient: {} composer: formatting {}, {controls} controls, toggle at {},{},{},{} in the card at {},{},{},{}",
+                                network.word(),
+                                if open { "shown" } else { "hidden" },
+                                f32::from(bounds.origin.x),
+                                f32::from(bounds.origin.y),
+                                f32::from(bounds.size.width),
+                                f32::from(bounds.size.height),
+                                f32::from(card.origin.x),
+                                f32::from(card.origin.y),
+                                f32::from(card.size.width),
+                                f32::from(card.size.height),
+                            );
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
     }
 
     /// Grouped formatting buttons for the current network. Stop the card's own press to
     /// preserve the selection while applying a style.
-    fn format_controls(&self, network: Network, wrap: bool, cx: &mut Context<Self>) -> Div {
+    fn format_controls(&self, network: Network, cx: &mut Context<Self>) -> Div {
         let phone = crate::gui::phone::active();
         let active = {
             let input = self.input.read(cx);
             format::active(input.text(), input.selection())
         };
         let groups = format::toolbar_groups(network);
-        if !groups.is_empty() {
-            if let Some(card) = self.anchors.card.get().filter(|b| f32::from(b.size.width) > 0.) {
-                if self.toolbar_said.borrow_mut().insert(network) {
-                    let controls: usize = groups.iter().map(Vec::len).sum();
-                    tracing::info!(
-                        "tinyclient: {} composer: formatting toolbar with {controls} controls at {},{},{},{}",
-                        network.word(),
-                        f32::from(card.origin.x),
-                        f32::from(card.origin.y),
-                        f32::from(card.size.width),
-                        f32::from(card.size.height),
-                    );
-                }
-            }
-        }
         let btn_size = card_control();
         let icon_size = if phone { 18. } else { 15. };
         let mut bar = div()
             .flex()
             .items_center()
-            .when(wrap, |bar| bar.flex_wrap().gap(px(2.)))
-            .when(!wrap, |bar| bar.flex_none().gap(px(1.)));
+            .flex_wrap()
+            .gap(px(2.));
         for (group_ix, group) in groups.into_iter().enumerate() {
-            // Keep separators on the single-line toolbar. In a compact row a trailing
-            // divider can push just one control onto a line by itself.
-            if group_ix > 0 && !wrap {
-                bar = bar.child(
-                    div()
-                        .w(px(1.))
-                        .h(px(14.))
-                        .mx(px(3.))
-                        .flex_none()
-                        .bg(theme::hairline()),
-                );
-            }
-            for spec in group {
+            for (ix, spec) in group.into_iter().enumerate() {
                 let kind = spec.kind;
                 let on = active.is_on(kind);
-                let icon_color = if on { theme::accent_text() } else { theme::text_soft() };
+                let icon_color = if on { theme::text() } else { theme::text_soft() };
                 bar = bar.child(
                     div()
                         .id(spec.id)
@@ -5755,12 +5752,14 @@ impl Composer {
                         .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                         .size(px(btn_size))
                         .flex_none()
+                        // Space parts the groups: a drawn divider could end a wrapped line alone.
+                        .when(group_ix > 0 && ix == 0 && !phone, |button| button.ml(px(8.)))
                         .rounded(px(theme::R_CONTROL))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .when(on, |button| button.bg(theme::accent_soft()))
+                        .when(on, |button| button.bg(theme::selected()))
                         .when(!on, |button| button.hover(|style| style.bg(theme::hover())))
                         .tooltip(tip(spec.name, Some(spec.shortcut)))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -6524,11 +6523,9 @@ impl Composer {
             .min_w_0()
             .flex()
             .items_center()
-            .when(fmt_network.is_some(), |field| {
-                field.min_h(px(if phone { 28. } else { 22. }))
-            })
-            .when(fmt_network.is_none() && phone, |field| field.min_h(px(44.)).py(px(2.)).pl(px(2.)))
-            .when(fmt_network.is_none() && !phone, |field| field.py(px(4.)).mr(px(4.)))
+            .when(phone && fmt_network.is_some(), |field| field.min_h(px(28.)))
+            .when(phone && fmt_network.is_none(), |field| field.min_h(px(44.)).py(px(2.)).pl(px(2.)))
+            .when(!phone, |field| field.py(px(4.)))
             .type_body()
             // The phone's typing size follows its run, as the messages above it do.
             .when(phone, |field| {
@@ -6543,93 +6540,83 @@ impl Composer {
             }))
             .child(self.input.clone());
         let has_leading = leading.is_some();
-        let has_sim = sim_btn.is_some();
-        let has_smile = smile.is_some();
         let has_mic = mic.is_some();
+        let toggle = fmt_network.map(|network| self.format_toggle(network, cx));
+        let tools = fmt_network.filter(|_| self.format_open()).map(|network| self.format_controls(network, cx));
         // The dock includes both outside gutters. Only the card is available to the controls.
         let card_w = self.anchors.card.get().map(|b| f32::from(b.size.width)).unwrap_or(0.);
-        let row = if let Some(network) = fmt_network {
-            let single_toolbar_w = unified_toolbar_min_width(network, has_leading, has_sim, has_smile, has_mic);
-            let layout = format_layout(phone, self.thread, self.phone_format_open, card_w, single_toolbar_w);
-            let input_area = div()
-                .w_full()
-                .px(px(if phone { 10. } else { 12. }))
-                .pt(px(if phone { 8. } else { 9. }))
-                .pb(px(if phone { 4. } else { 7. }))
-                .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
-                    if this.input.update(cx, |input, cx| input.scroll_wheel(event, cx)) {
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(field);
-            if layout == FormatLayout::Inline {
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(input_area)
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(6.))
-                            .py(px(4.))
-                            .border_t_1()
-                            .border_color(theme::hairline())
-                            .flex()
-                            .items_center()
-                            .children(leading)
-                            .when(has_leading, |bar| {
-                                bar.child(div().w(px(1.)).h(px(16.)).mx(px(4.)).flex_none().bg(theme::hairline()))
-                            })
-                            .child(self.format_controls(network, false, cx))
-                            .child(div().flex_1().min_w(px(6.)))
-                            .children(sim_btn.map(|btn| btn.mr(px(4.))))
-                            .children(smile.map(|smile| smile.mr(px(if has_mic { 2. } else { 4. }))))
-                            .children(mic.map(|mic| mic.mr(px(4.))))
-                            .child(send),
-                    )
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(input_area)
-                    .children((layout == FormatLayout::Separate).then(|| {
-                        div()
-                            .w_full()
-                            .px(px(6.))
-                            .py(px(4.))
-                            .border_t_1()
-                            .border_color(theme::hairline())
-                            .child(self.format_controls(network, true, cx))
-                    }))
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(if phone { 4. } else { 5. }))
-                            .pt(px(2.))
-                            .pb(px(if phone { 4. } else { 5. }))
-                            .flex()
-                            .items_center()
-                            .children(leading.map(|btn| btn.mr(px(2.))))
-                            .children(phone.then(|| self.phone_format_toggle(cx)))
-                            .child(div().flex_1())
-                            .children(sim_btn.map(|btn| btn.mr(px(4.))))
-                            .children(smile.map(|smile| smile.mr(px(if has_mic { 2. } else { 4. }))))
-                            .children(mic.map(|mic| mic.mr(px(4.))))
-                            .child(send),
-                    )
+        let buttons = [has_leading, toggle.is_some(), smile.is_some(), has_mic, true].into_iter().filter(|shown| *shown).count();
+        // The card's own padding is the field's too: a wheel over it scrolls the words.
+        let wheel = cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+            if this.input.update(cx, |input, cx| input.scroll_wheel(event, cx)) {
+                cx.stop_propagation();
             }
+        });
+        let row = if !phone {
+            let one_row = one_row(card_w, buttons, sim_btn.is_some());
+            let trailing = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .children(sim_btn)
+                .children(toggle)
+                .children(smile)
+                .children(mic)
+                .child(send);
+            div()
+                .flex()
+                .flex_col()
+                // Above the field, so "Aa" and the words stay where they were when it opens.
+                .children(tools.map(|tools| div().w_full().px(px(7.)).py(px(4.)).border_b_1().border_color(theme::hairline()).child(tools)))
+                .child(if one_row {
+                    div()
+                        .min_h(px(CARD - 2.))
+                        .pl(px(if has_leading { 7. } else { 13. }))
+                        .pr(px(7.))
+                        .py(px(7.))
+                        .flex()
+                        .items_end()
+                        .gap(px(6.))
+                        .on_scroll_wheel(wheel)
+                        .children(leading)
+                        .child(field)
+                        .child(trailing)
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .on_scroll_wheel(wheel)
+                        .child(div().w_full().px(px(13.)).pt(px(5.)).child(field))
+                        .child(div().w_full().px(px(7.)).pb(px(7.)).flex().items_center().children(leading).child(div().flex_1()).child(trailing))
+                })
+        } else if fmt_network.is_some() {
+            div()
+                .flex()
+                .flex_col()
+                .child(div().w_full().px(px(10.)).pt(px(8.)).pb(px(4.)).on_scroll_wheel(wheel).child(field))
+                .children(tools.map(|tools| div().w_full().px(px(6.)).py(px(4.)).border_t_1().border_color(theme::hairline()).child(tools)))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(4.))
+                        .pt(px(2.))
+                        .pb(px(4.))
+                        .flex()
+                        .items_center()
+                        .children(leading.map(|btn| btn.mr(px(2.))))
+                        .children(toggle)
+                        .child(div().flex_1())
+                        .children(sim_btn.map(|btn| btn.mr(px(4.))))
+                        .children(smile.map(|smile| smile.mr(px(if has_mic { 2. } else { 4. }))))
+                        .children(mic.map(|mic| mic.mr(px(4.))))
+                        .child(send),
+                )
         } else {
-            // Keep the text field at least 140 pt wide on narrow thread panes, narrow desktop panes,
-            // and phones with extra controls (e.g. dual-SIM selector) by stacking controls onto row 2.
-            let two_row = if phone {
-                let controls_w = (usize::from(has_leading) + usize::from(has_smile) + usize::from(has_mic) + 1) as f32 * 46.
-                    + if has_sim { SEND_AS_WIDTH } else { 0. }
-                    + 24.;
-                card_w - controls_w < 140.
-            } else {
-                self.thread || card_w < 340.
-            };
-            if two_row {
+            // Keep the text field at least 140 pt wide on phones with extra controls (e.g. the
+            // dual-SIM selector) by stacking controls onto row 2.
+            let controls_w = buttons as f32 * 46. + if sim_btn.is_some() { SEND_AS_WIDTH } else { 0. } + 24.;
+            if card_w - controls_w < FIELD_MIN {
                 div()
                     .flex()
                     .flex_col()
@@ -6648,7 +6635,7 @@ impl Composer {
                             .children(mic.map(|mic| mic.mr(px(4.))))
                             .child(send),
                     )
-            } else if phone {
+            } else {
                 // A real flex row. Every button keeps its size; only the field gives way, so nothing
                 // can overlap at 100% or at 200%. Leading actions sit behind one `+` (or paperclip);
                 // right side is always `[🙂] [🎙️] [➤]`.
@@ -6666,20 +6653,6 @@ impl Composer {
                     .children(sim_btn)
                     .children(smile)
                     .children(mic)
-                    .child(send)
-            } else {
-                div()
-                    .min_h(px(card_height() - 2.))
-                    .pl(px(if has_leading { 5. } else { 12. }))
-                    .pr(px(5.))
-                    .py(px(5.))
-                    .flex()
-                    .items_end()
-                    .children(leading.map(|btn| btn.mr(px(2.))))
-                    .child(field.when(has_leading, |field| field.ml(px(2.))))
-                    .children(sim_btn.map(|btn| btn.mr(px(4.))))
-                    .children(smile.map(|smile| smile.mr(px(if has_mic { 2. } else { 4. }))))
-                    .children(mic.map(|mic| mic.mr(px(4.))))
                     .child(send)
             }
         };
@@ -9561,34 +9534,15 @@ mod tests {
     }
 
     #[test]
-    fn composer_toolbar_fits_inside_card() {
-        // Discord has eleven buttons and four dividers. Every neighboring pair has a gap.
-        let width = unified_toolbar_min_width(Network::Discord, true, false, true, true);
-        assert_eq!(width, 2. + 12. + 37. + 11. * 28. + 4. * 7. + 14. + 6. + 90.);
-        assert_eq!(unified_toolbar_min_width(Network::Discord, true, true, true, true), width + 76. + 4.);
-        // A 500 pt pane leaves a 460 pt card after the desktop gutters.
-        assert_eq!(format_layout(false, false, false, 460., width), FormatLayout::Separate);
-        assert_eq!(format_layout(false, false, false, width, width), FormatLayout::Inline);
-        assert_eq!(format_layout(false, true, false, 720., width), FormatLayout::Separate);
-    }
-
-    #[test]
-    fn composer_phone_formatting_opens_on_demand() {
-        let width = unified_toolbar_min_width(Network::Tiny, true, false, true, true);
-        for card_width in [328., 780.] {
-            assert_eq!(format_layout(true, false, false, card_width, width), FormatLayout::Hidden);
-            assert_eq!(format_layout(true, false, true, card_width, width), FormatLayout::Separate);
-            assert_eq!(format_layout(true, true, true, card_width, width), FormatLayout::Separate);
-        }
-    }
-
-    #[test]
-    fn unified_toolbar_width_scales_with_network_controls() {
-        let discord = unified_toolbar_min_width(Network::Discord, true, false, true, true);
-        let signal = unified_toolbar_min_width(Network::Signal, true, false, true, true);
-        assert!(discord > signal, "discord ({discord}) should need more room than signal ({signal})");
-        assert!(discord < 550., "discord single toolbar should fit normal desktop panes: {discord}");
-        assert!(signal < 360., "signal single toolbar should stay compact: {signal}");
+    fn the_controls_share_the_field_row_until_the_field_would_be_too_narrow() {
+        // Attach, "Aa", emoji and send in the main pane, in a 360 pt thread, and in a 320 pt one.
+        assert!(one_row(900., 4, false));
+        assert!(one_row(320., 4, false));
+        assert!(!one_row(280., 4, false));
+        // The sender's chip takes its room too.
+        assert!(!one_row(320., 4, true));
+        // Not measured yet: no jump from two rows to one on the first frame.
+        assert!(one_row(0., 5, true));
     }
 
     #[test]

@@ -1126,7 +1126,7 @@ pub(in crate::gui) const JOIN_HUDDLE: &str = "Join in Slack";
 /// A Slack conversation whose huddle is running: the header offers joining it in Slack, as a
 /// native row's offers joining the call here. No other row handed off does, and a Slack row
 /// with no huddle keeps its quiet pill.
-fn running_huddle(open: &protocol::Conversation) -> Option<&Occupants> {
+pub(in crate::gui) fn running_huddle(open: &protocol::Conversation) -> Option<&Occupants> {
     (open.key.network == Network::Slack && open.call == CallSupport::Handoff)
         .then_some(open.occupants.as_ref())
         .flatten()
@@ -1210,12 +1210,12 @@ fn handoff_label(network: Network) -> String {
     }
 }
 
-/// The header pill's label and icon for a hand-off call. Slack shows a headphones glyph and
-/// "Huddle" so it reads as a call rather than an unlabelled logo.
-fn handoff_pill_parts(network: Network) -> (Option<&'static str>, String) {
+/// The header's glyph for a hand-off: a huddle's headphones, else the sign that it opens
+/// somewhere else.
+fn handoff_glyph(network: Network) -> &'static str {
     match network {
-        Network::Slack => (Some("icons/headphones.svg"), "Huddle".to_owned()),
-        other => (None, handoff_label(other)),
+        Network::Slack => "icons/headphones.svg",
+        _ => "icons/external-link.svg",
     }
 }
 
@@ -2257,7 +2257,7 @@ impl Shell {
         let people = telegram::sort_call_participants(&call.participants, call.conversation.network == Network::Telegram);
         let seated: Vec<&str> = people.iter().map(|who| who.id.as_str()).collect();
         let joined_count = call_people_count(call);
-        let noun = if joined_count == 1 { "PERSON" } else { "PEOPLE" };
+        let noun = if joined_count == 1 { "person" } else { "people" };
         let own = super::components::Avatar::named("You", 22.).build();
         let heard = call.speaking && !call.muted && !call.deafened;
         let mut rows = Vec::with_capacity(people.len() + 1);
@@ -2590,7 +2590,7 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(format!("{} · {joined_count} {noun}", subject.title.to_uppercase())),
+                            .child(format!("{} · {joined_count} {noun}", subject.title)),
                     )
                     .when(can_ring_group || can_add_people, |header| {
                         header.child(
@@ -3209,7 +3209,7 @@ impl Shell {
                 .text_color(theme::on_accent())
                 .text_size(px(10.))
                 .font_weight(FontWeight::BOLD)
-                .child("LIVE")
+                .child("Live")
         });
 
         let call_key = call.conversation.clone();
@@ -4222,7 +4222,7 @@ impl Shell {
                     .text_size(px(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text_faint())
-                    .child("ADD FRIENDS TO CALL")
+                    .child("Add friends to call")
                     .child(format!("{seats_left} left")),
             )
             .child(
@@ -4925,8 +4925,8 @@ impl Shell {
                         .children(words(word.into())),
                 )
             }
-            // Never says "Call": it is a different object, and it starts nothing here.
-            // Slack shows a headphones glyph and "Huddle" so it reads as a call, not just a logo.
+            // Never says "Call": it is a different object, and it starts nothing here. A quiet
+            // icon among the strip's others, since it sends the user away.
             CallSupport::Handoff => {
                 // A Slack huddle that is running is joined in Slack, and the pill says so with
                 // who is in it, the way a native row's running call says "Join call". Until
@@ -4944,21 +4944,17 @@ impl Shell {
                             .children(words(join_huddle(there.total).into())),
                     );
                 }
-                let (glyph_icon, label) = handoff_pill_parts(network);
-                let hint = handoff_tooltip(network);
-                let leading = match glyph_icon {
-                    Some(path) => icon(path, glyph(14.), theme::text_soft(), None).into_any_element(),
-                    None => network_icon(network, glyph(14.)).into_any_element(),
+                let button = if phone {
+                    pill.child(icon(handoff_glyph(network), 16., theme::text_soft(), None))
+                } else {
+                    super::components::icon_button("call", handoff_glyph(network), false)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 };
                 Some(
-                    pill.border_color(theme::border())
-                        .text_color(theme::text_soft())
-                        .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-                        .tooltip(tip(hint, None))
-                        .on_click(cx.listener(move |this, _, _, cx| this.call_handoff(key.clone(), cx)))
-                        .child(leading)
-                        .children(words(label.into()))
-                        .children((!phone && !compact).then(|| icon("icons/arrow-up-right.svg", 12., theme::text_faint(), None))),
+                    button
+                        .aria_label(handoff_label(network))
+                        .tooltip(tip(handoff_tooltip(network), None))
+                        .on_click(cx.listener(move |this, _, _, cx| this.call_handoff(key.clone(), cx))),
                 )
             }
             CallSupport::Restricted => Some(
@@ -5021,9 +5017,9 @@ mod tests {
     }
 
     #[test]
-    fn slack_huddle_pill_uses_headphones_and_huddle_label_and_toasts_opened_in_slack() {
-        assert_eq!(handoff_pill_parts(Network::Slack), (Some("icons/headphones.svg"), "Huddle".to_owned()));
-        assert_eq!(handoff_pill_parts(Network::Teams), (None, "Open in Teams".to_owned()));
+    fn a_slack_hand_off_shows_headphones_and_the_toast_names_the_app() {
+        assert_eq!(handoff_glyph(Network::Slack), "icons/headphones.svg");
+        assert_eq!(handoff_glyph(Network::Discord), "icons/external-link.svg");
         assert_eq!(handoff_toast(Network::Slack), "Opened in Slack");
         assert_eq!(handoff_toast(Network::Teams), "Opened in Teams");
     }

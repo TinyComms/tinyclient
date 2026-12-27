@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Composer always-visible unified formatting toolbar proof scenario.
+"""The composer's formatting row: closed at first, and complete per network.
 
 Starts this build's tinyclient with TINYCLIENT_PROVE=composer-format-toolbar. That build exits 0
-only when the unified formatting toolbar exposes the full per-network markdown action set,
+only when the formatting row starts closed, exposes the full per-network markdown action set,
 supports empty-caret formatting and active-state tracking, and bundles every formatting icon asset.
 A build from before the change ignores the variable and opens the window, so this driver fails there.
 
@@ -76,7 +76,7 @@ def main():
             proc.kill()
             proc.wait(timeout=5)
             code = None
-    step("always-visible unified composer formatting toolbar invariants hold", code == 0)
+    step("the formatting row starts closed and offers each network its controls", code == 0)
     return 1 if FAILED else 0
 
 

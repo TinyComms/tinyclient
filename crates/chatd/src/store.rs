@@ -33,6 +33,8 @@ pub const KEEP_MESSAGES: u32 = 2_000;
 /// Retention: older messages go, unless the conversation was opened within this many days. The
 /// default of Settings › Privacy › Keep messages (P4), which may shorten it.
 pub const KEEP_DAYS: i64 = 90;
+/// The note, before a conversation's id, naming the message its network says it starts with.
+pub const HISTORY_START: &str = "history-start:";
 /// Retention deletes only what its network serves again. Signal's servers keep no history,
 /// so the rows here are this computer's only copy and stay until the user clears them.
 const SERVED_AGAIN: &str = "network != 'signal'";

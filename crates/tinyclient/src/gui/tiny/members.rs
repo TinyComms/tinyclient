@@ -7,7 +7,7 @@
 
 use super::{model, Float, Modal, Page};
 use crate::gui::chrome::{self, End};
-use crate::gui::components::{field_on, glyph, icon_button, list_row, pane_title, row_badge, section_header, tip, Avatar};
+use crate::gui::components::{field_on, glyph, icon_button, list_row, pane_title, row_badge, section_header, section_label, tip, Avatar};
 use crate::gui::layout::{drags_window, TOP_BAR};
 use crate::gui::phone::{self, tokens};
 use crate::gui::state::Shell;
@@ -183,7 +183,7 @@ impl Shell {
                     .type_micro()
                     .text_color(theme::text_faint())
                     .when(group.color.is_some(), |header| header.child(div().flex_none().mb(px(4.)).size(px(8.)).rounded_full().bg(color)))
-                    .child(div().flex_1().min_w_0().truncate().child(if phone { group.title.clone() } else { format!("{} — {}", group.title.to_uppercase(), group.people.len()) })),
+                    .child(section_label(group.title.clone(), Some(group.people.len()))),
             );
             for user_id in &group.people {
                 if let Some(member) = page.community.member(user_id) {
@@ -226,7 +226,6 @@ impl Shell {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .bg(if phone { theme::canvas() } else { theme::sidebar() })
                 .when(!replaces, |drawer| drawer.border_l_1().border_color(theme::hairline()))
                 .child(strip)
                 .child(
@@ -253,8 +252,8 @@ impl Shell {
     /// "Show all (N)" / "Show fewer" under them.
     fn direct_section(&self, mut list: Stateful<Div>, page: &Page, directs: &Directs, cx: &mut Context<Self>) -> Stateful<Div> {
         let phone = phone::active();
-        // In capitals and on the same edge as the role groups under it.
-        let header = section_header(if phone { "Direct messages" } else { "DIRECT MESSAGES" }, true)
+        // On the same edge as the role groups under it.
+        let header = section_header("Direct messages", true)
             .pr(px(theme::PANE_PAD - 4.))
             .when(phone, |header| header.h(px(tokens::TOUCH)).items_center().pb(px(0.)).pr(px(4.)))
             .child(div().flex_1())
@@ -264,6 +263,8 @@ impl Shell {
                     .role(gpui::Role::Button)
                     .aria_label("New direct message")
                     .size(px(if phone { tokens::TOUCH } else { 18. }))
+                    // Centred on the label's 14 pt line.
+                    .mb(px(if phone { 0. } else { -2. }))
                     .rounded(px(theme::R_CHIP))
                     .flex()
                     .items_center()
@@ -451,10 +452,10 @@ impl Shell {
         let me = member.user_id == page.me;
         let mut avatar = Avatar::new(&page.key(&member.user_id), &name, 32.).image_at(page.picture(&member.user_id));
         if let Some(presence) = page.online(&member.user_id) {
-            avatar = avatar.presence(presence, theme::sidebar());
+            avatar = avatar.presence(presence, theme::canvas());
         }
         let color = model::color_of(page.community, member)
-            .map(|c| theme::role_color_on(c, theme::sidebar(), 4.5))
+            .map(|c| theme::role_color_on(c, theme::canvas(), 4.5))
             .unwrap_or(theme::text());
         let seat = self.member_seat(page, member);
         let second: Option<AnyElement> = if member.timeout_until.is_some() {
@@ -561,7 +562,7 @@ impl Shell {
         };
         let timeout = member.timeout_until.as_deref().and_then(protocol::tiny_unix).filter(|until| *until > now).map(|until| format!("Timed out, ends {}", model::relative(now, until)));
         let fact = |label: &'static str, value: String| {
-            div().flex().flex_col().gap(px(2.)).child(div().type_micro().text_color(theme::text_faint()).child(if phone::active() { label.to_owned() } else { label.to_uppercase() })).child(div().type_ui().text_color(theme::text()).child(value))
+            div().flex().flex_col().gap(px(2.)).child(section_label(label, None)).child(div().type_ui().text_color(theme::text()).child(value))
         };
         let legacy_role = page.community.roles.is_empty().then(|| model::role_word(&member.role));
         let mut card = div()
@@ -619,7 +620,7 @@ impl Shell {
             if let Some(word) = legacy_role {
                 chips = chips.child(super::channel::chip(word, theme::text(), theme::hover()));
             }
-            card = card.child(div().flex().flex_col().gap(px(6.)).child(div().type_micro().text_color(theme::text_faint()).child(if phone::active() { "Roles" } else { "ROLES" })).child(chips));
+            card = card.child(div().flex().flex_col().gap(px(6.)).child(section_label("Roles", None)).child(chips));
         }
         let mut facts = div().flex().gap(px(24.));
         if let Some(joined) = joined {

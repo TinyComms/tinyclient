@@ -22,7 +22,7 @@
 //! - `TINYCLIENT_SHOT_PAGE_BACK=<messages>`: page that far into history and come back.
 //! - `TINYCLIENT_SHOT_STEPS=<step;step;…>`: things the user does to the window, 120 ms apart
 //!   from the first conversation drawn (use with `--open`), before the picture: `open:N` (row N of the list on show), `members`,
-//!   `details`, `search` (the header's buttons), `thread` (the first thread in the open conversation),
+//!   `details`, `search` (the header's buttons), `format` (the composer's "Aa"), `thread` (the first thread in the open conversation),
 //!   `back`, `forward`, `close` (the pane's ✕), `escape` (in the composer, with nothing of its
 //!   own up), `members-on` (the channel switch, as a wider window left it), `wait:ms` (let `--mode` and `--open` land first), `play:<message id>` (press play on its voice message or audio file). Prints the pane after each.
 
@@ -396,6 +396,13 @@ pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
                         // what is on screen, for a scenario that waits on work that finished late.
                         "state" => {}
                         "members" => shell.toggle_member_list(cx),
+                        // "Aa" on the composer: the formatting row opens or closes.
+                        "format" => {
+                            let mut choices = crate::gui::app::prefs::choices();
+                            choices.format_bar = !choices.format_bar;
+                            crate::gui::app::prefs::set_choices(choices);
+                            cx.refresh_windows();
+                        }
                         "details" => shell.toggle_details(cx),
                         "back" => shell.travel(true, cx),
                         "forward" => shell.travel(false, cx),

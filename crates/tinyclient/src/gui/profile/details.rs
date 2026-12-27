@@ -282,7 +282,7 @@ fn head_picture(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>)
             let me: Vec<&str> = scene.accounts.iter().map(|own| own.me.as_str()).collect();
             let faces: Vec<&str> = members.iter().filter(|person| !me.contains(&person.key.id.as_str())).map(|person| person.name.as_str()).take(2).collect();
             let names = if faces.len() == 2 { faces.join(", ") } else { row.title.clone() };
-            pair(&row.key, &names, size, theme::sidebar())
+            pair(&row.key, &names, size, theme::pane())
         }
         ConversationKind::Group | ConversationKind::Direct => Avatar::new(&row.key, &row.title, size).image(picture.as_ref()).build(),
         _ if row.key.network == Network::Telegram => Avatar::new(&row.key, &row.title, size).image(picture.as_ref()).build(),
@@ -1022,7 +1022,7 @@ fn conversation_members(
             if !members.is_empty() {
                 sections = sections.child(draw::label("Members", !any));
                 any = true;
-                let ring = Ring::on(theme::sidebar());
+                let ring = Ring::on(theme::pane());
                 let mods = facts::member_mod_actions(row);
                 for (ix, person) in members.iter().enumerate() {
                     let shown = match hub.presence_of(&person.key) {
@@ -1690,7 +1690,7 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().type_micro().font_weight(theme::MEDIUM).text_color(theme::text_faint()).child("CHANNEL OVERRIDES"));
+                .child(div().type_micro().font_weight(theme::MEDIUM).text_color(theme::text_faint()).child("Channel overrides"));
             for (ix, over) in info.channel_overrides.iter().enumerate() {
                 let level_word = match over.notify {
                     Notify::All => "All",
@@ -1748,7 +1748,7 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
             let cur_reqs = priv_opts.allow_requests;
             let sk_reqs = key.clone();
             notify_box = notify_box
-                .child(div().mt(px(6.)).type_micro().font_weight(theme::MEDIUM).text_color(theme::text_faint()).child("PRIVACY"))
+                .child(div().mt(px(6.)).type_micro().font_weight(theme::MEDIUM).text_color(theme::text_faint()).child("Privacy"))
                 .child(toggle_row(
                     "space-priv-dms-row",
                     "Allow direct messages from members",
