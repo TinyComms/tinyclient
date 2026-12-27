@@ -563,10 +563,11 @@ impl Shell {
         }
         let replaced = planned.right.is_some_and(|(_, replaces)| replaces);
         // The list, dock included, fills the window only when nothing else has the pane.
-        // A call stage or a Tiny server page replaces that list, so the dock is not there.
+        // A call stage, Catch up or a Tiny server page replaces that list, so the dock is not there.
         let list_alone = snapshot.open.is_none()
             && !state.sidebar_hidden
             && !replaced
+            && !self.catch_up_fills()
             && !self.call_view_active(snapshot);
         if list_alone {
             let tiny_page = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(Network::Tiny)) && self.tiny_open();

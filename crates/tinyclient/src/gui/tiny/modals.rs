@@ -8,18 +8,31 @@
 //! shown once.
 
 use super::{model, Modal, NewChannelKind, Page};
-use crate::gui::components::{button, button_disabled, field, glyph, modal, segment, segmented, ButtonKind};
+use crate::gui::components::{button, button_disabled, field, glyph, modal, ButtonKind};
 use crate::gui::input::TextInput;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, Entity, Focusable, SharedString, Window};
+
+/// A control's height: `desktop`, or a thumb's on a phone.
+fn tall(desktop: f32) -> gpui::Pixels {
+    px(if crate::gui::phone::active() { crate::gui::phone::tokens::TOUCH } else { desktop })
+}
+
+fn segmented() -> Div {
+    crate::gui::components::segmented().when(crate::gui::phone::active(), |track| track.h(px(crate::gui::phone::tokens::TOUCH + 4.)))
+}
+
+fn segment(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, selected: bool) -> gpui::Stateful<Div> {
+    crate::gui::components::segment(id, label, selected).h(tall(24.))
+}
 
 fn words(text: impl Into<SharedString>) -> Div {
     div().mt(px(8.)).whitespace_normal().type_ui().text_color(theme::text_soft()).child(text.into())
 }
 
 fn label(text: &'static str) -> Div {
-    div().mt(px(16.)).mb(px(6.)).type_micro().text_color(theme::text_faint()).child(text.to_uppercase())
+    crate::gui::components::section_label(text, None).mt(px(16.)).mb(px(6.))
 }
 
 fn step(number: usize, text: &'static str) -> Div {
@@ -53,16 +66,16 @@ impl Shell {
     /// Cancel, then the action; the action is quiet while the request is out.
     fn buttons(&self, verb: &'static str, kind: ButtonKind, cx: &mut Context<Self>, act: impl Fn(&mut Shell, &mut Context<Shell>) + 'static) -> Div {
         let action = if self.tiny_state.busy {
-            button_disabled(verb).h(px(32.)).into_any_element()
+            button_disabled(verb).h(tall(32.)).into_any_element()
         } else {
-            button("tiny-modal-do", kind, verb).h(px(32.)).on_click(cx.listener(move |this, _, _, cx| act(this, cx))).into_any_element()
+            button("tiny-modal-do", kind, verb).h(tall(32.)).on_click(cx.listener(move |this, _, _, cx| act(this, cx))).into_any_element()
         };
         div()
             .mt(px(20.))
             .flex()
             .justify_end()
             .gap(px(8.))
-            .child(button("tiny-modal-cancel", ButtonKind::Secondary, "Cancel").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))))
+            .child(button("tiny-modal-cancel", ButtonKind::Secondary, "Cancel").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))))
             .child(action)
     }
 
@@ -99,7 +112,7 @@ impl Shell {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("tiny-new-dm-{}", member.user_id)))
-                        .h(px(36.))
+                        .h(tall(36.))
                         .px(px(8.))
                         .rounded(px(theme::R_CONTROL))
                         .flex()
@@ -122,7 +135,7 @@ impl Shell {
                     .mt(px(16.))
                     .flex()
                     .justify_end()
-                    .child(button("tiny-modal-cancel", ButtonKind::Secondary, "Close").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))),
+                    .child(button("tiny-modal-cancel", ButtonKind::Secondary, "Close").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))),
             )
     }
 
@@ -307,22 +320,29 @@ impl Shell {
                     let mine = user_id == page.me;
                     let id = user_id.clone();
                     let pictured = member.avatar.is_some();
+                    let phone = crate::gui::phone::active();
+                    let call = phone && model::person_menu(page.community, user_id).call && !model::in_call_with(self.tiny_call().as_ref(), page.account, user_id);
                     let mut actions = div().mt(px(20.)).flex().justify_end().gap(px(8.));
                     if mine {
-                        actions = actions.child(button("tiny-profile-picture", ButtonKind::Secondary, "Change picture").h(px(32.)).on_click(cx.listener(|this, _, _, cx| {
+                        actions = actions.child(button("tiny-profile-picture", ButtonKind::Secondary, "Change picture").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| {
                             this.close_modal(cx);
                             this.tiny_pick_avatar(cx);
                         })));
                         if pictured {
-                            actions = actions.child(button("tiny-profile-picture-remove", ButtonKind::Ghost, "Remove picture").h(px(32.)).on_click(cx.listener(|this, _, _, cx| {
+                            actions = actions.child(button("tiny-profile-picture-remove", ButtonKind::Ghost, "Remove picture").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| {
                                 this.close_modal(cx);
                                 this.tiny_send_avatar(None, cx);
                             })));
                         }
                     } else {
-                        actions = actions.child(button("tiny-profile-message", ButtonKind::Primary, "Message").h(px(32.)).on_click(cx.listener(move |this, _, _, cx| this.tiny_message(id.clone(), cx))));
+                        let ring = user_id.clone();
+                        actions = actions
+                            .child(button("tiny-profile-message", ButtonKind::Primary, "Message").h(tall(32.)).on_click(cx.listener(move |this, _, _, cx| this.tiny_message(id.clone(), cx))))
+                            .when(call, |actions| {
+                                actions.child(button("tiny-profile-call", ButtonKind::Secondary, "Call").h(tall(32.)).on_click(cx.listener(move |this, _, _, cx| this.tiny_call_person(ring.clone(), cx))))
+                            });
                     }
-                    actions = actions.child(button("tiny-profile-close", ButtonKind::Secondary, "Close").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))));
+                    actions = actions.child(button("tiny-profile-close", ButtonKind::Secondary, "Close").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))));
                     modal("Profile").w(px(400.)).child(div().mt(px(16.)).child(self.tiny_person_card(page, member, true))).child(actions)
                 }
                 None => modal("Profile")
@@ -332,7 +352,7 @@ impl Shell {
                             .mt(px(16.))
                             .flex()
                             .justify_end()
-                            .child(button("tiny-profile-missing-close", ButtonKind::Secondary, "Close").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))),
+                            .child(button("tiny-profile-missing-close", ButtonKind::Secondary, "Close").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))),
                     ),
             },
             Modal::SignOut { erase } => {
@@ -425,9 +445,9 @@ impl Shell {
                 let id = id.clone();
                 let last = self.tiny_state.passkeys.list.as_ref().is_some_and(|list| list.passkeys.len() == 1);
                 let action = if self.tiny_state.passkeys.busy {
-                    button_disabled("Remove passkey").h(px(32.)).into_any_element()
+                    button_disabled("Remove passkey").h(tall(32.)).into_any_element()
                 } else {
-                    button("tiny-signin-passkey-remove-do", ButtonKind::Danger, "Remove passkey").h(px(32.)).on_click(cx.listener(move |this, _, _, cx| this.tiny_passkey_remove(id.clone(), cx))).into_any_element()
+                    button("tiny-signin-passkey-remove-do", ButtonKind::Danger, "Remove passkey").h(tall(32.)).on_click(cx.listener(move |this, _, _, cx| this.tiny_passkey_remove(id.clone(), cx))).into_any_element()
                 };
                 modal(format!("Remove {label}?"))
                     .child(words(if last {
@@ -442,7 +462,7 @@ impl Shell {
                             .flex()
                             .justify_end()
                             .gap(px(8.))
-                            .child(button("tiny-signin-passkey-remove-cancel", ButtonKind::Secondary, "Cancel").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))))
+                            .child(button("tiny-signin-passkey-remove-cancel", ButtonKind::Secondary, "Cancel").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))))
                             .child(action),
                     )
             }
@@ -460,7 +480,7 @@ impl Shell {
                     .when(last_owner, |panel| {
                         panel.child(
                             div().mt(px(12.)).child(
-                                button("tiny-delete-account-danger", ButtonKind::Secondary, "Open Danger zone").h(px(30.)).on_click(cx.listener(|this, _, window, cx| {
+                                button("tiny-delete-account-danger", ButtonKind::Secondary, "Open Danger zone").h(tall(30.)).on_click(cx.listener(|this, _, window, cx| {
                                     this.close_modal(cx);
                                     this.tiny_open_settings(super::settings::Page::Danger, None, window, cx);
                                 })),
@@ -508,9 +528,9 @@ impl Shell {
             chips = chips.child(
                 div()
                     .id(("tiny-report-cat", ix))
-                    .h(px(28.))
+                    .h(tall(28.))
                     .px(px(10.))
-                    .rounded(px(14.))
+                    .rounded_full()
                     .border_1()
                     .border_color(if on { theme::accent() } else { theme::border() })
                     .bg(if on { theme::accent_soft() } else { theme::hover() })
@@ -581,9 +601,9 @@ impl Shell {
         let confirm = &self.tiny_state.settings_fields.confirm;
         let ready = super::settings::confirmed(confirm.read(cx).text(), &page.name);
         let action = if self.tiny_state.busy || !ready {
-            button_disabled(verb).h(px(32.)).into_any_element()
+            button_disabled(verb).h(tall(32.)).into_any_element()
         } else {
-            button("tiny-modal-do", ButtonKind::Danger, verb).h(px(32.)).on_click(cx.listener(move |this, _, _, cx| act(this, cx))).into_any_element()
+            button("tiny-modal-do", ButtonKind::Danger, verb).h(tall(32.)).on_click(cx.listener(move |this, _, _, cx| act(this, cx))).into_any_element()
         };
         panel
             .child(div().mt(px(16.)).mb(px(6.)).type_small().text_color(theme::text_soft()).child(format!("Type “{}” to go on.", page.name)))
@@ -595,7 +615,7 @@ impl Shell {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .child(button("tiny-modal-cancel", ButtonKind::Secondary, "Cancel").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))))
+                    .child(button("tiny-modal-cancel", ButtonKind::Secondary, "Cancel").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))))
                     .child(action),
             )
     }
@@ -605,7 +625,7 @@ impl Shell {
     /// one) is said in a note where the list was.
     fn passkey_links_modal(&self, page: &Page, picked: &[String], links: &[protocol::TinyClaimLink], busy: bool, error: Option<&str>, cx: &mut Context<Self>) -> Div {
         let panel = modal("Passkey links").w(px(520.));
-        let close = |label: &'static str, kind: ButtonKind| button("tiny-setup-links-done", kind, label).h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)));
+        let close = |label: &'static str, kind: ButtonKind| button("tiny-setup-links-done", kind, label).h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)));
         if let Some(detail) = error {
             return panel
                 .child(div().mt(px(16.)).child(super::settings::note("icons/triangle-alert.svg", theme::warning(), detail.to_owned())))
@@ -635,11 +655,11 @@ impl Shell {
                 );
             }
             let make = if busy {
-                button_disabled("Making links…").h(px(32.)).into_any_element()
+                button_disabled("Making links…").h(tall(32.)).into_any_element()
             } else if picked.is_empty() {
-                button_disabled("Make links").h(px(32.)).into_any_element()
+                button_disabled("Make links").h(tall(32.)).into_any_element()
             } else {
-                button("tiny-setup-links-make", ButtonKind::Primary, "Make links").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.tiny_setup_make_links(cx))).into_any_element()
+                button("tiny-setup-links-make", ButtonKind::Primary, "Make links").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.tiny_setup_make_links(cx))).into_any_element()
             };
             return panel
                 .child(words("Make a link for each member ticked. They open it in a browser to add a passkey, then sign in with it."))
@@ -666,7 +686,7 @@ impl Shell {
                             .child(div().truncate().type_ui().text_color(theme::text()).child(link.display_name.clone()))
                             .child(div().truncate().type_small().text_color(theme::text_faint()).child(link.url.clone())),
                     )
-                    .child(button(("tiny-setup-links-copy", ix), ButtonKind::Secondary, "Copy").on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()))))),
+                    .child(button(("tiny-setup-links-copy", ix), ButtonKind::Secondary, "Copy").h(tall(theme::CONTROL)).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()))))),
             );
         }
         let all = links.iter().map(|link| format!("{}\t{}", link.display_name, link.url)).collect::<Vec<_>>().join("\n");
@@ -681,7 +701,7 @@ impl Shell {
                     .justify_end()
                     .gap(px(8.))
                     .child(close("Done", ButtonKind::Ghost))
-                    .child(button("tiny-setup-links-copy-all", ButtonKind::Secondary, if copied { "Copied" } else { "Copy all" }).h(px(32.)).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(button("tiny-setup-links-copy-all", ButtonKind::Secondary, if copied { "Copied" } else { "Copy all" }).h(tall(32.)).on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.clone()));
                         this.tiny_state.copied = true;
                         cx.notify();
@@ -708,12 +728,12 @@ impl Shell {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .child(button("tiny-signin-codes-copy", ButtonKind::Secondary, if copied { "Copied" } else { "Copy" }).h(px(32.)).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(button("tiny-signin-codes-copy", ButtonKind::Secondary, if copied { "Copied" } else { "Copy" }).h(tall(32.)).on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.clone()));
                         this.tiny_state.copied = true;
                         cx.notify();
                     })))
-                    .child(button("tiny-signin-codes-done", ButtonKind::Primary, "Done").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))),
+                    .child(button("tiny-signin-codes-done", ButtonKind::Primary, "Done").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))),
             )
     }
 
@@ -739,9 +759,9 @@ impl Shell {
                         chips = chips.child(
                             div()
                                 .id(("tiny-invite-role", ix))
-                                .h(px(28.))
+                                .h(tall(28.))
                                 .px(px(10.))
-                                .rounded(px(14.))
+                                .rounded_full()
                                 .border_1()
                                 .border_color(if on { theme::accent() } else { theme::border() })
                                 .bg(if on { theme::accent_soft() } else { theme::hover() })
@@ -850,7 +870,7 @@ impl Shell {
                     .overflow_hidden()
                     .child(div().flex_1().min_w_0().truncate().type_code().text_color(theme::text()).child(paste.to_owned()))
                     .child(
-                        button("tiny-code-copy", if copied { ButtonKind::Secondary } else { ButtonKind::Primary }, if copied { "Copied" } else { "Copy" }).on_click(cx.listener(move |this, _, _, cx| {
+                        button("tiny-code-copy", if copied { ButtonKind::Secondary } else { ButtonKind::Primary }, if copied { "Copied" } else { "Copy" }).h(tall(theme::CONTROL)).on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
                             this.tiny_state.copied = true;
                             cx.notify();
@@ -867,7 +887,7 @@ impl Shell {
                     .children(makes.map(|makes| div().type_small().text_color(theme::text_soft()).child(makes)))
                     .child(div().whitespace_normal().type_small().text_color(theme::text_soft()).child(terms.to_owned())),
             )
-            .child(div().mt(px(20.)).flex().justify_end().child(button("tiny-code-done", ButtonKind::Secondary, "Done").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))))
+            .child(div().mt(px(20.)).flex().justify_end().child(button("tiny-code-done", ButtonKind::Secondary, "Done").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))))
     }
 }
 

@@ -1839,7 +1839,10 @@ pub(super) fn invoke_card_action(
         let note = self.ctx.note(&format!("older:{conversation}")).unwrap_or_default();
         let (messages, older) = self.page(conversation, history_limit(conversation), &older_window(&note, before))?;
         self.remember_cursor(conversation, &messages, &older);
-        self.record(conversation, &messages, !older.is_empty())?;
+        let own = self.record(conversation, &messages, !older.is_empty())?;
+        if older.is_empty() {
+            self.ctx.history_starts(conversation, &own, Some(before));
+        }
         Ok(())
     }
 

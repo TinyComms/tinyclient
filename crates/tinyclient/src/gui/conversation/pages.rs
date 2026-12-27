@@ -18,6 +18,8 @@ pub struct Window {
     pub older: bool,
     /// chatd holds messages newer than the last.
     pub newer: bool,
+    /// The message the network says the conversation starts with.
+    pub start: Option<String>,
 }
 
 /// chatd's own order: [`Message::rank`].
@@ -45,6 +47,11 @@ impl Covered {
 }
 
 impl Window {
+    /// The first message held is the first there ever was.
+    pub fn at_start(&self) -> bool {
+        !self.older && self.messages.first().is_some_and(|first| self.start.as_deref() == Some(first.id.as_str()))
+    }
+
     pub fn position(&self, id: &str) -> Option<usize> {
         self.messages.iter().position(|message| message.id == id)
     }
@@ -487,5 +494,16 @@ mod tests {
         let ids: Vec<&str> = window.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["10", "20", "srv-900"]);
         assert_eq!(window.messages[2].state, protocol::SendState::Sent);
+    }
+
+    #[test]
+    fn only_the_message_the_network_named_is_the_start() {
+        let mut window = Window::default();
+        window.merge(&Page::Newest, run(1..=2), false, false);
+        assert!(!window.at_start(), "an exhausted cache is not the start of the conversation");
+        window.start = Some(window.messages[0].id.clone());
+        assert!(window.at_start());
+        window.messages.remove(0);
+        assert!(!window.at_start(), "the far end was let go");
     }
 }

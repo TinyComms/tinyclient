@@ -175,9 +175,9 @@ pub enum RemindIn {
 }
 
 impl RemindIn {
-    const CHOICES: [RemindIn; 4] = [RemindIn::Minutes20, RemindIn::Hour1, RemindIn::Hours3, RemindIn::Tomorrow];
+    pub(in crate::gui) const CHOICES: [RemindIn; 4] = [RemindIn::Minutes20, RemindIn::Hour1, RemindIn::Hours3, RemindIn::Tomorrow];
 
-    fn label(self) -> &'static str {
+    pub(in crate::gui) fn label(self) -> &'static str {
         match self {
             RemindIn::Minutes20 => "In 20 minutes",
             RemindIn::Hour1 => "In 1 hour",
@@ -189,7 +189,7 @@ impl RemindIn {
 
     /// The unix second this fires at, `now` being the current one. `None` to cancel (or when
     /// tomorrow morning cannot be worked out).
-    fn at(self, now: i64) -> Option<i64> {
+    pub(in crate::gui) fn at(self, now: i64) -> Option<i64> {
         match self {
             RemindIn::Minutes20 => Some(now.saturating_add(20 * 60)),
             RemindIn::Hour1 => Some(now.saturating_add(3600)),
@@ -2440,7 +2440,7 @@ impl Pane {
     /// reactions as a row of 44 pt discs, then the desktop menu's groups as 48 pt rows.
     /// Reminder choices expand in place so Copy and Select stay near the top.
     fn menu_sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::gui::composer::picker::{sheet_panel, sheet_scrim};
+        use crate::gui::composer::picker::{sheet_panel, sheet_room, sheet_scrim};
         use crate::gui::phone::tokens::{self, PhoneType};
         let Menu { message, at, reminder, sub, sub_cursor, .. } = self.menu.as_ref()?;
         let expanded = *sub == Some(Submenu::Remind);
@@ -2872,7 +2872,7 @@ impl Pane {
         let panel = sheet_panel()
             .w(px(width))
             .self_center()
-            .max_h(px(f32::from(window.viewport_size().height) * 0.85))
+            .max_h(px((f32::from(window.viewport_size().height) * 0.85).min(sheet_room(window))))
             .child(contents);
         let scrim = sheet_scrim(window)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_menu(cx)))
@@ -3545,13 +3545,12 @@ impl Pane {
 
     /// A phone's reaction picker: a sheet the window's width, the emoji grid centred in it.
     fn picker_sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::gui::composer::picker::{sheet_panel, sheet_scrim};
+        use crate::gui::composer::picker::{sheet_height, sheet_panel, sheet_scrim};
         let picking = self.picker.as_ref()?;
-        let size = window.viewport_size();
-        let (wide, tall) = (f32::from(size.width), f32::from(size.height));
+        let (wide, tall) = (f32::from(window.viewport_size().width), sheet_height(window));
         picking.picker.update(cx, |picker, cx| {
             picker.set_width(wide, cx);
-            picker.set_height((tall * 0.6).min(crate::gui::composer::picker::HEIGHT), cx);
+            picker.set_height(tall, cx);
         });
         let toggle = self.super_react_toggle(picking.burst, cx);
         let panel = sheet_panel().children(toggle).child(picking.picker.clone());

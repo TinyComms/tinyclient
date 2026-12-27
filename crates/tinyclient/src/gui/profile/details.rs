@@ -282,7 +282,7 @@ fn head_picture(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>)
             let me: Vec<&str> = scene.accounts.iter().map(|own| own.me.as_str()).collect();
             let faces: Vec<&str> = members.iter().filter(|person| !me.contains(&person.key.id.as_str())).map(|person| person.name.as_str()).take(2).collect();
             let names = if faces.len() == 2 { faces.join(", ") } else { row.title.clone() };
-            pair(&row.key, &names, size, theme::sidebar())
+            pair(&row.key, &names, size, theme::pane())
         }
         ConversationKind::Group | ConversationKind::Direct => Avatar::new(&row.key, &row.title, size).image(picture.as_ref()).build(),
         _ if row.key.network == Network::Telegram => Avatar::new(&row.key, &row.title, size).image(picture.as_ref()).build(),
@@ -356,7 +356,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         .flex_col()
         .gap(px(2.))
         .child(
-            draw::foot_action("details-export", "icons/download.svg", "Export cached messages…")
+            draw::foot_action("details-export", "icons/download.svg", "Export cached messages")
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -380,7 +380,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
             div()
                 .type_small()
                 .text_color(theme::text_faint())
-                .child("Writes unencrypted JSON, HTML and cached files, including messages that were end-to-end encrypted in transit. Only cached messages; no member lists."),
+                .child("The copy is not encrypted."),
         );
     body.child(
         div()
@@ -1022,14 +1022,15 @@ fn conversation_members(
             if !members.is_empty() {
                 sections = sections.child(draw::label("Members", !any));
                 any = true;
-                let ring = Ring::on(theme::sidebar());
+                let ring = Ring::on(theme::pane());
                 let mods = facts::member_mod_actions(row);
                 for (ix, person) in members.iter().enumerate() {
                     let shown = match hub.presence_of(&person.key) {
                         Presence::Unknown => person.presence,
                         known => known,
                     };
-                    let word = presence::word(shown, network);
+                    let owner = if person.title == "Owner" { "Owner" } else { "" };
+                    let said = [owner, presence::word(shown, network)].into_iter().filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" · ");
                     let avatar = hub.person_picture(person, cx);
                     let face = Avatar::new(&person.key, &person.name, 24.).image_at(avatar).build();
                     let face = face.children(Shape::of(shown).and_then(|shape| presence::dot(shape, 24., &ring)));
@@ -1060,8 +1061,7 @@ fn conversation_members(
                             .hover(|row| row.bg(theme::hover()))
                             .child(face)
                             .child(div().flex_1().min_w(px(90.)).truncate().type_ui().child(person.name.clone()))
-                            .children((person.title == "Owner").then(|| div().flex_none().type_small().text_color(theme::text_faint()).child("Owner")))
-                            .children((!word.is_empty()).then(|| div().flex_none().type_small().text_color(theme::text_faint()).child(format!("· {word}"))))
+                            .children((!said.is_empty()).then(|| div().flex_none().type_small().text_color(theme::text_faint()).child(said)))
                             .when(can_transfer, |item| {
                                 item.child(
                                     button(("details-member-owner", ix), ButtonKind::Ghost, "Make owner")
@@ -1690,7 +1690,7 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().type_micro().font_weight(theme::MEDIUM).text_color(theme::text_faint()).child("CHANNEL OVERRIDES"));
+                .child(div().type_micro().font_weight(theme::MEDIUM).text_color(theme::text_faint()).child("Channel overrides"));
             for (ix, over) in info.channel_overrides.iter().enumerate() {
                 let level_word = match over.notify {
                     Notify::All => "All",
@@ -1748,7 +1748,7 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
             let cur_reqs = priv_opts.allow_requests;
             let sk_reqs = key.clone();
             notify_box = notify_box
-                .child(div().mt(px(6.)).type_micro().font_weight(theme::MEDIUM).text_color(theme::text_faint()).child("PRIVACY"))
+                .child(div().mt(px(6.)).type_micro().font_weight(theme::MEDIUM).text_color(theme::text_faint()).child("Privacy"))
                 .child(toggle_row(
                     "space-priv-dms-row",
                     "Allow direct messages from members",

@@ -21,8 +21,9 @@ The detail is in `docs/design/`:
 | `08-first-run-settings.md` | first launch and sign-in per network |
 | `09-settings.md` | the Settings window (replaces 08 §5) |
 | `10-tiny-server.md` | a Tiny server's column, channel, member list, and server settings |
+| `11-catch-up.md` | what the Inbox shows with nothing open: the unread pile, its keys and its end |
 
-`09` and `10` have no mockup yet. The earlier files have one in `docs/design/mockups/`.
+`09`, `10` and `11` have no mockup. The earlier files have one in `docs/design/mockups/`.
 
 ## Rulings
 

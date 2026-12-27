@@ -6,6 +6,7 @@
 //! the pictures). A thread is a second, dense `Pane` in the right pane.
 
 mod actions;
+pub(super) use actions::RemindIn;
 pub(super) use actions::message_edit_allowed;
 mod busy;
 pub(super) mod draw;
@@ -24,7 +25,7 @@ mod rows;
 mod shot;
 mod popout;
 mod side;
-mod text;
+pub(in crate::gui) mod text;
 mod text_preview;
 pub(super) mod tokens;
 mod video;
@@ -440,6 +441,8 @@ pub struct Pane {
     announced_messages: usize,
     read: ReadMark,
     active: bool,
+    /// The message a finger is dragging right to reply to, on a phone.
+    swipe: super::phone::swipe::Swipe<String>,
     watching_window: Option<Subscription>,
 
     images: Images,
@@ -713,6 +716,7 @@ impl Pane {
             announced_messages: 0,
             read: ReadMark::default(),
             active: false,
+            swipe: Default::default(),
             watching_window: None,
             images: Images::default(),
             wiki: wiki::Cache::default(),
@@ -1520,8 +1524,8 @@ impl Pane {
             cx.notify();
             return;
         }
-        let (messages, last_read, older, newer) = match answer {
-            Ok(Response::Messages { messages, last_read, older, newer, .. }) => (messages, last_read, older, newer),
+        let (messages, last_read, older, newer, start) = match answer {
+            Ok(Response::Messages { messages, last_read, older, newer, start, .. }) => (messages, last_read, older, newer, start),
             other => {
                 if let Purpose::Restore(..) = purpose {
                     // The place is gone from the history: open as if for the first time.
@@ -1578,6 +1582,9 @@ impl Pane {
         let last = self.window.messages.last().cloned();
         if purpose == Purpose::Older && !pinned {
             self.hold = self.held_place();
+        }
+        if start {
+            self.window.start = messages.first().map(|first| first.id.clone());
         }
         self.window.merge(page, messages, older, newer);
         match &purpose {
@@ -1750,6 +1757,7 @@ impl Pane {
         let build = rows::Build {
             last_read: open.last_read.as_deref(),
             older: self.window.older,
+            start: self.window.at_start() && !self.is_thread() && open.kind != ConversationKind::Thread,
             root: open.root.clone(),
         };
         let new = rows::build(&messages, &build, |sent| {
@@ -4072,7 +4080,7 @@ impl Pane {
                     );
                 }
                 if !p.commands.is_empty() {
-                    body = body.child(div().type_micro().text_color(theme::text_faint()).child("SLASH COMMANDS"));
+                    body = body.child(div().type_micro().text_color(theme::text_faint()).child("Slash commands"));
                     for cmd in &p.commands {
                         let line = if cmd.usage.is_empty() {
                             cmd.command.clone()
@@ -4092,7 +4100,7 @@ impl Pane {
                     }
                 }
                 if !p.links.is_empty() {
-                    body = body.child(div().type_micro().text_color(theme::text_faint()).child("LINKS"));
+                    body = body.child(div().type_micro().text_color(theme::text_faint()).child("Links"));
                     let mut links_row = div().flex().flex_wrap().gap(px(6.));
                     for (ix, link) in p.links.iter().enumerate() {
                         let url = link.url.clone();
@@ -4332,6 +4340,31 @@ impl Render for Pane {
             .children(ephemeral_strip)
             .children(self.viewer_layer(window, cx))
             .children(self.text_viewer_layer(window, cx))
+            .when(self.metrics == Metrics::PHONE, |body| {
+                if self.swipe.moving(Instant::now()) {
+                    window.request_animation_frame();
+                }
+                body.child(super::phone::swipe::listen(cx.listener(Self::hear_swipe)))
+            })
+    }
+}
+
+impl Pane {
+    /// A pan over the messages, heard before they are: one that went right on a message replies.
+    fn hear_swipe(&mut self, event: &gpui::ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        use super::phone::swipe::Heard;
+        match self.swipe.hear(event, Instant::now()) {
+            Heard::Pass(_) => return,
+            Heard::Spent => return cx.stop_propagation(),
+            Heard::Taken => {}
+            Heard::Act(id) => {
+                if let Some(message) = self.find(&id) {
+                    self.reply(&message, window, cx);
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 

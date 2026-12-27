@@ -55,6 +55,14 @@ Three parts, the same in every mode, 96 px above the list:
 
 **Network home is a tree of Spaces** (frame c). A Space row has two targets: the chevron opens it in place, the name focuses the sidebar on it (Space mode). A network with three or fewer Spaces starts open, so two Slack workspaces are both simply there; fifty servers start closed and read as a list. **Up a level:** `‹`, `cmd-up`, or the network's rail button.
 
+**With nothing open, the pane is the network's timeline.** The strip has the network's icon and name, `6 unread · 1 mention · 4 online` without the zeros, `Mark all read` and New message, both quiet. Under it one column, at most 720, on the canvas with no cards: text tabs `For you · All · Mentions · Unread · Channels · DMs`, then:
+
+- **Happening now:** calls and live chats, a row each: name and place, faces and names, Join or Open.
+- **Needs you:** mentions, then unread direct and group messages from people, newest first; then message requests and accounts that need a sign-in.
+- **By day:** `Today`, `Yesterday`, `This week`, `Earlier`. A row's time is the clock under Today and Yesterday, the weekday or the date after that.
+
+A conversation is listed once: one under Needs you is not repeated by day. Counts are the house badge, filled only for a mention. The server's name follows a title only when the rows come from more than one. Only For you has the first two sections; the other tabs are the timeline alone.
+
 | Row | Height | Anatomy (8 px inset each side; fill radius 10 or 7; 12 px indent per level) |
 | --- | --- | --- |
 | Conversation, Inbox | 48 | avatar 44 with network badge · title 14, presence dot 7 after it · pin 11, bell-off 11, time 11.5 · preview 12.5 `text_soft` · pill or dot. Channel: squared, `Space › #channel`. Thread: `#parent › thread`. |
@@ -86,6 +94,20 @@ Three parts, the same in every mode, 96 px above the list:
 - **Thread** opens in the right pane from a message's reply line; the channel keeps its scroll. The **member list** toggles from the conversation strip into the same slot.
 - **Back / forward** replay 50 locations: sidebar mode, conversation, scroll anchor, right pane.
 
+### On a phone
+- **Header,** 52: back, the picture, then the title over one line: typing in `accent_text`, else how the person is, the
+  place, how many are in a group, or the network. Whether it is encrypted and its timer lead that line. The title is one
+  44 button that opens Details. After it at most three actions of 44: the call, a meeting, Add people, Members, `⋯`.
+  Add people goes first, then Members. Encryption and the way to the network's own app are in `⋯`.
+- **A conversation's row, swiped left,** follows the finger and uncovers **Mute** (`selected`) and **Read** or **Unread**
+  (`accent`) at its right edge, 72 each. Let go past 48 it stays open; past 60% of the row Read fills the space and
+  letting go does it. Mute offers the lengths the row's menu offers. The next tap anywhere else, a scroll, another
+  row's swipe or Back shuts it.
+- **A message, swiped right,** moves up to 72 and uncovers the reply arrow, `text_faint`, then `accent_text` from 56.
+  Letting go there replies. Code scrolls sideways under the finger instead.
+- Resting on a row or a message offers all of this too. A swipe never begins from a vertical scroll, and the 20 at the left
+  edge of a page stay Back's.
+
 ## 5. Quick switcher (`cmd-K`, frame d)
 
 Sheet 600 wide (or `W − 48`), 96 px from the top, centred, radius 14, `overlay` fill, 1 px `hairline` border, `shadow_overlay`, over a flat `scrim`.
@@ -110,6 +132,7 @@ Results take the right pane, so the conversation stays readable while you walk h
 | Keys | Action |
 | --- | --- |
 | `cmd-K` | Quick switcher |
+| `cmd-J` | Catch up (`11-catch-up.md`, with its own letters) |
 | `cmd-1`, `cmd-2`, `cmd-3…9` | Inbox, People, then networks and pins in rail order |
 | `alt-down` / `alt-up` | Open the next / previous row of the sidebar list |
 | `alt-shift-down` / `-up` | Next / previous unread; past the end of a list it continues into the next Space or network with unread, and the sidebar follows |
@@ -134,7 +157,7 @@ All static, using the empty-state component centred in the list. The tree is dra
 | Space | `No channels you can read` | `Loading Driftwood…` over six 28 px rows of `raised` bars (60/45/70/50/65/40% wide), no shimmer |
 | Search | `No messages match “xyz”` · `Try Everywhere.` | footer line; cached rows stay |
 | Thread pane | `No replies yet` | `Loading thread…` |
-| No conversation open | `Pick a conversation` · `⌘K jumps anywhere.` | `chatd isn't running` |
+| No conversation open | Inbox: Catch up (`11-catch-up.md`). Elsewhere: `Pick a conversation` · `⌘K jumps anywhere.` | `chatd isn't running` |
 
 ## New tokens
 

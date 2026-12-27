@@ -277,10 +277,10 @@ impl Avatar {
         };
         let plate = div().size(px(size)).rounded(px(radius)).flex().items_center().justify_center();
         let plate = match self.glyph {
-            Some(icon) if self.tinted => plate.bg(fill).child(glyph(icon, if size >= 32. { 16. } else { 14. }, letters)),
+            Some(icon) if self.tinted => plate.bg(fill).child(glyph(icon, if size >= 64. { 28. } else if size >= 32. { 16. } else { 14. }, letters)),
             Some(icon) => plate
                 .bg(theme::raised())
-                .child(glyph(icon, if size >= 32. { 16. } else { 14. }, theme::text_soft())),
+                .child(glyph(icon, if size >= 64. { 28. } else if size >= 32. { 16. } else { 14. }, theme::text_soft())),
             None => plate
                 .bg(fill)
                 .text_color(letters)

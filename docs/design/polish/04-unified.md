@@ -91,8 +91,9 @@ Order: traffic-light zone 52 · Inbox · People · 28 hairline · networks · 28
 - **Never blank.** Nothing typed: `Needs you` (≤ 5: mentions, then unread DMs, newest first), then `Recent` (8, last opened; first is the previous conversation with "Previous" trailing, so `⌘K ↵` toggles).
 - **Row 44**, radius 6: avatar 28 (person circle with an 8 dot ringed in `overlay`; channel = the Space icon; Space = its icon) · title 13 · 8 · context 12 `text_soft` (`text_faint` is not used on `overlay`): mark 12 + `Moss & Lichen › Projects` / `Harbor Labs · Direct message` / `Friend · @marit` / `Server · 9 channels`. A DM's context names the Space only for Slack/Teams. Trailing: badge as §2, or 12 `text_soft` words: `New message` (person, no DM), `Not joined`, `Previous`.
 - **With a query:** groups `Conversations` (≤ 6), `People` (≤ 4), `Spaces` (≤ 3), headers 28 like the day header in `text_soft`. Groups are ordered by their best hit, rows by rank (`02` §5). The first row is selected. Typed letters stay `text_soft`; matched letters are `text`/600. A person with a DM appears once, as the DM. The last row is always `Search messages for "mar"  ⌘⇧F`.
+- **Commands** match without `>`, in a group of their own (≤ 8) after the places, or above them when the words match a command's name better than any place's. With a conversation open its actions come first and carry its name: `Mute Yusuf Demirci…`, `Call Yusuf Demirci`, `Star …`, `Mark as unread`, `Copy link`; one that conversation cannot do is absent. Then `Go to …`, `Catch up`, `Mark all read` and `Theme: Nord`, which applies at once; the theme in use says `Current`. Row: glyph 16, name 13, the shortcut in a keycap at the end. `>` lists commands alone. With nothing typed there are none.
 - **Network people-search:** the same 300 ms rule. While it runs, the People group ends with a 28 line "Asking Slack and Telegram…". Results insert **below** the selected row, never above it.
-- **Keys:** ↑↓ move · `↵` open (a person without a DM: open the new DM, composer focused) · `⌘↵` open without marking read · `⌥↵` profile in the right pane · `esc` closes, focus back where it was. `#` / `@` / `slack␣` become a 24 chip. The footer names the first five.
+- **Keys:** ↑↓ move · `↵` open (a person without a DM: open the new DM, composer focused) · `⌘↵` open without marking read · `⌥↵` profile in the right pane · `esc` closes, focus back where it was. `#` / `@` / `slack␣` become a 24 chip. The footer names the first five: up and down as two arrow icons on one keycap, `↵` as `Enter` off a Mac.
 
 ## 6. Moving between places
 | From → to | Sidebar | Open conversation | Title strip |
@@ -115,14 +116,14 @@ Inbox chip and People search are kept per window session, along with each mode's
 | `NEW_PILL` | 24 high, radius 12 | the held-order pill |
 | `SWITCHER_TOP` | 72 | sheet position |
 | `SEARCH_IDLE` | 300 ms, ≥ 2 chars | People and switcher network lookups |
-| assets `networks/<name>-mono.svg` | not in the tree | do not load them. Mixed-list marks tint the color SVG; Telegram uses `icons/send-horizontal.svg`. |
+| assets `networks/<name>-mark.svg` | one color, drawn as a mask | the marks of a mixed list; Discord and Slack use their icon |
 
 The parallel system file may rename these. The values stand.
 
 ## GPUI notes
 - The Inbox and People mix 48 rows with 28 headers and children, so they use **`list()` with `ListState`**, not `uniform_list`. The 30-day cut and the 500-row ceiling keep the item count small. Measure once per kind (`ListState::splice` on change), never per frame.
 - Held order: keep the drawn `Vec<Key>` as view state; incoming data updates the row structs by key. The order is rebuilt in `on_hover(false)` + 1 s timer or on the pill click, with `ListState::scroll_to` the remembered anchor key.
-- Mixed-list marks call `sidebar/chat.rs` `mark`: tint the color network SVG, except Telegram, which draws `icons/send-horizontal.svg`. Do not load `networks/slack-mono.svg`. Those silhouettes are not in the tree.
+- Mixed-list marks call `sidebar/chat.rs` `mark`: the network's silhouette as a mask (`assets.rs` `network_mark_asset`).
 - Space truncation: lay out the name with `flex_none().max_w(180)`; give the Space `flex_shrink` and `min_w_0`. Measure the Space once per row change (cached `ShapedLine` width) to decide drop vs ellipsis. Do not run `shape_line` 3× per frame (audit `sidebar.rs:757`).
 - Unfilled count: a `div` with `border_1().border_color(count_ring)` and the row's surface fill.
 - Lookups: one `Task` per network held by the view and replaced on each keystroke (dropping cancels); the 300 ms delay is `cx.background_executor().timer`.

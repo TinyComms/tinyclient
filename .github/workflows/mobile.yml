@@ -188,7 +188,7 @@ jobs:
           scripts/mobile/build-ios.sh --device-only
 
       - name: XcodeGen
-        run: brew install xcodegen
+        run: packaging/ci/xcodegen.sh
 
       - name: Generate the project
         working-directory: mobile/ios

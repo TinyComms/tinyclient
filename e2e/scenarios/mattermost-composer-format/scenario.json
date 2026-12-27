@@ -1,6 +1,6 @@
 {
   "id": "mattermost-composer-format",
-  "title": "A Mattermost conversation's composer shows the formatting toolbar",
+  "title": "\"Aa\" opens the formatting row in a Mattermost conversation, and it formats what is selected",
   "platforms": [
     "windows",
     "linux",

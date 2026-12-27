@@ -33,6 +33,8 @@ pub const KEEP_MESSAGES: u32 = 2_000;
 /// Retention: older messages go, unless the conversation was opened within this many days. The
 /// default of Settings › Privacy › Keep messages (P4), which may shorten it.
 pub const KEEP_DAYS: i64 = 90;
+/// The note, before a conversation's id, naming the message its network says it starts with.
+pub const HISTORY_START: &str = "history-start:";
 /// Retention deletes only what its network serves again. Signal's servers keep no history,
 /// so the rows here are this computer's only copy and stay until the user clears them.
 const SERVED_AGAIN: &str = "network != 'signal'";
@@ -2292,11 +2294,13 @@ impl Store {
     }
 
     /// Cached unread messages for a conversation (oldest first), used by All Unreads for networks
-    /// without a live per-channel fetch or while offline (#606).
+    /// without a live per-channel fetch or while offline (#606). When the read marker is not
+    /// among the cached messages, the newest `unread` from others stand in: anything older was read.
     pub fn unread_messages(
         &self,
         conversation: &Key,
         last_read: &str,
+        unread: u32,
         limit: u32,
         now: i64,
     ) -> rusqlite::Result<Vec<Message>> {
@@ -2314,11 +2318,14 @@ impl Store {
             )?
             .collect::<rusqlite::Result<_>>()?;
         messages.reverse();
-        if !last_read.is_empty() {
-            if let Some(pos) = messages.iter().position(|m| m.id == last_read) {
-                messages = messages.split_off(pos + 1);
-            } else if last_read.contains('.') && last_read.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                messages.retain(|m| m.id.as_str() > last_read);
+        if let Some(pos) = messages.iter().position(|m| m.id == last_read) {
+            messages = messages.split_off(pos + 1);
+        } else if last_read.contains('.') && last_read.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            messages.retain(|m| m.id.as_str() > last_read);
+        } else {
+            let first = messages.iter().enumerate().rev().filter(|(_, m)| !m.outgoing).nth(unread.max(1) as usize - 1);
+            if let Some((pos, _)) = first {
+                messages = messages.split_off(pos);
             }
         }
         Ok(messages)
@@ -3769,6 +3776,20 @@ impl Store {
             params![word(&conversation.network), conversation.account, conversation.id, unread, mentions, marker],
         )?;
         Ok(Some((marker, mentions)))
+    }
+
+    /// Takes a read back: the marker returns to `last_read` and the badge to what it was, plus
+    /// what came since. The messages in between may not be stored, so they are not counted here.
+    /// Answers as [`Self::mark_unread`] does.
+    pub fn restore_unread(&mut self, conversation: &Key, last_read: &str, unread: u32, mentions: u32) -> rusqlite::Result<Option<(String, u32)>> {
+        self.db
+            .query_row(
+                "UPDATE conversation SET unread = unread + ?4, mentions = mentions + ?5, last_read = ?6
+                  WHERE network = ?1 AND account = ?2 AND id = ?3 RETURNING mentions",
+                params![word(&conversation.network), conversation.account, conversation.id, unread, mentions, last_read],
+                |row| Ok((last_read.to_owned(), row.get(0)?)),
+            )
+            .optional()
     }
 
     /// The user marked the conversation unread on another device via a dialog-level flag.
@@ -7077,6 +7098,41 @@ mod tests {
     /// middle of three messages counts it and the newer one, and puts the marker on the oldest:
     /// the order the window lists them in. By text the middle one has the smallest id, which
     /// left nothing before it and put all three after it.
+    #[test]
+    fn a_read_taken_back_restores_the_marker_and_the_count_when_little_is_stored() {
+        let (mut store, key) = store();
+        // Nine wait after "40", and only the newest two are stored.
+        for id in ["48", "49"] {
+            store.ingest(&key, &said(id, "said", 10), false).unwrap();
+        }
+        store.set_counts(&key, 9, 1, Some("40"), 10).unwrap();
+        let before = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((before.unread, before.mentions, before.last_read.as_deref()), (9, 1, Some("40")));
+        assert!(store.mark_read(&key, "").unwrap());
+        // One more comes between the two.
+        store.ingest(&key, &said("50", "late", 20), true).unwrap();
+
+        let told = store.restore_unread(&key, "40", 9, 1).unwrap();
+        assert_eq!(told, Some(("40".to_owned(), 1)));
+        let row = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((row.unread, row.mentions, row.last_read.as_deref()), (10, 1, Some("40")));
+    }
+
+    #[test]
+    fn unread_messages_without_a_cached_marker_are_the_newest_unread_and_nothing_older() {
+        let (mut store, key) = store();
+        for (at, (id, outgoing)) in [("a", false), ("b", false), ("c", true), ("d", false), ("e", false)].into_iter().enumerate() {
+            store.ingest(&key, &Message { outgoing, ..said(id, "said", 10 + at as i64) }, false).unwrap();
+        }
+        let ids = |last_read: &str, unread: u32| -> Vec<String> {
+            store.unread_messages(&key, last_read, unread, 50, 100).unwrap().into_iter().map(|m| m.id).collect()
+        };
+        assert_eq!(ids("d", 1), ["e"]);
+        assert_eq!(ids("long-gone", 2), ["d", "e"]);
+        assert_eq!(ids("", 1), ["e"]);
+        assert_eq!(ids("", 9), ["a", "b", "c", "d", "e"]);
+    }
+
     #[test]
     fn marking_unread_from_a_uuid_message_goes_by_time_not_by_the_ids_text() {
         let (mut store, key) = store();

@@ -7,9 +7,12 @@ use super::hub::Leaves;
 use super::presence::Ring;
 use super::{can_call, in_call, person_avatar, shown_presence, Hub, Scene};
 use crate::gui::components::{
-    badge_count_unread, button, empty_state, glyph, icon_button, search_field, section_header, tip, ButtonKind,
+    badge_count_unread, button, empty_state, glyph, icon_button, search_field, section_label, tip, ButtonKind,
 };
+use crate::gui::network_home;
+use crate::gui::phone;
 use crate::gui::input::{InputEvent, InputKey, TextInput};
+use crate::gui::sidebar::chat::row_time;
 use crate::gui::sidebar::{on_screen, Mode};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
@@ -18,8 +21,8 @@ use gpui::{
     Stateful, WeakEntity, Window,
 };
 use protocol::{
-    AccountKey, ActivityKind, Key, Link, Network, Person, Presence, RelateAction, Relation, Request, Response, PAGE_LIMIT,
-    SEARCH_MIN_CHARS,
+    AccountKey, ActivityKind, Conversation, ConversationKind, Key, Link, Network, Person, Presence, RelateAction, Relation, Request, Response,
+    Special, PAGE_LIMIT, SEARCH_MIN_CHARS,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -33,6 +36,8 @@ const PAUSE: Duration = Duration::from_millis(300);
 const QUERY_ROWS: u32 = 25;
 /// Each network's answer shows at most this many.
 const PER_NETWORK: usize = 8;
+/// Conversations the pane beside the list offers.
+const LEFT_OFF: usize = 8;
 /// People move between sections at most this often, so the list does not jump about.
 const REGROUP: Duration = Duration::from_secs(2);
 
@@ -792,8 +797,9 @@ impl PeopleList {
         };
         match item {
             Item::Header { title, count, first } => {
-                let count = count.map(|count| div().ml(px(4.)).child(count.to_string()));
-                section_header(title, first).children(count).into_any_element()
+                let words = section_label(title, count);
+                let height = if first { theme::SECTION_FIRST } else { theme::row_height(theme::ROW_ONE) };
+                div().w_full().h(px(height)).px(px(theme::PANE_PAD)).pb(px(4.)).flex().items_end().child(words).into_any_element()
             }
             Item::Note(words) => div()
                 .h(px(theme::row_height(theme::ROW_ONE)))
@@ -1302,6 +1308,44 @@ pub fn bot_tag() -> Div {
         .child("App")
 }
 
+/// The people I talked to last, as the pane beside People lists them: newest first, no bots, and
+/// nobody I muted or put away.
+fn left_off(rows: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
+    let mut rows: Vec<_> = rows
+        .iter()
+        .filter(|c| c.kind == ConversationKind::Direct && c.special == Special::None && c.updated > 0 && !(c.bot || c.muted || c.hidden || c.archived))
+        .cloned()
+        .collect();
+    rows.sort_by(|a, b| b.updated.cmp(&a.updated));
+    rows.truncate(LEFT_OFF);
+    rows
+}
+
+impl Shell {
+    /// The pane beside People while nobody is picked: where I left off with the people I talked
+    /// to last. The list beside it already says who is around.
+    pub(in crate::gui) fn people_home(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        if self.sidebar_state.mode != Mode::People || phone::active() {
+            return None;
+        }
+        let online = self.people_state.list.get().map_or(0, |list| {
+            let around = &list.read(cx).around;
+            around.online.len() + around.in_call.len()
+        });
+        let facts = if online > 0 { format!("{online} online") } else { String::new() };
+        let bar = self.home_strip(None, "People", facts, Vec::new(), window, cx);
+        let recent = left_off(self.sidebar_state.inbox.all());
+        let body = if recent.is_empty() {
+            empty_state("icons/users.svg", "Pick someone to message", "⌘K finds anyone by name.")
+        } else {
+            let (now, marks) = (crate::view::now(), self.marks_shown());
+            let rows = recent.iter().map(|c| self.home_conversation("people-recent", c, network_home::Shown { mark: marks, one_place: false, place: c.space_title.clone(), time: row_time(now, c.updated) }, cx));
+            network_home::page("people-home", network_home::column().pt(px(16.)).child(network_home::section("Where you left off", None).children(rows)))
+        };
+        Some(div().size_full().flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(body)))
+    }
+}
+
 impl Render for PeopleList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.search.focus_handle(cx).is_focused(window);
@@ -1341,12 +1385,19 @@ impl Render for PeopleList {
             .child(
                 div()
                     .flex_none()
-                    .h(px(44.))
                     .px(px(theme::PANE_PAD))
                     .pb(px(8.))
+                    .map(|bar| if phone::active() { bar } else { bar.h(px(44.)) })
                     .flex()
                     .items_center()
-                    .child(search_field(focused).flex_1().min_w_0().line_height(px(18.)).child(self.search.clone()).children(clear)),
+                    .child(
+                        search_field(focused)
+                            .flex_1()
+                            .min_w_0()
+                            .map(|field| if phone::active() { field.h(px(phone::tokens::TOUCH)) } else { field.line_height(px(18.)) })
+                            .child(self.search.clone())
+                            .children(clear),
+                    ),
             )
             .children(self.scoped_bar(cx))
             .children(self.add_friend_bar(window, cx))
@@ -1381,6 +1432,29 @@ mod tests {
                 Item::Links(networks) => format!("<links {}>", networks.len()),
             })
             .collect()
+    }
+
+    #[test]
+    fn the_pane_offers_the_people_i_talked_to_last() {
+        let row = |id: &str, kind, updated| {
+            let key = Key { network: Network::Discord, account: "1".into(), id: id.into() };
+            Conversation { updated, ..Conversation::new(key, kind, id) }
+        };
+        let direct = |id: &str, updated| row(id, ConversationKind::Direct, updated);
+        let held: Vec<Rc<Conversation>> = vec![
+            direct("older", 5),
+            direct("newer", 9),
+            row("group", ConversationKind::Group, 20),
+            direct("never", 0),
+            Conversation { muted: true, ..direct("muted", 30) },
+            Conversation { bot: true, ..direct("bot", 30) },
+        ]
+        .into_iter()
+        .map(Rc::new)
+        .collect();
+        assert_eq!(left_off(&held).iter().map(|c| c.key.id.as_str()).collect::<Vec<_>>(), ["newer", "older"]);
+        let many: Vec<_> = (1..40).map(|at| Rc::new(direct(&at.to_string(), at))).collect();
+        assert_eq!(left_off(&many).len(), LEFT_OFF);
     }
 
     fn friends() -> Vec<Rc<Person>> {

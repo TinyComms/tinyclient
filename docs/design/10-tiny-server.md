@@ -46,8 +46,8 @@ or move; Kick removes, Roles is Owner / Admin / Member.
   dot, name, unread badge. Clicking a row, or choosing Message in a person menu, opens the
   conversation in the ordinary pane without leaving the server. The same conversations stay in
   People and the Inbox.
-- **Categories** fold, under the text channels. Header 34 (24 for the first): a 12 chevron and the name in capitals,
-  11/600 `text_faint`, `text_soft` on hover; folded, the room count follows. A `+` on hover
+- **Categories** fold, under the text channels. Header 34 (24 for the first): a 12 chevron and the name as it was typed,
+  11/500 `text_faint`, `text_soft` on hover; folded, the room count follows. A `+` on hover
   creates a channel in it. A server without categories has one header, "Voice channels", for its rooms.
 - **Voice channel row,** 28: volume glyph 16 (`positive` when I am in it), name 13
   (`text_soft` when empty, 500 when mine), a 12 radio glyph when push to talk is required, and
@@ -93,13 +93,15 @@ or move; Kick removes, Roles is Owner / Admin / Member.
   56, `Tiny server` 20/600, and one line, "Getting this server's channels, people and rooms.",
   with the mark breathing while it waits. In a window too narrow for the sidebar the column's
   shapes sit above it, as the list sits above the home or the channel once it loads.
-- **Home,** a column at most 720 wide, 32 in: icon 72 squared, name 20/600, description, then
-  `11 members · 8 online · 3 in voice` 12 `text_faint`. Invite people (primary, if allowed)
-  and Join <default channel>. The welcome in a card (`raised`, hairline, radius 8, 16 in) with
-  a message glyph in `accent_text`. **In voice now:** a card per occupied channel: name and
-  occupancy, up to eight ringed faces 28, `Mara, Robin and 2 others`, and Join (or `You're
-  here`, or `Full`). **Online, not in voice:** chips of 36 with the avatar, the name in its
-  role colour and `You`; right-click is the person menu.
+- **Home,** the network home's column, tabs and rows (`02-layout-navigation.md`). Above them: icon
+  48 squared, name, `Owner · 9 members · 6 online · 3 in voice`, Join <default channel>, Invite and
+  settings, all quiet; then the description, and the welcome behind a 2 px rule. Tabs `All ·
+  Channels · People · Moderation · Admin`, those my role can see. **All** has **Happening now** (a
+  row per occupied voice channel and group call: name, `1 / 4` where there is a limit, faces and
+  names, then Join, `Full` or `You're here`), **Needs you** (mentions, unread direct messages and
+  what a moderator has to act on), then the timeline by day. A conversation under Needs you is not
+  in the timeline. The other tabs are the timeline alone. On a phone the facts wrap, Invite and
+  settings are 44 icons, and the tabs scroll sideways.
 - **Channel:** the room stage carries the call's video (`07-calls.md` §6): one received H.264 picture (a watched share, or the active speaker's camera) plus local self-view. Direct calls on a Tiny server draw their picture in the conversation's call view (and a compact preview above the dock while away). The stage holds a tile per person, 196 × 148, radius 12, `raised`, centred and
   wrapping: avatar 64, name 13/600 in the role colour, `You` chip, then the most serious state
   as a chip (`Server muted` and `Can't speak here` in `danger`, `Priority speaker` in
@@ -142,8 +144,8 @@ or move; Kick removes, Roles is Owner / Admin / Member.
 - **Moved by a moderator:** the call goes on in the new room, a toast says "Moved to Raid night
   by a moderator" wherever I am, and the dock says it for 4 s. (`call.moved` does not say who;
   when it does, the name goes in place of "a moderator".)
-- **Member list,** 248, `sidebar` fill, hairline at its left: a search field, then groups with
-  a header `MODERATOR — 2` (a dot in the role colour): owners, then the roles shown
+- **Member list,** 248, on `canvas`, hairline at its left: a search field, then groups with
+  a header `Moderator` and its count `2` beside it (a dot in the role colour): owners, then the roles shown
   separately by rank, then everyone else online, then Offline at 45 % opacity. Rows 44: avatar
   32 with presence, name 13/500 in the role colour, a crown for owners, `You`; a second line
   says where they sit, or `Timed out` in `warning`. It hides when the pane would go under 440.
@@ -237,7 +239,7 @@ its top.
 - **Bans:** search; table — avatar, name and email, the reason (wrapping), banned when and by
   whom, until (`For good` or relative), Unban (asks).
 - **Channels:** Create channel (in the picked one's category) and Create category; a tree —
-  `NO CATEGORY` (a drop target), then each category (grip, name in capitals, room count) and its
+  `No category` (a drop target), then each category (grip, name, room count) and its
   rooms (volume glyph, name, push-to-talk and lock glyphs when they have overrides). Drag as in
   the column (`TinyLayout`). A channel's editor: name, topic, user limit as `−  8  +` with No
   limit, bitrate as a 280 slider 16–128 in steps of 8 with a tick at 64 and words for it
@@ -322,3 +324,41 @@ draws first-run setup (with Privacy picked and the choices open, after a refusal
 checklist, or with passkey links handed out) or the Privacy page (`change-anyway` with Privacy
 picked, so Save reads "Switch anyway"), over a made-up outline. `--tiny-settings signin` draws
 the Sign-in page with its Passkeys section. The demo's Night Shift has data for every page.
+
+## 6. On a phone
+
+The rail stays beside the list, and the server is one column under its header: icon, name and
+chevron (the menu), then People. Under it, three segments, each as wide as its word: **Channels**,
+**Messages**, **Home**. Messages carries the unread direct messages as the house badge, right of
+the word; all three fit at the largest text step in 326. The tab is kept while a conversation is
+open. Back clears the find field first, then goes from Messages or Home to Channels. Labels are in
+sentence case with no count after them.
+
+- **Find,** on Channels and Messages: the Inbox's field and its compose button, 44 each, "Find in
+  Premier". It filters in place, as you type, over text channels, voice rooms, direct messages
+  and members. Results stay in groups of those names; the group holding the best match leads, and
+  the best match leads its group. A member who already has a direct message is found under
+  Messages only. An address matches by the part before the `@` until one is typed. Clear is the
+  field's cross; nothing found reads "Nothing here called “zebra”".
+- **Channels:** an unread text channel is `text` 600 with a dot. A voice room lists its people under
+  it, so it has a number only where it has a limit. **Join** is 34 high on `quiet_fill` inside 44,
+  and is absent when the room is full; the room I am in reads "You're here" in `positive` instead.
+- **Messages:** the Inbox's own row, with presence, preview, time, badge, and the live pill (people
+  in the call) after the name; newest first, muted as the Inbox shows it. Resting on a row opens
+  the Inbox's sheet. **People** follows: members with no direct message yet, online first. A tap
+  starts one, resting opens the person sheet of §3. With no direct messages one plain line stands
+  above them.
+- **New message,** from compose or People's `+`: a page with the search focused and members online
+  first. A tap on a name opens the direct message. The box at the right of a row, 44, picks it for
+  a group instead; from then on a tap on any row picks, and the foot has the one primary button,
+  "Message" for one person and "Start group with 3 people" for more. The boxes are absent where
+  the server has no groups.
+- **People** is a page: back, search and `+` are 44, the direct messages are the rows of Messages.
+  A tap on a member opens the profile, with Call beside Message where the server has direct
+  calls. Resting on one opens the person sheet. Opening a conversation from anywhere closes the page.
+
+`--tiny-tab channels|messages|home` picks the tab (and draws a call that is up as its bar),
+`--tiny-find <words>` fills the find field, `--tiny-people` opens People, `--tiny-message <user id>`
+then chooses Message on a member, `--tiny-menu message` rests on a direct message,
+`--tiny-modal new-message` opens the picker with `--tiny-pick n` people picked, and `--tiny-empty`
+is the server before anyone or anything is in it.

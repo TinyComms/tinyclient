@@ -7,7 +7,7 @@ use palette::IntoColor;
 use super::rank;
 use super::Mode;
 use crate::client::ask;
-use crate::gui::components::{fade_in, glyph, keycap, place::switcher_frame, row_badge, rollup_badge, Avatar, Shape};
+use crate::gui::components::{arrows_keycap, fade_in, glyph, keycap, place::switcher_frame, row_badge, rollup_badge, Avatar, Shape};
 use crate::gui::input::{InputEvent, InputKey, TextInput};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
@@ -17,7 +17,7 @@ use gpui::{
     StyledText, Subscription, Window,
 };
 use protocol::{
-    AccountKey, AccountStatus, Badge, Conversation, ConversationKind, GroupTransport, Key, Link, Network, Person, Relation, Request, Response,
+    AccountKey, AccountStatus, Badge, CallSupport, Conversation, ConversationKind, GroupTransport, Key, Link, Network, Person, Relation, Request, Response,
     Space, SEARCH_MIN_CHARS,
 };
 use std::ops::Range;
@@ -33,6 +33,14 @@ const PEOPLE: usize = 4;
 const SPACES: usize = 3;
 const ROW: f32 = 44.;
 const HEADER: f32 = 28.;
+/// Commands beside places, and how well one has to match to be there: `rank::matches` gives this
+/// to a word of the name that starts with the letters.
+const COMMANDS: usize = 8;
+const COMMAND_SCORE: u32 = 500;
+/// The commands about the open conversation, in the order they are listed.
+const HERE: [&str; 10] = [
+    "conversation-mute", "mark-unread", "mark-read", "start-call", "star", "copy-link", "open-in", "details", "search-here", "attach",
+];
 /// Conversations asked of chatd for one query: several times what is shown, so ranking has
 /// something to choose from.
 const FOUND: u32 = 80;
@@ -57,7 +65,7 @@ pub enum Target {
     Search(String),
     /// "Asking Slack and Telegram…": not a place.
     Asking(String),
-    /// A `>` command. The id is one `keymap` knows how to run.
+    /// A command. The id is one `keymap` knows how to run.
     Command(&'static str),
 }
 
@@ -197,6 +205,94 @@ pub fn context(c: &Conversation) -> String {
         (false, Some(_)) => place.join(" › "),
         (false, None) if matches!(c.key.network, Network::Telegram | Network::Signal | Network::Messages) => kind_word(c).to_owned(),
         (false, None) => c.key.network.label().to_owned(),
+    }
+}
+
+/// How well typed letters name a command: as they name a place, or each word typed starts a word
+/// of it, so "text big" finds "Bigger text".
+fn match_command(query: &str, title: &str) -> Option<(u32, Vec<Range<usize>>)> {
+    let whole = rank::matches(query, title);
+    if whole.as_ref().is_some_and(|(score, _)| *score >= 600) {
+        return whole;
+    }
+    let words = query.split_whitespace().map(|word| rank::matches(word, title).filter(|(score, _)| *score >= 600).map(|(_, at)| at));
+    match words.collect::<Option<Vec<_>>>() {
+        Some(mut at) if !at.is_empty() => {
+            at.sort_by_key(|ranges| ranges.first().map(|range| range.start));
+            let mut ranges: Vec<Range<usize>> = at.into_iter().flatten().collect();
+            ranges.dedup_by(|next, before| next.start < before.end);
+            Some((COMMAND_SCORE, ranges))
+        }
+        _ => whole,
+    }
+}
+
+/// The commands a query names, best first and otherwise in the order they are listed. Nothing
+/// typed is all of them.
+fn command_rows(query: &str, commands: Vec<(&'static str, String)>, least: u32, most: usize) -> Vec<(u32, Hit)> {
+    let mut rows: Vec<(u32, Hit)> = commands
+        .into_iter()
+        .filter_map(|(id, title)| {
+            let (score, matched) = match_command(query, &title).filter(|(score, _)| query.is_empty() || *score >= least)?;
+            Some((score, Hit { title, context: String::new(), matched, target: Target::Command(id), section: None, trailing: None }))
+        })
+        .collect();
+    rows.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    rows.truncate(most);
+    if let Some((_, first)) = rows.first_mut() {
+        first.section = Some("Commands");
+    }
+    rows
+}
+
+/// Puts the commands after the places and before the message search, or first when one is named
+/// better than any place is.
+fn with_commands(query: &str, mut places: Vec<Hit>, commands: Vec<(u32, Hit)>) -> Vec<Hit> {
+    let best = |hit: &Hit| match hit.target {
+        Target::Search(_) | Target::Asking(_) => 0,
+        // Found by a handle, say: it is there for a reason the name does not show.
+        _ => rank::matches(query, &hit.title).map_or(COMMAND_SCORE, |(score, _)| score),
+    };
+    let place = places.iter().map(best).max().unwrap_or(0);
+    let lead = commands.first().is_some_and(|(score, _)| *score > place);
+    let at = if lead { 0 } else { places.iter().position(|hit| matches!(hit.target, Target::Search(_))).unwrap_or(places.len()) };
+    places.splice(at..at, commands.into_iter().map(|(_, hit)| hit));
+    places
+}
+
+/// A menu's title as a row's: sentence case, as every list has it. The menu bar keeps its own.
+fn sentence(title: &str) -> String {
+    let mut words = title.split(' ');
+    let first = words.next().unwrap_or_default().to_owned();
+    words.fold(first, |line, word| {
+        let titled = word.chars().skip(1).all(|c| !c.is_uppercase());
+        format!("{line} {}", if titled { word.to_lowercase() } else { word.to_owned() })
+    })
+}
+
+fn command_icon(id: &str) -> &'static str {
+    match id {
+        "catch-up" => "icons/list.svg",
+        "mark-read" => "icons/check.svg",
+        "mark-all-read" => "icons/check-check.svg",
+        "mark-unread" => "icons/mail.svg",
+        "star" => "icons/star.svg",
+        "start-call" => "icons/phone.svg",
+        "open-in" => "icons/external-link.svg",
+        "copy-link" => "icons/link.svg",
+        "new-message" => "icons/square-pen.svg",
+        "attach" => "icons/paperclip.svg",
+        "details" => "icons/info.svg",
+        "search-here" | "search-all" | "quick-switcher" => "icons/search.svg",
+        "conversation-mute" => "icons/bell-off.svg",
+        "add-account" => "icons/plus.svg",
+        "toggle-mute" => "icons/mic-off.svg",
+        id if id.starts_with("pause-") => "icons/bell-off.svg",
+        id if id.starts_with("theme-") => "icons/sun-moon.svg",
+        id if id.starts_with("settings") => "icons/settings.svg",
+        id if id.starts_with("sign-in-") => "icons/log-in.svg",
+        id if id.starts_with("place-") => "icons/arrow-right.svg",
+        _ => "icons/command.svg",
     }
 }
 
@@ -587,7 +683,7 @@ pub fn group_candidate(target: &Target) -> Option<Person> {
 }
 
 /// What chatd's answer to a group being started means: the row to open, or the words to show.
-fn group_started(answer: std::io::Result<Response>) -> Result<(Key, String), String> {
+pub(in crate::gui) fn group_started(answer: std::io::Result<Response>) -> Result<(Key, String), String> {
     match answer {
         Ok(Response::Conversation { conversation }) => Ok((conversation.key, conversation.title)),
         Ok(Response::Error { detail, .. }) => Err(detail),
@@ -750,7 +846,7 @@ impl Shell {
         }
         self.layout_state.menu = None;
         let input = cx.new(|cx| {
-            let words = if adding.is_some() { "Search people" } else { "Jump to a conversation, a person or a server, or type > for a command" };
+            let words = if adding.is_some() { "Search people" } else { "Jump to a conversation, a person or a server, or type a command" };
             let mut input = TextInput::new(words, cx);
             input.set_text(prefix, cx);
             input
@@ -835,7 +931,7 @@ impl Shell {
             switcher.input.read(cx).text().to_owned()
         };
         if query.trim_start().starts_with('>') {
-            let hits = self.command_hits(query.trim());
+            let hits = self.command_hits(query.trim().trim_start_matches('>').trim());
             if let Some(switcher) = &mut self.sidebar_state.switcher {
                 let selected = if keep { switcher.selected.min(hits.len().saturating_sub(1)) } else { 0 };
                 switcher.hits = hits;
@@ -844,6 +940,13 @@ impl Shell {
             cx.notify();
             return;
         }
+        // `#`, `@` and a network's name ask for places alone.
+        let words = query.trim();
+        let commands = if words.chars().count() >= 2 && !words.starts_with(['#', '@']) && narrowed(words).0.is_none() {
+            command_rows(words, self.commands(), COMMAND_SCORE, COMMANDS)
+        } else {
+            Vec::new()
+        };
         let accounts = self.snapshot.as_ref().map(|s| s.accounts.as_slice()).unwrap_or(&[]);
         let Some(switcher) = &mut self.sidebar_state.switcher else {
             return;
@@ -862,6 +965,9 @@ impl Shell {
             fresh.insert(0, number_hit);
         }
         tag_discord(&mut fresh, accounts);
+        if switcher.adding.is_none() {
+            fresh = with_commands(query.trim(), fresh, commands);
+        }
         if keep {
             switcher.hits = settle(&switcher.hits, switcher.selected, fresh);
             switcher.selected = switcher.selected.min(switcher.hits.len().saturating_sub(1));
@@ -1054,7 +1160,7 @@ impl Shell {
         }
     }
 
-    /// A `>` row: status, a pause, mute, sign-in, a settings page, or a menu action.
+    /// A command: status, a pause, mute, sign-in, a theme, a settings page, or a menu action.
     fn run_command(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(run) = crate::gui::keymap::run_of(id) else {
             return;
@@ -1069,6 +1175,14 @@ impl Shell {
                     crate::gui::settings::open(section, cx);
                 }
             }
+            crate::gui::keymap::CommandRun::Theme(theme) => {
+                let mut choices = crate::gui::app::prefs::choices();
+                crate::gui::settings::pages::pick_theme_choice(&mut choices, theme, theme::system_is_dark());
+                crate::gui::app::prefs::set_choices(choices);
+                self.save_prefs(cx);
+                cx.refresh_windows();
+            }
+            crate::gui::keymap::CommandRun::MarkAllRead => self.mark_all_read(cx),
             crate::gui::keymap::CommandRun::Binding(binding) => {
                 crate::gui::dispatch_binding(binding, window, cx);
             }
@@ -1106,17 +1220,14 @@ impl Shell {
     }
 
     fn command_hits(&self, query: &str) -> Vec<Hit> {
-        let needle = query.trim().trim_start_matches('>').trim().to_lowercase();
-        let fits = |title: &str| needle.is_empty() || title.to_lowercase().contains(&needle);
-        let mut rows = Vec::new();
-        let push = |rows: &mut Vec<Hit>, title: String, context: String, id: &'static str| {
-            if !fits(&title) {
-                return;
-            }
-            let section = rows.is_empty().then_some("Commands");
-            rows.push(Hit { title, context, matched: Vec::new(), target: Target::Command(id), section, trailing: None });
-        };
-        for (ix, mode) in self.places().into_iter().enumerate().skip(2) {
+        command_rows(query, self.commands(), 400, usize::MAX).into_iter().map(|(_, hit)| hit).collect()
+    }
+
+    /// Every command that can be run now, by the name it has here: what acts on the open
+    /// conversation first, and only what that conversation allows.
+    fn commands(&self) -> Vec<(&'static str, String)> {
+        let mut rows: Vec<(&'static str, String)> = HERE.into_iter().filter_map(|id| Some((id, self.name_here(id)?))).collect();
+        for (ix, mode) in self.places().into_iter().enumerate() {
             let Some(id) = crate::gui::keymap::place_id(ix) else {
                 continue;
             };
@@ -1126,12 +1237,87 @@ impl Shell {
                 Mode::Inbox => "Inbox".to_owned(),
                 Mode::People => "People".to_owned(),
             };
-            push(&mut rows, format!("Go to {name}"), "Place".to_owned(), id);
+            rows.push((id, format!("Go to {name}")));
         }
-        for command in crate::gui::keymap::with_live(|map| map.commands(query)) {
-            push(&mut rows, command.title, command.detail.to_owned(), command.id);
+        let ringing = self.snapshot.as_ref().and_then(|snapshot| snapshot.call.as_ref()).map(|call| matches!(call.state, protocol::CallState::RingingIn { .. }));
+        for command in crate::gui::keymap::with_live(|map| map.commands("")) {
+            let fits = match command.id {
+                "accept" | "decline" => ringing == Some(true),
+                "leave-call" | "deafen" | "go-to-call" | "popout-call" | "toggle-mute" => ringing == Some(false),
+                id => !HERE.contains(&id) && id != "quick-switcher",
+            };
+            if fits {
+                let menu = matches!(command.run, crate::gui::keymap::CommandRun::Binding(_));
+                rows.push((command.id, if menu { sentence(&command.title) } else { command.title }));
+            }
         }
         rows
+    }
+
+    /// What a command about the open conversation is called there. `None` where it does nothing.
+    fn name_here(&self, id: &str) -> Option<String> {
+        let snapshot = self.snapshot.as_ref()?;
+        let c = snapshot.open.as_ref()?;
+        let can = snapshot.account(&c.key.account()).map(|account| account.can).unwrap_or_default();
+        let waiting = c.unread > 0 || c.mentions > 0;
+        let title = &c.title;
+        match id {
+            "conversation-mute" if c.muted => can.timed_mute.then(|| format!("Unmute {title}")),
+            "conversation-mute" => can.timed_mute.then(|| format!("Mute {title}…")),
+            "mark-unread" => (!waiting).then(|| "Mark as unread".to_owned()),
+            "mark-read" => waiting.then(|| "Mark as read".to_owned()),
+            "start-call" => match (c.call, c.key.network) {
+                (CallSupport::Native, _) => Some(if c.kind == ConversationKind::Voice { format!("Join {title}") } else { format!("Call {title}") }),
+                (CallSupport::Handoff, Network::Slack) => Some("Open huddle in Slack".to_owned()),
+                (CallSupport::Handoff, Network::Messages) => Some("Call in phone app".to_owned()),
+                _ => None,
+            },
+            "star" => Some(if c.starred { format!("Unstar {title}") } else { format!("Star {title}") }),
+            "copy-link" => self.row_reach(c).0.map(|_| "Copy link".to_owned()),
+            "open-in" => match c.key.network {
+                Network::Telegram => (c.call == CallSupport::Handoff).then(|| "Open chat in Telegram".to_owned()),
+                network => self.row_reach(c).0.map(|_| format!("Open in {}", network.label())),
+            },
+            "details" => Some("Show details".to_owned()),
+            "search-here" => Some("Search in conversation".to_owned()),
+            "attach" => (!c.read_only).then(|| "Attach file…".to_owned()),
+            _ => None,
+        }
+    }
+
+    pub(in crate::gui) fn can_here(&self, id: &str) -> bool {
+        self.name_here(id).is_some()
+    }
+
+    /// Runs a command about the open conversation: from here, the menu bar, or its shortcut.
+    pub(in crate::gui) fn act_here(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.snapshot.as_ref().and_then(|snapshot| snapshot.open.clone()).filter(|_| self.can_here(id)) else {
+            return;
+        };
+        match id {
+            "star" => self.star(c.key.clone(), !c.starred, cx),
+            "conversation-mute" if c.muted => self.set_row_mute(c.key.clone(), false, cx),
+            "conversation-mute" => {
+                // Under the conversation's strip, at its right: where its other menus open.
+                let at = gpui::point(window.viewport_size().width - px(296.), px(crate::gui::layout::TOP_BAR));
+                self.open_mute(c.into(), at, cx);
+            }
+            "start-call" if c.call == CallSupport::Native => self.call_start(c.key.clone(), cx),
+            "start-call" => self.call_handoff(c.key.clone(), cx),
+            "open-in" if c.key.network == Network::Telegram => self.call_handoff(c.key.clone(), cx),
+            "open-in" => {
+                if let Some(link) = self.row_reach(&c).0 {
+                    cx.open_url(&link);
+                }
+            }
+            "copy-link" => {
+                if let Some(link) = self.row_reach(&c).0 {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                    self.toast(Some(("icons/check.svg", theme::text_soft())), "Link copied", cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn hit_row(&self, ix: usize, hit: &Hit, selected: bool, marks: bool, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1146,7 +1332,7 @@ impl Shell {
             Target::Person(person) => Avatar::new(&person.key, &person.name, 28.).image_at(self.person_picture(&person.key, cx)).build(),
             Target::CreateGroup { .. } => div().size(px(28.)).flex_none().flex().items_center().justify_center().child(glyph("icons/users.svg", 16., theme::text_soft())),
             Target::Search(_) => div().size(px(28.)).flex_none().flex().items_center().justify_center().child(glyph("icons/search.svg", 16., theme::text_soft())),
-            Target::Command(_) => div().size(px(28.)).flex_none().flex().items_center().justify_center().child(glyph("icons/command.svg", 16., theme::text_soft())),
+            Target::Command(id) => div().size(px(28.)).flex_none().flex().items_center().justify_center().child(glyph(command_icon(id), 16., theme::text_soft())),
             Target::Asking(words) => {
                 return div().id(("asking", ix)).h(px(28.)).px(px(10.)).flex().items_center().type_small().text_color(theme::text_soft()).child(words.clone());
             }
@@ -1164,6 +1350,10 @@ impl Shell {
             (Target::Space(key), None) => self.spaces.iter().find(|s| &s.key == key).and_then(|s| rollup_badge(s.attention, s.unread)),
             // A phone has no keys to name.
             (Target::Search(_), None) if !crate::gui::phone::active() => Some(keycap("⌘⇧F")),
+            (Target::Command(id), None) if crate::gui::keymap::run_of(id) == Some(crate::gui::keymap::CommandRun::Theme(theme::active_theme())) => {
+                Some(div().flex_none().type_small().text_color(theme::text_soft()).child("Current"))
+            }
+            (Target::Command(id), None) => Some(crate::gui::keymap::glyph_for(id)).filter(|keys| !keys.is_empty()).map(keycap),
             _ => None,
         };
         // The letters that matched are heavier: the order is the rank, and this is why.
@@ -1253,7 +1443,8 @@ impl Shell {
             .child(
                 div()
                     .flex_none()
-                    .max_w(px(240.))
+                    // A command is its name alone, with the row to itself.
+                    .max_w(px(if matches!(hit.target, Target::Command(_)) { 400. } else { 240. }))
                     .flex()
                     .min_w_0()
                     .items_center()
@@ -1369,7 +1560,8 @@ impl Shell {
         } else {
             switcher_frame((wide, tall), ROW)
         };
-        let hint = |keys: &'static str, words: &'static str| div().flex().items_center().gap(px(6.)).child(keycap(keys)).child(words);
+        let hint_of = |keys: Div, words: &'static str| div().flex().items_center().gap(px(6.)).child(keys).child(words);
+        let hint = |keys: &'static str, words: &'static str| hint_of(keycap(keys), words);
         let nothing = switcher.hits.iter().all(|hit| matches!(hit.target, Target::Search(_) | Target::Asking(_)));
         let commands = query.starts_with('>');
         let said = if switcher.adding.is_some() {
@@ -1582,7 +1774,7 @@ impl Shell {
                     .border_color(theme::hairline())
                     .type_small()
                     .text_color(theme::text_soft())
-                    .child(hint("↑↓", "Move"))
+                    .child(hint_of(arrows_keycap(), "Move"))
                     .when_some(switcher.adding.as_ref(), |hints, adding| hints.child(hint("↵", "Pick")).child(hint("⌘↵", add_people_confirm(adding.group, adding.for_call))))
                     .when(switcher.adding.is_none(), |hints| hints.child(hint("↵", "Open")).child(hint("#", "Channels")).child(hint("@", "People")).child(hint(">", "Commands"))),
             ));
@@ -2119,5 +2311,44 @@ mod tests {
         assert_eq!(group_started(Ok(Response::Ok)).unwrap_err(), crate::client::OTHER_ANSWER);
         let down = group_started(Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))).unwrap_err();
         assert!(down.contains("background service") && !down.contains("os error"), "{down}");
+    }
+
+    #[test]
+    fn a_command_is_found_by_the_words_of_its_name() {
+        let commands = || {
+            vec![
+                ("conversation-mute", "Mute Yusuf Demirci…".to_owned()),
+                ("mark-unread", "Mark as unread".to_owned()),
+                ("mark-all-read", "Mark all read".to_owned()),
+                ("theme-nord", "Theme: Nord".to_owned()),
+                ("bigger-text", "Bigger text".to_owned()),
+            ]
+        };
+        let found = |query: &str| command_rows(query, commands(), COMMAND_SCORE, COMMANDS).into_iter().map(|(_, hit)| hit).collect::<Vec<_>>();
+        assert_eq!(titles(&found("mute")), ["[Commands] Mute Yusuf Demirci…"]);
+        assert_eq!(titles(&found("mark")), ["[Commands] Mark as unread", "Mark all read"]);
+        assert_eq!(titles(&found("nord")), ["[Commands] Theme: Nord"]);
+        assert_eq!(titles(&found("text big")), ["[Commands] Bigger text"]);
+        assert_eq!(found("text big")[0].matched, vec![0..3, 7..11]);
+        // Letters inside a word, or merely in order, are a person's name being typed.
+        assert!(found("ead").is_empty() && found("mrk").is_empty());
+    }
+
+    #[test]
+    fn commands_come_after_places_unless_one_is_named_better() {
+        let place = |title: &str| Hit { title: title.into(), context: String::new(), matched: Vec::new(), target: Target::Space(Key::new(&AccountKey { network: Network::Discord, account: "1".into() }, title)), section: None, trailing: None };
+        let search = || Hit { title: "Search messages".into(), context: String::new(), matched: Vec::new(), target: Target::Search("mark".into()), section: None, trailing: None };
+        let commands = || command_rows("mark", vec![("mark-all-read", "Mark all read".to_owned())], COMMAND_SCORE, COMMANDS);
+        assert_eq!(titles(&with_commands("mark", vec![place("Marketing"), search()], commands())), ["Marketing", "[Commands] Mark all read", "Search messages"]);
+        assert_eq!(titles(&with_commands("mark", vec![place("Denmark"), search()], commands())), ["[Commands] Mark all read", "Denmark", "Search messages"]);
+        assert_eq!(titles(&with_commands("mark", vec![search()], commands())), ["[Commands] Mark all read", "Search messages"]);
+        assert_eq!(titles(&with_commands("mark", vec![place("Marketing")], Vec::new())), ["Marketing"]);
+    }
+
+    #[test]
+    fn a_menu_title_reads_as_a_sentence() {
+        assert_eq!(sentence("Next Unread"), "Next unread");
+        assert_eq!(sentence("Check for Updates…"), "Check for updates…");
+        assert_eq!(sentence("About tinyclient"), "About tinyclient");
     }
 }

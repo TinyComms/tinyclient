@@ -1430,12 +1430,18 @@ impl Chat {
                     }
                     _ => {}
                 }
+                let start = !found.older
+                    && found.messages.first().is_some_and(|first| {
+                        let note = format!("{}{}", crate::store::HISTORY_START, conversation.id);
+                        self.hub.store().name(&account, &note).ok().flatten().is_some_and(|id| id == first.id)
+                    });
                 Response::Messages {
                     conversation,
                     messages: found.messages,
                     last_read: found.last_read,
                     older: found.older,
                     newer: found.newer,
+                    start,
                 }
             }
             Ok(None) => error(ErrorCode::NotFound, "no such conversation"),
@@ -1480,11 +1486,11 @@ impl Chat {
         }
     }
 
-    /// The user moved their own marker back. `message_id` is the first unread message, or empty
-    /// for the newest one stored. The network is told even when receipts are off: this syncs the
-    /// user's marker to their other devices, and it is not a receipt the other person sees.
-    fn mark_unread(&self, conversation: Key, message_id: String) -> Response {
-        match self.hub.store().mark_unread(&conversation, &message_id) {
+    /// The user moved their own marker back, and the store has `marked` it. The network is told
+    /// even when receipts are off: this syncs the user's marker to their other devices, and it is
+    /// not a receipt the other person sees.
+    fn marked_unread(&self, conversation: Key, marked: rusqlite::Result<Option<(String, u32)>>) -> Response {
+        match marked {
             Ok(Some((marker, mentions))) => {
                 let account = conversation.account();
                 self.command(
@@ -6461,7 +6467,14 @@ impl Chat {
             Request::Source { conversation, message_id } => self.source(conversation, message_id),
             Request::Resolve { url } => self.resolve_link(&url),
             Request::MarkRead { conversation, message_id } => self.mark_read(conversation, message_id),
-            Request::MarkUnread { conversation, message_id } => self.mark_unread(conversation, message_id),
+            Request::MarkUnread { conversation, message_id } => {
+                let marked = self.hub.store().mark_unread(&conversation, &message_id);
+                self.marked_unread(conversation, marked)
+            }
+            Request::RestoreUnread { conversation, last_read, unread, mentions } => {
+                let marked = self.hub.store().restore_unread(&conversation, &last_read, unread, mentions);
+                self.marked_unread(conversation, marked)
+            }
             Request::MarkAllRead { network, space, folder } => self.mark_all_read(network, space, folder),
             Request::Forget { conversation } => self.forget_conversation(conversation),
             Request::Send { conversation, client_id, text, reply_to, with } => {
@@ -8039,7 +8052,7 @@ impl Chat {
                     let messages = self
                         .hub
                         .store()
-                        .unread_messages(&conv.key, conv.last_read.as_deref().unwrap_or(""), 50, now)
+                        .unread_messages(&conv.key, conv.last_read.as_deref().unwrap_or(""), conv.unread, 50, now)
                         .unwrap_or_default();
                     let total_unread = conv.unread.max(messages.len() as u32);
                     groups.push(protocol::UnreadGroup {
@@ -10724,5 +10737,33 @@ mod tests {
         drop(_active_upload);
         assert!(!crate::blobs::upload::is_active(&account, "cid-active"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The introduction over a conversation's first message needs the network's word: a short
+    /// cache alone is not the start.
+    #[test]
+    fn a_page_is_the_start_of_the_history_only_when_the_network_said_so() {
+        use crate::adapters;
+        use crate::hub::lock;
+        use crate::server::Chat;
+        use crate::store::{ConversationRow, Store};
+        use protocol::{AccountKey, ConversationKind, Key, Message, Network, Page, Request, Response};
+
+        let chat = Chat::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let account = AccountKey { network: Network::Discord, account: "start-acct".into() };
+        let (adapter, ctx, _inbox) = adapters::local(account.clone(), chat.hub.clone());
+        lock(&chat.adapters).insert(account.clone(), adapter);
+        ctx.conversation(&ConversationRow::new("c1", ConversationKind::Direct, "Ada")).unwrap();
+        let page: Vec<Message> = (1..=3).map(|n| Message::plain(&n.to_string(), "ada", "hello", 100 + n, false)).collect();
+        ctx.newest_page("c1", &page, true).unwrap();
+        ctx.history("c1", &page).unwrap();
+        let start = |limit| match chat.handle(Request::Messages { conversation: Key::new(&account, "c1"), page: Page::Newest, limit }) {
+            Response::Messages { start, .. } => start,
+            other => panic!("expected messages, got {other:?}"),
+        };
+        assert!(!start(20), "the network has more than this page");
+        ctx.history_starts("c1", &[], Some("1"));
+        assert!(start(20), "nothing is older than the first message");
+        assert!(!start(2), "a page that does not reach the first message");
     }
 }

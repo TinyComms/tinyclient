@@ -844,7 +844,7 @@ impl InfoPane {
             .children(profile.filter(|p| p.server_profile).and_then(|_| draw::soft_line("Server profile".to_owned())))
             .children(draw::soft_line(facts::handle_line(person, profile)))
             .children(draw::badge_strip("info-badge", &badges))
-            .children(draw::presence_row(&line, theme::sidebar(), 2));
+            .children(draw::presence_row(&line, theme::pane(), 2));
         if !lone && (actions.more || actions.message || actions.request || actions.call.is_some()) {
             top = top.child(self.person_actions(person, &actions, &seen, more_in_row, cx).mt(px(16.)));
         }
@@ -1234,12 +1234,12 @@ impl InfoPane {
     }
 
     fn head(&self, person: &Person, banner_path: Option<String>, accent: Option<u32>, calling: bool, more: Option<AnyElement>, cx: &mut Context<Self>) -> Div {
-        let ring = Ring::on(theme::sidebar());
+        let ring = Ring::on(theme::pane());
         // The band's slot is kept with or without a colour, so nothing below moves.
         div()
             .relative()
             .h(px(16. + draw::AVATAR))
-            .children(draw::banner_band(banner_path, accent, theme::sidebar()))
+            .children(draw::banner_band(banner_path, accent, theme::pane()))
             .child(
                 div()
                     .absolute()
@@ -1472,7 +1472,7 @@ impl InfoPane {
         let friend_count = profile.mutual_friends.max(profile.mutual_people.len() as u32);
         if friend_count > 0 {
             let expandable = !profile.mutual_people.is_empty();
-            let ring = Ring::on(theme::sidebar());
+            let ring = Ring::on(theme::pane());
             let faces: Vec<Div> = profile
                 .mutual_people
                 .iter()
@@ -1506,7 +1506,7 @@ impl InfoPane {
             if self.friends_open && expandable {
                 for (ix, friend) in profile.mutual_people.iter().enumerate() {
                     let key = friend.key.clone();
-                    let ring = Ring::row(theme::sidebar(), false, "mutual-friend");
+                    let ring = Ring::row(theme::pane(), false, "mutual-friend");
                     rows = rows.child(
                         div()
                             .id(("info-mutual-friend", ix))
@@ -2634,7 +2634,10 @@ impl Shell {
 
     /// Mute or unmute a conversation, optionally until `until` (Unix seconds; `None` is endless).
     pub(in crate::gui) fn set_row_mute_until(&mut self, conversation: Key, mute: bool, until: Option<i64>, cx: &mut Context<Self>) {
-        let notify = if mute { Notify::Nothing } else { Notify::All };
+        self.set_row_notify(conversation, if mute { Notify::Nothing } else { Notify::All }, until, cx);
+    }
+
+    pub(in crate::gui) fn set_row_notify(&mut self, conversation: Key, notify: Notify, until: Option<i64>, cx: &mut Context<Self>) {
         if conversation.network == Network::Tiny {
             profile::details::set_local_notify(&conversation, notify, cx);
             cx.notify();

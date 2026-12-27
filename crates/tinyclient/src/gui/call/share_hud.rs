@@ -497,7 +497,7 @@ impl Render for ShareHud {
         };
 
         let label = if data.source_name.is_empty() {
-            "LIVE".to_owned()
+            "Live".to_owned()
         } else {
             data.source_name
         };

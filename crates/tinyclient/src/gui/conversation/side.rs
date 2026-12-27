@@ -1852,6 +1852,9 @@ impl Shell {
             self.phone_back(None, cx);
             return;
         }
+        if self.catch_up_escaped(cx) {
+            return;
+        }
         let showing = Showing { autocomplete: false, editing: false, replying: false, ..self.showing(cx) };
         let step = pane::escape(showing, &self.conversation_state.side.stack);
         self.escape_step(step, None, cx);

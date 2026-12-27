@@ -92,6 +92,7 @@ impl Shell {
         };
         if applied {
             self.rebuild_inbox(cx);
+            self.catch_up_rows();
             cx.notify();
         }
         if applied && inbox::attention_moved(&before, self.sidebar_state.inbox.all()) {

@@ -54,10 +54,8 @@ pub fn rule() -> Div {
 
 /// The label above a card.
 pub fn group_label(words: impl Into<SharedString>) -> Div {
-    div().flex_none().min_h(px(28.)).px(px(2.)).pb(px(7.)).type_ui()
-        .font_weight(theme::SEMIBOLD).text_color(theme::text_soft())
+    super::super::components::section_label(words, None).flex_none().min_h(px(24.)).px(px(2.)).pb(px(6.))
         .when(phone::active(), |label| label.text_size(px(tokens::scaled(14.))))
-        .child(words.into())
 }
 
 /// The words under a card, 6 below it.

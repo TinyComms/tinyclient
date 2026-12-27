@@ -7,8 +7,9 @@
 
 use super::{model, Float, Modal, Page};
 use crate::gui::chrome::{self, End};
-use crate::gui::components::{field, glyph, icon_button, list_row, pane_title, row_badge, section_header, tip, Avatar};
+use crate::gui::components::{field_on, glyph, icon_button, list_row, pane_title, row_badge, section_header, section_label, tip, Avatar};
 use crate::gui::layout::{drags_window, TOP_BAR};
+use crate::gui::phone::{self, tokens};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, Focusable, MouseButton, MouseDownEvent, SharedString, Stateful, Window};
@@ -77,7 +78,8 @@ enum DirectCallAction {
 struct DirectRowCall {
     live: bool,
     mine: bool,
-    pill_label: Option<String>,
+    /// How many are in its call. 0 while a call I am starting has no one yet.
+    count: u32,
     quick_action: Option<DirectCallAction>,
 }
 
@@ -89,16 +91,7 @@ fn direct_row_call(chat: &Conversation, active_call: Option<&Call>, direct_calls
     let mine = active_call.is_some_and(|call| call.conversation == chat.key && !matches!(call.state, CallState::Failed { .. }));
     let occupants = chat.occupants.as_ref().map_or(0, |occupants| occupants.total);
     let live = mine || occupants > 0;
-    let pill_label = if live {
-        let count = occupants.max(if mine {
-            active_call.map_or(0, |call| call.participants.len() as u32)
-        } else {
-            0
-        });
-        Some(if count > 0 { count.to_string() } else { "Live".to_owned() })
-    } else {
-        None
-    };
+    let count = occupants.max(active_call.filter(|_| mine).map_or(0, |call| call.participants.len() as u32));
     let can_call = match chat.call {
         CallSupport::Native | CallSupport::Handoff => true,
         CallSupport::Restricted => false,
@@ -113,7 +106,28 @@ fn direct_row_call(chat: &Conversation, active_call: Option<&Call>, direct_calls
     } else {
         None
     };
-    DirectRowCall { live, mine, pill_label, quick_action }
+    DirectRowCall { live, mine, count, quick_action }
+}
+
+/// How many are in a conversation's call, when one is up.
+pub(super) fn live_count(chat: &Conversation, active_call: Option<&Call>, direct_calls_supported: bool) -> Option<u32> {
+    let call = direct_row_call(chat, active_call, direct_calls_supported);
+    call.live.then_some(call.count)
+}
+
+/// The pill of a conversation whose call is up: a speaker and how many are in it.
+pub(in crate::gui) fn live_pill(count: u32) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .h(px(16.))
+        .rounded(px(theme::R_CHIP))
+        .bg(theme::positive_soft())
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .child(glyph("icons/volume-2.svg", 11., theme::positive()))
+        .child(div().type_micro().font_weight(theme::SEMIBOLD).text_color(theme::positive()).child(if count > 0 { count.to_string() } else { "Live".to_owned() }))
 }
 
 fn direct_live_tooltip(chat: &Conversation, mine: bool) -> String {
@@ -141,6 +155,7 @@ impl Shell {
         let groups = model::groups(page.community, page.live, &query);
         let directs = directs_in_server(&self.tiny_chats(), page.community, &query, self.tiny_state.directs_expanded);
         let focused = self.tiny_state.search_input.focus_handle(cx).is_focused(window);
+        let phone = phone::active();
 
         let mut list = div().id("tiny-members").flex_1().min_h_0().overflow_y_scroll().pb(px(12.)).flex().flex_col();
         // With words typed, a section with no match is not shown; with none, Direct messages stays
@@ -168,7 +183,7 @@ impl Shell {
                     .type_micro()
                     .text_color(theme::text_faint())
                     .when(group.color.is_some(), |header| header.child(div().flex_none().mb(px(4.)).size(px(8.)).rounded_full().bg(color)))
-                    .child(div().flex_1().min_w_0().truncate().child(format!("{} — {}", group.title.to_uppercase(), group.people.len()))),
+                    .child(section_label(group.title.clone(), Some(group.people.len()))),
             );
             for user_id in &group.people {
                 if let Some(member) = page.community.member(user_id) {
@@ -179,6 +194,7 @@ impl Shell {
 
         let back = replaces.then(|| {
             icon_button("tiny-drawer-back", "icons/chevron-left.svg", false)
+                .when(phone, |back| back.size(px(tokens::TOUCH)).aria_label("Back"))
                 .tooltip(tip("Back", None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -187,10 +203,10 @@ impl Shell {
                 }))
         });
         let strip = drags_window(div())
-            .h(px(TOP_BAR))
+            .h(px(if phone { tokens::NAV } else { TOP_BAR }))
             .flex_none()
             .overflow_hidden()
-            .pl(px(12.))
+            .pl(px(if phone { 4. } else { 12. }))
             .pr(px(chrome::end_pad(End::Right, 12.)))
             .border_b_1()
             .border_color(theme::hairline())
@@ -210,7 +226,6 @@ impl Shell {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .bg(theme::sidebar())
                 .when(!replaces, |drawer| drawer.border_l_1().border_color(theme::hairline()))
                 .child(strip)
                 .child(
@@ -219,7 +234,7 @@ impl Shell {
                         .px(px(12.))
                         .pt(px(12.))
                         .pb(px(4.))
-                        .child(field(focused).child(glyph("icons/search.svg", 14., theme::text_faint())).child(div().flex_1().min_w_0().child(self.tiny_state.search_input.clone()))),
+                        .child(field_on(focused, theme::canvas()).when(phone, |field| field.h(px(super::messages::field_height()))).child(glyph("icons/search.svg", 14., theme::text_faint())).child(div().flex_1().min_w_0().child(self.tiny_state.search_input.clone()))),
                 )
                 .child(div().flex_1().min_h_0().child(crate::gui::components::scroll::scroll_page("tiny-members-scroll-frame", list)))
                 .child(
@@ -236,16 +251,20 @@ impl Shell {
     /// Direct messages of this server, newest first: the header with its New button, the rows, and
     /// "Show all (N)" / "Show fewer" under them.
     fn direct_section(&self, mut list: Stateful<Div>, page: &Page, directs: &Directs, cx: &mut Context<Self>) -> Stateful<Div> {
-        // In capitals and on the same edge as the role groups under it.
-        let header = section_header("DIRECT MESSAGES", true)
+        let phone = phone::active();
+        // On the same edge as the role groups under it.
+        let header = section_header("Direct messages", true)
             .pr(px(theme::PANE_PAD - 4.))
+            .when(phone, |header| header.h(px(tokens::TOUCH)).items_center().pb(px(0.)).pr(px(4.)))
             .child(div().flex_1())
             .child(
                 div()
                     .id("tiny-direct-add")
                     .role(gpui::Role::Button)
                     .aria_label("New direct message")
-                    .size(px(18.))
+                    .size(px(if phone { tokens::TOUCH } else { 18. }))
+                    // Centred on the label's 14 pt line.
+                    .mb(px(if phone { 0. } else { -2. }))
                     .rounded(px(theme::R_CHIP))
                     .flex()
                     .items_center()
@@ -258,14 +277,14 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.tiny_open_modal(Modal::NewDirect, window, cx);
                     }))
-                    .child(glyph("icons/plus.svg", 14., theme::text_soft())),
+                    .child(glyph("icons/plus.svg", if phone { 18. } else { 14. }, theme::text_soft())),
             );
         list = list.child(header);
         if directs.rows.is_empty() {
             return list.child(div().px(px(theme::PANE_PAD)).pb(px(4.)).type_small().text_color(theme::text_faint()).child("No direct messages yet"));
         }
         for chat in &directs.rows {
-            list = list.child(self.direct_row(page, chat, cx));
+            list = list.child(if phone { self.tiny_message_row("tiny-people-message", page, chat, cx) } else { self.direct_row(page, chat, cx) });
         }
         if let Some(expanded) = directs.toggle {
             let label = if expanded { "Show fewer".to_owned() } else { format!("Show all ({})", directs.total) };
@@ -320,22 +339,11 @@ impl Shell {
             }
             avatar.build().into_any_element()
         };
-        let phone = crate::gui::phone::active();
         let row_group: SharedString = format!("tiny-direct-row-{}", chat.key.id).into();
-        let live_pill = call_info.pill_label.map(|label| {
-            div()
+        let live_pill = call_info.live.then(|| {
+            live_pill(call_info.count)
                 .id(SharedString::from(format!("tiny-direct-live-{}", chat.key.id)))
-                .flex_none()
-                .px(px(5.))
-                .h(px(16.))
-                .rounded(px(theme::R_CHIP))
-                .bg(theme::positive_soft())
-                .flex()
-                .items_center()
-                .gap(px(3.))
                 .tooltip(tip(direct_live_tooltip(chat, call_info.mine), None))
-                .child(glyph("icons/volume-2.svg", 11., theme::positive()))
-                .child(div().type_micro().font_weight(theme::SEMIBOLD).text_color(theme::positive()).child(label))
         });
         let quick_button = call_info.quick_action.map(|action| {
             let call_key = chat.key.clone();
@@ -350,13 +358,14 @@ impl Shell {
                 .role(gpui::Role::Button)
                 .aria_label(tip_words.clone())
                 .flex_none()
-                .size(px(if phone { 32. } else { 22. }))
+                .size(px(22.))
                 .rounded(px(theme::R_CHIP))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .when(!phone, |btn| btn.invisible().group_hover(row_group.clone(), |style| style.visible()))
+                .invisible()
+                .group_hover(row_group.clone(), |style| style.visible())
                 .when(join, |btn| {
                     btn.bg(theme::positive_soft())
                         .hover(|style| style.bg(theme::over(theme::hover(), theme::positive_soft())))
@@ -368,7 +377,7 @@ impl Shell {
                     cx.stop_propagation();
                     this.call_start(call_key.clone(), cx);
                 }))
-                .child(glyph("icons/phone.svg", if phone { 15. } else { 13. }, if join { theme::positive() } else { theme::text_soft() }))
+                .child(glyph("icons/phone.svg", 13., if join { theme::positive() } else { theme::text_soft() }))
         });
         let content = div()
             .gap(px(8.))
@@ -410,11 +419,7 @@ impl Shell {
             .group(row_group)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    // Where the drawer is the whole pane, opening a conversation puts it away.
-                    this.tiny_state.drawer_asked = false;
-                    this.select(key.clone(), &title, cx);
-                }),
+                cx.listener(move |this, _, _, cx| this.select(key.clone(), &title, cx)),
             )
             .on_mouse_down(
                 MouseButton::Right,
@@ -447,10 +452,10 @@ impl Shell {
         let me = member.user_id == page.me;
         let mut avatar = Avatar::new(&page.key(&member.user_id), &name, 32.).image_at(page.picture(&member.user_id));
         if let Some(presence) = page.online(&member.user_id) {
-            avatar = avatar.presence(presence, theme::sidebar());
+            avatar = avatar.presence(presence, theme::canvas());
         }
         let color = model::color_of(page.community, member)
-            .map(|c| theme::role_color_on(c, theme::sidebar(), 4.5))
+            .map(|c| theme::role_color_on(c, theme::canvas(), 4.5))
             .unwrap_or(theme::text());
         let seat = self.member_seat(page, member);
         let second: Option<AnyElement> = if member.timeout_until.is_some() {
@@ -518,10 +523,16 @@ impl Shell {
                             .children(second),
                     ),
             )
-            .on_hover(cx.listener(move |this, over: &bool, window, cx| {
-                let y = f32::from(window.mouse_position().y);
-                this.tiny_hover_card(&hover_id, *over, y, cx);
-            }))
+            .map(|row| {
+                // A finger does not hover: it rests on the row for their sheet.
+                if phone::active() {
+                    return row.relative().child(self.tiny_person_hold(hover_id, cx));
+                }
+                row.on_hover(cx.listener(move |this, over: &bool, window, cx| {
+                    let y = f32::from(window.mouse_position().y);
+                    this.tiny_hover_card(&hover_id, *over, y, cx);
+                }))
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.tiny_open_modal(super::Modal::Profile(open_id.clone()), window, cx)))
             .on_mouse_down(
                 MouseButton::Right,
@@ -551,7 +562,7 @@ impl Shell {
         };
         let timeout = member.timeout_until.as_deref().and_then(protocol::tiny_unix).filter(|until| *until > now).map(|until| format!("Timed out, ends {}", model::relative(now, until)));
         let fact = |label: &'static str, value: String| {
-            div().flex().flex_col().gap(px(2.)).child(div().type_micro().text_color(theme::text_faint()).child(label.to_uppercase())).child(div().type_ui().text_color(theme::text()).child(value))
+            div().flex().flex_col().gap(px(2.)).child(section_label(label, None)).child(div().type_ui().text_color(theme::text()).child(value))
         };
         let legacy_role = page.community.roles.is_empty().then(|| model::role_word(&member.role));
         let mut card = div()
@@ -609,7 +620,7 @@ impl Shell {
             if let Some(word) = legacy_role {
                 chips = chips.child(super::channel::chip(word, theme::text(), theme::hover()));
             }
-            card = card.child(div().flex().flex_col().gap(px(6.)).child(div().type_micro().text_color(theme::text_faint()).child("ROLES")).child(chips));
+            card = card.child(div().flex().flex_col().gap(px(6.)).child(section_label("Roles", None)).child(chips));
         }
         let mut facts = div().flex().gap(px(24.));
         if let Some(joined) = joined {
@@ -732,7 +743,7 @@ mod tests {
         assert!(!is_group_direct(&dm));
         let idle = direct_row_call(&dm, None, true);
         assert!(!idle.live);
-        assert_eq!(idle.pill_label, None);
+        assert_eq!(live_count(&dm, None, true), None);
         assert_eq!(idle.quick_action, Some(DirectCallAction::Call));
 
         let mut group = Conversation::new(Key::new(&account, "grp-1"), ConversationKind::Group, "Crew");
@@ -741,7 +752,7 @@ mod tests {
         let live = direct_row_call(&group, None, true);
         assert!(live.live);
         assert!(!live.mine);
-        assert_eq!(live.pill_label.as_deref(), Some("3"));
+        assert_eq!(live_count(&group, None, true), Some(3));
         assert_eq!(live.quick_action, Some(DirectCallAction::Join));
 
         dm.call = CallSupport::Restricted;

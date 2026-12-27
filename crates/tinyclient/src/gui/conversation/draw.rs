@@ -15,7 +15,7 @@ use super::tokens::{self, Metrics, MEASURE};
 use super::{edited_tip, Pane, PaneEvent, Selection, Then};
 use crate::gui::anim::{self, Play};
 use crate::gui::components::{button, glyph, sensitive_cover, tip, Avatar, ButtonKind, Shape};
-use crate::gui::phone::tokens as tokens_phone;
+use crate::gui::phone::{swipe, tokens as tokens_phone};
 use crate::gui::theme::{self, Type};
 use crate::gui::time;
 use crate::view::now;
@@ -31,7 +31,7 @@ use protocol::{Attachment, Card, Forwarded, InviteState, Key, MediaFile, Mention
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the tint on a jump's target takes to fade.
 pub const FLASH: Duration = Duration::from_millis(1200);
@@ -752,6 +752,13 @@ impl Pane {
         let metrics = self.metrics;
         let body = match &item {
             Item::Older => self.older_row(cx).into_any_element(),
+            Item::Start => self
+                .shell
+                .upgrade()
+                .zip(self.key().cloned())
+                .and_then(|(shell, key)| shell.update(cx, |shell, cx| shell.conversation_start(&key, metrics, cx)))
+                .unwrap_or_else(div)
+                .into_any_element(),
             Item::Root(message) if self.slack_huddle(message) => self.huddle_card(message, window, cx),
             Item::Root(message) => self.message_row(message, true, true, window, cx),
             Item::Replies(count) => replies_line(*count, metrics).into_any_element(),
@@ -1709,8 +1716,40 @@ impl Pane {
             })
             // Last, so it is over the row; it rises past the row's top edge, which nothing clips.
             .children(self.toolbar(message, cx));
+        let swiped = self.swipe.offset(&message.id, Instant::now(), crate::gui::app::reduce_motion());
+        let inner = inner.when(phone && can.reply && !selecting, |row| {
+            let held = message.id.clone();
+            row.left(px(swiped)).on_scroll_wheel(cx.listener(move |this, event, _, cx| {
+                if this.swipe.take(held.clone(), swipe::Kind::Message, swipe::sideways(event)) {
+                    this.release_message();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+        });
         // The gap above a group is outside the row, so it does not light up on hover.
-        div().w_full().when(head && !root, |row| row.pt(px(8.))).child(inner).into_any_element()
+        div()
+            .w_full()
+            .when(head && !root, |row| row.pt(px(8.)))
+            .when(swiped > 0., |row| {
+                // Uncovered as the message moves; the accent says letting go now replies.
+                let color = if swiped >= swipe::REPLY_AT { theme::accent_text() } else { theme::text_faint() };
+                row.relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(swiped))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity((swiped / swipe::REPLY_AT).min(1.))
+                        .child(glyph("icons/corner-up-left.svg", 18., color)),
+                )
+            })
+            .child(inner)
+            .into_any_element()
     }
 
     /// Discord sender names open the same profile as @mentions. On phones, other networks
@@ -2791,7 +2830,7 @@ impl Pane {
         // A phone: the block is the column's width and the code scrolls sideways inside it; its
         // copy button is a thumb's 36 and the code follows the phone's run.
         let phone = self.metrics == Metrics::PHONE;
-        let mut body = div().id(("code", block)).overflow_x_scroll().px(px(12.)).pt(px(2.)).pb(px(9.));
+        let mut body = swipe::keep(div().id(("code", block))).overflow_x_scroll().px(px(12.)).pt(px(2.)).pb(px(9.));
         // The wheel over a code block still scrolls the conversation; only sideways scrolls the code.
         body.style().restrict_scroll_to_axis = Some(true);
         div()
@@ -3630,7 +3669,7 @@ impl Pane {
         if attachment.file.bytes > 0 {
             meta = format!("{meta} · {}", media::size_label(attachment.file.bytes));
         }
-        let mut body = div().id(("text-preview-body", block_id)).overflow_x_scroll().px(px(12.)).pt(px(2.)).pb(px(9.));
+        let mut body = swipe::keep(div().id(("text-preview-body", block_id))).overflow_x_scroll().px(px(12.)).pt(px(2.)).pb(px(9.));
         body.style().restrict_scroll_to_axis = Some(true);
 
         let footer = if folded {
@@ -5359,9 +5398,9 @@ impl Pane {
 
         if !invite.code.is_empty() {
             let heading = match state {
-                InviteState::Invalid => "INVITE INVALID",
-                InviteState::Joined => "YOU'RE ALREADY IN THIS SERVER",
-                _ => "YOU'VE BEEN INVITED TO JOIN A SERVER",
+                InviteState::Invalid => "Invite invalid",
+                InviteState::Joined => "You're already in this server",
+                _ => "You've been invited to join a server",
             };
             let title = if !space_name.is_empty() {
                 space_name.clone()
@@ -6390,7 +6429,7 @@ mod tests {
     #[test]
     fn only_my_newest_message_carries_the_mark_and_only_once_sent() {
         let theirs = Rc::new(Message::plain("3", "mara", "hi", 30, false));
-        let window = |messages: Vec<Rc<Message>>, newer| super::super::pages::Window { messages, older: false, newer };
+        let window = |messages: Vec<Rc<Message>>, newer| super::super::pages::Window { messages, older: false, newer, start: None };
         let all = window(vec![mine("1", None), mine("2", None)], false);
         assert_eq!(receipt_for(&all.messages[1], &all, Some(Receipt::Read)), Some(Receipt::Read));
         // Older ones are implied; the conversation says nothing of them.

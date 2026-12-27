@@ -7,8 +7,8 @@ Ratios are against `canvas` (dark). Light is in scope after increment 2 and foll
 
 | Token | Dark | Light | Use |
 |---|---|---|---|
-| `sidebar`, `rail` | #121315 | #F4F4F6 | Navigation panes. One value: the rail is not a third stripe |
-| `canvas` | #18191C | #FFFFFF | Conversation and content |
+| `sidebar`, `rail` | #121315 | #F4F4F6 | The navigation surface. One value and no line between them: the rail is not a third stripe |
+| `canvas` | #18191C | #FFFFFF | The content layer: the conversation, the right pane and the drawer beside it |
 | `raised` | #1F2023 (opaque) | #F4F4F6 | Cards, code, banners, image placeholders, neutral avatar plate |
 | `overlay` **new** | #25262A | #FFFFFF | Anything that floats: menu, popover, modal, toast |
 | `hairline` | white 8% | black 8% | Pane and section dividers |
@@ -73,6 +73,7 @@ Easing is ease-out for entering, linear for leaving. Reduce Motion sets every du
 | Menu, popover | opacity 0 to 1 and 4 pt toward its anchor, 120 ms. Leaves in 80 ms |
 | Modal and scrim | opacity and 8 pt rise, 160 ms. Leaves in 100 ms |
 | Toast | opacity and 8 pt rise, 160 ms. Leaves in 100 ms |
+| A row let go after a swipe (phone) | eases open or back in 160 ms. While the finger is down it follows the finger |
 | Scrollbar thumb | stays visible while content overflows; hover and drag feedback is instant |
 
 Never animates: hover, press, selection, focus, tab and segment changes, tooltips (appear whole after 500 ms), a message arriving, badges, presence, typing ("Wren is typing…" is static text), skeletons, progress (the bar moves only when the value does), connection state. No spinner exists. Reason: the idle budget, and instant state change is what reads as fast. The one thing that breathes is a server page's loading mark (§3, Loading), because a screen with nothing on it yet has no other way to say it is working.
@@ -128,7 +129,7 @@ States are rest / hover / pressed / focus / disabled unless listed. Every hover 
 1. **One baseline per line.** Sender 14/600, time 11 and body 14 all sit on 20 pt lines; name and time align on the baseline. The 36 avatar starts 2 below the name line's top so it centers on the first two lines. *Misaligned small text is the first thing that reads as amateur.*
 2. **Whole points, even boxes.** Every size, offset and line height is a whole point, and a centered child differs from its box by an even number (16 in 28, 14 in 28, 10 in 14). *Odd differences land on half pixels and blur.*
 3. **Hairlines are 1 pt elements at low alpha**, a border or a 1 pt div on whole coordinates, never a shadow or a 0.5 pt line. *Crisp at 2×, still present on a 1× external display.*
-4. **Separate with a step or a line, not both.** Panes: a hairline. Fields: a border. Only floating surfaces get fill, border and shadow together.
+4. **Separate with a step or a line, not both.** Panes on the content layer: a hairline. The layer itself, over navigation, is the one step with an edge (`polish/07` §2). Fields: a border. Only floating surfaces get fill, border and shadow together.
 5. **Hover is a fill; selection is a fill plus brighter text.** Hover never changes weight, size or layout and never reveals something that shifts a neighbor.
 6. **Color is rationed.** On any screen the colored pixels are avatars and media, network icons, presence dots, and accent. Accent means "for you" (mention) or "this will act" (primary, focus, link). Unread is weight. Red is destructive or do-not-disturb.
 7. **Three text levels per row at most**, and `text_faint` never sits on `selected` or `overlay` (3.8:1); it steps up to `text_soft` there. *This is what stops grey-on-grey mush.*

@@ -404,7 +404,7 @@ pub(in crate::gui) fn prove() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The lab's composer-format-toolbar driver. Verifies the always-visible grouped formatting
+/// The lab's composer-format-toolbar driver. Verifies the grouped formatting
 /// toolbar's full markdown action set, empty-caret editing, active-state detection, and
 /// per-network capability filtering.
 pub(in crate::gui) fn prove_toolbar() -> Result<(), &'static str> {

@@ -9,7 +9,7 @@ departs from it, this list says which wins.
 | Unread count | Outlined, never filled (04 over 01's grey fill). The filled pill means a mention and nothing else. |
 | Inbox and People row height | Mixed heights with day headers: GPUI `list`, not `uniform_list` (04). The Discord home likewise (02). |
 | Slack DMs | One-line 28 rows inside the user's sections, as Slack draws them (02 over 01). Discord DMs are 48. |
-| Network marks | In a mixed list, only while two or more networks are signed in. None on pinned Spaces on the rail (04). The color SVG is tinted; Telegram uses the send glyph (`icons/send-horizontal.svg`) because tinting its logo hides the plane. `networks/*-mono.svg` is not in the tree. |
+| Network marks | In a mixed list, only while two or more networks are signed in. None on pinned Spaces on the rail (04). Drawn as a mask in one color, so a logo that is a filled plate has a silhouette of its own, `networks/<name>-mark.svg`; Discord's and Slack's icons are used as they are. `--components` shows all of them at 14, 16 and 20. |
 | Pane width | One width for every kind, 300, draggable 260–420 (07). |
 | Composer focus | No accent border: caret plus a stronger neutral border (07 over 01). |
 | Jumped-to message | Keeps its highlight until left or Escape; nothing fades (07). |

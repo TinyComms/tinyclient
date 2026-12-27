@@ -48,6 +48,8 @@ pub struct Choices {
     pub images: bool,
     /// P3T: text and code attachments fetch their head and show an inline preview.
     pub text_previews: bool,
+    /// The composer's formatting row, opened and closed by "Aa" on the desktop.
+    pub format_bar: bool,
     /// G4: a newer release is downloaded and installed on quit. Off, the notice still appears.
     pub updates: bool,
     /// G1: tinyclient starts when the user signs in. The switch lives here; what it drives is
@@ -73,7 +75,7 @@ pub struct Choices {
 
 impl Default for Choices {
     fn default() -> Choices {
-        Choices { appearance: Appearance::System, dark_theme: ThemeId::Graphite, light_theme: ThemeId::Paper, accent: Accent::Auto, high_contrast: false, compact: false, previews: true, command_return: false, newest: false, typing: true, emoticons: false, images: true, text_previews: true, updates: true, open_at_login: false, tray: false, confirm_links: true, strip_tracking: false, spell: true, send_link_previews: true, auto_popout_call: false, section: Section::Accounts }
+        Choices { appearance: Appearance::System, dark_theme: ThemeId::Graphite, light_theme: ThemeId::Paper, accent: Accent::Auto, high_contrast: false, compact: false, previews: true, command_return: false, newest: false, typing: true, emoticons: false, images: true, text_previews: true, format_bar: false, updates: true, open_at_login: false, tray: false, confirm_links: true, strip_tracking: false, spell: true, send_link_previews: true, auto_popout_call: false, section: Section::Accounts }
     }
 }
 
@@ -92,6 +94,7 @@ static CHOICES: Mutex<Choices> = Mutex::new(Choices {
     emoticons: false,
     images: true,
     text_previews: true,
+    format_bar: false,
     updates: true,
     open_at_login: false,
     tray: false,
@@ -406,6 +409,7 @@ pub fn parse(text: &str) -> Prefs {
             "emoticons" => prefs.choices.emoticons = fields.next() == Some("on"),
             "images" => prefs.choices.images = fields.next() != Some("click"),
             "text_previews" => prefs.choices.text_previews = fields.next() != Some("off"),
+            "format_bar" => prefs.choices.format_bar = fields.next() == Some("on"),
             "updates" => prefs.choices.updates = fields.next() != Some("off"),
             "login" => prefs.choices.open_at_login = fields.next() == Some("on"),
             "tray" => prefs.choices.tray = fields.next() == Some("on"),
@@ -480,7 +484,7 @@ pub fn write(prefs: &Prefs) -> String {
     text.push_str(&format!("details\t{}\t{}\n", word(prefs.details_channels), word(prefs.details_directs)));
     text.push_str(&format!("text\t{}\n", prefs.text_step));
     let (choices, default) = (prefs.choices, Choices::default());
-    let lines: [(&str, bool, &str); 22] = [
+    let lines: [(&str, bool, &str); 23] = [
         ("appearance", choices.appearance != default.appearance, choices.appearance.word()),
         ("dark_theme", choices.dark_theme != default.dark_theme, choices.dark_theme.word()),
         ("light_theme", choices.light_theme != default.light_theme, choices.light_theme.word()),
@@ -494,6 +498,7 @@ pub fn write(prefs: &Prefs) -> String {
         ("emoticons", choices.emoticons != default.emoticons, "on"),
         ("images", choices.images != default.images, "click"),
         ("text_previews", choices.text_previews != default.text_previews, "off"),
+        ("format_bar", choices.format_bar != default.format_bar, "on"),
         ("updates", choices.updates != default.updates, "off"),
         ("login", choices.open_at_login != default.open_at_login, "on"),
         ("tray", choices.tray != default.tray, "on"),
@@ -613,7 +618,7 @@ mod tests {
             details_channels: true,
             details_directs: false,
             text_step: 2,
-            choices: Choices { appearance: Appearance::Light, dark_theme: ThemeId::Mocha, light_theme: ThemeId::Stone, accent: Accent::Emerald, high_contrast: true, compact: true, previews: false, send_link_previews: false, auto_popout_call: true, command_return: true, newest: true, typing: false, emoticons: true, images: false, text_previews: false, updates: false, open_at_login: true, tray: true, confirm_links: false, strip_tracking: true, spell: false, section: Section::Audio },
+            choices: Choices { appearance: Appearance::Light, dark_theme: ThemeId::Mocha, light_theme: ThemeId::Stone, accent: Accent::Emerald, high_contrast: true, compact: true, previews: false, send_link_previews: false, auto_popout_call: true, command_return: true, newest: true, typing: false, emoticons: true, images: false, text_previews: false, format_bar: true, updates: false, open_at_login: true, tray: true, confirm_links: false, strip_tracking: true, spell: false, section: Section::Audio },
             kept: Vec::new(),
             autoplay: Autoplay::Hover,
             tiny_members: false,
@@ -661,7 +666,7 @@ mod tests {
     #[test]
     fn only_changed_choices_are_written_and_lines_from_a_newer_build_are_kept() {
         let text = write(&Prefs::default());
-        for name in ["dark_theme", "light_theme", "accent", "density", "previews", "send", "open_at", "typing", "emoticons", "images", "text_previews", "settings_section", "confirm_links", "strip_tracking", "link_ok", "spell", "login", "tray"] {
+        for name in ["dark_theme", "light_theme", "accent", "density", "previews", "send", "open_at", "typing", "emoticons", "images", "text_previews", "format_bar", "settings_section", "confirm_links", "strip_tracking", "link_ok", "spell", "login", "tray"] {
             assert!(!text.contains(name), "{name} is at its default and not written");
         }
         assert!(write(&Prefs { choices: Choices { dark_theme: ThemeId::Nord, light_theme: ThemeId::Stone, accent: Accent::Rose, ..Choices::default() }, ..Prefs::default() }).contains("dark_theme\tnord\nlight_theme\tstone\naccent\trose\n"));

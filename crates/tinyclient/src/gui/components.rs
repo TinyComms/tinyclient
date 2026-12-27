@@ -341,12 +341,26 @@ fn list_row_in(
     }
 }
 
+/// The one style a section's words have, wherever they stand: 11/500 `text_faint`, in sentence
+/// case, or as typed when a person made the name. A count is a number beside it.
+pub fn section_label(label: impl Into<SharedString>, count: Option<usize>) -> Div {
+    let label = label.into();
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .type_micro()
+        .text_color(theme::text_faint())
+        .child(spoken(gpui::Role::Heading, label.clone()).min_w_0().truncate().child(label))
+        .children(count.map(|count| div().flex_none().font_weight(gpui::FontWeight::NORMAL).child(count.to_string())))
+}
+
 /// A list's section header (`polish/01-system.md` §2): 28 tall (24 for the first in a list),
 /// label 11/500 `text_faint` at the text start, sitting 8 above the first row, so the gap above
 /// it is the group's spacing. No count, no rule, no fill. The caller appends a chevron or a dot
 /// into its right slot when the section folds.
 pub fn section_header(label: impl Into<SharedString>, first: bool) -> Div {
-    let label = label.into();
     let height = if first { theme::SECTION_FIRST } else { theme::SECTION };
     div()
         .flex_none()
@@ -357,9 +371,7 @@ pub fn section_header(label: impl Into<SharedString>, first: bool) -> Div {
         .flex()
         .items_end()
         .gap(px(4.))
-        .type_micro()
-        .text_color(theme::text_faint())
-        .child(spoken(gpui::Role::Heading, label.clone()).min_w_0().truncate().child(label))
+        .child(section_label(label, None))
 }
 
 /// Words a screen reader can reach. Plain text is not in the accessibility tree: only an
@@ -603,6 +615,16 @@ pub fn keycap(keys: impl Into<SharedString>) -> Div {
     if crate::gui::phone::active() {
         return div();
     }
+    cap().child(crate::gui::shortcuts::label(&keys))
+}
+
+/// Up and Down on one keycap.
+pub fn arrows_keycap() -> Div {
+    let arrow = |name| glyph(name, 11., theme::text_faint());
+    cap().child(arrow("icons/arrow-up.svg")).child(arrow("icons/arrow-down.svg"))
+}
+
+fn cap() -> Div {
     div()
         .flex_none()
         .h(px(18.))
@@ -616,7 +638,6 @@ pub fn keycap(keys: impl Into<SharedString>) -> Div {
         .line_height(px(14.))
         .font_weight(theme::MEDIUM)
         .text_color(theme::text_faint())
-        .child(crate::gui::shortcuts::label(&keys))
 }
 
 /// The search field's box, with its glyph. The caller adds the input, then a keycap or a clear.
@@ -658,6 +679,48 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, selecte
             }
         })
         .child(crate::gui::shortcuts::label(&label))
+}
+
+/// A row of [`text_tab`]s on a hairline: more choices than a segmented switch holds. It scrolls
+/// sideways where they do not fit.
+pub fn text_tabs(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .flex_none()
+        .min_w_0()
+        .overflow_x_scroll()
+        .px(px(theme::PANE_PAD))
+        .flex()
+        .items_end()
+        .gap(px(16.))
+        .border_b_1()
+        .border_color(theme::hairline())
+}
+
+/// One word of [`text_tabs`]; the chosen one is `text` over a 2 pt bar.
+pub fn text_tab(id: impl Into<ElementId>, label: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Tab)
+        .aria_label(label)
+        .aria_selected(on)
+        .tab_index(0)
+        .flex_none()
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .cursor_pointer()
+        .type_ui()
+        .font_weight(theme::MEDIUM)
+        .text_color(if on { theme::text() } else { theme::text_soft() })
+        // The bar's room is always there, so choosing a tab moves no word.
+        .border_b_2()
+        .border_color(if on { theme::text() } else { gpui::rgba(0) })
+        .hover(|tab| tab.text_color(theme::text()))
+        .focus_visible(|tab| tab.shadow(theme::focus_ring_inset()))
+        .child(label)
 }
 
 /// Full-width compact segmented track for sidebar filter bars (fits 2–4 tabs cleanly at 260px).

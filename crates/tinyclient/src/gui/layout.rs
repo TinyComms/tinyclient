@@ -428,7 +428,13 @@ impl Shell {
 
     /// The conversation region with nothing open: its strip still brings the sidebar back and
     /// goes back and forward.
-    fn nothing_open(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn nothing_open(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if let Some(pane) = self.catch_up(window, cx) {
+            return pane;
+        }
+        if let Some(pane) = self.people_home(window, cx) {
+            return pane;
+        }
         div()
             .size_full()
             .flex()
@@ -491,6 +497,7 @@ impl Shell {
         self.layout_state.mute_target = None;
         self.layout_state.menu_popup = Default::default();
         self.layout_state.menu = Some(menu);
+        self.phone_state.swipe.shut(std::time::Instant::now());
         cx.notify();
     }
 
@@ -770,7 +777,8 @@ impl Shell {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .bg(theme::sidebar())
+                // No fill of its own: it sits on the content layer, whose rounded corner a fill
+                // would cover (GPUI clips to rectangles).
                 .when(!replaces, |pane| pane.border_l_1().border_color(theme::hairline()))
                 .child(strip)
                 .child(div().flex_1().min_h_0().child((pane.body)(self, window, cx)))
@@ -1082,6 +1090,13 @@ impl Shell {
                 )
                 .child(placed),
         )
+    }
+
+    /// Opens the mute durations for a conversation at `at`.
+    pub(super) fn open_mute(&mut self, row: Rc<Conversation>, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let target = MuteTarget::Chat(row.key.clone());
+        self.open_menu(Menu::Row(row, at), cx);
+        self.layout_state.mute_target = Some(target);
     }
 
     fn mute_action(&self, title: &'static str, target: MuteTarget, cx: &Context<Self>) -> AnyElement {
@@ -2046,8 +2061,7 @@ impl Shell {
         let star = key.clone();
         let words = if starred { "Unpin from Inbox" } else { "Pin to top of Inbox" };
         items.push(act("row-star", "icons/pin.svg", words.into(), Box::new(move |this, cx| this.star(star.clone(), !starred, cx))));
-        // CONTRACT: muting has a request on Discord, Slack, Teams and Telegram, and is kept locally on Tiny.
-        if matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Telegram | Network::Tiny) {
+        if super::sidebar::chat::mutes(network) {
             let timed_mute = self
                 .snapshot
                 .as_ref()
@@ -2564,7 +2578,7 @@ impl Render for Shell {
         } else if phone(width) {
             snapshot.open.is_none()
         } else {
-            snapshot.open.is_none() && plan.sidebar.is_none() && !state.sidebar_hidden && !floating && !replaced
+            snapshot.open.is_none() && plan.sidebar.is_none() && !state.sidebar_hidden && !floating && !replaced && !self.catch_up_fills()
         };
         // Where the window's own buttons sit, on Windows and a Linux that leaves them to us.
         let end = match () {
@@ -2588,12 +2602,22 @@ impl Render for Shell {
         } else {
             plan.sidebar.unwrap_or(state.sidebar_width)
         };
+        // The content layer: one sheet over the navigation surface, under the conversation and
+        // whatever stands beside it, its top-left corner rounded where navigation is beside it.
+        // The sheet and its edge are drawn behind and over the panes instead of around them, so
+        // they take no room: the strips stay level with the sidebar's and the window's buttons.
+        let nav = rail + overview + plan.sidebar.unwrap_or(0.);
+        let sheet = || {
+            div().absolute().top_0().right_0().bottom_0().left(px(nav)).when(nav > 0., |sheet| sheet.rounded_tl(px(theme::R_FLOAT)))
+        };
         let main_row = div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
             .flex()
+            .bg(theme::sidebar())
+            .when(!list_alone, |row| row.child(sheet().bg(theme::canvas())))
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -2631,6 +2655,7 @@ impl Render for Shell {
             })
             .children(plan.right.and_then(|(width, replaces)| self.right_pane(width, replaces, window, cx)))
             .children(tiny_drawer.and_then(|(width, replaces)| self.tiny_members_drawer(width, replaces, window, cx)))
+            .when(!list_alone && nav > 0., |row| row.child(sheet().border_t_1().border_l_1().border_color(theme::hairline())))
             .when(floating, |row| {
                 row.child(
                     deferred(
@@ -2655,6 +2680,8 @@ impl Render for Shell {
                                     .top_0()
                                     .left(px(RAIL_WIDTH))
                                     .h_full()
+                                    .border_r_1()
+                                    .border_color(theme::hairline())
                                     .shadow(theme::shadow_pane())
                                     .occlude()
                                     .child(self.sidebar(snapshot, floating_width, window, cx)),

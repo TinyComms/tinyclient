@@ -3,7 +3,8 @@
 
 use crate::gui::pane::Layer;
 use crate::gui::components::place::{placed, Layer as OverlayLayer, Place};
-use crate::gui::components::{glyph, icon_button, menu, menu_item, menu_separator, network_icon, tip, Avatar, Shape};
+use crate::gui::components::{glyph, icon_button, menu, menu_item, menu_separator, network_icon, spoken, tip, Avatar, Shape};
+use super::tokens::{Metrics, MEASURE};
 use crate::gui::chrome::{self, End};
 use crate::gui::layout::{drags_window, TOP_BAR};
 use crate::gui::state::Shell;
@@ -217,7 +218,10 @@ impl Shell {
                     }))
             })
         };
-        let mut actions = div().flex_none().ml(px(8.)).flex().gap(px(4.));
+        // A quiet icon that opens the network's own app stands 4 from its neighbours, as they do;
+        // a labelled Call keeps 8.
+        let quiet_call = open.call == protocol::CallSupport::Handoff && primary.is_some() && open.key.network != Network::Teams && crate::gui::call::running_huddle(open).is_none();
+        let mut actions = div().flex_none().ml(px(if quiet_call { 4. } else { 8. })).flex().gap(px(4.));
         let mut secondary = Vec::new();
         for (inline, button) in [(search_inline, Some(search)), (members_inline, members)] {
             if let Some(button) = button {
@@ -382,6 +386,23 @@ impl Shell {
             .when(window_buttons, |bar| bar.child(div().flex_none().ml(px(8.)).w(px(1.)).h(px(16.)).bg(theme::hairline())))
     }
 
+    /// The phone strip's line under the title, and whether it is said of this moment: who is
+    /// typing, how a person is, else where the conversation is or how many are in it. Never
+    /// empty, as it is what says the title opens something.
+    pub(in crate::gui) fn phone_subtitle(&self, open: &Conversation) -> (String, bool) {
+        let typists = self.people_state.hub().typists_in(&open.key);
+        if let Some(words) = crate::gui::composer::typing_preview_for(&typists, open.kind != ConversationKind::Direct) {
+            return (words, true);
+        }
+        let words = match open.kind {
+            ConversationKind::Direct => self.header_status(&open.key).map(String::from).unwrap_or_default(),
+            // A Tiny group's topic is how many are in it, as its adapter writes it.
+            ConversationKind::Group if open.key.network == Network::Tiny => open.topic.clone(),
+            _ => open.space_title.trim().to_owned(),
+        };
+        (if words.is_empty() { open.key.network.label().to_owned() } else { words }, false)
+    }
+
     /// Whether the strip's More is open: the desktop's menu, or the phone's sheet.
     pub(in crate::gui) fn header_more_open(&self) -> bool {
         self.conversation_state.header_overflow.get()
@@ -465,6 +486,14 @@ impl Shell {
                     this.toggle_conversation_search(window, cx);
                 },
             )));
+            if !open.encryption.is_unknown() {
+                let (key, sealed) = (open.key.clone(), open.encryption.is_sealed());
+                let icon = if sealed { "icons/lock.svg" } else { "icons/triangle-alert.svg" };
+                items = items.child(menu_item("header-ov-encryption", Some(icon), "Encryption", None).on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_header_overflow();
+                    this.tiny_open_encryption(&key, sealed, window, cx);
+                })));
+            }
         }
         // Details (Profile beside a person) and the pinned messages over it.
         items = items.child(
@@ -541,11 +570,16 @@ impl Shell {
                 }),
             ));
         }
-        items = items.child(menu_separator());
-        // The official app, for a network whose call lives there. Teams' primary button is "Meet".
-        if open.key.network == Network::Teams && open.call == protocol::CallSupport::Handoff {
+        // The official app, for a network whose call lives there. Teams' primary button is "Meet";
+        // a phone's strip has no room to send people away.
+        let elsewhere = (phone || open.key.network == Network::Teams) && open.call == protocol::CallSupport::Handoff;
+        if !phone || elsewhere {
+            items = items.child(menu_separator());
+        }
+        if elsewhere {
             let key = open.key.clone();
-            items = items.child(menu_item("header-ov-open-in", Some("icons/arrow-up-right.svg"), "Open in Teams", None).on_click(
+            let words = crate::gui::call::handoff_label(open.key.network);
+            items = items.child(menu_item("header-ov-open-in", Some("icons/arrow-up-right.svg"), words, None).on_click(
                 cx.listener(move |this, _, _, cx| {
                     this.conversation_state.header_overflow.set(false);
                     this.call_handoff(key.clone(), cx);
@@ -732,6 +766,66 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// What leads a conversation's first message: its picture, its name and one line of what is
+    /// already known about it, on the message rows' own left edge.
+    pub(super) fn conversation_start(&self, key: &Key, metrics: Metrics, cx: &mut Context<Self>) -> Option<Div> {
+        let open = self.snapshot.as_ref()?.open.as_ref().filter(|open| &open.key == key)?;
+        let person = open.peer.as_ref().and_then(|peer| self.people_state.hub().person(&Key { id: peer.clone(), ..key.clone() }));
+        let facts = start_facts(open, person.as_ref().map_or("", |person| person.handle.as_str()));
+        // A Tiny group's topic is its head count, which the facts already say.
+        let counted = open.kind == ConversationKind::Group && open.key.network == Network::Tiny;
+        let topic = (open.kind != ConversationKind::Direct && !counted && !open.topic.trim().is_empty()).then(|| open.topic.trim().to_owned());
+        Some(
+            div()
+                .w_full()
+                .px(px(metrics.inset))
+                .pt(px(32.))
+                .pb(px(8.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(self.conversation_avatar(open, 64., theme::canvas(), cx))
+                .child(
+                    spoken(gpui::Role::Heading, open.title.clone())
+                        .mt(px(12.))
+                        .max_w_full()
+                        .truncate()
+                        .type_headline()
+                        .text_color(theme::text())
+                        .child(open.title.clone()),
+                )
+                .child(div().mt(px(2.)).max_w_full().type_ui().text_color(theme::text_soft()).child(facts))
+                .children(topic.map(|topic| div().mt(px(8.)).max_w(px(MEASURE)).line_clamp(3).type_ui().text_color(theme::text_soft()).child(topic))),
+        )
+    }
+}
+
+/// "Direct message on Discord · yusuf.demirci", "Channel in Moss & Lichen": only what the
+/// conversation's row and the person's card already say.
+fn start_facts(open: &Conversation, handle: &str) -> String {
+    let network = open.key.network.label();
+    let what = match open.kind {
+        _ if open.special == protocol::Special::Saved => "Your own notes",
+        ConversationKind::Direct => "Direct message",
+        ConversationKind::Group => "Group",
+        ConversationKind::Voice => "Voice channel",
+        ConversationKind::Announcement => "Announcement channel",
+        ConversationKind::Forum => "Forum",
+        ConversationKind::Thread => "Thread",
+        ConversationKind::Channel if open.private => "Private channel",
+        ConversationKind::Channel => "Channel",
+    };
+    let space = open.space_title.trim();
+    let place = if open.kind.is_direct() || space.is_empty() { format!("{what} on {network}") } else { format!("{what} in {space}") };
+    let more = match open.kind {
+        ConversationKind::Direct => handle.trim_start_matches('@').trim(),
+        ConversationKind::Group if open.key.network == Network::Tiny => open.topic.trim(),
+        _ => "",
+    };
+    if more.is_empty() { place } else { format!("{place} · {more}") }
+}
+
 /// The most a title holds on to as the row narrows: `cap`, or all of it when it is shorter.
 fn title_floor(title: &str, window: &Window, cap: f32) -> gpui::Pixels {
     let mut style = window.text_style();
@@ -809,7 +903,8 @@ fn mark(c: &Conversation) -> Option<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{header_room, inline_actions, path_line, tiny_channel_line};
+    use super::{header_room, inline_actions, path_line, start_facts, tiny_channel_line};
+    use protocol::{ConversationKind, Network};
 
     #[test]
     fn the_narrow_windows_header_keeps_the_chat_name_and_warning_clear_of_the_caption() {
@@ -834,6 +929,20 @@ mod tests {
         assert_eq!(inline_actions(196., 0.), (true, true));
         assert_eq!(inline_actions(195., 0.), (true, false));
         assert_eq!(inline_actions(163., 0.), (false, false));
+    }
+
+    #[test]
+    fn the_start_of_a_conversation_says_only_what_its_row_holds() {
+        let mut row = crate::gui::sidebar::tests::row("1", ConversationKind::Direct);
+        row.key.network = Network::Discord;
+        assert_eq!(start_facts(&row, "@yusuf.demirci"), "Direct message on Discord · yusuf.demirci");
+        assert_eq!(start_facts(&row, ""), "Direct message on Discord");
+        row.kind = ConversationKind::Channel;
+        row.space_title = "Moss & Lichen".into();
+        assert_eq!(start_facts(&row, "ignored"), "Channel in Moss & Lichen");
+        row.space_title = String::new();
+        row.private = true;
+        assert_eq!(start_facts(&row, ""), "Private channel on Discord");
     }
 
     #[test]

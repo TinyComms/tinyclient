@@ -300,7 +300,7 @@ fn detail_card(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().type_micro().text_color(theme::text_faint()).child("REPORTER'S NOTE"))
+                .child(div().type_micro().text_color(theme::text_faint()).child("Reporter's note"))
                 .child(div().whitespace_normal().type_ui().text_color(theme::text()).child(note.to_owned())),
         );
     }
@@ -361,7 +361,7 @@ fn detail_card(
     // Link an action from recent kicks/bans/timeouts on this member
     let actions = linkable_actions(&facts.community.audit, reported_uid.as_deref(), &summary.linked_audit_ids);
     if !actions.is_empty() {
-        let mut links = div().flex().flex_wrap().items_center().gap(px(6.)).child(div().type_micro().text_color(theme::text_faint()).child("LINK AN ACTION"));
+        let mut links = div().flex().flex_wrap().items_center().gap(px(6.)).child(div().type_micro().text_color(theme::text_faint()).child("Link an action"));
         for (ix, audit_row) in actions.into_iter().enumerate() {
             let id = report_id.clone();
             let audit_id = audit_row.id;
@@ -382,7 +382,7 @@ fn detail_card(
         .flex()
         .flex_col()
         .gap(px(6.))
-        .child(div().type_micro().text_color(theme::text_faint()).child("MODERATOR NOTES"));
+        .child(div().type_micro().text_color(theme::text_faint()).child("Moderator notes"));
     if detail.notes.is_empty() {
         notes_box = notes_box.child(div().type_small().text_color(theme::text_faint()).child("No moderator notes yet."));
     } else {

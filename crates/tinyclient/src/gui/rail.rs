@@ -442,8 +442,9 @@ impl Shell {
         let phone = super::phone::active();
         let short = phone && f32::from(window.viewport_size().height) - tokens::safe_top() - tokens::safe_bottom() < 500.;
         let spacing = if short { 2. } else { 8. };
-        // Balance the track without clipping the unread dot on the 44 pt buttons.
-        let lead = (rail_width() - 1. - crate::gui::components::scroll::gutter() - 44. - 4.).max(0.);
+        // As much room before the buttons as the scrollbar's track takes after them, so they stand
+        // on the same line as Inbox and People.
+        let lead = crate::gui::components::scroll::gutter();
         let mut places = div().flex().flex_col().items_center().when(!phone, |column| column.pl(px(lead)))
             .gap(px(spacing)).child(rule());
         for network in snapshot.signed_in() {
@@ -538,8 +539,7 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, _, cx| this.open_menu(menu.clone(), cx)))
         };
 
-        // The macOS traffic lights overlap the top strip in a window. Begin the rail edge below
-        // them; full screen and the other platforms keep the edge along the full height.
+        // The macOS traffic lights overlap the top strip in a window.
         let lights = cfg!(target_os = "macos") && !phone && !window.is_fullscreen();
         div()
             .id("places")
@@ -553,8 +553,8 @@ impl Shell {
             .flex_col()
             .items_center()
             .bg(theme::rail())
-            .pr(px(1.))
-            .child(div().absolute().right_0().bottom_0().top(px(if lights { TOP_BAR } else { 0. })).w(px(1.)).bg(theme::hairline()))
+            // On a desktop the rail and the sidebar are one surface, with no line between them.
+            .when(phone, |rail| rail.pr(px(1.)).child(div().absolute().right_0().top_0().bottom_0().w(px(1.)).bg(theme::hairline())))
             // On a phone the status bar takes the strip's place, and the Inbox button sits level with
             // the sidebar's title: 4 above a 44 button in a 52 strip.
             .child(drags_window(div().h(px(if phone { tokens::safe_top() + 4. } else { TOP_BAR })).w_full().flex_none()

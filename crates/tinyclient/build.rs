@@ -13,6 +13,11 @@ fn main() {
         let escaped = ico.display().to_string().replace('\\', "\\\\");
         std::fs::write(&rc, format!("1 ICON \"{escaped}\"\n")).unwrap();
         embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().unwrap();
+        // The window draws on the main thread, whose stack is 1 MB here and 8 MB on macOS and Linux: a
+        // deep page (a voice channel on a Tiny server) overflowed it in a debug build.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+        }
     }
     println!("cargo:rustc-env=TINYCLIENT_COMMIT={}", commit());
     println!("cargo:rerun-if-changed=build.rs");

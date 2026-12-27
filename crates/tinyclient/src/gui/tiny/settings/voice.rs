@@ -41,7 +41,7 @@ fn fact(label: &'static str, value: impl Into<SharedString>) -> Div {
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(div().type_micro().text_color(theme::text_faint()).child(label.to_uppercase()))
+        .child(crate::gui::components::section_label(label, None))
         .child(div().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child(value.into()))
 }
 

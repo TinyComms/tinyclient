@@ -517,7 +517,6 @@ impl Shell {
     }
 
     /// The same line as one string: `Online · heads down until 4`.
-    #[allow(dead_code)]
     pub(super) fn header_status(&self, conversation: &Key) -> Option<SharedString> {
         let line = self.peer_line(conversation)?;
         header_line(line.word, &line.extra, false).map(SharedString::from)
@@ -766,6 +765,15 @@ impl Shell {
 
     /// Narrows People to one network's own list (Discord's Friends), or back to who is around.
     pub(super) fn people_scope(&mut self, scope: Option<Network>, cx: &mut Context<Self>) {
+        self.people_at(scope, list::Chip::Online, cx);
+    }
+
+    /// Discord's friend requests.
+    pub(super) fn people_pending(&mut self, cx: &mut Context<Self>) {
+        self.people_at(Some(Network::Discord), list::Chip::Pending, cx);
+    }
+
+    fn people_at(&mut self, scope: Option<Network>, chip: list::Chip, cx: &mut Context<Self>) {
         self.people_state.attach(cx);
         let hub = self.people_state.hub();
         let list = self
@@ -776,7 +784,7 @@ impl Shell {
                 cx.new(|cx| PeopleList::new(weak, hub, cx))
             })
             .clone();
-        list.update(cx, |list, cx| list.pick_scope(scope, Some(list::Chip::Online), cx));
+        list.update(cx, |list, cx| list.pick_scope(scope, Some(chip), cx));
     }
 
     /// Types into People's search, for `--people-search`.

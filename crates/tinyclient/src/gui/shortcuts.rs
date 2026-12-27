@@ -51,7 +51,7 @@ fn native_label(source: &str, mac: bool) -> String {
         } else {
             match c {
                 '⎋' => out.push_str("Esc"),
-                '↩' => out.push_str("Enter"),
+                '↩' | '↵' => out.push_str("Enter"),
                 '↑' => out.push_str("Up"),
                 '↓' => out.push_str("Down"),
                 '←' => out.push_str("Left"),
@@ -79,6 +79,7 @@ mod tests {
             ("⌥↑", "Alt+Up"),
             ("⌥", "Alt"),
             ("⌘Return", "Ctrl+Enter"),
+            ("⌘↵", "Ctrl+Enter"),
             ("↑↓", "Up Down"),
             ("⌘K jumps anywhere.", "Ctrl+K jumps anywhere."),
             ("⌘+", "Ctrl+Plus"),

@@ -1,6 +1,6 @@
 {
   "id": "composer-format-toolbar",
-  "title": "Composer shows an always-visible unified formatting toolbar with full per-network markdown controls",
+  "title": "The composer's formatting row starts closed and has every control its network can send",
   "platforms": ["windows", "linux", "macos"],
   "not_applicable": {
     "android": "The phone proof build does not run the desktop window. The shared composer uses the same format engine, icons, and network filtering.",

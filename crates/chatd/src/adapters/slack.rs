@@ -1956,9 +1956,13 @@ impl Slack {
         // Before the page is stored, so the row already lists it when the shell reads it again.
         self.rooms_read(channel, entries);
         if matches!(bounds, Bounds::Newest) {
-            self.ctx.newest_page(channel, &messages, history["has_more"] == true)?;
+            // A free workspace hides what is older than its plan keeps, and says it is limited.
+            self.ctx.newest_page(channel, &messages, history["has_more"] == true || history["is_limited"] == true)?;
         }
         self.ctx.history(channel, &messages)?;
+        if let (Bounds::Before(ts), false, false) = (&bounds, history["has_more"] == true, history["is_limited"] == true) {
+            self.ctx.history_starts(channel, &messages, Some(ts));
+        }
 
         let listed: Vec<&str> = entries.iter().filter_map(|entry| entry["ts"].as_str()).collect();
         let (first, last) = (listed.iter().min().copied(), listed.iter().max().copied());

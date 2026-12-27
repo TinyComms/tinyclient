@@ -9,12 +9,31 @@ One row, bottom-aligned, inside the dock (`px 20`, `pb 16`, the 20 typing slot a
 
 | Part | Spec |
 |---|---|
-| Card | `raised`, 1 `border`, radius 10, min height 40, pad 5 (controls sit 5 in from every edge). Focused: `border_strong`. No accent border and no halo. The caret is the focus. |
+| Card | `raised`, 1 `border`, radius 10, height 44 on one line, pad 7 (controls sit 7 in from every edge). Focused: `border_strong`. No accent border and no halo. The caret is the focus. |
 | Attach | Icon button 28, paperclip 16 `text_soft`, radius 6. Tooltip "Attach files  ⌘U". Gap 4 to the field. |
 | Field | 14/20 `text`, py 4 (so one line = 28 = a control), grows to 8 lines then scrolls (04). Placeholder "Message #showcase". |
+| Aa | Button 28, "Aa" 13 `text_soft`. Opens and closes the formatting row (below). `selected` while it is open. Tooltip "Formatting", "Hide formatting". Absent where the network has no formatting. |
 | GIF | Icon button 28, new glyph `gif-16` (rounded 16 × 12 outline with "GIF", stroke 1.5). Tooltip "GIFs  ⇧⌘G". |
 | Emoji | Icon button 28, smile 16. Tooltip "Emoji  ⌘E". Gap 2 after GIF, 4 to Send. GIF/Emoji take `selected` while their tab is open. |
 | Send | 28 square, radius 6. Empty: no fill, send glyph `text_disabled`. Sendable: `accent`, white glyph. Edit: check. Tooltip "Send  ↩" plus " · Silently ⌥↩" on Discord and Telegram. Right-click: the send menu (§5). |
+
+**Formatting row.** Closed until asked for. "Aa" opens it above the field, inside the card, so the words and the
+controls under it stay where they were: pad 7 4, buttons 28 two apart, groups 8 more, a hairline below; it wraps before
+it clips. A style the caret stands in is `selected`. The choice is one for the whole app: threads and pop-out windows
+follow it, and it is kept across restarts. The shortcuts work either way. On a phone the row is one line that scrolls
+sideways, with a cross at its end that closes it, and it starts closed each time.
+
+**On a phone** the card is one row 48 tall: `+`, the field, emoji, and one place at the end, each 44. That place is the
+mic while there is nothing to send and Send once there is; a recording keeps its stop button beside Send. A network with
+no voice messages shows Send, `text_disabled` until something is written. The field grows upward to 5 lines and the
+controls stay on its last. `+` opens a bottom sheet: files, polls and the rest, then **Formatting** (there is no "Aa" in
+the row) and **Scheduled messages**. An edit that takes no files has "Aa" in place of `+`. The reply and edit bars are 45
+tall with 44 buttons. Under 120 for the field the controls take a row of their own.
+
+The emoji picker, `+`, and what holding the mic or Send opens are bottom sheets. Opening the picker puts the keyboard
+away; a tap in its search brings it back, and the sheet then stands on it. Back closes a sheet first.
+
+**Narrow.** The controls share the field's row while the field keeps 140; under that they take a row of their own below.
 
 **Per network.** A control the account cannot use is not laid out at all: neighbors close up, no ghost, no lock.
 
@@ -257,7 +276,7 @@ attachment limits and permissions still apply through the staging tray.
 
 ## Deliberately absent
 
-Disabled or locked controls and upsells. A formatting bar. Uploading at staging. Locking the composer during upload.
+Disabled or locked controls and upsells. A formatting row nobody opened. Uploading at staging. Locking the composer during upload.
 Autoplaying GIF grids and animated stickers. Our own GIPHY key. GIFs on Slack and Teams. Teams importance, Loop and
 Urgent. Voice recording (P2). Image editing or crop.
 Inline images in the field. A sticker button on the card. Per-emoji skin-tone long-press. A send sound. Spinners.

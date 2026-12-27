@@ -42,6 +42,7 @@ pub fn menus(places: &[(String, usize)], open_network: Option<Network>, update_i
     view.extend([
         MenuItem::separator(),
         MenuItem::action("Quick Switcher", Switcher),
+        MenuItem::action("Catch up", CatchUp),
         MenuItem::action("Hide Sidebar", ToggleSidebar),
         MenuItem::action("Close Right Pane", CloseRight),
         MenuItem::separator(),
@@ -155,7 +156,8 @@ pub fn bind_keys(cx: &mut App) {
     bind!("smaller-text", SmallerText);
     bind!("actual-size", ActualSize);
     bind!("full-screen", FullScreen);
-    cx.bind_keys([KeyBinding::new("alt-secondary-u", MarkUnread, None)]);
+    bind!("mark-unread", MarkUnread);
+    bind!("catch-up", CatchUp);
     bind!("details", ShowDetails);
     bind!("start-call", StartCall);
     bind!("open-in", OpenInNetwork);

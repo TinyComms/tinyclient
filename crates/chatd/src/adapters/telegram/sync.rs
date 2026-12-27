@@ -1132,7 +1132,7 @@ pub(super) fn previews(account: &Account, ids: &[String]) {
             return;
         }
         let raw = match fetch(account, who, topic, &Around::Newest, 1) {
-            Ok(raw) => raw,
+            Ok((raw, _)) => raw,
             Err(fault) => {
                 tracing::warn!("chatd: Telegram: preview: {fault}");
                 continue;
@@ -1916,7 +1916,7 @@ fn complete_group(account: &Account, who: Who, topic: Option<i32>, raw: &mut Vec
     let edge_text = edge_id.to_string();
     let around = if older { Around::Before(&edge_text) } else { Around::After(&edge_text) };
     let extra = match fetch(account, who, topic, &around, 9) {
-        Ok(extra) => extra,
+        Ok((extra, _)) => extra,
         Err(fault) => {
             tracing::warn!("chatd: Telegram: album: {fault}");
             return;
@@ -1940,8 +1940,9 @@ fn complete_group(account: &Account, who: Who, topic: Option<i32>, raw: &mut Vec
     }
 }
 
-/// One request for a page of a conversation's messages, newest first as Telegram answers.
-fn fetch(account: &Account, who: Who, topic: Option<i32>, around: &Around, limit: i32) -> Result<Vec<tl::enums::Message>, Fault> {
+/// One request for a page of a conversation's messages, newest first as Telegram answers, and
+/// whether Telegram said nothing is older than it.
+fn fetch(account: &Account, who: Who, topic: Option<i32>, around: &Around, limit: i32) -> Result<(Vec<tl::enums::Message>, bool), Fault> {
     let peer = account.input(who)?;
     let number = |id: &str| id.parse::<i32>().unwrap_or(0);
     let (offset_id, add_offset) = match around {
@@ -1976,14 +1977,20 @@ fn fetch(account: &Account, who: Who, topic: Option<i32>, around: &Around, limit
             hash: 0,
         })?,
     };
-    let (messages, chats, users) = match answer {
-        tl::enums::messages::Messages::Messages(page) => (page.messages, page.chats, page.users),
-        tl::enums::messages::Messages::Slice(page) => (page.messages, page.chats, page.users),
-        tl::enums::messages::Messages::ChannelMessages(page) => (page.messages, page.chats, page.users),
-        tl::enums::messages::Messages::NotModified(_) => (Vec::new(), Vec::new(), Vec::new()),
+    // `count` is everything the conversation holds, so a newest page that long is all of it.
+    let (messages, chats, users, count) = match answer {
+        tl::enums::messages::Messages::Messages(page) => (page.messages, page.chats, page.users, Some(0)),
+        tl::enums::messages::Messages::Slice(page) => (page.messages, page.chats, page.users, Some(page.count)),
+        tl::enums::messages::Messages::ChannelMessages(page) => (page.messages, page.chats, page.users, Some(page.count)),
+        tl::enums::messages::Messages::NotModified(_) => (Vec::new(), Vec::new(), Vec::new(), None),
     };
     account.learn(&users, &chats);
-    Ok(messages)
+    let start = count.is_some_and(|count| match around {
+        Around::Newest => messages.len() as i32 >= count,
+        Around::Before(_) => messages.is_empty(),
+        _ => false,
+    });
+    Ok((messages, start))
 }
 
 /// Runs `work` on a thread of its own, behind whatever the user is waiting on: a page's
@@ -2037,8 +2044,8 @@ fn read_page(account: &Account, away: Option<&Arc<Account>>, conversation: &str,
         }
         live.after.push_back((conversation.to_owned(), (*after).to_owned(), Instant::now()));
     }
-    let mut raw = match fetch(account, who, topic, &around, PAGE) {
-        Ok(raw) => raw,
+    let (mut raw, start) = match fetch(account, who, topic, &around, PAGE) {
+        Ok(page) => page,
         Err(fault) => {
             tracing::warn!("chatd: Telegram: history: {fault}");
             return None;
@@ -2117,6 +2124,9 @@ fn read_page(account: &Account, away: Option<&Arc<Account>>, conversation: &str,
     // shell: its first read of the page already has a path for every stripped preview.
     account.files.keep_inline(&mut wants);
     let _ = account.ctx.history(conversation, &messages);
+    if start {
+        account.ctx.history_starts(conversation, &messages, if let Around::Before(id) = &around { Some(id) } else { None });
+    }
     // The pictures go in line at once: nothing asked of Telegram below waits for them.
     account.files.want(wants);
     let newest = messages.first().map(|message| message.sent);

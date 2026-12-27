@@ -33,6 +33,11 @@ pub struct Look {
     pub status: bool,
     /// The network's own pins are said on the row (Telegram's home).
     pub pin: bool,
+    /// A call is up in it, with this many people, said after the name (a Tiny server's Messages
+    /// on a phone). The caller knows: a row's own occupants leave out a call I am in.
+    pub live: Option<u32>,
+    /// Their presence as the caller knows it, for a face the people hub says nothing about.
+    pub presence: Option<protocol::Presence>,
 }
 
 /// The time on a row, in the one date table (`polish/01-system.md` §2): the clock today, then
@@ -48,7 +53,7 @@ pub fn row_time(now: i64, at: i64) -> String {
 pub(in crate::gui) const AGE_GATE_LINE: &str = "Age-restricted channel";
 
 /// Sidebar text occupies one visual line, even when a message or draft has paragraphs.
-pub(super) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+pub(in crate::gui) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     if text.chars().any(|c| c.is_whitespace() && c != ' ') {
         std::borrow::Cow::Owned(text.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {
@@ -139,13 +144,8 @@ pub fn tag(words: &'static str, danger: bool) -> Div {
 }
 
 /// A network's monochrome mark in a mixed list (C5).
-// CONTRACT: the `networks/*-mono.svg` silhouettes are not among the assets yet. Tinting the
-// colour logo flattens Telegram's plane into a plain disc, so its plane glyph stands in.
 pub fn mark(network: Network, size: f32, color: Rgba) -> gpui::AnyElement {
-    match network {
-        Network::Telegram => glyph("icons/send-horizontal.svg", size, color).into_any_element(),
-        other => crate::gui::components::network_mark(other, size, color).into_any_element(),
-    }
+    crate::gui::components::network_mark(network, size, color).into_any_element()
 }
 
 /// What follows a name, at most one thing (C4).
@@ -192,7 +192,7 @@ pub fn name_mark(c: &Conversation) -> Option<Div> {
 
 impl Shell {
     /// Whether rows in a list that mixes networks carry the network's mark (C5).
-    pub(super) fn marks_shown(&self) -> bool {
+    pub(in crate::gui) fn marks_shown(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|snapshot| snapshot.signed_in().len() >= 2)
     }
 
@@ -405,7 +405,7 @@ impl Shell {
 
     /// One two-line row. `context` is the faint words after the name; `trailing` replaces the
     /// badge (a Join button, a close on hover).
-    pub(super) fn chat_row(&self, id: &'static str, c: &Rc<Conversation>, look: Look, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(in crate::gui) fn chat_row(&self, id: &'static str, c: &Rc<Conversation>, look: Look, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let selected = self.open.as_ref() == Some(&c.key);
         let tone = row_tone(c, selected, false);
         let surface = theme::row_surface(selected);
@@ -431,7 +431,7 @@ impl Shell {
         };
         // The Space gives way first and goes when fewer than six letters of it would show (C11).
         let avatar_size = theme::row_avatar();
-        let badge = name_mark(c);
+        let badge = look.live.map(crate::gui::tiny::members::live_pill).or_else(|| name_mark(c));
         let mark_w = if badge.is_some() { 56. } else { 0. };
         let pin_w = if look.pin && c.pin.is_some() { 18. } else { 0. };
         let scale = f32::from(theme::sized(13.)) / 13.;
@@ -491,9 +491,11 @@ impl Shell {
             });
         let badge = row_badge(c);
         let ring = presence::Ring::row(theme::sidebar(), selected, "list-row");
+        let known = self.presence_dot(c).is_some();
+        let dot = look.presence.filter(|_| !known).and_then(presence::Shape::of).and_then(|shape| presence::dot(shape, avatar_size, &ring));
         let content = div()
             .gap(px(10.))
-            .child(self.conversation_avatar_with_ring(c, avatar_size, surface, &ring, cx))
+            .child(self.conversation_avatar_with_ring(c, avatar_size, surface, &ring, cx).children(dot))
             .child(
                 div()
                     .flex_1()
@@ -545,10 +547,103 @@ impl Shell {
                 }),
             )
         };
-        row.on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+        let row = row.on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
             cx.stop_propagation();
             this.open_menu(Menu::Row(menu_row.clone(), event.position), cx);
-        }))
+        }));
+        if crate::gui::phone::active() { self.swiped_row(id, row, c, cx) } else { row }
+    }
+
+    /// A row on a phone, swiped left: Mute and Mark as read are uncovered at its right edge, and
+    /// a long swipe marks it read (or unread) by itself. Its long press has both.
+    fn swiped_row(&self, id: &'static str, row: Stateful<Div>, c: &Rc<Conversation>, cx: &mut Context<Self>) -> Stateful<Div> {
+        use crate::gui::phone::{swipe::{self, Kind, Release}, SwipedRow};
+        let mute = mutes(c.key.network);
+        let kind = Kind::Row { width: self.sidebar_state.width.get(), actions: 1 + u8::from(mute) };
+        let held = SwipedRow(c.clone());
+        let offset = self.phone_state.swipe.offset(&held, std::time::Instant::now(), crate::gui::app::reduce_motion());
+        let tile = |id: &'static str, icon: &'static str, word: &'static str, says: &'static str, lit: bool| {
+            let color = if lit { theme::on_accent() } else { theme::text() };
+            div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(says)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .rounded(px(theme::R_CONTROL))
+                .bg(if lit { theme::accent() } else { theme::selected() })
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(2.))
+                .whitespace_nowrap()
+                .type_micro()
+                .text_color(color)
+                .child(glyph(icon, 16., color))
+                .child(word)
+        };
+        let actions = (offset < -theme::INSET).then(|| {
+            let (read, muted) = (c.clone(), c.clone());
+            let (icon, word, says) = if unread(c) { ("icons/check.svg", "Read", "Mark as read") } else { ("icons/mail.svg", "Unread", "Mark as unread") };
+            let full = kind.release(offset) == Release::Act;
+            div()
+                .absolute()
+                .top(px(1.))
+                .bottom(px(1.))
+                .right(px(theme::INSET))
+                .w(px(-offset - theme::INSET))
+                .flex()
+                .gap(px(4.))
+                // The next tap anywhere else only shuts the row.
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.phone_state.swipe.shut(std::time::Instant::now()) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .children((mute && !full).then(|| {
+                    let (icon, word) = if c.muted { ("icons/bell.svg", "Unmute") } else { ("icons/bell-off.svg", "Mute") };
+                    tile("swipe-mute", icon, word, word, false).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        this.phone_state.swipe.shut(std::time::Instant::now());
+                        let timed = this.snapshot.as_ref().and_then(|s| s.account(&muted.key.account())).is_some_and(|a| a.can.timed_mute);
+                        if timed && !muted.muted {
+                            this.open_mute(muted.clone(), event.position(), cx);
+                        } else {
+                            this.set_row_mute(muted.key.clone(), !muted.muted, cx);
+                        }
+                        cx.notify();
+                    }))
+                }))
+                .child(tile("swipe-read", icon, word, says, true).on_click(cx.listener(move |this, _, _, cx| {
+                    this.phone_state.swipe.shut(std::time::Instant::now());
+                    this.toggle_row_read(&read, cx);
+                    cx.notify();
+                })))
+        });
+        div()
+            .id(gpui::SharedString::from(format!("{id}-swipe-{}/{}/{}", c.key.network.label(), c.key.account, c.key.id)))
+            .relative()
+            .w_full()
+            .overflow_hidden()
+            .on_scroll_wheel(cx.listener(move |this, event, _, cx| {
+                if this.phone_state.swipe.take(held.clone(), kind, swipe::sideways(event)) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(row.left(px(offset)))
+            .children(actions)
+    }
+
+    pub(in crate::gui) fn toggle_row_read(&mut self, row: &Conversation, cx: &mut Context<Self>) {
+        if unread(row) {
+            self.mark_read(row.key.clone(), cx);
+        } else {
+            self.mark_conversation_unread(row.key.clone(), cx);
+        }
     }
 
     /// A one-line action row (28): Friends, Message requests, Archive, Show n more, folds.
@@ -569,6 +664,15 @@ impl Shell {
             .children(trailing);
         list_row(id, theme::row_height(theme::ROW_ONE), false, focused, content)
     }
+}
+
+fn unread(row: &Conversation) -> bool {
+    row.unread > 0 || row.mentions > 0
+}
+
+/// Whether a conversation of this network can be muted. Tiny keeps it on this device.
+pub(in crate::gui) fn mutes(network: Network) -> bool {
+    matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Telegram | Network::Tiny)
 }
 
 fn conversation_label(conversation: &Conversation) -> String {

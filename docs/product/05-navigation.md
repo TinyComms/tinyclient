@@ -130,6 +130,8 @@ Two layers, one result list.
 
 - **Matches** conversations whose space tree is in the cache, people, and Spaces, by
   subsequence on "space title". A space never opened is absent until its tree has been fetched. `#` limits to channels, `@` to people, a leading network name to it.
+- **Commands** match by name beside the places, and alone after `>`: what the open conversation can
+  do, by its name, then places, Catch up, Mark all read and themes.
 - **Empty query:** unread mentions, then the eight most recent places. `cmd-K, Enter` toggles
   between the last two conversations.
 - **Ranking:** exact-prefix > word-prefix > subsequence; then mention > unread > frecency (visits
@@ -142,6 +144,7 @@ Two layers, one result list.
 | Keys | Action |
 | --- | --- |
 | `cmd-K` | Quick switcher |
+| `cmd-J` | Catch up: work through what is unread (`docs/design/11-catch-up.md`) |
 | `alt-down` / `alt-up` | Next / previous row; with `shift`, next / previous **unread** (crosses Groups and Spaces) |
 | `cmd-1` Inbox, `cmd-2` People, `cmd-3…9` | Networks, then pinned Spaces |
 | `esc` | Close the top layer (switcher > search > thread); otherwise mark this conversation read and jump to newest |

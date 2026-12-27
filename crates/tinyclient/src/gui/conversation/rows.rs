@@ -12,6 +12,8 @@ pub const GROUP_SECONDS: i64 = 5 * 60;
 pub enum Item {
     /// Older messages exist and are being asked for.
     Older,
+    /// Who or what this is, above the first message it ever had.
+    Start,
     /// The message a thread hangs off, at the top of the thread pane.
     Root(Rc<Message>),
     /// "4 replies", under the root.
@@ -26,7 +28,7 @@ impl PartialEq for Item {
     fn eq(&self, other: &Item) -> bool {
         let same = |a: &Rc<Message>, b: &Rc<Message>| Rc::ptr_eq(a, b) || a == b;
         match (self, other) {
-            (Item::Older, Item::Older) | (Item::New, Item::New) => true,
+            (Item::Older, Item::Older) | (Item::Start, Item::Start) | (Item::New, Item::New) => true,
             (Item::Replies(a), Item::Replies(b)) => a == b,
             (Item::Day(a), Item::Day(b)) => a == b,
             (Item::Root(a), Item::Root(b)) | (Item::System(a), Item::System(b)) => same(a, b),
@@ -63,6 +65,8 @@ pub struct Build<'a> {
     /// Where the user had read to when the conversation was opened.
     pub last_read: Option<&'a str>,
     pub older: bool,
+    /// The network said the first message is the first there is.
+    pub start: bool,
     /// The thread pane keeps its root and reply count above the messages.
     pub root: Option<(Rc<Message>, u32)>,
 }
@@ -96,7 +100,8 @@ pub fn build<D: Eq>(messages: &[Rc<Message>], build: &Build, mut day: impl FnMut
             items.push(Item::Replies(*replies));
         }
         None if build.older => items.push(Item::Older),
-        // The strip already identifies the conversation. Let the first day head the list.
+        None if build.start && !messages.is_empty() => items.push(Item::Start),
+        // Nothing older is held here, which does not say the network has nothing either.
         None => {}
     }
     // Slack's reply page includes the parent. It is already the root row, so it is not a reply.
@@ -191,15 +196,16 @@ mod tests {
     }
 
     fn lay(messages: &[Rc<Message>], last_read: Option<&str>) -> Vec<Item> {
-        build(messages, &Build { last_read, older: false, root: None }, utc_day)
+        build(messages, &Build { last_read, older: false, start: false, root: None }, utc_day)
     }
 
-    /// One letter per row: `D`ay, `N`ew, `H`ead, `c`ontinuation, `s`ystem.
+    /// One letter per row: `S`tart, `D`ay, `N`ew, `H`ead, `c`ontinuation, `s`ystem.
     fn shape(items: &[Item]) -> String {
         items
             .iter()
             .map(|item| match item {
                 Item::Older => 'O',
+                Item::Start => 'S',
                 Item::Root(_) => 'R',
                 Item::Replies(_) => '#',
                 Item::Day(_) => 'D',
@@ -212,12 +218,15 @@ mod tests {
     }
 
     #[test]
-    fn the_first_day_is_the_only_heading_above_fully_loaded_history() {
+    fn an_introduction_leads_history_only_when_the_network_says_it_starts_there() {
         let messages = [said("1", "Ada", DAY)];
         assert_eq!(shape(&lay(&messages, None)), "DH");
         assert!(lay(&[], None).is_empty(), "an empty cache must not announce the start of history");
-        let pages = Build { last_read: None, older: true, root: None };
+        let pages = Build { last_read: None, older: true, start: false, root: None };
         assert_eq!(shape(&build(&messages, &pages, utc_day)), "ODH");
+        let whole = Build { last_read: None, older: false, start: true, root: None };
+        assert_eq!(shape(&build(&messages, &whole, utc_day)), "SDH", "the network says it starts here");
+        assert!(build(&[], &whole, utc_day).is_empty());
         assert_eq!(shape(&build(&[], &pages, utc_day)), "O", "keep the retry row on an empty first page");
     }
 
@@ -227,7 +236,7 @@ mod tests {
         let first = DAY - 3_600 - count as i64 / 2;
         let messages: Vec<_> = (0..count).map(|i| said(&i.to_string(), "Mara", first + i as i64)).collect();
         let mut conversions = 0;
-        let items = build(&messages, &Build { last_read: None, older: false, root: None }, |sent| {
+        let items = build(&messages, &Build { last_read: None, older: false, start: false, root: None }, |sent| {
             conversions += 1;
             utc_day(sent + 3_600)
         });
@@ -241,7 +250,7 @@ mod tests {
     fn the_unread_marker_skips_a_repeated_thread_parent_in_the_middle_of_a_page() {
         let root = said("r", "Mara", DAY);
         let replies = [said("1", "Dev", DAY + 1), root.clone(), said("2", "You", DAY + 2), said("3", "Dev", DAY + 3)];
-        let config = Build { last_read: Some("1"), older: false, root: Some((root, 3)) };
+        let config = Build { last_read: Some("1"), older: false, start: false, root: Some((root, 3)) };
         assert_eq!(shape(&build(&replies[..3], &config, utc_day)), "R#HH");
         assert_eq!(shape(&build(&replies, &config, utc_day)), "R#HNHH");
     }
@@ -331,6 +340,7 @@ mod tests {
         let items = build(&replies, &Build {
             last_read: None,
             older: false,
+            start: false,
             root: Some((root, 2)),
         }, utc_day);
         assert_eq!(shape(&items), "R#Hc");
@@ -341,17 +351,17 @@ mod tests {
         let t = 10 * DAY;
         let root = said("r", "Mara", t);
         let replies = [root.clone(), said("1", "Dev", t + 5)];
-        let items = build(&replies, &Build { last_read: None, older: false, root: Some((root.clone(), 0)) }, utc_day);
+        let items = build(&replies, &Build { last_read: None, older: false, start: false, root: Some((root.clone(), 0)) }, utc_day);
         assert_eq!(shape(&items), "R#H");
 
         // The parent is not a reply, so the first reply stays a head even from the same person,
         // and the ones after it still group.
         let grouped = [root.clone(), said("1", "Mara", t + 5), said("2", "Mara", t + 6)];
-        let items = build(&grouped, &Build { last_read: None, older: false, root: Some((root.clone(), 2)) }, utc_day);
+        let items = build(&grouped, &Build { last_read: None, older: false, start: false, root: Some((root.clone(), 2)) }, utc_day);
         assert_eq!(shape(&items), "R#Hc");
 
         // Read up through the parent: the new line stays above the replies.
-        let items = build(&grouped, &Build { last_read: Some("r"), older: false, root: Some((root, 2)) }, utc_day);
+        let items = build(&grouped, &Build { last_read: Some("r"), older: false, start: false, root: Some((root, 2)) }, utc_day);
         assert_eq!(shape(&items), "R#NHc");
     }
 
