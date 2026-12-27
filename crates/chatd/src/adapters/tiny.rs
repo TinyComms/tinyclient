@@ -1552,7 +1552,10 @@ fn serve_inbox(ctx: &Context, saved: &Saved, live: &live::Live, inbox: Receiver<
         ctx,
         inbox,
         Duration::from_millis(200),
-        |id| messages::serve(ctx, saved, live, Command::Backfill(id.to_owned())),
+        |id| {
+            messages::serve(ctx, saved, live, Command::Backfill(id.to_owned()));
+            true
+        },
         |command| match command {
             Command::Tiny(ask) => live.ask(ask),
             // A direct call's join is a ring, or an accept when one is already ringing in.

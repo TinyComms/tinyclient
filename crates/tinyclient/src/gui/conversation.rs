@@ -51,7 +51,7 @@ use gpui::{
 use images::Images;
 use pages::PAGE;
 use protocol::{
-    Change, Conversation, ConversationKind, Key, MediaFile, Message, Network, Page, Request, Response, SendState, Special,
+    Change, Conversation, ConversationKind, HistoryCheck, Key, MediaFile, Message, Network, Page, Request, Response, SendState, Special,
     PAGE_LIMIT,
 };
 use rows::Item;
@@ -156,6 +156,16 @@ fn new_message_status_is_silent_until_there_is_an_arrival() {
     assert!(announced_message_words(0).is_empty());
     assert_eq!(announced_message_words(1), "1 new message since opening this conversation");
     assert_eq!(announced_message_words(2), "2 new messages since opening this conversation");
+}
+
+/// Applies one history check state, keeping a running check's original start time. True when
+/// what is drawn changed.
+fn note_history_check(current: &mut Option<(HistoryCheck, Instant)>, check: HistoryCheck, now: Instant) -> bool {
+    if matches!(current, Some((previous, _)) if *previous == check) {
+        return false;
+    }
+    *current = Some((check, now));
+    true
 }
 
 fn answer_detail(answer: &io::Result<Response>) -> String {
@@ -423,6 +433,8 @@ pub struct Pane {
     older_failed: Option<String>,
     /// A newer page, a jump, or the latest page that did not load.
     history_miss: Option<HistoryMiss>,
+    /// Where the network check for the newest messages stands, and when that state began.
+    check: Option<(HistoryCheck, Instant)>,
     /// Refreshes on their way. A change that arrives meanwhile is read once they land.
     refreshing: u32,
     /// Files the pane asked chatd for that are not on disk yet, and not known to have failed.
@@ -705,6 +717,7 @@ impl Pane {
             loading_newer: false,
             older_failed: None,
             history_miss: None,
+            check: None,
             refreshing: 0,
             fetching: HashSet::new(),
             busy: busy::Busy::default(),
@@ -1240,6 +1253,7 @@ impl Pane {
         self.loading_newer = false;
         self.older_failed = None;
         self.history_miss = None;
+        self.check = None;
         self.refreshing = 0;
         self.fetching.clear();
         self.busy.reset();
@@ -1705,6 +1719,21 @@ impl Pane {
         cx.notify();
     }
 
+    /// Asks chatd to check the newest page again without touching what the pane holds or where
+    /// it is scrolled; the page landing and the check's outcome arrive as changes.
+    fn retry_history_check(&mut self, cx: &mut Context<Self>) {
+        let Some(conversation) = self.key().cloned() else {
+            return;
+        };
+        self.check = Some((HistoryCheck::Checking, Instant::now()));
+        let request = Request::Messages { conversation, page: Page::Newest, limit: 1 };
+        cx.spawn(async move |_this, _cx| {
+            let _ = ask_async(request).await;
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Something in this conversation changed: what is on screen is read again.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.open.is_none() || self.is_gated() {
@@ -1920,6 +1949,11 @@ impl Pane {
         };
         match change {
             Change::Messages { conversation } if conversation == key => self.refresh(cx),
+            Change::History { conversation, check } if conversation == key => {
+                if note_history_check(&mut self.check, *check, Instant::now()) {
+                    cx.notify();
+                }
+            }
             Change::Ephemeral { conversation, message } if conversation == key => {
                 if self.ephemeral.len() >= 10 {
                     self.ephemeral.remove(0);
@@ -4177,18 +4211,19 @@ impl Render for Pane {
         .size_0();
         let showing_app_tab = self.is_slack_app() && self.app_tab != AppTab::Messages;
         // Older pages and failed opens already have an inline loading or Retry row.
+        let checking = matches!(self.check, Some((HistoryCheck::Checking, _)));
         let surface = if showing_app_tab || self.open.is_none() || self.older_failed.is_some() || self.history_miss.is_some() {
             busy::Surface::Hidden
         } else if self.items.is_empty() && !self.is_thread() {
             busy::Surface::Blank
-        } else if self.loading_older || self.window.messages.is_empty() {
+        } else if self.loading_older || (self.window.messages.is_empty() && !(self.is_thread() && self.check.is_some())) {
             busy::Surface::Hidden
         } else {
             busy::Surface::History
         };
-        let waiting = self.loading_older || self.loading_newer || self.refreshing > 0
-            || (surface == busy::Surface::History && !self.fetching.is_empty());
-        let verdict = self.busy.present(surface, waiting, Instant::now());
+        let waiting = self.loading_older || self.loading_newer || self.refreshing > 0 || checking;
+        let now = Instant::now();
+        let verdict = self.busy.present(surface, waiting, self.check, now);
         if let Some(wake) = verdict.wake {
             let deadline = Instant::now() + wake;
             if self.busy_timer.is_none_or(|pending| deadline < pending) {
@@ -4205,6 +4240,7 @@ impl Render for Pane {
                 .detach();
             }
         }
+        let check_row = if verdict.note && !showing_app_tab { self.history_check_row(cx) } else { None };
         let busy_mark = verdict.status.map(busy::mark);
         let app_bar = self.app_tabs_bar(cx);
         let pin_bar = self.pin_bar(cx);
@@ -4334,6 +4370,7 @@ impl Render for Pane {
                     .children(busy_mark)
                     .into_any_element()
             })
+            .children(check_row)
             .children((!showing_app_tab).then(|| self.live_call_row(cx)).flatten())
             .children(self.tag_popover_layer(window, cx))
             .children(self.action_layers(window, cx))
@@ -5099,6 +5136,23 @@ mod tests {
         assert_eq!(edited_tip(Some(at)), format!("Edited {}", crate::gui::time::tooltip(at)));
         assert_eq!(revision_line(at, "  hello  "), format!("{} · hello", crate::gui::time::clock(at)));
         assert_eq!(revision_line(at, "   "), format!("{} · (empty)", crate::gui::time::clock(at)));
+    }
+
+    #[test]
+    fn a_history_check_keeps_a_running_start_and_only_reports_a_change() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(1);
+        let mut check = None;
+        assert!(note_history_check(&mut check, HistoryCheck::Checking, t0));
+        assert_eq!(check, Some((HistoryCheck::Checking, t0)));
+        assert!(!note_history_check(&mut check, HistoryCheck::Checking, later));
+        assert_eq!(check, Some((HistoryCheck::Checking, t0)), "a repeated checking keeps its original instant");
+        assert!(note_history_check(&mut check, HistoryCheck::Current, later));
+        assert_eq!(check, Some((HistoryCheck::Current, later)));
+        assert!(!note_history_check(&mut check, HistoryCheck::Current, later + Duration::from_secs(1)));
+        assert!(note_history_check(&mut check, HistoryCheck::Failed, later));
+        assert!(note_history_check(&mut check, HistoryCheck::Checking, later + Duration::from_secs(2)));
+        assert_eq!(check.map(|(_, at)| at), Some(later + Duration::from_secs(2)), "retry starts a new clock");
     }
 
     #[test]

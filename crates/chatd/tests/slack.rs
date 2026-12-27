@@ -8,7 +8,7 @@
 
 use protocol::{
     read_frame, write_frame, AccountKey, Badge, CallSupport, Change, Conversation, ConversationKind,
-    ErrorCode, Group, GroupKind, InboxFilter, Key, Link, MediaKind, MentionKind, Message,
+    ErrorCode, Group, GroupKind, HistoryCheck, InboxFilter, Key, Link, MediaKind, MentionKind, Message,
     MessageKind, Network, Page, Presence, ReactionSet, EmojiScope, Relation, Request, Response, SendState, Style, Watching,
 };
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::handshake::server::{Request as Upgrade, Response as Upgraded};
@@ -108,10 +108,35 @@ fn refused(error: &str) -> Reply {
     ok(json!({"ok": false, "error": error}))
 }
 
+/// Holds one API method's answer until the test has observed what came before it.
+struct Gate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new() })
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.cv.wait(open).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
 struct Fake {
     /// `http://127.0.0.1:port`, which also stands in for `https://files.slack.com`.
     base: String,
     calls: Mutex<Vec<Call>>,
+    gate: Mutex<Option<(String, Arc<Gate>)>>,
     shakes: Mutex<Vec<Shake>>,
     sockets: Mutex<HashMap<String, Sender<String>>>,
     /// Frames chatd sent on its sockets, by token.
@@ -222,6 +247,7 @@ impl Fake {
         let fake = Arc::new(Fake {
             base: format!("http://{}", http.local_addr().unwrap()),
             calls: Mutex::default(),
+            gate: Mutex::default(),
             shakes: Mutex::default(),
             sockets: Mutex::default(),
             heard: Mutex::default(),
@@ -408,6 +434,10 @@ impl Fake {
     }
 
     fn api(&self, call: &Call) -> Reply {
+        let gate = self.gate.lock().unwrap().as_ref().filter(|(method, _)| *method == call.method).map(|(_, gate)| gate.clone());
+        if let Some(gate) = gate {
+            gate.wait();
+        }
         let token = call.token.as_str();
         if self.revoked.lock().unwrap().iter().any(|revoked| revoked == token) {
             return refused("invalid_auth");
@@ -8399,4 +8429,59 @@ fn slack_hide_read_channels_pref_keeps_channel_sections_visible_and_unknown_upda
     let brand_new = rows.iter().find(|row| row.key.id == "C0NEW").expect("#brand-new present in tree");
     assert_eq!(brand_new.updated, 0);
     assert!(!brand_new.quiet, "a channel with unknown updated=0 must not be marked quiet");
+}
+
+fn history_seq(world: &World) -> u64 {
+    match world.ask(Request::Status) {
+        Response::Status { seq, .. } => seq,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn wait_history_check(world: &World, since: &mut u64, conversation: &Key, want: HistoryCheck) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match world.ask(Request::Wait { since: *since }) {
+            Response::Changes { seq, changes, .. } => {
+                *since = seq;
+                if changes.iter().any(|change| *change == Change::History { conversation: conversation.clone(), check: want }) {
+                    return;
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for a history check {want:?}");
+    }
+}
+
+#[test]
+fn opening_a_slack_thread_reports_checking_then_current() {
+    let world = World::start();
+    world.ready();
+    let thread = alpha("C0GEN:[PHONE].000200");
+    let gate = Gate::new();
+    *world.fake.gate.lock().unwrap() = Some(("conversations.replies".to_owned(), gate.clone()));
+    let mut seq = history_seq(&world);
+    let answer = world.ask(Request::Messages { conversation: thread.clone(), page: Page::Newest, limit: 10 });
+    assert!(matches!(answer, Response::Messages { .. }), "{answer:?}");
+    wait_history_check(&world, &mut seq, &thread, HistoryCheck::Checking);
+    gate.release();
+    wait_history_check(&world, &mut seq, &thread, HistoryCheck::Current);
+}
+
+#[test]
+fn opening_a_slack_channel_reports_failed_when_slack_refuses_history() {
+    let world = World::start();
+    world.ready();
+    let channel = alpha("C0RND");
+    world.until("the channel row", || world.conversation(&channel));
+    world.fake.refusing.lock().unwrap().insert("conversations.history".to_owned(), "channel_not_found".to_owned());
+    let gate = Gate::new();
+    *world.fake.gate.lock().unwrap() = Some(("conversations.history".to_owned(), gate.clone()));
+    let mut seq = history_seq(&world);
+    let answer = world.ask(Request::Messages { conversation: channel.clone(), page: Page::Newest, limit: 10 });
+    assert!(matches!(answer, Response::Messages { .. }), "{answer:?}");
+    wait_history_check(&world, &mut seq, &channel, HistoryCheck::Checking);
+    gate.release();
+    wait_history_check(&world, &mut seq, &channel, HistoryCheck::Failed);
 }

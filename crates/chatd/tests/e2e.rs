@@ -460,6 +460,14 @@ fn a_waiting_shell_is_woken_by_a_change_and_not_before() {
     // The shell is told which row to read again, not to read everything.
     assert!(!reset);
     let conversation = key(Network::Slack, "C01");
+    let mut changes = changes;
+    if !changes.contains(&Change::Conversation { conversation: conversation.clone() }) {
+        // The history check was told first and woke the shell before the read landed.
+        let Response::Changes { changes: more, .. } = chatd.ask(Request::Wait { since: after }) else {
+            panic!("not changes");
+        };
+        changes.extend(more);
+    }
     assert!(changes.contains(&Change::Conversation { conversation }), "{changes:?}");
 
     // A shell that outlived a restart, or fell too far behind, is told to start over at once.

@@ -901,13 +901,17 @@ impl Mattermost {
         }
     }
 
-    fn backfill(self: &Arc<Self>, conversation: &str) {
+    fn backfill(self: &Arc<Self>, conversation: &str) -> bool {
         let done = match thread_of(conversation) {
             Some((channel, root)) => self.thread(channel, root),
             None => self.page(conversation, &[]),
         };
-        if let Err(fault) = done {
-            tracing::warn!("chatd: Mattermost: history of a conversation could not be read: {}", fault.words());
+        match done {
+            Ok(_) => true,
+            Err(fault) => {
+                tracing::warn!("chatd: Mattermost: history of a conversation could not be read: {}", fault.words());
+                false
+            }
         }
     }
 

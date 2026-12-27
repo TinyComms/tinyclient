@@ -3700,6 +3700,14 @@ impl Context {
         self.hub.set_upload(self.key(conversation_id), client_id, sent, total);
     }
 
+    /// How the network check for a conversation's newest messages stands. Does nothing for
+    /// networks that do not report it.
+    pub fn history_check(&self, conversation_id: &str, check: protocol::HistoryCheck) {
+        if reports_history(self.account.network) {
+            self.hub.changed(Change::History { conversation: self.key(conversation_id), check });
+        }
+    }
+
     /// The network finished a `SearchPeople`, whether or not it found anyone. Record what it
     /// found through [`Context::people`] first.
     pub fn searched(&self, query: &str) {
@@ -4501,6 +4509,31 @@ const RETRY_CEILING: Duration = Duration::from_secs(900);
 /// How long a fetched history is trusted. The socket keeps it current in between.
 const FRESH: Duration = Duration::from_secs(60);
 
+/// The wait after a failed history fetch before asking again.
+const BACKOFF_START: Duration = Duration::from_secs(2);
+
+fn backoff_wait(previous: Option<Duration>) -> Duration {
+    match previous {
+        None => BACKOFF_START,
+        Some(wait) => wait.saturating_mul(2).min(FRESH),
+    }
+}
+
+fn note_history_fetch(refused: &mut HashMap<String, (Instant, Duration)>, id: &str, read: bool, at: Instant) {
+    if read {
+        refused.remove(id);
+    } else {
+        let wait = backoff_wait(refused.get(id).map(|(_, wait)| *wait));
+        refused.insert(id.to_owned(), (at, wait));
+    }
+}
+
+/// Networks whose adapters report how the check for a conversation's newest messages stands.
+/// Other networks keep their existing behaviour of not reporting it at all.
+pub(crate) fn reports_history(network: Network) -> bool {
+    matches!(network, Network::Slack | Network::Discord | Network::Mattermost)
+}
+
 /// Runs an adapter's commands until it is stopped. What the user is waiting on goes first.
 /// `pace` is the pause after a history fetch, to stay inside the network's rate limit.
 ///
@@ -4514,7 +4547,7 @@ pub(crate) fn serve_commands(
     ctx: &Context,
     inbox: Receiver<Command>,
     pace: Duration,
-    mut backfill: impl FnMut(&str),
+    mut backfill: impl FnMut(&str) -> bool,
     mut other: impl FnMut(Command),
 ) {
     let mut immediate = VecDeque::new();
@@ -4522,6 +4555,7 @@ pub(crate) fn serve_commands(
     let mut background_previews = VecDeque::new();
     let mut background_warm = VecDeque::new();
     let mut fetched: HashMap<String, Instant> = HashMap::new();
+    let mut refused: HashMap<String, (Instant, Duration)> = HashMap::new();
     let mut last_fetch: Option<Instant> = None;
 
     let enqueue = |command: Command,
@@ -4597,6 +4631,15 @@ pub(crate) fn serve_commands(
             None => continue,
         };
         if fetched.get(&id).is_some_and(|at| at.elapsed() < FRESH) {
+            if !is_warm {
+                ctx.history_check(&id, protocol::HistoryCheck::Current);
+            }
+            continue;
+        }
+        if refused.get(&id).is_some_and(|(at, wait)| at.elapsed() < *wait) {
+            if !is_warm {
+                ctx.history_check(&id, protocol::HistoryCheck::Failed);
+            }
             continue;
         }
         if !pace.is_zero() {
@@ -4634,10 +4677,12 @@ pub(crate) fn serve_commands(
                             let urgent_non_backfill = urgent
                                 .iter()
                                 .any(|cmd| !matches!(cmd, Command::Backfill(_)));
+                            let settled = |cid: &str| {
+                                fetched.get(cid).is_some_and(|t| t.elapsed() < FRESH)
+                                    || refused.get(cid).is_some_and(|(at, wait)| at.elapsed() < *wait)
+                            };
                             let urgent_fresh_preempt =
-                                is_warm && !urgent.is_empty() && !urgent.iter().all(|cmd| {
-                                    matches!(cmd, Command::Backfill(cid) if fetched.get(cid).is_some_and(|t| t.elapsed() < FRESH))
-                                });
+                                is_warm && !urgent.is_empty() && !urgent.iter().all(|cmd| matches!(cmd, Command::Backfill(cid) if settled(cid)));
                             if !immediate.is_empty()
                                 || urgent_non_backfill
                                 || urgent_fresh_preempt
@@ -4664,14 +4709,27 @@ pub(crate) fn serve_commands(
                 }
             }
         }
-        if catch_unwind(AssertUnwindSafe(|| backfill(&id))).is_err()
-            && (!ctx.panicked("command") || ctx.pause(PANIC_PAUSE_COMMANDS))
-        {
-            return;
-        }
+        let read = match catch_unwind(AssertUnwindSafe(|| backfill(&id))) {
+            Ok(read) => read,
+            Err(_) => {
+                if !ctx.panicked("command") || ctx.pause(PANIC_PAUSE_COMMANDS) {
+                    if !is_warm {
+                        ctx.history_check(&id, protocol::HistoryCheck::Failed);
+                    }
+                    return;
+                }
+                false
+            }
+        };
         let done = Instant::now();
-        fetched.insert(id, done);
+        if read {
+            fetched.insert(id.clone(), done);
+        }
+        note_history_fetch(&mut refused, &id, read, done);
         last_fetch = Some(done);
+        if !is_warm {
+            ctx.history_check(&id, if read { protocol::HistoryCheck::Current } else { protocol::HistoryCheck::Failed });
+        }
     }
 }
 
@@ -5025,6 +5083,7 @@ pub fn prove_fast_send_pipeline() -> Result<(), String> {
                     if id == "first" {
                         let _ = in_pace.send(());
                     }
+                    true
                 },
                 move |cmd| match cmd {
                     Command::Send { client_id, .. } => {
@@ -5334,6 +5393,7 @@ mod tests {
                     panic!("a bug in the adapter");
                 }
                 lock(&seen).push(id.to_owned());
+                true
             }, |_| {})
         });
         adapter.command(Command::Backfill("bad1".into()));
@@ -5421,6 +5481,7 @@ mod tests {
                     if id == "first" {
                         let _ = in_pace.send(());
                     }
+                    true
                 },
                 move |cmd| match cmd {
                     Command::Send { client_id, .. } => {
@@ -5463,5 +5524,172 @@ mod tests {
         assert!(recorded.len() >= 2, "recorded={recorded:?}");
         assert_eq!(recorded[0], "backfill:first");
         assert_eq!(recorded[1], "send:cid-1", "Send must run ahead of Backfill/Warm/Previews: {recorded:?}");
+    }
+
+    #[test]
+    fn history_failures_back_off_from_two_seconds_doubling_to_sixty() {
+        assert_eq!(backoff_wait(None), Duration::from_secs(2));
+        let mut waits = Vec::new();
+        let mut previous = None;
+        for _ in 0..8 {
+            let wait = backoff_wait(previous);
+            waits.push(wait.as_secs());
+            previous = Some(wait);
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+
+        let mut refused = HashMap::new();
+        let at = Instant::now();
+        note_history_fetch(&mut refused, "c", false, at);
+        assert_eq!(refused.get("c").map(|(_, wait)| *wait), Some(Duration::from_secs(2)));
+        note_history_fetch(&mut refused, "c", false, at + Duration::from_secs(10));
+        assert_eq!(refused.get("c").map(|(_, wait)| *wait), Some(Duration::from_secs(4)));
+        note_history_fetch(&mut refused, "c", true, at + Duration::from_secs(20));
+        assert!(refused.is_empty(), "a success clears the backoff");
+    }
+
+    fn history_changes(hub: &Hub, since: u64) -> (u64, Vec<Change>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (seq, _, changes) = hub.wait(since, Duration::from_millis(50));
+            if !changes.is_empty() {
+                return (seq, changes);
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for a change");
+        }
+    }
+
+    fn history_check(account: &AccountKey, id: &str, check: protocol::HistoryCheck) -> Change {
+        Change::History { conversation: Key::new(account, id), check }
+    }
+
+    #[test]
+    fn serve_commands_reports_history_current_and_failed_and_refetches_only_failures() {
+        let hub = hub();
+        let account = AccountKey { network: Network::Slack, account: "history".into() };
+        let (adapter, ctx, inbox) = local(account.clone(), hub.clone());
+        let calls = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let calls_in = calls.clone();
+        let (ran, ran_rx) = channel();
+        let thread_ctx = ctx.clone();
+        let thread = std::thread::spawn(move || {
+            serve_commands(
+                &thread_ctx,
+                inbox,
+                Duration::ZERO,
+                move |id| {
+                    *lock(&calls_in).entry(id.to_owned()).or_default() += 1;
+                    let _ = ran.send(id.to_owned());
+                    id != "bad"
+                },
+                |_| {},
+            );
+        });
+
+        let seq = hub.seq();
+        adapter.command(Command::Backfill("good".into()));
+        assert_eq!(ran_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "good");
+        let (seq, changes) = history_changes(&hub, seq);
+        assert_eq!(changes, vec![history_check(&account, "good", protocol::HistoryCheck::Current)]);
+
+        adapter.command(Command::Backfill("bad".into()));
+        assert_eq!(ran_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "bad");
+        let (seq, changes) = history_changes(&hub, seq);
+        assert_eq!(changes, vec![history_check(&account, "bad", protocol::HistoryCheck::Failed)]);
+        assert_eq!(lock(&calls).get("bad"), Some(&1));
+
+        // A failure backs off: an immediate retry does not fetch again and reports Failed.
+        adapter.command(Command::Backfill("bad".into()));
+        let (seq, changes) = history_changes(&hub, seq);
+        assert_eq!(changes, vec![history_check(&account, "bad", protocol::HistoryCheck::Failed)]);
+        assert_eq!(lock(&calls).get("bad"), Some(&1), "the backed-off retry did not fetch");
+
+        // A warm ask during the backoff is skipped silently: no fetch and no change.
+        adapter.command(Command::Warm("bad".into()));
+        adapter.command(Command::Backfill("good".into()));
+        let (seq, changes) = history_changes(&hub, seq);
+        assert_eq!(changes, vec![history_check(&account, "good", protocol::HistoryCheck::Current)]);
+        assert_eq!(lock(&calls).get("bad"), Some(&1), "the warmed ask was skipped");
+
+        // After the wait it fetches again.
+        std::thread::sleep(Duration::from_millis(2_100));
+        adapter.command(Command::Backfill("bad".into()));
+        assert_eq!(ran_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "bad");
+        let (seq, changes) = history_changes(&hub, seq);
+        assert_eq!(changes, vec![history_check(&account, "bad", protocol::HistoryCheck::Failed)]);
+        assert_eq!(lock(&calls).get("bad"), Some(&2));
+
+        // A success is fresh: a second open skips the fetch but still reports Current.
+        // (The success above also cleared any backoff for "good".)
+        adapter.command(Command::Backfill("good".into()));
+        let (seq, changes) = history_changes(&hub, seq);
+        assert_eq!(changes, vec![history_check(&account, "good", protocol::HistoryCheck::Current)]);
+        assert_eq!(lock(&calls).get("good"), Some(&1));
+        assert!(ran_rx.try_recv().is_err(), "the fresh backfill was not run");
+
+        // Warm never reports a history check.
+        adapter.command(Command::Warm("warm".into()));
+        assert_eq!(ran_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "warm");
+        let (_, _, changes) = hub.wait(seq, Duration::from_millis(150));
+        assert!(changes.is_empty(), "{changes:?}");
+        drop(adapter);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn serve_commands_reports_history_only_for_networks_that_report_it_and_after_a_panic() {
+        let quiet_hub = hub();
+        let quiet = AccountKey { network: Network::Telegram, account: "quiet".into() };
+        let (adapter, ctx, inbox) = local(quiet.clone(), quiet_hub.clone());
+        let (ran, ran_rx) = channel();
+        let thread_ctx = ctx.clone();
+        let thread = std::thread::spawn(move || {
+            serve_commands(
+                &thread_ctx,
+                inbox,
+                Duration::ZERO,
+                move |id| {
+                    let _ = ran.send(id.to_owned());
+                    true
+                },
+                |_| {},
+            );
+        });
+        let seq = quiet_hub.seq();
+        adapter.command(Command::Backfill("x".into()));
+        assert_eq!(ran_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "x");
+        let (_, _, changes) = quiet_hub.wait(seq, Duration::from_millis(150));
+        assert!(changes.is_empty(), "a non-reporting network emits nothing: {changes:?}");
+        drop(adapter);
+        thread.join().unwrap();
+
+        let hub2 = hub();
+        let account = AccountKey { network: Network::Discord, account: "panic".into() };
+        let (adapter, ctx, inbox) = local(account.clone(), hub2.clone());
+        let thread_ctx = ctx.clone();
+        let thread = std::thread::spawn(move || {
+            serve_commands(
+                &thread_ctx,
+                inbox,
+                Duration::ZERO,
+                |id| {
+                    if id == "boom" {
+                        panic!("a bug in the adapter");
+                    }
+                    true
+                },
+                |_| {},
+            );
+        });
+        let seq = hub2.seq();
+        adapter.command(Command::Backfill("boom".into()));
+        let (seq, changes) = history_changes(&hub2, seq);
+        assert_eq!(changes, vec![history_check(&account, "boom", protocol::HistoryCheck::Failed)]);
+        // A recovered panic leaves the thread serving: a fresh state is reported.
+        adapter.command(Command::Backfill("ok".into()));
+        let (_, changes) = history_changes(&hub2, seq);
+        assert_eq!(changes, vec![history_check(&account, "ok", protocol::HistoryCheck::Current)]);
+        drop(adapter);
+        thread.join().unwrap();
     }
 }

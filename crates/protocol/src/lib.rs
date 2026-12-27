@@ -4834,6 +4834,17 @@ pub enum Change {
     },
     /// Ephemeral. The device transfer on this device, whole.
     Transfer(DeviceTransferState),
+    /// Ephemeral. Where the network check for the conversation's newest messages stands.
+    History { conversation: Key, check: HistoryCheck },
+}
+
+/// How the network check for a conversation's newest messages stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryCheck {
+    Checking,
+    Current,
+    Failed,
 }
 
 impl Change {
@@ -4858,6 +4869,7 @@ impl Change {
             | (Change::Occupants { conversation: a, .. }, Change::Occupants { conversation: b, .. })
             | (Change::Tree { space: a }, Change::Tree { space: b })
             | (Change::Events { space: a }, Change::Events { space: b })
+            | (Change::History { conversation: a, .. }, Change::History { conversation: b, .. })
             | (Change::Presence { person: a, .. }, Change::Presence { person: b, .. }) => a == b,
             (Change::Upload { conversation: a, client_id: x, .. }, Change::Upload { conversation: b, client_id: y, .. }) => {
                 a == b && x == y
@@ -4910,6 +4922,7 @@ impl Change {
                 | Change::Stories { .. }
                 | Change::LiveLocations { .. }
                 | Change::Transfer(_)
+                | Change::History { .. }
         )
     }
 }
@@ -6280,6 +6293,32 @@ mod tests {
         assert!(!typing("a", &[]).same_scope(&Change::Messages { conversation: key("a") }));
         assert!(!Change::Messages { conversation: key("a") }
             .same_scope(&Change::Conversation { conversation: key("a") }));
+        let history = |id: &str, check| Change::History { conversation: key(id), check };
+        assert!(history("a", HistoryCheck::Checking).same_scope(&history("a", HistoryCheck::Current)));
+        assert!(!history("a", HistoryCheck::Checking).same_scope(&history("b", HistoryCheck::Checking)));
+        assert!(!history("a", HistoryCheck::Failed).same_scope(&Change::Messages { conversation: key("a") }));
+    }
+
+    #[test]
+    fn a_history_check_round_trips_through_a_frame() {
+        for (check, word) in [
+            (HistoryCheck::Checking, "checking"),
+            (HistoryCheck::Current, "current"),
+            (HistoryCheck::Failed, "failed"),
+        ] {
+            let change = Change::History {
+                conversation: Key {
+                    network: Network::Slack,
+                    account: "T1".into(),
+                    id: "C1".into(),
+                },
+                check,
+            };
+            let json = serde_json::to_string(&change).unwrap();
+            assert!(json.contains(&format!(r#""what":"history""#)), "{json}");
+            assert!(json.contains(&format!(r#""check":"{word}""#)), "{json}");
+            assert_eq!(serde_json::from_str::<Change>(&json).unwrap(), change);
+        }
     }
 
     #[test]

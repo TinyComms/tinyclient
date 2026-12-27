@@ -7,8 +7,8 @@
 //! real support directory.
 
 use protocol::{
-    read_frame, write_frame, AccountKey, ChatStream, Conversation, ConversationKind, ErrorCode, Group, GroupKind, Key, Link, Message,
-    MessageKind, Network, Page, Request, Response, SignInInput, SignInProblem, SignInStep, Style, Watching,
+    read_frame, write_frame, AccountKey, Change, ChatStream, Conversation, ConversationKind, ErrorCode, Group, GroupKind, HistoryCheck,
+    Key, Link, Message, MessageKind, Network, Page, Request, Response, SignInInput, SignInProblem, SignInStep, Style, Watching,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -41,9 +41,35 @@ struct Call {
     body: Value,
 }
 
+/// Holds one API path's answer until the test has observed what came before it.
+struct Gate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new() })
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.cv.wait(open).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
 struct Fake {
     base: String,
     calls: Mutex<Vec<Call>>,
+    gate: Mutex<Option<(String, Arc<Gate>)>>,
+    fail: Mutex<Option<String>>,
     sockets: Mutex<Vec<Sender<String>>>,
     /// Bearers the websocket was opened with.
     shakes: Mutex<Vec<String>>,
@@ -63,6 +89,8 @@ impl Fake {
         let fake = Arc::new(Fake {
             base: format!("http://{}", listener.local_addr().unwrap()),
             calls: Mutex::new(Vec::new()),
+            gate: Mutex::new(None),
+            fail: Mutex::new(None),
             sockets: Mutex::new(Vec::new()),
             shakes: Mutex::new(Vec::new()),
             read: Mutex::new(Vec::new()),
@@ -140,6 +168,10 @@ impl Fake {
             let _ = stream.write_all(&picture);
             return;
         }
+        let gate = self.gate.lock().unwrap().as_ref().filter(|(path, _)| *path == call.path).map(|(_, gate)| gate.clone());
+        if let Some(gate) = gate {
+            gate.wait();
+        }
         let (status, headers, answer) = self.answer(&call);
         let reason = if status == 200 { "OK" } else { "Error" };
         let body = answer.to_string();
@@ -168,6 +200,9 @@ impl Fake {
     fn answer(&self, call: &Call) -> (u16, Vec<(&'static str, String)>, Value) {
         let ok = |body: Value| (200, Vec::new(), body);
         let path = call.path.strip_prefix("/api/v4").unwrap_or(&call.path);
+        if self.fail.lock().unwrap().as_deref() == Some(path) {
+            return (500, Vec::new(), json!({"id": "api.context.internal", "message": "boom", "status_code": 500}));
+        }
         match (call.method.as_str(), path) {
             ("GET", "/system/ping") => return ok(json!({"status": "OK"})),
             ("POST", "/users/login") => return self.login(&call.body),
@@ -1072,4 +1107,58 @@ impl World {
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn history_seq(world: &World) -> u64 {
+    match world.ask(Request::Status) {
+        Response::Status { seq, .. } => seq,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn wait_history_check(world: &World, since: &mut u64, conversation: &Key, want: HistoryCheck) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match world.ask(Request::Wait { since: *since }) {
+            Response::Changes { seq, changes, .. } => {
+                *since = seq;
+                if changes.iter().any(|change| *change == Change::History { conversation: conversation.clone(), check: want }) {
+                    return;
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for a history check {want:?}");
+    }
+}
+
+#[test]
+fn opening_a_mattermost_thread_reports_checking_then_current() {
+    let world = World::start();
+    world.ready();
+    let thread = world.key("c_town:p1");
+    let gate = Gate::new();
+    *world.fake.gate.lock().unwrap() = Some(("/api/v4/posts/p1/thread".to_owned(), gate.clone()));
+    let mut seq = history_seq(&world);
+    let answer = world.ask(Request::Messages { conversation: thread.clone(), page: Page::Newest, limit: 10 });
+    assert!(matches!(answer, Response::Messages { .. }), "{answer:?}");
+    wait_history_check(&world, &mut seq, &thread, HistoryCheck::Checking);
+    gate.release();
+    wait_history_check(&world, &mut seq, &thread, HistoryCheck::Current);
+}
+
+#[test]
+fn opening_a_mattermost_channel_reports_failed_when_the_server_errors() {
+    let world = World::start();
+    world.ready();
+    let channel = world.key("c_town");
+    *world.fake.fail.lock().unwrap() = Some("/channels/c_town/posts".to_owned());
+    let gate = Gate::new();
+    *world.fake.gate.lock().unwrap() = Some(("/api/v4/channels/c_town/posts".to_owned(), gate.clone()));
+    let mut seq = history_seq(&world);
+    let answer = world.ask(Request::Messages { conversation: channel.clone(), page: Page::Newest, limit: 10 });
+    assert!(matches!(answer, Response::Messages { .. }), "{answer:?}");
+    wait_history_check(&world, &mut seq, &channel, HistoryCheck::Checking);
+    gate.release();
+    wait_history_check(&world, &mut seq, &channel, HistoryCheck::Failed);
 }

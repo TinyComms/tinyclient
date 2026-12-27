@@ -861,7 +861,7 @@ mod tests {
 #[cfg(all(test, feature = "gui-shot"))]
 mod interaction_tests {
     use super::*;
-    use gpui::{list, Context, FocusHandle, ListAlignment, Render, TestApp};
+    use gpui::{list, Context, FocusHandle, ListAlignment, ListOffset, Render, TestApp};
     use std::{cell::Cell, rc::Rc};
 
     struct Page {
@@ -1621,5 +1621,90 @@ mod interaction_tests {
             assert!(page.scroll.max_offset().x > px(0.));
             assert_eq!(page.scroll.max_offset().y, px(0.));
         });
+    }
+
+    struct ShrinkingPage {
+        list: ListState,
+        notice: Rc<Cell<bool>>,
+    }
+    impl Render for ShrinkingPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let notice = self.notice.get();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div().flex_1().min_h_0().child(
+                        scroll_frame(
+                            "shrinking-list",
+                            self.list.clone(),
+                            list(self.list.clone(), |ix, _, _| {
+                                div().id(ix).h(px(40.)).into_any_element()
+                            })
+                            .size_full(),
+                        )
+                        .keyboard(false),
+                    ),
+                )
+                .when(notice, |page| page.child(div().id("notice-row").flex_none().h(px(36.))))
+        }
+    }
+
+    #[test]
+    fn a_bottom_pinned_list_stays_at_its_end_when_an_in_flow_row_shrinks_the_viewport() {
+        let mut app = TestApp::new();
+        let notice = Rc::new(Cell::new(false));
+        let list = ListState::new(100, ListAlignment::Bottom, px(200.)).measure_all();
+        let mut window = app.open_window(|_, _| ShrinkingPage {
+            list: list.clone(),
+            notice: notice.clone(),
+        });
+        window.draw();
+        let (before_height, before_end, before_offset, before_max) = window.read(|page, _| {
+            (
+                page.list.viewport_bounds().size.height,
+                page.list.is_scrolled_to_end(),
+                page.list.scroll_px_offset_for_scrollbar().y,
+                page.list.max_offset_for_scrollbar().y,
+            )
+        });
+        assert_eq!(before_end, Some(true));
+        assert_eq!(before_offset, -before_max, "pinned to the newest row");
+
+        window.update(|page, _, cx| {
+            page.notice.set(true);
+            cx.notify();
+        });
+        window.draw();
+        let (after_height, after_end, after_offset, after_max) = window.read(|page, _| {
+            (
+                page.list.viewport_bounds().size.height,
+                page.list.is_scrolled_to_end(),
+                page.list.scroll_px_offset_for_scrollbar().y,
+                page.list.max_offset_for_scrollbar().y,
+            )
+        });
+        assert_eq!(before_height - after_height, px(36.), "the row takes its height from the list");
+        assert_eq!(after_max - before_max, px(36.), "the whole extra height is at the bottom");
+        assert_eq!(after_end, Some(true), "a pinned reader stays at the end");
+        assert_eq!(after_offset, -after_max, "the newest row stays wholly visible at the end");
+
+        // A reader scrolled up keeps the same row at the top when the row appears.
+        window.update(|page, _, cx| {
+            page.notice.set(false);
+            page.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: px(8.) });
+            cx.notify();
+        });
+        window.draw();
+        let top_before = window.read(|page, _| page.list.logical_scroll_top());
+        window.update(|page, _, cx| {
+            page.notice.set(true);
+            cx.notify();
+        });
+        window.draw();
+        let top_after = window.read(|page, _| page.list.logical_scroll_top());
+        assert_eq!((top_after.item_ix, top_after.offset_in_item), (top_before.item_ix, top_before.offset_in_item));
+        assert_eq!(top_after.item_ix, 20);
     }
 }

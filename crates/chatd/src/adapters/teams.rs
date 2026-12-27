@@ -994,7 +994,10 @@ impl Teams {
                 &cmd_teams.ctx,
                 cmd_rx,
                 PACE,
-                |id| cmd_teams.report(cmd_teams.backfill(id).map_err(Failure::from)),
+                |id| {
+                    cmd_teams.report(cmd_teams.backfill(id).map_err(Failure::from));
+                    true
+                },
                 |command| cmd_teams.serve(command),
             );
         });

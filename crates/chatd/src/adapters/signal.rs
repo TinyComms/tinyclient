@@ -1750,7 +1750,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                 cmd_rx,
                 PACE,
                 // Signal keeps no history on its servers: what is stored is all there is.
-                |_| {},
+                |_| true,
                 |command| match (account(), command) {
                     (Some(account), command) => serve(&account, command),
                     (None, Command::SignOut(reply)) => {

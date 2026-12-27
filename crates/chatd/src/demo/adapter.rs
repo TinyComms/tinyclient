@@ -62,7 +62,7 @@ pub fn start(account: AccountKey, hub: Arc<Hub>, me: Who) -> std::io::Result<Ada
             call: Mutex::new(None),
             cancelled: Mutex::new(HashSet::new()),
         });
-        adapters::serve_commands(&ctx, inbox, Duration::ZERO, |_| {}, |command| Demo::serve(&demo, command));
+        adapters::serve_commands(&ctx, inbox, Duration::ZERO, |_| true, |command| Demo::serve(&demo, command));
     })?;
     Ok(adapter)
 }
