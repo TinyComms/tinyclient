@@ -19,7 +19,8 @@ use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, Focusable, Mou
 use protocol::{Call, CallState, CallSupport, Content, Conversation, ConversationKind, TinyCommunity, TinyMember, TinyRoom, TinySeat, TINY_FEATURE_DIRECT_CALLS};
 use std::rc::Rc;
 
-pub(in crate::gui) const MEMBERS_WIDTH: f32 = 248.;
+/// With the ground after its sheet.
+pub(in crate::gui) const MEMBERS_WIDTH: f32 = 264.;
 
 /// How many direct conversations are shown before "Show all".
 const DIRECT_CAP: usize = 5;
@@ -219,15 +220,11 @@ impl Shell {
             // The window's own buttons sit over this strip's right end: a hairline keeps the title
             // off them, as the pane's top bar does.
             .when(chrome::end_pad(End::Right, 12.) > 12., |strip| strip.child(div().flex_none().w(px(1.)).h(px(16.)).bg(theme::hairline())));
-        Some(
-            div()
+        let page = div()
                 .relative()
-                .w(px(width))
-                .h_full()
-                .flex_none()
+                .size_full()
                 .flex()
                 .flex_col()
-                .when(!replaces, |drawer| drawer.border_l_1().border_color(theme::hairline()))
                 .child(strip)
                 .child(
                     div()
@@ -244,9 +241,8 @@ impl Shell {
                         .top_0()
                         .left_0()
                         .size_full(),
-                )
-                .into_any_element(),
-        )
+                );
+        Some(div().w(px(width)).h_full().flex_none().child(if phone { page } else { crate::gui::layout::sheet(page) }).into_any_element())
     }
 
     /// Direct messages of this server, newest first: the header with its New button, the rows, and

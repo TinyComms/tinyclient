@@ -302,7 +302,9 @@ fn narrow(window: f32, rail: f32, sidebar: f32, hidden: bool, right: f32) -> boo
 /// The conversation region's width as drawn, for what its strip can hold.
 fn center_width(window: f32, plan: &Plan, rail: f32) -> f32 {
     let beside = plan.right.filter(|(_, replaces)| !replaces).map_or(0., |(width, _)| width);
-    (window - rail - plan.sidebar.unwrap_or(0.) - beside).max(0.)
+    let nav = rail + plan.sidebar.unwrap_or(0.);
+    let ground = if phone(window) { 0. } else if nav > 0. { theme::SHEET_GAP } else { 2. * theme::SHEET_GAP };
+    (window - nav - beside - ground).max(0.)
 }
 
 /// Decides whether the Tiny right drawer (`People`: DMs + Members) sits beside the center pane,
@@ -769,19 +771,16 @@ impl Shell {
             .border_color(theme::hairline())
             .child(row);
         let resizable = !replaces;
+        // No fill of its own: it lies on its sheet, whose rounded corners a fill would cover (GPUI
+        // clips to rectangles).
+        let page = div().size_full().flex().flex_col().child(strip).child(div().flex_1().min_h_0().child((pane.body)(self, window, cx)));
         Some(
             div()
                 .relative()
                 .w(px(width))
                 .h_full()
                 .flex_none()
-                .flex()
-                .flex_col()
-                // No fill of its own: it sits on the content layer, whose rounded corner a fill
-                // would cover (GPUI clips to rectangles).
-                .when(!replaces, |pane| pane.border_l_1().border_color(theme::hairline()))
-                .child(strip)
-                .child(div().flex_1().min_h_0().child((pane.body)(self, window, cx)))
+                .child(if super::phone::active() { page } else { sheet(page) })
                 .when(resizable, |pane| pane.child(self.resize_handle(Edge::Right, cx))),
         )
     }
@@ -2427,7 +2426,7 @@ impl Render for Shell {
                 .on_action(|_: &super::AddAccount, _, _| {})
                 .on_key_down(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                 .child(cover);
-            return if phone_form && super::phone::HANDHELD { locked_root } else { locked_root.children(window_chrome(window)) };
+            return if phone_form && super::phone::HANDHELD { locked_root } else { locked_root.children(window_chrome(window, 0.)) };
         }
         let root = self
             .keys(div(), cx)
@@ -2507,7 +2506,7 @@ impl Render for Shell {
                 return if super::phone::HANDHELD {
                     first
                 } else {
-                    first.children(window_chrome(window))
+                    first.children(window_chrome(window, 0.))
                 };
             }
             chrome::clear_end();
@@ -2532,7 +2531,7 @@ impl Render for Shell {
                 .children(self.streamer_mark(window, cx));
         }
         if self.snapshot.is_some() && snapshot.signed_in().is_empty() && settled {
-            return root.child(self.first_run(snapshot, cx)).children(window_chrome(window)).children(self.streamer_mark(window, cx));
+            return root.child(self.first_run(snapshot, cx)).children(window_chrome(window, 0.)).children(self.streamer_mark(window, cx));
         }
 
         let state = &self.layout_state;
@@ -2602,14 +2601,10 @@ impl Render for Shell {
         } else {
             plan.sidebar.unwrap_or(state.sidebar_width)
         };
-        // The content layer: one sheet over the navigation surface, under the conversation and
-        // whatever stands beside it, its top-left corner rounded where navigation is beside it.
-        // The sheet and its edge are drawn behind and over the panes instead of around them, so
-        // they take no room: the strips stay level with the sidebar's and the window's buttons.
+        // Navigation sits on the ground; the conversation, and whatever stands beside it, is each
+        // a sheet lying on it. Navigation starts where the sheets do, so every strip is level.
         let nav = rail + overview + plan.sidebar.unwrap_or(0.);
-        let sheet = || {
-            div().absolute().top_0().right_0().bottom_0().left(px(nav)).when(nav > 0., |sheet| sheet.rounded_tl(px(theme::R_FLOAT)))
-        };
+        let drop = if list_alone { 0. } else { theme::SHEET_GAP };
         let main_row = div()
             .relative()
             .flex_1()
@@ -2617,7 +2612,6 @@ impl Render for Shell {
             .w_full()
             .flex()
             .bg(theme::sidebar())
-            .when(!list_alone, |row| row.child(sheet().bg(theme::canvas())))
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -2628,10 +2622,10 @@ impl Render for Shell {
                 .absolute()
                 .inset_0(),
             )
-            .when(rail > 0., |row| row.child(self.rail(snapshot, window, cx)))
-            .when(overview > 0., |row| row.child(self.discord_overview(snapshot, overview, window, cx)))
+            .when(rail > 0., |row| row.child(self.rail(snapshot, window, cx).pt(px(drop))))
+            .when(overview > 0., |row| row.child(self.discord_overview(snapshot, overview, window, cx).pt(px(drop))))
             .children(plan.sidebar.map(|width| {
-                self.sidebar(snapshot, width, window, cx).child(self.resize_handle(Edge::Sidebar, cx))
+                self.sidebar(snapshot, width, window, cx).pt(px(drop)).child(self.resize_handle(Edge::Sidebar, cx))
             }))
             .when(list_alone, |row| {
                 // A narrow window has no pane beside the list. Tiny draws its people in the
@@ -2651,11 +2645,10 @@ impl Render for Shell {
                     (None, None) if self.sidebar_state.mode.network().is_some() => self.network_home(snapshot, window, cx),
                     (None, None) => self.nothing_open(window, cx),
                 };
-                row.child(div().flex_1().min_w_0().h_full().child(pane))
+                row.child(div().flex_1().min_w_0().h_full().when(nav == 0., |place| place.pl(px(theme::SHEET_GAP))).child(sheet(pane)))
             })
             .children(plan.right.and_then(|(width, replaces)| self.right_pane(width, replaces, window, cx)))
             .children(tiny_drawer.and_then(|(width, replaces)| self.tiny_members_drawer(width, replaces, window, cx)))
-            .when(!list_alone && nav > 0., |row| row.child(sheet().border_t_1().border_l_1().border_color(theme::hairline())))
             .when(floating, |row| {
                 row.child(
                     deferred(
@@ -2720,13 +2713,29 @@ impl Render for Shell {
             .children(self.meeting_layer(window, cx))
             .children(self.story_viewer_layer(window, cx))
             .children(self.toast_layer(width, cx))
-            .children(window_chrome(window))
+            // Level with the sheets' strips, or with a page that covers the window.
+            .children(window_chrome(window, if list_alone || self.tiny_state.settings.is_some() { 0. } else { theme::SHEET_GAP }))
             .children(self.floating(cx))
             .children(self.streamer_mark(window, cx));
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let desktop = desktop.children(self.phone_share_layer(window, cx));
         desktop
     }
+}
+
+/// One pane lying on the window's ground, with the ground showing over, under and after it. Its
+/// edge is drawn over what it holds, so it takes no room.
+pub(super) fn sheet(content: impl IntoElement) -> Div {
+    div().size_full().py(px(theme::SHEET_GAP)).pr(px(theme::SHEET_GAP)).child(
+        div()
+            .relative()
+            .size_full()
+            .rounded(px(theme::R_SHEET))
+            .bg(theme::canvas())
+            .shadow(theme::shadow_sheet())
+            .child(content)
+            .child(div().absolute().inset_0().rounded(px(theme::R_SHEET)).border_1().border_color(theme::hairline())),
+    )
 }
 
 impl Shell {
@@ -2968,13 +2977,13 @@ pub(in crate::gui) fn locked_window(window: &Window) -> AnyElement {
                 .child(div().type_title().child("tinyclient is locked"))
                 .child(div().type_small().text_color(theme::text_soft()).child("Unlock it in the main window.")),
         )
-        .children(chrome::buttons(window, |_, window, _| window.remove_window()))
+        .children(chrome::buttons(window, 0., |_, window, _| window.remove_window()))
         .into_any_element()
 }
 
-fn window_chrome(window: &Window) -> impl Iterator<Item = AnyElement> {
+fn window_chrome(window: &Window, drop: f32) -> impl Iterator<Item = AnyElement> {
     let edges = chrome::edges(window).map(IntoElement::into_any_element);
-    let buttons = chrome::buttons(window, |_, _, cx: &mut App| super::app::menubar::close_window(cx));
+    let buttons = chrome::buttons(window, drop, |_, _, cx: &mut App| super::app::menubar::close_window(cx));
     edges.into_iter().chain(buttons)
 }
 

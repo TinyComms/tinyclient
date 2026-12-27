@@ -146,12 +146,8 @@ impl ThemeId {
 
     pub const fn default_accent(self) -> Accent {
         match self {
-            ThemeId::Graphite | ThemeId::Paper | ThemeId::Midnight => Accent::Blue,
-            ThemeId::Nord => Accent::Teal,
-            ThemeId::Mocha => Accent::Violet,
-            ThemeId::Stone => Accent::Amber,
-            ThemeId::Dusk => Accent::Rose,
-            ThemeId::Forest => Accent::Emerald,
+            // The logo's blue on every one: a theme is the light in the room, not another brand.
+            ThemeId::Graphite | ThemeId::Paper | ThemeId::Midnight | ThemeId::Nord | ThemeId::Mocha | ThemeId::Stone | ThemeId::Dusk | ThemeId::Forest => Accent::Blue,
         }
     }
 
@@ -643,12 +639,12 @@ pub struct SyntaxPalette {
 const BASE_STD: [ThemeBase; 8] = [
     // 0: Graphite (Default Dark)
     ThemeBase {
-        rail: 0x121315,
-        sidebar: 0x121315,
-        canvas: 0x18191c,
-        raised: 0x1f2023,
-        overlay: 0x25262a,
-        tooltip: 0x2c2d32,
+        rail: 0x0b0d11,
+        sidebar: 0x0b0d11,
+        canvas: 0x161a21,
+        raised: 0x222831,
+        overlay: 0x262c36,
+        tooltip: 0x323a46,
         scrim: 0x00000080,
         hairline: 0xffffff14,
         border: 0xffffff24,
@@ -664,15 +660,15 @@ const BASE_STD: [ThemeBase; 8] = [
         switch_off: 0xffffff59,
         switch_knob: 0xffffff,
         code_inline: 0xffffff14,
-        float_hover: 0x303136,
-        spoiler: 0x3a3b42,
-        text: 0xedeef0,
-        text_soft: 0xa8abb3,
-        text_faint: 0x9095a0,
+        float_hover: 0x343c49,
+        spoiler: 0x3c4553,
+        text: 0xeef1f5,
+        text_soft: 0xb0b8c4,
+        text_faint: 0x939daa,
         text_disabled: 0x53565e,
         scrollbar: 0xffffff33,
         scrollbar_hover: 0xffffff5c,
-        positive: 0x3fbf7a,
+        positive: 0x46c484,
         warning: 0xe0a63a,
         danger: 0xf0655d,
         danger_fill: 0xd13f3f,
@@ -680,10 +676,10 @@ const BASE_STD: [ThemeBase; 8] = [
     },
     // 1: Paper (Default Light)
     ThemeBase {
-        rail: 0xf3f4f6,
-        sidebar: 0xf3f4f6,
+        rail: 0xe9ecf1,
+        sidebar: 0xe9ecf1,
         canvas: 0xffffff,
-        raised: 0xf4f5f7,
+        raised: 0xf1f3f7,
         overlay: 0xffffff,
         tooltip: 0xecedf0,
         scrim: 0x00000059,
@@ -719,10 +715,10 @@ const BASE_STD: [ThemeBase; 8] = [
     ThemeBase {
         rail: 0x000000,
         sidebar: 0x000000,
-        canvas: 0x07080a,
-        raised: 0x111216,
-        overlay: 0x181a20,
-        tooltip: 0x20232b,
+        canvas: 0x0c0e12,
+        raised: 0x171a20,
+        overlay: 0x1c2027,
+        tooltip: 0x262b34,
         scrim: 0x000000a6,
         hairline: 0xffffff1a,
         border: 0xffffff29,
@@ -738,7 +734,7 @@ const BASE_STD: [ThemeBase; 8] = [
         switch_off: 0xffffff59,
         switch_knob: 0xffffff,
         code_inline: 0xffffff1a,
-        float_hover: 0x262932,
+        float_hover: 0x2b303a,
         spoiler: 0x2d313c,
         text: 0xf4f5f7,
         text_soft: 0xa8adb8,
@@ -754,11 +750,11 @@ const BASE_STD: [ThemeBase; 8] = [
     },
     // 3: Nord (Arctic Slate)
     ThemeBase {
-        rail: 0x21262f,
-        sidebar: 0x21262f,
-        canvas: 0x272d38,
-        raised: 0x2f3643,
-        overlay: 0x363e4d,
+        rail: 0x1b2028,
+        sidebar: 0x1b2028,
+        canvas: 0x29303c,
+        raised: 0x343c4a,
+        overlay: 0x38414f,
         tooltip: 0x3d4657,
         scrim: 0x0f121899,
         hairline: 0xe5e9f017,
@@ -791,11 +787,11 @@ const BASE_STD: [ThemeBase; 8] = [
     },
     // 4: Catppuccin Mocha
     ThemeBase {
-        rail: 0x181825,
-        sidebar: 0x181825,
+        rail: 0x11111b,
+        sidebar: 0x11111b,
         canvas: 0x1e1e2e,
-        raised: 0x262638,
-        overlay: 0x2e2f44,
+        raised: 0x292a3e,
+        overlay: 0x2f3045,
         tooltip: 0x36374f,
         scrim: 0x0d0d1699,
         hairline: 0xcdd6f417,
@@ -828,10 +824,10 @@ const BASE_STD: [ThemeBase; 8] = [
     },
     // 5: Warm Stone (Sepia Light)
     ThemeBase {
-        rail: 0xeeeae1,
-        sidebar: 0xeeeae1,
-        canvas: 0xf8f5ef,
-        raised: 0xefebe2,
+        rail: 0xe5dfd3,
+        sidebar: 0xe5dfd3,
+        canvas: 0xfbf9f4,
+        raised: 0xf1ede4,
         overlay: 0xfcfaf6,
         tooltip: 0xe7e2d7,
         scrim: 0x1d191459,
@@ -865,11 +861,11 @@ const BASE_STD: [ThemeBase; 8] = [
     },
     // 6: Dusk (Rosé Pine)
     ThemeBase {
-        rail: 0x161420,
-        sidebar: 0x161420,
-        canvas: 0x1c1a28,
-        raised: 0x242134,
-        overlay: 0x2c2840,
+        rail: 0x0f0d17,
+        sidebar: 0x0f0d17,
+        canvas: 0x1c1929,
+        raised: 0x29253a,
+        overlay: 0x2e2a42,
         tooltip: 0x342f4a,
         scrim: 0x0b0a1299,
         hairline: 0xe0def417,
@@ -902,11 +898,11 @@ const BASE_STD: [ThemeBase; 8] = [
     },
     // 7: Forest (Deep Pine Slate)
     ThemeBase {
-        rail: 0x101613,
-        sidebar: 0x101613,
+        rail: 0x0a0f0c,
+        sidebar: 0x0a0f0c,
         canvas: 0x151d19,
-        raised: 0x1c2621,
-        overlay: 0x232f29,
+        raised: 0x1f2b25,
+        overlay: 0x25322b,
         tooltip: 0x2b3932,
         scrim: 0x070b0999,
         hairline: 0xe2efe717,
@@ -1410,6 +1406,15 @@ fn with_alpha(rgb24: u32, alpha: u8) -> Rgba {
 pub fn rail() -> Rgba { rgb(base().rail) }
 pub fn sidebar() -> Rgba { rgb(base().sidebar) }
 pub fn canvas() -> Rgba { rgb(base().canvas) }
+/// The ground shows this wide around a sheet: the conversation, and whatever stands beside it.
+pub const SHEET_GAP: f32 = 8.;
+/// What lifts a sheet off the ground.
+pub fn shadow_sheet() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow { color: hsla(0., 0., 0., shadow_alpha(0.5)).into(), offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: false },
+        BoxShadow { color: hsla(0., 0., 0., shadow_alpha(0.35)).into(), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false },
+    ]
+}
 /// Behind the right pane and the People drawer: the content layer they share with the
 /// conversation, and on a phone the page they are.
 pub fn pane() -> Rgba { if crate::gui::phone::active() { sidebar() } else { canvas() } }
@@ -1733,6 +1738,8 @@ pub const R_CONTROL: f32 = 6.;
 pub const R_CARD: f32 = 8.;
 /// Floating containers and the composer.
 pub const R_FLOAT: f32 = 10.;
+/// A pane on the window's ground, and the composer's card.
+pub const R_SHEET: f32 = 14.;
 pub const R_MODAL: f32 = 12.;
 
 // Density.
@@ -1759,7 +1766,7 @@ pub const BANNER: f32 = 32.;
 /// Every overlay keeps this far from each window edge.
 pub const EDGE: f32 = 8.;
 
-/// ⌘+ / ⌘−: −1 … +3 steps, 0 by default. Each step adds 1 to every type size and line height,
+/// ⌘+ / ⌘−: −1 … +3 steps, 0 by default. Each step grows every type size and line height by 5.5%,
 /// 2 to 28 and 36 rows and 4 to 48 rows; strips, icons, avatars, radii and spacing stay.
 // One window, one value, read on every type call: a global is the cheapest honest home.
 static TEXT_STEP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -1808,17 +1815,15 @@ pub fn line(height: f32) -> gpui::Pixels {
     sized(height)
 }
 
-/// The avatar of a conversation row: 32, or 28 when compact.
+/// The avatar of a conversation row: 34, or 28 when compact, growing with the row's text.
 pub fn row_avatar() -> f32 {
-    if compact() {
-        28.
-    } else {
-        32.
-    }
+    let base = if compact() { 28. } else { 34. };
+    base + 2. * text_step().max(0) as f32
 }
 
+/// Every size grows by the same share, so a title stays as far above a time as it was drawn.
 pub fn sized(size: f32) -> gpui::Pixels {
-    let base = size + text_step() as f32;
+    let base = (size * (1. + 0.055 * text_step() as f32)).round();
     if phone() {
         px((base * phone_tokens::type_factor() * 2.).round() / 2.)
     } else {
@@ -1835,9 +1840,9 @@ pub trait Type: Styled + Sized {
     fn type_headline(self) -> Self {
         self.text_size(sized(20.)).line_height(sized(26.)).font_weight(SEMIBOLD)
     }
-    /// 16 / 22, 600: pane, modal and empty-state titles.
+    /// 17 / 22, 600: pane, modal and empty-state titles.
     fn type_title(self) -> Self {
-        self.text_size(sized(16.)).line_height(sized(22.)).font_weight(SEMIBOLD)
+        self.text_size(sized(17.)).line_height(sized(22.)).font_weight(SEMIBOLD)
     }
     /// 14 / 20: message body and sender name, nothing else.
     fn type_body(self) -> Self {
@@ -1955,6 +1960,14 @@ pub fn tint(index: usize) -> (Hsla, Hsla) {
     } else {
         (hsla(hue, 0.30, 0.22, 1.), hsla(hue, 0.70, 0.82, 1.))
     }
+}
+
+/// The ink a person's name is written in where no role colours it: their avatar's hue, at one
+/// lightness, so nobody is louder than anyone else.
+pub fn person_ink(index: usize) -> Rgba {
+    const DARK: [u32; 8] = [0xefa894, 0xe2b27c, 0xb9c47e, 0x86cda4, 0x7fcad0, 0x96bdf0, 0xbdb1f2, 0xe6a6cc];
+    const LIGHT: [u32; 8] = [0x9c3b22, 0x7d4e0c, 0x55600c, 0x1a6b40, 0x0f6470, 0x255c9e, 0x5b45b0, 0x97306f];
+    rgb(if is_light() { LIGHT } else { DARK }[index % 8])
 }
 
 /// A color the network packs itself (a Telegram topic's `icon_color`): its hue drawn as the

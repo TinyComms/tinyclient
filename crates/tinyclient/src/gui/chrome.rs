@@ -130,15 +130,16 @@ fn clear(width: f32, pad: f32) -> f32 {
 
 /// The buttons, over the top-right corner, painted after everything else: the image viewer
 /// covers the window and they stay on it. `close` is what the platform's own close button
-/// would do to this window.
-pub fn buttons(window: &Window, close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Option<AnyElement> {
+/// would do to this window. `drop`: how far below the window's top the strip under them starts.
+pub fn buttons(window: &Window, drop: f32, close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Option<AnyElement> {
     let style = style(window);
     if style == Style::Platform {
         return None;
     }
     let maximized = window.is_maximized();
     let row = div().absolute().top_0().right_0().flex().occlude();
-    let row = row.h(px(TOP_BAR));
+    // Up to the corner whatever the drop: thrown there, the pointer still closes the window.
+    let row = row.h(px(TOP_BAR + 2. * drop));
     let row = match style {
         Style::Linux => row.pr(px(ROUND_MARGIN)).items_center().gap(px(ROUND_GAP)),
         _ => row,
@@ -158,7 +159,7 @@ pub fn buttons(window: &Window, close: impl Fn(&ClickEvent, &mut Window, &mut Ap
         };
         let face = div().id(id).flex().items_center().justify_center().occlude();
         match style {
-            Style::Windows => windows_button(face, button, icon),
+            Style::Windows => windows_button(face, button, icon, drop > 0.),
             _ => linux_button(face, button, icon)
                 .when(button == Button::Close, |face| face.when_some(close.take(), |face, close| face.on_click(close))),
         }
@@ -168,7 +169,7 @@ pub fn buttons(window: &Window, close: impl Fn(&ClickEvent, &mut Window, &mut Ap
 
 /// Windows presses it: a press on a `WindowControlArea` is the caption's own, so the window
 /// gets Snap layouts on maximize and closes through `on_window_should_close`.
-fn windows_button(face: Stateful<Div>, button: Button, icon: &'static str) -> Stateful<Div> {
+fn windows_button(face: Stateful<Div>, button: Button, icon: &'static str, inset: bool) -> Stateful<Div> {
     let area = match button {
         Button::Minimize => WindowControlArea::Min,
         Button::Maximize => WindowControlArea::Max,
@@ -202,13 +203,14 @@ fn windows_button(face: Stateful<Div>, button: Button, icon: &'static str) -> St
     } else {
         glyph(icon, 14., theme::text_soft()).into_any_element()
     };
-    face.w(px(CAPTION))
-        .h_full()
-        .window_control_area(area)
-        .when(button == Button::Close, |face| face.group("win-close"))
-        .hover(|style| style.bg(hover))
-        .active(|style| style.bg(pressed))
-        .child(mark)
+    let face = face.w(px(CAPTION)).h_full().window_control_area(area).when(button == Button::Close, |face| face.group("win-close"));
+    if inset {
+        // Over a sheet, whose corner is round: the fill is a round box in the button.
+        return face.when(button != Button::Close, |face| face.group("win-button")).child(
+            div().w(px(36.)).h(px(32.)).rounded(px(theme::R_CARD)).flex().items_center().justify_center().group_hover(if button == Button::Close { "win-close" } else { "win-button" }, move |style| style.bg(hover)).child(mark),
+        );
+    }
+    face.hover(|style| style.bg(hover)).active(|style| style.bg(pressed)).child(mark)
 }
 
 /// GNOME's round buttons. The compositor knows nothing of them, so a click does the work;

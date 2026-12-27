@@ -343,7 +343,7 @@ pub struct State {
     e2ee_status: Option<(AccountKey, protocol::E2eeStatus)>,
 
     /// Server Settings, while open.
-    settings: Option<settings::Overlay>,
+    pub(in crate::gui) settings: Option<settings::Overlay>,
     settings_fields: settings::Fields,
     /// First-run setup, for owners, and the form Server Settings › Privacy shares with it.
     setup: setup::State,
