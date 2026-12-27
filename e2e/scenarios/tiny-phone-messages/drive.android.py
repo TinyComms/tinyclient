@@ -37,7 +37,7 @@ def main():
     tap(32 * density, 331 * density)
     channels = screen("02-channels.png", "Open Premier on its channels", lambda f: difference(inbox, f) > 5)
 
-    tap(238 * density, 120 * density)
+    tap(215 * density, 120 * density)
     messages = screen("03-messages.png", "Messages lists the server's direct messages", lambda f: difference(channels, f) > 4)
     tap(238 * density, 292 * density)
     screen("04-chat.png", "A tap opens the conversation", lambda f: difference(messages, f) > 6)
@@ -50,7 +50,7 @@ def main():
 
     tap(width - 26 * density, 70 * density)
     people = screen("08-people.png", "Open People from the header", lambda f: difference(channels, f) > 4)
-    tap(130 * density, 675 * density)
+    tap(130 * density, 662 * density)
     profile = screen("09-profile.png", "A tap on Halvard opens the profile", lambda f: difference(people, f) > 6)
     tap(201 * density, 592 * density)
     screen("10-message.png", "Message opens the conversation, not the People page behind it", lambda f: difference(people, f) > 6 and difference(profile, f) > 6)
