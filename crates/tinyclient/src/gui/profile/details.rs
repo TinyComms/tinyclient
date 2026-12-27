@@ -458,7 +458,7 @@ fn hero(path: std::path::PathBuf, row: &Conversation, info: Option<&protocol::Co
     // GPUI clips to rectangles, so all that touches the sheet's corners is rounded by itself.
     let corner = px(if crate::gui::phone::active() { 0. } else { theme::R_SHEET });
     // A short window keeps most of its height for the page.
-    let high = (window.viewport_size().height * 0.26).clamp(px(140.), px(212.));
+    let high = (window.viewport_size().height * 0.26).clamp(px(140.), px(212.)) + px(crate::gui::phone::tokens::safe_top());
     let ground = theme::pane();
     let clear = gpui::Rgba { alpha: 0., ..ground };
     let shade = gpui::Rgba { alpha: 0.96, ..ground };

@@ -9,7 +9,7 @@ pub mod tokens;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod sharing;
 
-use crate::gui::components::{fade_in, icon_button, scrim};
+use crate::gui::components::{fade_in, icon_button, photo_button, scrim};
 use crate::gui::state::{Shell, Snapshot};
 use crate::gui::theme;
 use crate::gui::phone::tokens::PhoneType;
@@ -445,6 +445,8 @@ impl Shell {
         let Some(pane) = self.layout_state.right.as_ref() else {
             return div();
         };
+        // A picture runs under the status bar, with only the way back over it.
+        let pictured = pane.kind == crate::gui::layout::RightKind::Info && self.info_pictured(cx);
         let strip = div()
             .flex_none()
             .h(px(tokens::NAV))
@@ -453,10 +455,9 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(4.))
-            .border_b_1()
-            .border_color(theme::hairline())
+            .when(!pictured, |strip| strip.border_b_1().border_color(theme::hairline()))
             .child(
-                icon_button("phone-right-back", "icons/chevron-left.svg", false)
+                if pictured { photo_button("phone-right-back", "icons/chevron-left.svg") } else { icon_button("phone-right-back", "icons/chevron-left.svg", false) }
                     .size(px(tokens::TOUCH))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -465,7 +466,7 @@ impl Shell {
                         }
                     })),
             )
-            .child(
+            .when(!pictured, |strip| strip.child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -474,7 +475,7 @@ impl Shell {
                     .gap(px(8.))
                     .child(div().min_w_0().truncate().phone_title().child(pane.title.clone()))
                     .children(pane.count.map(|count| div().flex_none().phone_preview().text_color(theme::text_faint()).child(count.to_string()))),
-            );
+            ));
         let body = (pane.body)(self, window, cx);
         // A thread is messages, on the conversation's page color; the rest are the sidebar's.
         let surface = if pane.kind == crate::gui::layout::RightKind::Thread { theme::canvas() } else { theme::sidebar() };
@@ -490,11 +491,16 @@ impl Shell {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.phone_release_edge()))
-            .child(div().flex_none().w_full().h(px(tokens::safe_top())))
-            .child(strip)
-            .child(div().flex_1().min_h_0().child(body))
-            // A thread ends in its composer, which keeps the home indicator's room itself.
-            .when(pane.kind != crate::gui::layout::RightKind::Thread, |page| page.child(div().flex_none().h(px(tokens::safe_bottom()))))
+            // Each body keeps the home indicator's room at its own end, so its list runs under it.
+            .map(|page| {
+                let top = px(tokens::safe_top());
+                let body = div().flex_1().min_h_0().child(body);
+                if pictured {
+                    page.child(body).child(strip.absolute().top(top).left_0())
+                } else {
+                    page.child(div().flex_none().w_full().h(top)).child(strip).child(body)
+                }
+            })
             .child(self.phone_edge(cx))
     }
 

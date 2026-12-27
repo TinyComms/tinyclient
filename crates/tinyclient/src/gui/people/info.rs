@@ -936,9 +936,6 @@ impl InfoPane {
                 top = top.child(
                     div().mt(px(8.)).child(
                         button("info-dm-add-people", ButtonKind::Secondary, "Add people…")
-                            .h(px(26.))
-                            .px(px(8.))
-                            .type_small()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_manage(
                                     dm_key.clone(),
@@ -1797,7 +1794,7 @@ impl Render for InfoPane {
         // The picture stays while the page scrolls: the pane's close and the window's own buttons
         // lie over it, and would lie over the page's words otherwise.
         // The page is as wide as the pane: its own margin has room for the scrollbar.
-        let page = crate::gui::components::scroll::scroll_page("info-scroll-frame", div().id("info-scroll").size_full().min_w(px(self.width + 2. * theme::PANE_PAD)).overflow_y_scroll().children(body));
+        let page = crate::gui::components::scroll::scroll_page("info-scroll-frame", div().id("info-scroll").size_full().min_w(px(self.width + 2. * theme::PANE_PAD)).overflow_y_scroll().pb(px(crate::gui::phone::tokens::safe_bottom())).children(body));
         div().size_full().flex().flex_col().children(hero).child(div().flex_1().min_h_0().child(page))
     }
 }

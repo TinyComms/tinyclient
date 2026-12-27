@@ -682,9 +682,6 @@ impl Render for MemberList {
                 body.child(
                     div().flex_none().px(px(12.)).pb(px(6.)).child(
                         button("members-add-people", ButtonKind::Secondary, "Add people…")
-                            .h(px(26.))
-                            .px(px(10.))
-                            .type_small()
                             .on_click(move |_, window, cx| {
                                 let key = key.clone();
                                 let _ = add_shell.update(cx, |shell, cx| {
@@ -736,7 +733,7 @@ impl Render for MemberList {
             div().flex_none().px(px(12.)).flex().items_center().gap(px(8.))
                 .child(div().flex_1().type_small().text_color(theme::text_soft()).child("Some members couldn’t load"))
                 .child(button("retry-member-pages", ButtonKind::Ghost, "Retry").on_click(cx.listener(|this, _, _, cx| this.retry(cx))))
-        )).child(div().flex_1().min_h_0().child(crate::gui::components::scroll_frame("members-scroll-frame", self.scroll.clone(), uniform_list("members", rows, cx.processor(Self::rows)).track_scroll(&self.scroll).size_full())))
+        )).child(div().flex_1().min_h_0().child(crate::gui::components::scroll_frame("members-scroll-frame", self.scroll.clone(), uniform_list("members", rows, cx.processor(Self::rows)).track_scroll(&self.scroll).size_full().pb(px(crate::gui::phone::tokens::safe_bottom())))))
     }
 }
 
