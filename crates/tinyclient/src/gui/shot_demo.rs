@@ -83,7 +83,7 @@ fn photo(name: &str) -> String {
         "avatar-robin-vale.jpg", "avatar-tomasz-brandt.jpg", "avatar-yusuf-demirci.jpg", "group-design-crit.webp",
         "avatar-leila-haddad.jpg", "avatar-jonas-feldt.jpg", "avatar-sofia-lindgren.jpg", "avatar-ben-okoro.jpg",
         "group-foray-carpool.webp", "icon-moss-lichen.webp", "icon-night-shift.webp", "logo-harbor-labs.png",
-        "moss-frost.webp", "preview-creek.webp", "weir-dawn.webp",
+        "moss-frost.webp", "preview-creek.webp", "weir-dawn.webp", "weir-1.webp", "weir-2.webp", "fence-1.webp",
         "gif-horse.gif", "gif-jump.webp", "gif-greyhound.webp", "gif-lion.webp", "pigeons.webp",
         "emoji-tailwag.gif", "sticker-heartbeat.png", "camera2-clip.mp4", "video-thumb.webp",
     );
@@ -495,12 +495,45 @@ fn carpool(key: &Key) -> Vec<Message> {
         )
     }];
     let i = at(&mut all, "m19");
-    all[i].reactions = vec![reaction("😬", 1, false), reaction("🚗", 2, true)];
+    all[i].reactions = vec![
+        Reaction { who: vec!["ines".into()], ..reaction("😬", 1, false) },
+        Reaction { who: vec![ME.into(), "yusuf".into()], ..reaction("🚗", 2, true) },
+    ];
     let i = at(&mut all, "m20");
     let text = all[i].text.clone();
     all[i].spans = vec![span(&text, "@Robin", Style::Mention { kind: MentionKind::User, id: ME.into() })];
     all[i].mentions_me = true;
     all
+}
+
+/// What was shared in a conversation: its messages' own files, newest first, and for the carpool
+/// a few from before the page.
+fn shared(conversation: &Key, kind: protocol::SharedKind) -> Vec<protocol::SharedItem> {
+    let item = |message: &str, sent: i64, sender: &str, attachment: Attachment| protocol::SharedItem {
+        message_id: message.into(),
+        sent,
+        sender: sender.into(),
+        attachment: Some(attachment),
+        url: String::new(),
+        title: String::new(),
+    };
+    let mut items: Vec<_> = messages_of(conversation)
+        .iter()
+        .rev()
+        .flat_map(|m| m.attachments.iter().map(move |file| (m, file)))
+        .filter(|(_, file)| match kind {
+            protocol::SharedKind::Media => matches!(file.file.kind, MediaKind::Image | MediaKind::Video),
+            protocol::SharedKind::Files => file.file.kind == MediaKind::File,
+            _ => false,
+        })
+        .map(|(m, file)| item(&m.id, m.sent, &m.sender.name, file.clone()))
+        .collect();
+    if conversation.id == "g-carpool" && kind == protocol::SharedKind::Media {
+        for (ix, name) in ["preview-creek.webp", "weir-2.webp", "moss-frost.webp", "fence-1.webp", "weir-1.webp"].into_iter().enumerate() {
+            items.push(item("m00", on_day(3 + ix as i64, 9, 12), "Ines Marchetti", Attachment::new(name, picture(name, MediaKind::Image, name, 640, 480))));
+        }
+    }
+    items
 }
 
 fn media_messages(end: i64) -> Vec<Message> {
@@ -548,10 +581,11 @@ fn build() -> Fixture {
     let premier = "server";
 
     let mut carpool_row = row(&d, "g-carpool", ConversationKind::Group, "Foray carpool 🍄", ago(4));
-    carpool_row.avatar = Some(picture("group-carpool", MediaKind::Avatar, "group-foray-carpool.webp", 192, 192));
+    carpool_row.avatar = Some(picture("group-carpool", MediaKind::Avatar, "group-foray-carpool.webp", 384, 384));
     carpool_row.unread = 4;
     carpool_row.last_read = Some("m21".into());
     carpool_row.call = protocol::CallSupport::Handoff;
+    carpool_row.rights.add_members = true;
     said(&mut carpool_row, "ines", "Oh and bring a basket, not a plastic bag!");
 
     let mut yusuf = direct(&d, "dm-yusuf", "yusuf", ago(22));
@@ -1499,7 +1533,10 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
             conversation: conversation.clone(),
             messages: messages_of(conversation).iter().filter(|m| m.id == "m07").cloned().collect(),
         },
-        Request::Shared { conversation, .. } => Response::Shared { conversation: conversation.clone(), items: Vec::new(), more: false, complete: true, total: Some(0) },
+        Request::Shared { conversation, kind, .. } => {
+            let items = shared(conversation, *kind);
+            Response::Shared { conversation: conversation.clone(), more: false, complete: true, total: Some(items.len() as u32), items }
+        }
         Request::Reactions { conversation } => Response::Reactions {
             conversation: conversation.clone(),
             rules: serde_json::from_value(serde_json::json!({})).expect("the default rules"),

@@ -11,7 +11,7 @@ pub(in crate::gui) mod profile;
 use super::card::Float;
 use super::presence::Ring;
 use super::{existing_direct, in_call, only_draws, person_avatar, shown_presence, Hub, Scene};
-use crate::gui::components::{button, glyph, icon_button, sensitive_cover, tip, ButtonKind};
+use crate::gui::components::{button, glyph, icon_button, sensitive_cover, tint_of, tip, ButtonKind};
 use crate::gui::input::{InputEvent, TextInput};
 use crate::gui::layout::{RightKind, RightPane};
 use crate::gui::state::Shell;
@@ -25,6 +25,7 @@ use protocol::{
     Request, Response, Space, SpaceInfo,
 };
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// What the pane is about.
@@ -154,6 +155,9 @@ pub struct InfoPane {
     requests_open: Option<Key>,
     /// The Boost button is waiting for a yes.
     boost_confirm: bool,
+    /// The conversation's picture for the top of its Details: the file it is, and where it lies
+    /// once one large enough is here.
+    hero: Option<(String, Option<PathBuf>)>,
     /// The content width, from the pane's.
     width: f32,
     /// The shell's Spaces, for In common and Details' icons.
@@ -168,6 +172,15 @@ pub struct InfoPane {
     age_gate_passed: bool,
     /// Details' Sound row is unfolded for this conversation, its choices showing.
     sound_open: Option<Key>,
+}
+
+/// The least a picture may be to be stretched across the pane, and what the network is asked for.
+const HERO_LEAST: u32 = 256;
+const HERO_ASKED: u32 = 512;
+
+fn large_enough(path: &str) -> Option<PathBuf> {
+    let (width, height) = image::image_dimensions(path).ok()?;
+    (width.min(height) >= HERO_LEAST).then(|| PathBuf::from(path))
 }
 
 /// The Space a person is seen from, when the open conversation is in one: what the network
@@ -229,6 +242,7 @@ impl InfoPane {
             requests: None,
             requests_open: None,
             boost_confirm: false,
+            hero: None,
             width: 268.,
             spaces: Vec::new(),
             note_input: None,
@@ -266,7 +280,8 @@ impl InfoPane {
     }
 
     fn set_width(&mut self, pane: f32) {
-        self.width = (pane - 2. * theme::PANE_PAD).max(200.);
+        let sheet = if crate::gui::phone::active() { 0. } else { theme::SHEET_GAP };
+        self.width = (pane - sheet - 2. * theme::PANE_PAD).max(200.);
     }
 
     /// From the People hooks: a person, with the Space inferred from the open conversation.
@@ -530,6 +545,7 @@ impl InfoPane {
             self.requests_open = None;
         }
         self.row = row.or_else(|| self.row.clone().filter(|_| same));
+        self.want_hero(cx);
         let gated = self.row.as_ref().is_some_and(|r| r.age_restricted) && !self.age_gate_passed;
         let entity = cx.entity();
         self.shared.show((!gated).then(|| key.clone()), &entity, cx, |pane: &mut InfoPane| &mut pane.shared);
@@ -549,6 +565,7 @@ impl InfoPane {
                 this.info = match answer {
                     Ok(Response::ConversationInfo { info }) => {
                         this.row = Some(info.conversation.clone());
+                        this.want_hero(cx);
                         if info.conversation.age_restricted && !this.age_gate_passed {
                             let entity = cx.entity();
                             this.shared.show(None, &entity, cx, |pane: &mut InfoPane| &mut pane.shared);
@@ -1024,7 +1041,7 @@ impl InfoPane {
                 );
             }
             if let Some(role) = facts::role(person, profile, place) {
-                sections = sections.child(draw::label("Role", !any));
+                sections = sections.child(draw::label("Role"));
                 any = true;
                 let icon = space.map(|(key, name)| {
                     let file = self.spaces.iter().find(|known| known.key == *key).and_then(|known| known.icon.clone());
@@ -1035,13 +1052,13 @@ impl InfoPane {
             }
             if !profile.office.is_empty() {
                 if !any {
-                    sections = sections.child(draw::label("Role", true));
+                    sections = sections.child(draw::label("Role"));
                 }
                 any = true;
                 sections = sections.child(draw::fact_inline("info-office", "icons/building-2.svg", profile.office.clone(), String::new()));
             }
             if profile.manager.is_some() || !profile.reports.is_empty() {
-                sections = sections.child(draw::label("Organization", !any));
+                sections = sections.child(draw::label("Organization"));
                 any = true;
                 let mut org = div().flex().flex_col().gap(px(4.));
                 if let Some(manager) = profile.manager.as_ref() {
@@ -1086,12 +1103,12 @@ impl InfoPane {
             let shown = facts::sections(person, profile, place, crate::view::now(), ours);
             let editable_note = self.note_input.as_ref().filter(|(k, _)| *k == person.key);
             if shown.about && (editable_note.is_none() || !profile.bio.trim().is_empty()) {
-                sections = sections.child(draw::label("About", !any));
+                sections = sections.child(draw::label("About"));
                 any = true;
                 sections = sections.child(self.about(profile, editable_note.is_none(), cx));
             }
             if let Some((_, input)) = editable_note {
-                sections = sections.child(draw::label("Note", !any));
+                sections = sections.child(draw::label("Note"));
                 any = true;
                 let focused = input.focus_handle(cx).is_focused(window);
                 let dirty = input.read(cx).text() != self.note_baseline;
@@ -1141,7 +1158,7 @@ impl InfoPane {
             }
             if shown.contact {
                 let contacts = facts::contacts(person, profile);
-                sections = sections.child(draw::label("Contact", !any));
+                sections = sections.child(draw::label("Contact"));
                 any = true;
                 for (ix, contact) in contacts.into_iter().enumerate() {
                     sections = sections.child(self.contact_row(ix, contact, cx));
@@ -1150,12 +1167,12 @@ impl InfoPane {
             let common = facts::in_common(network, profile);
             let has_mutual_friends = profile.mutual_friends > 0 || !profile.mutual_people.is_empty();
             if common.is_some() || has_mutual_friends {
-                sections = sections.child(draw::label("In common", !any));
+                sections = sections.child(draw::label("In common"));
                 any = true;
                 sections = sections.child(self.in_common(person, profile, common.as_ref(), cx));
             }
             if !profile.connections.is_empty() {
-                sections = sections.child(draw::label("Connections", !any));
+                sections = sections.child(draw::label("Connections"));
                 any = true;
                 for (ix, conn) in profile.connections.iter().enumerate() {
                     let url = conn.url.clone();
@@ -1190,14 +1207,14 @@ impl InfoPane {
                 .cloned()
                 .collect();
             if !extra_fields.is_empty() {
-                sections = sections.child(draw::label("Details", !any));
+                sections = sections.child(draw::label("Details"));
                 any = true;
                 for (ix, (label, value)) in extra_fields.into_iter().enumerate() {
                     sections = sections.child(draw::fact(("info-field", ix), "icons/info.svg", label, value));
                 }
             }
             if let Some(digits) = safety_digits.filter(|d| !d.trim().is_empty() && !is_self) {
-                sections = sections.child(draw::label("Safety number", !any));
+                sections = sections.child(draw::label("Safety number"));
                 any = true;
                 sections = sections.child(self.safety_section(person, digits, safety_status.as_deref().unwrap_or(""), online, cx));
             }
@@ -1205,16 +1222,16 @@ impl InfoPane {
         let failed = matches!(self.profile, Answer::Failed) && online;
         let waiting = matches!(self.profile, Answer::Waiting) && online;
         if any {
-            body = body.child(draw::rule().mt(px(16.))).child(sections.pt(px(4.)));
+            body = body.child(sections.mt(px(12.)));
         } else if failed {
-            body = body.child(draw::rule().mt(px(16.))).child(self.failed_line(cx));
+            body = body.child(self.failed_line(cx));
         } else if waiting && self.waited(150) {
-            body = body.child(draw::rule().mt(px(16.))).child(div().px(px(theme::PANE_PAD)).pt(px(16.)).child(draw::skeleton()));
+            body = body.child(div().px(px(theme::PANE_PAD)).pt(px(16.)).child(draw::skeleton()));
         }
         // Shared waits for the answer (or a second), so it appends rather than inserts.
         let shared_ready = !waiting || self.waited(1000);
         if let (Some(_), true) = (self.row.as_ref(), shared_ready) {
-            body = body.child(draw::rule().mt(px(16.))).child(self.shared_part(network, window, cx).mt(px(8.)));
+            body = body.child(self.shared_part(network, window, cx));
         }
         let foot = answered.map(|profile| facts::foot(person, profile, place)).unwrap_or_default();
         let link = (!person.link.is_empty()).then(|| person.link.clone());
@@ -1671,6 +1688,46 @@ impl InfoPane {
             )
     }
 
+    /// Finds the picture for the top of a conversation's Details. The hub's pictures are the small
+    /// ones lists draw, so the network's larger one is asked for, once for each picture.
+    fn want_hero(&mut self, cx: &mut Context<Self>) {
+        let Some((account, file)) = self.row.as_ref().and_then(|row| Some((row.key.account(), row.avatar.clone()?))) else {
+            self.hero = None;
+            return;
+        };
+        if self.hero.as_ref().is_some_and(|(id, _)| *id == file.id) {
+            return;
+        }
+        let here = file.path.as_deref().and_then(large_enough);
+        let found = here.is_some();
+        self.hero = Some((file.id.clone(), here));
+        if found {
+            return;
+        }
+        let this = cx.weak_entity();
+        let request = Request::Fetch { retry: false, size: Some(HERO_ASKED), account, ids: vec![file.id.clone()], span: None };
+        super::ask_later(cx, request, move |answer, cx| {
+            let Ok(Response::Media { files }) = answer else {
+                return;
+            };
+            let Some(path) = files.iter().find_map(|file| file.path.as_deref()).and_then(large_enough) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some((_, slot)) = this.hero.as_mut().filter(|(id, _)| *id == file.id) {
+                    *slot = Some(path);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    /// The picture across the top of a conversation's Details, when there is one large enough.
+    pub(in crate::gui) fn hero(&self) -> Option<PathBuf> {
+        let details = matches!(self.subject, Some(Subject::Conversation(_)));
+        self.hero.as_ref().filter(|_| details).and_then(|(_, path)| path.clone())
+    }
+
     /// The pane draws "Open in" at its foot: a person with a link, or a conversation whose
     /// network has a foot and a link.
     fn foot_opens(&self, network: Network) -> bool {
@@ -1699,7 +1756,7 @@ impl InfoPane {
             }),
             search: Box::new(move |_, cx| {
                 let entity = search_to.clone();
-                search_to.update(cx, |pane, cx| pane.shared.ask(true, &entity, cx, |pane: &mut InfoPane| &mut pane.shared));
+                search_to.update(cx, |pane, cx| pane.shared.search(&entity, cx, |pane: &mut InfoPane| &mut pane.shared));
             }),
             // The pane's foot says "Open in" whenever it can; Shared does not say it again.
             open_in: link.filter(|_| !self.foot_opens(network)).map(|url| Box::new(move |_: &mut Window, cx: &mut App| cx.open_url(&url)) as shared::Hook),
@@ -1708,12 +1765,20 @@ impl InfoPane {
             .row
             .as_ref()
             .is_some_and(|row| self.scene.pins_accounts.contains(&row.key.account()));
-        shared::draw(&self.shared, network, has_pins, &self.hub, self.width, hooks, cx)
+        // A thing shared carries its sender's name only: who that is, is looked up among the
+        // people listed here.
+        let person = self.person().and_then(|key| self.hub.person(key));
+        let ink = |name: &str| {
+            let known = self.members.iter().chain(person.as_ref()).find(|person| person.name == name);
+            known.map_or(theme::text_soft(), |person| theme::person_ink(tint_of(&person.key)))
+        };
+        shared::draw(&self.shared, network, has_pins, &self.hub, self.width, &ink, hooks, cx)
     }
 }
 
 impl Render for InfoPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut hero = None;
         let body = match self.subject.clone() {
             None => None,
             Some(Subject::Person { key, space }) => {
@@ -1722,10 +1787,18 @@ impl Render for InfoPane {
                 let person = self.hub.person(&key).or(profiled).unwrap_or_else(|| Person::new(key.clone(), key.id.clone()));
                 Some(self.person_body(&person, space.as_ref(), window, cx))
             }
-            Some(Subject::Conversation(_)) => self.row.clone().map(|row| profile::details::conversation(self, &row, window, cx)),
+            Some(Subject::Conversation(_)) => self.row.clone().map(|row| {
+                let (picture, body) = profile::details::conversation(self, &row, window, cx);
+                hero = picture;
+                body
+            }),
             Some(Subject::Space(key)) => Some(profile::details::space(self, &key, window, cx)),
         };
-        div().size_full().child(crate::gui::components::scroll::scroll_page("info-scroll-frame", div().id("info-scroll").size_full().overflow_y_scroll().children(body)))
+        // The picture stays while the page scrolls: the pane's close and the window's own buttons
+        // lie over it, and would lie over the page's words otherwise.
+        // The page is as wide as the pane: its own margin has room for the scrollbar.
+        let page = crate::gui::components::scroll::scroll_page("info-scroll-frame", div().id("info-scroll").size_full().min_w(px(self.width + 2. * theme::PANE_PAD)).overflow_y_scroll().children(body));
+        div().size_full().flex().flex_col().children(hero).child(div().flex_1().min_h_0().child(page))
     }
 }
 
@@ -2725,7 +2798,7 @@ impl InfoPane {
 
     pub fn stage_search(&mut self, cx: &mut Context<Self>) {
         let entity = cx.entity();
-        self.shared.ask(true, &entity, cx, |pane: &mut InfoPane| &mut pane.shared);
+        self.shared.search(&entity, cx, |pane: &mut InfoPane| &mut pane.shared);
     }
 
     pub fn stage_phones(&mut self, cx: &mut Context<Self>) {
