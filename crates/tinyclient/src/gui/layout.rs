@@ -4,7 +4,7 @@
 //! slots the other slices fill.
 
 use super::components::{
-    brand_mark, brand_state, button, button_disabled, divider, fade_in, glyph, icon_button, menu, menu_item,
+    brand_mark, brand_state, button, button_disabled, divider, fade_in, glyph, icon_button, menu, menu_item, photo_button,
     menu_item_check, menu_item_danger, menu_label, menu_separator, network_icon, place, placed, popover, scrim, tip,
     toast, ButtonKind, Layer, Place,
 };
@@ -368,21 +368,20 @@ impl Shell {
         plan(f32::from(window.viewport_size().width), state.sidebar_width, state.sidebar_hidden, right).sidebar.is_some()
     }
 
-    /// Keep the toggle in the same spot while the rest of the navigation folds away.
+    /// The sidebar's toggle for a pane's strip, where the sidebar is out of the row. While it is in
+    /// the row its toggle stands on the rail.
     pub(super) fn panel_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let docked = self.sidebar_docked(window);
-        let open = docked || self.layout_state.floating;
-        let label = if open { "Hide sidebar" } else { "Show sidebar" };
-        (!super::phone::active() && (!docked || self.snapshot.as_ref().is_some_and(|s| s.open.is_some()))).then(|| {
-            icon_button("panel", "icons/panel-left.svg", !docked && open)
-                .aria_label(label)
-                .aria_expanded(open)
-                .size(px(28.))
-                .tooltip(tip("Toggle sidebar", Some("⌘\\")))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
-                .into_any_element()
-        })
+        (!super::phone::active() && !self.sidebar_docked(window))
+            .then(|| self.sidebar_toggle(self.layout_state.floating, cx).size(px(28.)).into_any_element())
+    }
+
+    pub(super) fn sidebar_toggle(&self, open: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        icon_button("panel", "icons/panel-left.svg", false)
+            .aria_label(if open { "Hide sidebar" } else { "Show sidebar" })
+            .aria_expanded(open)
+            .tooltip(tip("Toggle sidebar", Some("⌘\\")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
     }
 
     /// The sidebar button starts the conversation strip. Back/forward uses
@@ -691,7 +690,7 @@ impl Shell {
         // leads the strip, at the other end from that cluster, and never trails the title: there
         // it would sit beside minimize and read as another window button.
         let close_words = if pane.kind == RightKind::Thread { "Close thread" } else { "Close" };
-        let close = icon_button("right-close", "icons/x.svg", false)
+        let close = if pictured { photo_button("right-close", "icons/x.svg") } else { icon_button("right-close", "icons/x.svg", false) }
             .tooltip(tip(close_words, Some("⌘.")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.close_right(Some(window), cx)));
@@ -2415,7 +2414,7 @@ impl Render for Shell {
                 .on_action(|_: &super::AddAccount, _, _| {})
                 .on_key_down(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                 .child(cover);
-            return if phone_form && super::phone::HANDHELD { locked_root } else { locked_root.children(window_chrome(window, 0.)) };
+            return if phone_form && super::phone::HANDHELD { locked_root } else { locked_root.children(window_chrome(window, 0., theme::text_soft())) };
         }
         let root = self
             .keys(div(), cx)
@@ -2495,7 +2494,7 @@ impl Render for Shell {
                 return if super::phone::HANDHELD {
                     first
                 } else {
-                    first.children(window_chrome(window, 0.))
+                    first.children(window_chrome(window, 0., theme::text_soft()))
                 };
             }
             chrome::clear_end();
@@ -2520,7 +2519,7 @@ impl Render for Shell {
                 .children(self.streamer_mark(window, cx));
         }
         if self.snapshot.is_some() && snapshot.signed_in().is_empty() && settled {
-            return root.child(self.first_run(snapshot, cx)).children(window_chrome(window, 0.)).children(self.streamer_mark(window, cx));
+            return root.child(self.first_run(snapshot, cx)).children(window_chrome(window, 0., theme::text_soft())).children(self.streamer_mark(window, cx));
         }
 
         let state = &self.layout_state;
@@ -2593,6 +2592,8 @@ impl Render for Shell {
         // Navigation sits on the ground; the conversation, and whatever stands beside it, is each
         // a sheet lying on it. Navigation starts where the sheets do, so every strip is level.
         let nav = rail + overview + plan.sidebar.unwrap_or(0.);
+        let pictured = plan.right.is_some() && self.tiny_state.settings.is_none() && self.right_kind() == Some(RightKind::Info) && self.info_pictured(cx);
+        let over_picture = if pictured { theme::text() } else { theme::text_soft() };
         let drop = if list_alone { 0. } else { theme::SHEET_GAP };
         let main_row = div()
             .relative()
@@ -2703,7 +2704,7 @@ impl Render for Shell {
             .children(self.story_viewer_layer(window, cx))
             .children(self.toast_layer(width, cx))
             // Level with the sheets' strips, or with a page that covers the window.
-            .children(window_chrome(window, if list_alone || self.tiny_state.settings.is_some() { 0. } else { theme::SHEET_GAP }))
+            .children(window_chrome(window, if list_alone || self.tiny_state.settings.is_some() { 0. } else { theme::SHEET_GAP }, over_picture))
             .children(self.floating(cx))
             .children(self.streamer_mark(window, cx));
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -2966,13 +2967,13 @@ pub(in crate::gui) fn locked_window(window: &Window) -> AnyElement {
                 .child(div().type_title().child("tinyclient is locked"))
                 .child(div().type_small().text_color(theme::text_soft()).child("Unlock it in the main window.")),
         )
-        .children(chrome::buttons(window, 0., |_, window, _| window.remove_window()))
+        .children(chrome::buttons(window, 0., theme::text_soft(), |_, window, _| window.remove_window()))
         .into_any_element()
 }
 
-fn window_chrome(window: &Window, drop: f32) -> impl Iterator<Item = AnyElement> {
+fn window_chrome(window: &Window, drop: f32, ink: gpui::Rgba) -> impl Iterator<Item = AnyElement> {
     let edges = chrome::edges(window).map(IntoElement::into_any_element);
-    let buttons = chrome::buttons(window, drop, |_, _, cx: &mut App| super::app::menubar::close_window(cx));
+    let buttons = chrome::buttons(window, drop, ink, |_, _, cx: &mut App| super::app::menubar::close_window(cx));
     edges.into_iter().chain(buttons)
 }
 
@@ -3181,8 +3182,10 @@ impl Shell {
         if crash.is_none() && toast.is_none() && update.is_none() {
             return None;
         }
-        // On a phone the toast clears the home indicator, or the keyboard while it is up.
-        let bottom = 16. + if super::phone::active() { super::phone::tokens::safe_bottom().max(super::phone::tokens::keyboard()) } else { 0. };
+        // It stands clear of the composer, and on a phone of the home indicator, or the keyboard
+        // while it is up.
+        let composer = if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.open.is_some()) { 72. } else { 0. };
+        let bottom = 16. + composer + if super::phone::active() { super::phone::tokens::safe_bottom().max(super::phone::tokens::keyboard()) } else { 0. };
         let stack = div()
             .absolute()
             .right(px(16.))

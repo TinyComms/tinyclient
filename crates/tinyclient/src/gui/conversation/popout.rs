@@ -447,7 +447,7 @@ impl Render for ConversationWindow {
                 )
             })
             .children(thread)
-            .children(chrome::buttons(window, 0., |_, window, _| window.remove_window()))
+            .children(chrome::buttons(window, 0., theme::text_soft(), |_, window, _| window.remove_window()))
             .children(chrome::edges(window))
             .into_any_element()
     }

@@ -553,16 +553,25 @@ pub fn button_disabled(label: impl Into<SharedString>) -> Div {
 
 /// A 28 pt square holding a 16 pt glyph; `.size(px(24.))` in a toolbar. Give it a tooltip.
 pub fn icon_button(id: impl Into<ElementId>, icon: &'static str, toggled: bool) -> Stateful<Div> {
-    icon_box(id, icon, toggled, 16.).size(px(theme::CONTROL)).rounded(px(theme::R_CONTROL))
+    icon_box(id, icon, toggled, 16., bar_ink(toggled)).size(px(theme::CONTROL)).rounded(px(theme::R_CONTROL))
+}
+
+/// The same over a picture, washed with the ground as it is: full ink.
+pub fn photo_button(id: impl Into<ElementId>, icon: &'static str) -> Stateful<Div> {
+    icon_box(id, icon, false, 16., theme::text()).size(px(theme::CONTROL)).rounded(px(theme::R_CONTROL))
+}
+
+fn bar_ink(toggled: bool) -> Rgba {
+    if toggled { theme::text() } else { theme::text_soft() }
 }
 
 /// An action beside a page's name: a 20 pt glyph in 36, or a thumb's square on a phone.
 pub fn bar_button(id: impl Into<ElementId>, icon: &'static str, toggled: bool) -> Stateful<Div> {
     let side = if super::phone::active() { super::phone::tokens::TOUCH } else { 36. };
-    icon_box(id, icon, toggled, 20.).size(px(side)).rounded(px(theme::R_FLOAT))
+    icon_box(id, icon, toggled, 20., bar_ink(toggled)).size(px(side)).rounded(px(theme::R_FLOAT))
 }
 
-fn icon_box(id: impl Into<ElementId>, icon: &'static str, toggled: bool, size: f32) -> Stateful<Div> {
+fn icon_box(id: impl Into<ElementId>, icon: &'static str, toggled: bool, size: f32, ink: Rgba) -> Stateful<Div> {
     div()
         .id(id)
         .role(gpui::Role::Button)
@@ -577,7 +586,7 @@ fn icon_box(id: impl Into<ElementId>, icon: &'static str, toggled: bool, size: f
         .active(|style| style.bg(theme::pressed()))
         .focus_visible(|style| style.bg(opaque(theme::hover())).shadow(theme::focus_ring()))
         // An SVG does not take its color from the text around it, so hover cannot brighten it.
-        .child(glyph(icon, size, if toggled { theme::text() } else { theme::text_soft() }))
+        .child(glyph(icon, size, ink))
 }
 
 // Fields.

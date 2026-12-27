@@ -1958,7 +1958,8 @@ pub fn field_halo() -> Vec<BoxShadow> {
 
 /// The eight avatar tints. Flat, low chroma: fill and the letters on it.
 pub fn tint(index: usize) -> (Hsla, Hsla) {
-    const HUES: [f32; 8] = [8., 32., 95., 150., 185., 215., 265., 325.];
+    // No blue: that is what a link and a mention are written in.
+    const HUES: [f32; 8] = [14., 34., 72., 145., 185., 350., 265., 320.];
     let hue = HUES[index % HUES.len()] / 360.;
     if is_light() {
         (hsla(hue, 0.45, 0.88, 1.), hsla(hue, 0.65, 0.28, 1.))
@@ -1970,8 +1971,8 @@ pub fn tint(index: usize) -> (Hsla, Hsla) {
 /// The ink a person's name is written in where no role colours it: their avatar's hue, at one
 /// lightness, so nobody is louder than anyone else.
 pub fn person_ink(index: usize) -> Rgba {
-    const DARK: [u32; 8] = [0xefa894, 0xe2b27c, 0xb9c47e, 0x86cda4, 0x7fcad0, 0x96bdf0, 0xbdb1f2, 0xe6a6cc];
-    const LIGHT: [u32; 8] = [0x9c3b22, 0x7d4e0c, 0x55600c, 0x1a6b40, 0x0f6470, 0x255c9e, 0x5b45b0, 0x97306f];
+    const DARK: [u32; 8] = [0xefa894, 0xe2b27c, 0xb9c47e, 0x86cda4, 0x7fcad0, 0xf29aaa, 0xbdb1f2, 0xe6a6cc];
+    const LIGHT: [u32; 8] = [0x9c3b22, 0x7d4e0c, 0x55600c, 0x1a6b40, 0x0f6470, 0x9b2a47, 0x5b45b0, 0x97306f];
     rgb(if is_light() { LIGHT } else { DARK }[index % 8])
 }
 

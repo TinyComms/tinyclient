@@ -1627,6 +1627,7 @@ impl Render for SettingsWindow {
         let close = super::chrome::buttons(
             window,
             0.,
+            theme::text_soft(),
             cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
                 this.stop_test(cx);
                 this.stop_recording(cx);

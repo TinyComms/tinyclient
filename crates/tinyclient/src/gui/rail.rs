@@ -514,7 +514,11 @@ impl Shell {
         let mine = mine.build().children(
             presence::Shape::of(self.own_presence()).and_then(|shape| presence::dot(shape, 32., &presence::Ring::on(theme::rail()))),
         );
-        let rail_toggle = phone.then(|| self.phone_rail_button(cx));
+        let rail_toggle = if phone {
+            Some(self.phone_rail_button(cx))
+        } else {
+            self.sidebar_docked(window).then(|| self.sidebar_toggle(true, cx).size(px(44.)).into_any_element())
+        };
         let settings = self.settings_cog(cx);
         let chrome = |id: &'static str, menu: Menu, words: &'static str| {
             let lit = matches!((&self.layout_state.menu, &menu), (Some(Menu::Add), Menu::Add) | (Some(Menu::Own), Menu::Own));

@@ -468,7 +468,7 @@ impl Render for LogsWindow {
                 super::components::toast(Some(("icons/check.svg", theme::text_soft())), words.clone()).w(px(note_w)).max_w_full(),
             )
         });
-        let close = super::chrome::buttons(window, 0., |_, window, _| window.remove_window());
+        let close = super::chrome::buttons(window, 0., theme::text_soft(), |_, window, _| window.remove_window());
         div()
             .size_full()
             .relative()
