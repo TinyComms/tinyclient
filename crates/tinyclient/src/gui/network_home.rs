@@ -345,7 +345,8 @@ pub(super) fn row(id: impl Into<SharedString>, lead: impl IntoElement, words: Di
         .children(end.map(|end| end.flex_none()))
 }
 
-/// The time on the title's line and the badge on the second, as a conversation row has them.
+/// The time on the title's line and the badge on the second, as a conversation row has them. A
+/// row of two lines with no badge passes an empty one, or its time would sit between the lines.
 pub(super) fn end(time: String, badge: Option<Div>) -> Div {
     div()
         .flex()
@@ -512,12 +513,13 @@ impl Shell {
         let title = named(super::catch_up::shown_title(c), badge_look(c) != BadgeLook::None, place);
         let title = if mark { div().flex().items_center().gap(px(6.)).child(chat::mark(c.key.network, 14., theme::text_soft())).child(title.flex_1().min_w_0()) } else { title };
         let line = self.catch_up_preview(c);
+        let two_lines = !line.is_empty();
         let picked = c.clone();
         row(
             format!("{prefix}-{}-{}", c.key.account, c.key.id),
             lead,
             div().child(title).when(!line.is_empty(), |words| words.child(div().min_w_0().truncate().type_small().text_color(tone.preview).child(line))),
-            Some(end(time, row_badge(c))),
+            Some(end(time, row_badge(c).or_else(|| two_lines.then(div)))),
         )
         .aria_label(c.title.clone())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -44,7 +44,7 @@ use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, Entity, SharedString, Window};
 
 pub(in crate::gui) use bans::banned_name;
-pub(in crate::gui::tiny) use audit::{collapse as audit_collapse, icon as audit_icon, sentence as audit_sentence};
+pub(in crate::gui::tiny) use audit::{collapse as audit_collapse, icon as audit_icon, marked as audit_marked};
 #[cfg(feature = "gui-shot")]
 pub(in crate::gui) use channels::Sel;
 pub(in crate::gui) use danger::confirmed;
@@ -516,8 +516,13 @@ impl Shell {
         let Some(page) = self.tiny_state.settings.as_ref().map(|overlay| overlay.page) else {
             return;
         };
+        let early = self.tiny_state.kept;
         if let Some(overlay) = self.tiny_state.settings.as_mut() {
-            overlay.error = None;
+            overlay.error = early.then(|| "Still reading this server. Try again in a moment.".to_owned());
+        }
+        if early {
+            cx.notify();
+            return;
         }
         match page {
             Page::Overview => self.tiny_overview_save(cx),

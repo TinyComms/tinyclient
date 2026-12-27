@@ -3717,6 +3717,10 @@ pub enum Request {
     /// Who is on this Tiny server. An owner or an admin also gets the invites and the audit.
     TinyCommunity {
         account: AccountKey,
+        /// Answer at once with the page as last read, from chatd's own store: no invites, audit,
+        /// bans or email addresses. `NotFound` when none is kept.
+        #[serde(default, skip_serializing_if = "is_false")]
+        cached: bool,
     },
     /// Creates an invite for `role` (`admin` or `member`). The token is in the answer, once.
     TinyInvite {
@@ -5984,6 +5988,16 @@ pub fn media_process_needed(active_calls: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A window and a chatd of different builds still ask each other for the page.
+    #[test]
+    fn a_tiny_page_asked_live_reads_the_same_as_before_it_could_be_cached() {
+        let account = super::AccountKey { network: super::Network::Tiny, account: "ada".into() };
+        let live = super::Request::TinyCommunity { account, cached: false };
+        let value = serde_json::to_value(&live).unwrap();
+        assert!(value.get("cached").is_none());
+        assert_eq!(serde_json::from_value::<super::Request>(value).unwrap(), live);
+    }
+
     #[test]
     fn members_pending_is_explicit_and_old_complete_responses_still_decode() {
         let mut value = serde_json::json!({"op": "members", "conversation": {

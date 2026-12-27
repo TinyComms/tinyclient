@@ -3,13 +3,16 @@
 //! search over both lists. Under it, the direct messages of this server, newest first; then the
 //! members, grouped under the roles shown separately in the role's colour, then the rest online,
 //! then Offline. Hovering a member shows their card (roles, joined, last seen, and their email to
-//! those who manage people); right-clicking opens the person menu. I am marked "You".
+//! those who manage people), a press opens the conversation with them, and right-clicking the
+//! person menu. I am marked "You".
 
+use super::layer::Near;
 use super::{model, Float, Modal, Page};
 use crate::gui::chrome::{self, End};
 use crate::gui::components::{field_on, glyph, icon_button, list_row, pane_title, row_badge, section_header, section_label, tip, Avatar};
 use crate::gui::layout::{drags_window, TOP_BAR};
 use crate::gui::phone::{self, tokens};
+use crate::gui::sidebar::chat::Look;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, Focusable, MouseButton, MouseDownEvent, SharedString, Stateful, Window};
@@ -19,7 +22,11 @@ use std::rc::Rc;
 pub(in crate::gui) const MEMBERS_WIDTH: f32 = 248.;
 
 /// How many direct conversations are shown before "Show all".
-const DIRECT_CAP: usize = 8;
+const DIRECT_CAP: usize = 5;
+
+/// A person's row here, whether I write with them or they are only a member: one height, one face.
+const PERSON_ROW: f32 = 44.;
+const FACE: f32 = 32.;
 
 /// The direct conversations the drawer lists, and what the list says about itself.
 #[derive(Debug)]
@@ -130,18 +137,12 @@ pub(in crate::gui) fn live_pill(count: u32) -> Div {
         .child(div().type_micro().font_weight(theme::SEMIBOLD).text_color(theme::positive()).child(if count > 0 { count.to_string() } else { "Live".to_owned() }))
 }
 
-fn direct_live_tooltip(chat: &Conversation, mine: bool) -> String {
-    let count = chat.occupants.as_ref().map_or(0, |occupants| occupants.total);
-    if mine {
-        if count > 1 {
-            format!("You're in this call · {count} in call")
-        } else {
-            "You're in this call".to_owned()
-        }
-    } else if count > 0 {
-        format!("{count} in call · Click to open")
-    } else {
-        "Active call".to_owned()
+fn direct_live_words(count: u32, mine: bool) -> String {
+    match (mine, count) {
+        (true, 0..=1) => "You're in this call".to_owned(),
+        (true, count) => format!("You and {} in a call", count - 1),
+        (false, 0) => "In a call".to_owned(),
+        (false, count) => format!("{count} in a call"),
     }
 }
 
@@ -305,121 +306,114 @@ impl Shell {
         list
     }
 
-    /// A direct or group conversation row: picture (or group badge), presence dot, live-call pill,
-    /// hover quick Call/Join button, unread badge, and context menu.
+    /// Someone I write with, or a group, drawn as the people under it are: face and presence, the
+    /// name in their colour, and what was last said or the call that is up. Call or Join comes
+    /// over the row's end under the pointer, taking no room from the name before that.
     fn direct_row(&self, page: &Page, chat: &Rc<Conversation>, cx: &mut Context<Self>) -> Stateful<Div> {
         let selected = self.open.as_ref().is_some_and(|open| open == &chat.key);
         let badge = row_badge(chat);
         let unread = badge.is_some();
         let active_call = self.snapshot.as_ref().and_then(|snapshot| snapshot.call.as_ref());
-        let call_info = direct_row_call(chat, active_call, page.community.has(TINY_FEATURE_DIRECT_CALLS));
-        let group_chat = is_group_direct(chat);
-        let tone = if selected || unread || call_info.live { theme::text() } else { theme::text_soft() };
-        let peer_id = chat.peer.as_deref();
-        let avatar_key = peer_id.map(|id| page.key(id)).unwrap_or_else(|| chat.key.clone());
-        let picture = peer_id
-            .and_then(|id| page.picture(id))
-            .or_else(|| chat.avatar.as_ref().and_then(|file| file.path.as_deref()).map(std::path::PathBuf::from));
-        let has_picture = picture.is_some();
-        let avatar_el: AnyElement = if group_chat && !has_picture {
+        let call = direct_row_call(chat, active_call, page.community.has(TINY_FEATURE_DIRECT_CALLS));
+        let surface = if selected { theme::row_surface(true) } else { theme::pane() };
+        let peer = chat.peer.as_deref();
+        let member = peer.and_then(|id| page.community.member(id));
+        let face = match peer {
+            Some(id) if !is_group_direct(chat) => {
+                let picture = page.picture(id).or_else(|| chat.avatar.as_ref().and_then(|file| file.path.as_deref()).map(std::path::PathBuf::from));
+                let mut avatar = Avatar::new(&page.key(id), &chat.title, FACE).image_at(picture);
+                if let Some(presence) = page.online(id) {
+                    avatar = avatar.presence(presence, surface);
+                }
+                avatar.build()
+            }
+            _ => self.conversation_avatar(chat, FACE, surface, cx),
+        };
+        let color = member.and_then(|member| model::color_of(page.community, member)).map_or_else(theme::text, |c| theme::role_color_on(c, surface, 4.5));
+        let second = if call.live {
             div()
-                .size(px(20.))
-                .flex_none()
-                .rounded_full()
-                .bg(theme::hover())
+                .min_w_0()
                 .flex()
                 .items_center()
-                .justify_center()
-                .child(glyph("icons/users.svg", 12., theme::text_soft()))
-                .into_any_element()
+                .gap(px(4.))
+                .child(glyph("icons/volume-2.svg", 12., theme::positive()))
+                .child(div().min_w_0().truncate().type_small().text_color(theme::positive()).child(direct_live_words(call.count, call.mine)))
         } else {
-            let mut avatar = Avatar::new(&avatar_key, &chat.title, 20.).image_at(picture);
-            if let Some(presence) = peer_id.and_then(|id| page.online(id)) {
-                avatar = avatar.presence(presence, theme::row_surface(selected));
-            }
-            avatar.build().into_any_element()
+            self.line_two(chat, Look::default(), if unread { theme::text() } else { theme::text_soft() })
         };
         let row_group: SharedString = format!("tiny-direct-row-{}", chat.key.id).into();
-        let live_pill = call_info.live.then(|| {
-            live_pill(call_info.count)
-                .id(SharedString::from(format!("tiny-direct-live-{}", chat.key.id)))
-                .tooltip(tip(direct_live_tooltip(chat, call_info.mine), None))
-        });
-        let quick_button = call_info.quick_action.map(|action| {
+        let quick_button = call.quick_action.map(|action| {
             let call_key = chat.key.clone();
             let join = action == DirectCallAction::Join;
-            let tip_words = if join {
-                format!("Join call in {}", chat.title)
-            } else {
-                format!("Call {}", chat.title)
-            };
+            let words = if join { format!("Join call in {}", chat.title) } else { format!("Call {}", chat.title) };
+            let (fill, ink) = if join { (theme::over(theme::positive_soft(), theme::raised()), theme::positive()) } else { (theme::raised(), theme::text()) };
             div()
                 .id(SharedString::from(format!("tiny-direct-call-{}", chat.key.id)))
                 .role(gpui::Role::Button)
-                .aria_label(tip_words.clone())
-                .flex_none()
-                .size(px(22.))
-                .rounded(px(theme::R_CHIP))
+                .aria_label(words.clone())
+                .absolute()
+                .right_0()
+                .top(px((theme::row_height(PERSON_ROW) - 2. - 28.) / 2.))
+                .size(px(28.))
+                .rounded_full()
+                .bg(fill)
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .invisible()
                 .group_hover(row_group.clone(), |style| style.visible())
-                .when(join, |btn| {
-                    btn.bg(theme::positive_soft())
-                        .hover(|style| style.bg(theme::over(theme::hover(), theme::positive_soft())))
-                })
-                .when(!join, |btn| btn.hover(|style| style.bg(theme::selected())))
-                .tooltip(tip(tip_words, None))
+                .hover(move |style| style.bg(theme::over(theme::hover(), fill)))
+                .tooltip(tip(words, None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.call_start(call_key.clone(), cx);
                 }))
-                .child(glyph("icons/phone.svg", 13., if join { theme::positive() } else { theme::text_soft() }))
+                .child(glyph("icons/phone.svg", 14., ink))
         });
         let content = div()
-            .gap(px(8.))
-            .child(avatar_el)
+            .relative()
+            .gap(px(10.))
+            .child(face)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap(px(4.))
+                    .flex_col()
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .type_ui()
-                            .when(unread || call_info.live, |name| name.font_weight(theme::MEDIUM))
-                            .text_color(tone)
+                            .font_weight(if unread { theme::SEMIBOLD } else { theme::MEDIUM })
+                            .text_color(color)
                             .child(chat.title.clone()),
                     )
-                    .when(group_chat && has_picture, |title| {
-                        title.child(
-                            div()
-                                .id(SharedString::from(format!("tiny-direct-group-{}", chat.key.id)))
-                                .flex_none()
-                                .tooltip(tip("Group chat", None))
-                                .child(glyph("icons/users.svg", 12., theme::text_faint())),
-                        )
-                    }),
+                    .child(second),
             )
-            .children(live_pill)
-            .children(quick_button)
-            .children(badge);
+            .children(badge)
+            .children(quick_button);
         let key = chat.key.clone();
         let title = chat.title.clone();
-        let menu_member = peer_id.filter(|id| page.community.member(id).is_some()).map(str::to_owned);
+        let menu_member = member.filter(|_| !is_group_direct(chat)).map(|member| member.user_id.clone());
+        let hover_id = menu_member.clone();
         let menu_chat = Rc::clone(chat);
-        list_row(SharedString::from(format!("tiny-direct-{}", key.id)), theme::row_height(theme::ROW_ONE), selected, false, content)
+        list_row(SharedString::from(format!("tiny-direct-{}", key.id)), theme::row_height(PERSON_ROW), selected, false, content)
+            .flex_none()
             .group(row_group)
+            .when_some(hover_id, |row, id| {
+                row.on_hover(cx.listener(move |this, over: &bool, window, cx| {
+                    this.tiny_hover_card(&id, *over, Near::Member(f32::from(window.mouse_position().y)), cx);
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.select(key.clone(), &title, cx)),
+                cx.listener(move |this, _, _, cx| {
+                    this.tiny_drop_card();
+                    this.select(key.clone(), &title, cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
@@ -450,13 +444,12 @@ impl Shell {
     fn tiny_member_row(&self, page: &Page, member: &TinyMember, offline: bool, cx: &mut Context<Self>) -> AnyElement {
         let name = model::name_of(member);
         let me = member.user_id == page.me;
-        let mut avatar = Avatar::new(&page.key(&member.user_id), &name, 32.).image_at(page.picture(&member.user_id));
+        let mut avatar = Avatar::new(&page.key(&member.user_id), &name, FACE).image_at(page.picture(&member.user_id));
         if let Some(presence) = page.online(&member.user_id) {
             avatar = avatar.presence(presence, theme::canvas());
         }
-        let color = model::color_of(page.community, member)
-            .map(|c| theme::role_color_on(c, theme::canvas(), 4.5))
-            .unwrap_or(theme::text());
+        // Away from here, a face steps back and its name goes quiet, still easy to read.
+        let color = if offline { theme::text_faint() } else { model::color_of(page.community, member).map_or_else(theme::text, |c| theme::role_color_on(c, theme::canvas(), 4.5)) };
         let seat = self.member_seat(page, member);
         let second: Option<AnyElement> = if member.timeout_until.is_some() {
             Some(div().min_w_0().truncate().type_small().text_color(theme::warning()).child("Timed out").into_any_element())
@@ -490,7 +483,7 @@ impl Shell {
             .id(SharedString::from(format!("tiny-member-{}", member.user_id)))
             .flex_none()
             .w_full()
-            .h(px(theme::row_height(44.)))
+            .h(px(theme::row_height(PERSON_ROW)))
             .px(px(theme::INSET))
             .cursor_pointer()
             .child(
@@ -502,8 +495,7 @@ impl Shell {
                     .items_center()
                     .gap(px(10.))
                     .when(hovered, |row| row.bg(theme::hover()))
-                    .when(offline, |row| row.opacity(0.45))
-                    .child(avatar.build())
+                    .child(avatar.build().when(offline, |face| face.opacity(0.55)))
                     .child(
                         div()
                             .flex_1()
@@ -529,11 +521,10 @@ impl Shell {
                     return row.relative().child(self.tiny_person_hold(hover_id, cx));
                 }
                 row.on_hover(cx.listener(move |this, over: &bool, window, cx| {
-                    let y = f32::from(window.mouse_position().y);
-                    this.tiny_hover_card(&hover_id, *over, y, cx);
+                    this.tiny_hover_card(&hover_id, *over, Near::Member(f32::from(window.mouse_position().y)), cx);
                 }))
             })
-            .on_click(cx.listener(move |this, _, window, cx| this.tiny_open_modal(super::Modal::Profile(open_id.clone()), window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.tiny_open_person(open_id.clone(), window, cx)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Person { user_id: menu_id.clone(), at: event.position }, cx)),
@@ -693,7 +684,7 @@ mod tests {
         assert_eq!(shown.total, 12);
         assert_eq!(shown.rows.len(), DIRECT_CAP);
         assert_eq!(shown.rows[0].title, "User 11");
-        assert_eq!(shown.rows[DIRECT_CAP - 1].title, "User 04");
+        assert_eq!(shown.rows[DIRECT_CAP - 1].title, "User 07");
         assert_eq!(shown.toggle, Some(false), "Show all (12)");
         assert!(shown.rows.iter().all(|chat| chat.kind != ConversationKind::Channel), "text channels are not direct messages");
     }

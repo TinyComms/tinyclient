@@ -5,7 +5,7 @@
 //! them, and channels and categories are dragged into a new order.
 
 use super::model::{self, Line};
-use super::{Dragged, Float, Modal, Page};
+use super::{Dragged, Float, Page};
 use crate::gui::components::{badge_for, badge_look, glyph, list_row, network_icon, tip, Avatar, Shape as AvatarShape};
 use crate::gui::phone::{self, tokens};
 use crate::gui::state::Shell;
@@ -664,10 +664,17 @@ impl Shell {
             })));
         let menu_id = seat.user_id.clone();
         let open_id = seat.user_id.clone();
+        let hover_id = seat.user_id.clone();
         let mut row = list_row(SharedString::from(format!("tiny-seat-{room_id}-{}", seat.user_id)), directory_row_height(), false, false, content)
             .when(phone::active(), |row| row.flex_none())
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| this.tiny_open_modal(Modal::Profile(open_id.clone()), window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.tiny_open_person(open_id.clone(), window, cx)))
+            .when(!phone::active(), |row| {
+                row.on_hover(cx.listener(move |this, over: &bool, window, cx| {
+                    let near = super::layer::Near::Seat(f32::from(window.mouse_position().y));
+                    this.tiny_hover_card(&hover_id, *over, near, cx);
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Person { user_id: menu_id.clone(), at: event.position }, cx)),

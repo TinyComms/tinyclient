@@ -1290,6 +1290,17 @@ const OUTBOX_TABLE: &str = "
     ) WITHOUT ROWID;
 ";
 
+/// Each Tiny server's page as last read, as JSON, so it opens before the server answers. Kept
+/// through a schema change like `reminder`: a page that no longer reads counts as none.
+const TINY_PAGE_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS tiny_page (
+        network TEXT NOT NULL,
+        account TEXT NOT NULL,
+        page    TEXT NOT NULL,
+        PRIMARY KEY (network, account)
+    ) WITHOUT ROWID;
+";
+
 /// The shape of the settings rows. A migration from an older one runs in `migrate_settings`.
 const SETTINGS_VERSION: u32 = 1;
 
@@ -1433,7 +1444,7 @@ impl Store {
             // and the server no longer has the opened text to fill back in.
             if !keep_added_columns(&db, version)? {
                 let old: Vec<String> = db
-                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'settings' AND name != 'reminder'")?
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'settings' AND name != 'reminder' AND name != 'tiny_page'")?
                     .query_map([], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 for table in old {
@@ -1447,6 +1458,7 @@ impl Store {
         store.migrate_settings()?;
         store.migrate_reminders()?;
         store.db.execute_batch(OUTBOX_TABLE)?;
+        store.db.execute_batch(TINY_PAGE_TABLE)?;
         // The revision table is new and must not wipe a cache that is already at this schema.
         store.ensure_revisions()?;
         if !column(&store.db, "conversation", "rights")? {
@@ -1723,7 +1735,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let key = params![word(&account.network), account.account];
         tx.execute("DELETE FROM account WHERE network = ?1 AND id = ?2", key)?;
-        for table in ["message", "conversation", "section", "space", "folder", "person", "media", "media_variant", "name"] {
+        for table in ["message", "conversation", "section", "space", "folder", "person", "media", "media_variant", "name", "tiny_page"] {
             tx.execute(&format!("DELETE FROM {table} WHERE network = ?1 AND account = ?2"), key)?;
         }
         // No trace of a removed account stays in its settings either: its own and its
@@ -1735,6 +1747,24 @@ impl Store {
             params![own, conversations],
         )?;
         tx.commit()
+    }
+
+    /// A Tiny server's page as last read. An unchanged page writes nothing, and a read that ends
+    /// after its account signed out does not bring the row back. True when it was written.
+    pub fn keep_tiny_page(&mut self, account: &AccountKey, page: &str) -> rusqlite::Result<bool> {
+        let written = self.db.execute(
+            "INSERT INTO tiny_page (network, account, page)
+             SELECT network, id, ?3 FROM account WHERE network = ?1 AND id = ?2
+             ON CONFLICT (network, account) DO UPDATE SET page = excluded.page WHERE page != excluded.page",
+            params![word(&account.network), account.account, page],
+        )?;
+        Ok(written > 0)
+    }
+
+    pub fn tiny_page(&self, account: &AccountKey) -> rusqlite::Result<Option<String>> {
+        self.db
+            .query_row("SELECT page FROM tiny_page WHERE network = ?1 AND account = ?2", params![word(&account.network), account.account], |row| row.get(0))
+            .optional()
     }
 
     // Spaces and their trees.
@@ -6094,6 +6124,7 @@ mod tests {
         store.db.execute_batch(SETTINGS).unwrap();
         store.db.execute_batch(REMINDERS_TABLE).unwrap();
         store.db.execute_batch(OUTBOX_TABLE).unwrap();
+        store.db.execute_batch(TINY_PAGE_TABLE).unwrap();
         let account = AccountKey { network: Network::Discord, account: "me".into() };
         let row = ConversationRow::new("general", ConversationKind::Channel, "#general");
         store.upsert_conversation(&account, &row).unwrap();
@@ -8191,6 +8222,35 @@ mod tests {
         assert!(!read(&store).iter().any(|(_, key, _)| key == "keep_days"), "reset to the default is no row");
         store.reset_settings().unwrap();
         assert_eq!(read(&store), [(String::new(), VERSION.to_owned(), "1".to_owned())]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_tiny_page_is_written_only_when_it_changed_outlives_a_schema_change_and_goes_at_sign_out() {
+        let path = scratch("tiny-page");
+        let mut store = Store::open(&path).unwrap();
+        let (ours, other) = (
+            AccountKey { network: Network::Tiny, account: "ada".into() },
+            AccountKey { network: Network::Tiny, account: "bea".into() },
+        );
+        store.set_account(&ours, "one", "ada").unwrap();
+        store.set_account(&other, "two", "bea").unwrap();
+        assert_eq!(store.tiny_page(&ours).unwrap(), None);
+        assert!(store.keep_tiny_page(&ours, "first").unwrap());
+        assert!(!store.keep_tiny_page(&ours, "first").unwrap(), "an unchanged page is not written again");
+        assert!(store.keep_tiny_page(&ours, "second").unwrap());
+        assert!(store.keep_tiny_page(&other, "theirs").unwrap());
+
+        store.db.execute_batch("PRAGMA user_version = 1;").unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.tiny_page(&ours).unwrap().as_deref(), Some("second"));
+
+        store.forget(&ours).unwrap();
+        assert_eq!(store.tiny_page(&ours).unwrap(), None);
+        assert!(!store.keep_tiny_page(&ours, "late").unwrap(), "a read that ends after sign-out keeps nothing");
+        assert_eq!(store.tiny_page(&ours).unwrap(), None);
+        assert_eq!(store.tiny_page(&other).unwrap().as_deref(), Some("theirs"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -18,9 +18,10 @@
 //! What each list holds is worked out by plain functions below the drawing, and tested there.
 
 use super::model::{self, May, RoleTier};
-use super::settings::{audit_collapse, audit_icon, audit_sentence, Page as SettingsPage};
+use super::said;
+use super::settings::{audit_collapse, audit_icon, audit_marked, Page as SettingsPage};
 use super::Page;
-use crate::gui::components::{button, button_disabled, button_with_icon, glyph, icon_button, section_label, tip, Avatar, ButtonKind, Shape};
+use crate::gui::components::{button, button_disabled, button_with_icon, glyph, icon_button, row_badge, section_label, tip, Avatar, ButtonKind, Shape};
 use crate::gui::network_home as parts;
 use crate::gui::state::Shell;
 use crate::gui::phone::{self, tokens};
@@ -28,7 +29,7 @@ use crate::gui::sidebar::chat::row_time;
 use crate::gui::theme::{self, Type};
 use crate::gui::time;
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, MouseButton, SharedString, Window};
-use protocol::{Conversation, ConversationKind, Key, TinyAudit, TinyCommunity, TinyRoom};
+use protocol::{Conversation, ConversationKind, Key, TinyAudit, TinyCommunity, TinyMember, TinyRoom};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -114,8 +115,8 @@ fn clamp_filter(filter: Filter, offered: &[Filter]) -> Filter {
 enum Target {
     /// A text channel or direct message, opened in the pane.
     Chat { key: Key, title: String },
-    /// A member's profile.
-    Profile(String),
+    /// Someone here: my conversation with them.
+    Person(String),
     /// A page of Server Settings.
     Settings(SettingsPage),
 }
@@ -215,9 +216,9 @@ enum Entry {
     /// A text channel's latest message.
     Channel(Rc<Conversation>),
     Joined { user_id: String, name: String },
-    /// One row of the audit log: its action (for the glyph), the sentence, the reason given, and
-    /// how many of the same in a row it stands for.
-    Audit { action: String, text: String, reason: String, count: usize },
+    /// One row of the audit log: its action (for the glyph), the sentence with its names marked
+    /// (`said`), the reason given, and how many of the same in a row it stands for.
+    Audit { action: String, said: String, reason: String, count: usize },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,7 +268,7 @@ fn audit_target(community: &TinyCommunity, row: &TinyAudit) -> Target {
     let action = row.action.as_str();
     let page = |page| Target::Settings(page);
     if action.starts_with("member.") || action.starts_with("call.") || matches!(action, "invite.accept" | "account.avatar" | "account.rename") {
-        return person_of(row).filter(|id| community.member(id).is_some()).map_or(page(SettingsPage::Audit), Target::Profile);
+        return person_of(row).filter(|id| community.member(id).is_some()).map_or(page(SettingsPage::Audit), Target::Person);
     }
     match action {
         _ if action.starts_with("role.") => page(SettingsPage::Roles),
@@ -305,7 +306,7 @@ fn build_timeline(community: &TinyCommunity, chats: &[Rc<Conversation>], may: &M
                 at,
                 class: Class::People,
                 entry: Entry::Joined { user_id: member.user_id.clone(), name: model::name_of(member) },
-                target: Target::Profile(member.user_id.clone()),
+                target: Target::Person(member.user_id.clone()),
             });
         }
     }
@@ -330,13 +331,13 @@ fn build_timeline(community: &TinyCommunity, chats: &[Rc<Conversation>], may: &M
                 continue;
             }
             last = Some(row);
-            let text = audit_sentence(community, row, count);
+            let said = audit_marked(community, row, count);
             items.push(TimelineItem {
                 id: format!("a-{}", row.id),
                 at,
                 class,
                 // A feed line, as "Mo joined" is: no full stop.
-                entry: Entry::Audit { action: row.action.clone(), text: text.strip_suffix('.').unwrap_or(&text).to_owned(), reason: row.reason.trim().to_owned(), count: 1 },
+                entry: Entry::Audit { action: row.action.clone(), said: said.strip_suffix('.').unwrap_or(&said).to_owned(), reason: row.reason.trim().to_owned(), count: 1 },
                 target: audit_target(community, row),
             });
         }
@@ -447,7 +448,7 @@ impl Shell {
     fn tiny_home_go(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         match target {
             Target::Chat { key, title } => self.select(key, &title, cx),
-            Target::Profile(user_id) => self.tiny_open_modal(super::Modal::Profile(user_id), window, cx),
+            Target::Person(user_id) => self.tiny_open_person(user_id, window, cx),
             Target::Settings(wanted) => {
                 let shown = self.tiny_page_facts().is_some_and(|facts| wanted.visible(&facts));
                 self.tiny_open_settings(if shown { wanted } else { SettingsPage::Overview }, None, window, cx);
@@ -616,34 +617,81 @@ impl Shell {
         self.home_conversation(prefix, chat, parts::Shown { mark: false, one_place: true, place: String::new(), time }, cx).into_any_element()
     }
 
+    /// A channel's latest words, as whose they are: their face, "Mara in #general", what they said.
+    fn tiny_last_words(&self, page: &Page, chat: &Rc<Conversation>, member: &TinyMember, time: String, cx: &mut Context<Self>) -> AnyElement {
+        let name = model::name_of(member);
+        let said = format!("{} in {}", said::person(&member.user_id, &name), said::chat(&chat.key.id, &chat.title));
+        let words = self.catch_up_preview(&Conversation { preview_from: String::new(), preview_mine: false, ..Conversation::clone(chat) });
+        let badge = row_badge(chat);
+        let tone = if badge.is_some() { theme::text() } else { theme::text_soft() };
+        let picked = chat.clone();
+        parts::row(
+            format!("tiny-home-item-c-{}", chat.key.id),
+            Avatar::new(&page.key(&member.user_id), &name, theme::row_avatar()).image_at(page.picture(&member.user_id)).build(),
+            div()
+                .child(self.tiny_said(SharedString::from(format!("tiny-home-said-c-{}", chat.key.id)), page, &said, theme::canvas(), cx))
+                .when(!words.is_empty(), |lines| lines.child(div().min_w_0().truncate().type_small().text_color(tone).child(words))),
+            Some(parts::end(time, Some(badge.unwrap_or_else(div)))),
+        )
+        .aria_label(said::plain(&said))
+        .on_click(cx.listener(move |this, _, _, cx| this.pick_row(&picked, cx)))
+        .into_any_element()
+    }
+
     fn tiny_timeline_row(&self, page: &Page, item: &TimelineItem, cx: &mut Context<Self>) -> AnyElement {
         let time = time::clock(item.at);
-        let says = |words: Div| words.type_ui().text_color(theme::text());
-        let (lead, words): (AnyElement, Div) = match &item.entry {
-            Entry::Channel(chat) => return self.tiny_home_chat("tiny-home-item", chat, time, cx),
-            Entry::Joined { user_id, name } => (
-                Avatar::new(&page.key(user_id), name, theme::row_avatar()).image_at(page.picture(user_id)).build().into_any_element(),
-                div().child(says(div()).truncate().child(format!("{name} joined"))),
-            ),
-            Entry::Audit { action, text, reason, count } => (
-                parts::glyph_lead(audit_icon(action).0).into_any_element(),
-                div()
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(6.))
-                            .child(says(div()).min_w_0().whitespace_normal().child(text.clone()))
-                            .when(*count > 1, |line| line.child(div().flex_none().type_small().text_color(theme::text_faint()).child(format!("×{count}")))),
-                    )
-                    .when(!reason.is_empty(), |words| words.child(div().min_w_0().truncate().type_small().text_color(theme::text_soft()).child(reason.clone()))),
-            ),
+        let line_id = SharedString::from(format!("tiny-home-said-{}", item.id));
+        let (said, action, reason, count) = match &item.entry {
+            Entry::Channel(chat) => {
+                return match last_writer(page, chat) {
+                    Some(member) => self.tiny_last_words(page, chat, member, time, cx),
+                    None => self.tiny_home_chat("tiny-home-item", chat, time, cx),
+                }
+            }
+            Entry::Joined { user_id, name } => (format!("{} joined", said::person(user_id, name)), "member.join", "", 1),
+            Entry::Audit { action, said, reason, count } => (said.clone(), action.as_str(), reason.as_str(), *count),
         };
+        let words = div()
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .child(self.tiny_said(line_id, page, &said, theme::canvas(), cx))
+                    .when(count > 1, |line| line.child(div().flex_none().type_small().text_color(theme::text_faint()).child(format!("×{count}")))),
+            )
+            .when(!reason.is_empty(), |words| words.child(div().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(reason.to_owned())));
         let target = item.target.clone();
-        parts::row(format!("tiny-home-item-{}", item.id), lead, words, Some(parts::end(time, None)))
+        // Whoever the row leads to has their menu under the right button, as in the People list.
+        let person = match &item.target {
+            Target::Person(id) if page.community.member(id).is_some() => Some(id.clone()),
+            _ => None,
+        };
+        parts::row(format!("tiny-home-item-{}", item.id), said::lead(page, &said, audit_icon(action), theme::canvas()), words, Some(parts::end(time, (!reason.is_empty()).then(div))))
+            // One line with a small face: closer together than the conversations' two.
+            .min_h(px(theme::row_height(theme::ROW_MID) + 4.))
+            .aria_label(said::plain(&said))
             .on_click(cx.listener(move |this, _, window, cx| this.tiny_home_go(target.clone(), window, cx)))
+            .when_some(person, |row, user_id| {
+                row.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.tiny_open_float(super::Float::Person { user_id: user_id.clone(), at: event.position }, cx)),
+                )
+            })
             .into_any_element()
     }
+}
+
+/// Who wrote a channel's latest words. The preview has their name alone, so two people who share
+/// one are neither.
+fn last_writer<'a>(page: &Page<'a>, chat: &Conversation) -> Option<&'a TinyMember> {
+    let community = page.community;
+    if chat.preview_mine {
+        return community.member(page.me);
+    }
+    let from = chat.preview_from.trim();
+    let mut named = community.members.iter().filter(|member| !from.is_empty() && model::name_of(member) == from);
+    named.next().filter(|_| named.next().is_none())
 }
 
 /// In place of Join on the call I am in.
@@ -887,7 +935,7 @@ mod tests {
         let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["c-g", "j-mem", "a-3", "a-2", "j-adm"]);
         assert!(matches!(&items[0].entry, Entry::Channel(chat) if chat.unread == 2));
-        assert!(matches!(&items[2].entry, Entry::Audit { text, .. } if text == "Ada banned Mo"));
+        assert!(matches!(&items[2].entry, Entry::Audit { said, .. } if said::plain(said) == "Ada banned Mo"));
         // Without the right to read the log, only channels and joins are there.
         let plain = build_timeline(&community, &chats, &may_none(), RoleTier::Member, Filter::All);
         assert_eq!(plain.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["c-g", "j-mem", "j-adm"]);
@@ -921,8 +969,8 @@ mod tests {
         // Admin has them, the two passkeys Ada added one after the other as one row.
         assert_eq!(ids(RoleTier::Owner, Filter::Admin), ["a-1", "a-3", "a-4"]);
         let admin = build_timeline(&community, &[], &may_all(), RoleTier::Owner, Filter::Admin);
-        assert!(matches!(&admin[0].entry, Entry::Audit { text, count: 2, .. } if text == "Ada added a passkey"));
-        assert!(matches!(&admin[2].entry, Entry::Audit { text, count: 1, .. } if text == "Server setup created a passkey link for Mo"));
+        assert!(matches!(&admin[0].entry, Entry::Audit { said, count: 2, .. } if said::plain(said) == "Ada added a passkey"));
+        assert!(matches!(&admin[2].entry, Entry::Audit { said, count: 1, .. } if said::plain(said) == "Server setup created a passkey link for Mo"));
         // A moderator never sees them.
         assert!(ids(RoleTier::Moderator, Filter::All).iter().all(|id| id != "a-1" && id != "a-3"));
         // A ban of someone else is not a repeat.
@@ -946,7 +994,7 @@ mod tests {
     #[test]
     fn rows_lead_where_they_are_dealt_with() {
         let community = community(None);
-        assert_eq!(audit_target(&community, &audit(1, "member.ban", NOW)), Target::Profile("mem".into()));
+        assert_eq!(audit_target(&community, &audit(1, "member.ban", NOW)), Target::Person("mem".into()));
         assert_eq!(audit_target(&community, &audit(2, "role.update", NOW)), Target::Settings(SettingsPage::Roles));
         assert_eq!(audit_target(&community, &audit(3, "invite.create", NOW)), Target::Settings(SettingsPage::Invites));
         assert_eq!(audit_target(&community, &audit(4, "room.delete", NOW)), Target::Settings(SettingsPage::Channels));
@@ -958,7 +1006,7 @@ mod tests {
 
     #[test]
     fn items_group_under_their_day() {
-        let item = |id: &str, at: i64| TimelineItem { id: id.into(), at, class: Class::People, entry: Entry::Joined { user_id: id.into(), name: id.into() }, target: Target::Profile(id.into()) };
+        let item = |id: &str, at: i64| TimelineItem { id: id.into(), at, class: Class::People, entry: Entry::Joined { user_id: id.into(), name: id.into() }, target: Target::Person(id.into()) };
         let items = vec![item("a", 3 * 86_400 + 500), item("b", 3 * 86_400 + 100), item("c", 86_400 + 5), item("d", 5)];
         let groups = group_by_day_with(items, |a, b| a / 86_400 == b / 86_400, |at| format!("day {}", at / 86_400));
         assert_eq!(groups.iter().map(|group| group.label.as_str()).collect::<Vec<_>>(), ["day 3", "day 1", "day 0"]);

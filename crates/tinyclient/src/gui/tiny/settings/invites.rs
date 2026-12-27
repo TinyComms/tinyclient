@@ -84,7 +84,7 @@ pub(in crate::gui::tiny) fn invites(shell: &Shell, facts: &Facts, window: &mut W
         1 => "1 invite open".to_owned(),
         n => format!("{n} invites open"),
     }));
-    if any && !shell.tiny_state.busy {
+    if any && !shell.tiny_state.quiet() {
         tools = tools.child(
             button("tiny-invites-revoke-all", ButtonKind::Danger, "Revoke all").on_click(cx.listener(|this, _, window, cx| this.tiny_open_modal(Modal::RevokeInvites { typed: false }, window, cx))),
         );

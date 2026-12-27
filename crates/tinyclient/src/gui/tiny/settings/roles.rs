@@ -294,7 +294,7 @@ pub(in crate::gui::tiny) fn roles(shell: &Shell, facts: &Facts, window: &mut Win
     } else {
         div().w(px(232.)).flex_none().flex().flex_col().gap(px(2.))
     };
-    list = list.child(div().pb(px(8.)).child(if shell.tiny_state.busy {
+    list = list.child(div().pb(px(8.)).child(if shell.tiny_state.quiet() {
         button_disabled("Create role").w_full().into_any_element()
     } else {
         button_with_icon("tiny-role-create", ButtonKind::Primary, "icons/plus.svg", "Create role").w_full().on_click(cx.listener(|this, _, _, cx| this.tiny_roles_create(cx))).into_any_element()

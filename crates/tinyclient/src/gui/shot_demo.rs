@@ -388,7 +388,7 @@ fn said(row: &mut Conversation, from: &str, preview: &str) {
     if from == ME {
         row.preview_mine = true;
     } else if !row.kind.is_direct() || row.kind == ConversationKind::Group {
-        row.preview_from = who(from).map_or(from, |who| who.name).split(' ').next().unwrap_or(from).into();
+        row.preview_from = who(from).map_or(from, |who| who.name).into();
     }
 }
 
@@ -1093,6 +1093,11 @@ fn premier() -> protocol::TinyCommunity {
         display_name: name.into(),
         role: role.into(),
         created_at: stamp(on_day(days, 12, 0)),
+        roles: match user_id {
+            "halvard" => vec!["role-captain".into()],
+            "ana" | "leila" | "sofia" => vec!["role-regular".into()],
+            _ => Vec::new(),
+        },
         avatar_path: if user_id == ME { photo("avatar-robin-vale.jpg") } else { who(user_id).and_then(|who| who.photo).map(photo).unwrap_or_default() },
         ..Default::default()
     };
@@ -1134,13 +1139,21 @@ fn premier() -> protocol::TinyCommunity {
                 created_at: stamp(now() - minutes * 60),
                 ..Default::default()
             };
-            let (halvard, ana) = (("halvard", "Halvard Eide"), ("ana", "Ana Ruiz"));
+            let (halvard, ana, jonas) = (("halvard", "Halvard Eide"), ("ana", "Ana Ruiz"), ("jonas", "Jonas Feldt"));
             vec![
                 row(6, Some(halvard), "passkey.add", halvard, 20),
                 row(5, Some(halvard), "passkey.add", halvard, 21),
                 row(4, Some(ana), "passkey.claim", ana, 45),
                 row(3, None, "passkey.claim_link", ana, 50),
-                protocol::TinyAudit { reason: "Shouting over the music".into(), ..row(2, Some((ME, ME_NAME)), "member.timeout", ana, 90) },
+                protocol::TinyAudit { detail: r#"{"added":["role-regular"],"removed":["role-rookie"]}"#.into(), ..row(11, Some(halvard), "member.roles", ana, 55) },
+                protocol::TinyAudit {
+                    reason: "Shouting over the music".into(),
+                    detail: format!(r#"{{"until":"{}"}}"#, stamp(now() - 90 * 60 + 3_600)),
+                    ..row(2, Some((ME, ME_NAME)), "member.timeout", jonas, 90)
+                },
+                protocol::TinyAudit { detail: r#"{"id":"c-news","role_id":"role-regular","allow":2,"deny":0}"#.into(), ..row(10, Some(halvard), "channel.override", halvard, 130) },
+                protocol::TinyAudit { detail: r#"{"id":"c-news","name":"server-news"}"#.into(), ..row(9, Some(halvard), "channel.create", halvard, 135) },
+                protocol::TinyAudit { detail: r#"{"room_id":"r-games","to_room_id":"r-focus"}"#.into(), ..row(8, Some(("leila", "Leila Haddad")), "call.move", ("wren", "Wren Halloran"), 170) },
             ]
         },
         origin: "https://premier.example".into(),
@@ -1176,7 +1189,9 @@ fn premier() -> protocol::TinyCommunity {
             welcome: "Say hi in the lobby and pick up a role. Voice is open all evening.".into(),
             ..Default::default()
         }),
-        roles: Vec::new(),
+        roles: [("role-captain", "Captain", "#f0a25a", 3), ("role-regular", "Regular", "#6fc6a8", 2), ("role-rookie", "Rookie", "#a9b4f5", 1)]
+            .map(|(id, name, color, position)| protocol::TinyRole { id: id.into(), name: name.into(), color: Some(color.into()), position, hoist: true, ..Default::default() })
+            .to_vec(),
         categories: vec![category("cat-hangout", "Hangout", 0), category("cat-league", "Thursday league", 1)],
         bans: Vec::new(),
         provider: String::new(),
@@ -1667,6 +1682,7 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
             let names: Vec<&str> = people.iter().filter_map(|key| who(&key.id)).map(|who| who.name.split(' ').next().unwrap_or(who.name)).collect();
             Response::Conversation { conversation: row(account, "g-new", ConversationKind::Group, &names.join(", "), now()) }
         }
+        Request::TinyCommunity { cached: true, .. } => Response::Error { code: protocol::ErrorCode::NotFound, detail: String::new() },
         Request::TinyCommunity { .. } => Response::TinyCommunity { community: premier() },
         Request::TinyPasskeysRead { .. } => Response::TinyPasskeys { passkeys: my_passkeys() },
         Request::TinyE2ee { ask: protocol::E2eeAsk::Status, .. } => Response::TinyE2ee { status: e2ee_status() },

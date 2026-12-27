@@ -65,7 +65,7 @@ impl Shell {
 
     /// Cancel, then the action; the action is quiet while the request is out.
     fn buttons(&self, verb: &'static str, kind: ButtonKind, cx: &mut Context<Self>, act: impl Fn(&mut Shell, &mut Context<Shell>) + 'static) -> Div {
-        let action = if self.tiny_state.busy {
+        let action = if self.tiny_state.quiet() {
             button_disabled(verb).h(tall(32.)).into_any_element()
         } else {
             button("tiny-modal-do", kind, verb).h(tall(32.)).on_click(cx.listener(move |this, _, _, cx| act(this, cx))).into_any_element()
@@ -600,7 +600,7 @@ impl Shell {
     fn tiny_typed_confirm(&self, panel: Div, page: &Page, verb: &'static str, window: &Window, cx: &mut Context<Self>, act: impl Fn(&mut Shell, &mut Context<Shell>) + 'static) -> Div {
         let confirm = &self.tiny_state.settings_fields.confirm;
         let ready = super::settings::confirmed(confirm.read(cx).text(), &page.name);
-        let action = if self.tiny_state.busy || !ready {
+        let action = if self.tiny_state.quiet() || !ready {
             button_disabled(verb).h(tall(32.)).into_any_element()
         } else {
             button("tiny-modal-do", ButtonKind::Danger, verb).h(tall(32.)).on_click(cx.listener(move |this, _, _, cx| act(this, cx))).into_any_element()

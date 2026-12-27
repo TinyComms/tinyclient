@@ -308,7 +308,7 @@ impl Shell {
 
     /// Line two, first match wins: not sent, typing, a draft when nothing is unread, then the
     /// preview with its sender and my ticks.
-    pub(super) fn line_two(&self, c: &Conversation, look: Look, color: Rgba) -> Div {
+    pub(in crate::gui) fn line_two(&self, c: &Conversation, look: Look, color: Rgba) -> Div {
         let line = div().flex_1().min_w_0().h(theme::line(16.)).overflow_hidden().flex().items_center().gap(px(4.)).type_small();
         // A4 off: no words of any message, for screen sharing. Typing and Not sent still say so.
         let previews = crate::gui::app::prefs::choices().previews;

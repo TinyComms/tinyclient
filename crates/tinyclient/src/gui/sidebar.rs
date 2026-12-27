@@ -3608,6 +3608,7 @@ impl Shell {
             // Channels, direct messages, rooms, and people. The pane is the invite, a person, or a room.
             Mode::Network(Network::Tiny) => match snapshot.link(Network::Tiny) {
                 Link::Connected => self.tiny_directory(cx),
+                Link::Offline if self.tiny_page_facts().is_some() => self.tiny_directory(cx),
                 Link::Offline => self.tiny_cached_rows(false, cx).unwrap_or_else(|| {
                     empty("icons/wifi-off.svg", "Tiny server is offline", "It shows up here once it connects.")
                 }),
