@@ -642,10 +642,7 @@ impl Shell {
                         .map(|r| r.name.clone())
                         .unwrap_or_default();
                     let joined_call = call.clone().filter(|c| c.state == protocol::CallState::Joined);
-                    div()
-                        .id(id)
-                        .px(px(2.))
-                        .py(px(1.))
+                    tokens::reach(div().id(id).px(px(2.)).py(px(1.)), 14.)
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::accent_soft()))

@@ -29,7 +29,7 @@ The `STRIP` of `polish/01` (52, hairline below, buttons 28 four apart, 12 from t
   in the pane now". Details sits nearest its pane. In a channel, Members and Details are two values of one switch.
 - **Call**: a secondary button 28 (phone 16 + "Call"). **Hand-off** is an icon button like its neighbours, four
   before them: `headphones` in Slack, `external-link` elsewhere. The tooltip and the accessible name say where it goes
-  ("Open huddle in Slack", "Open in Discord"). In a call the button is the call area's "Leave" (`07-calls.md`), radius 6, no pill.
+  ("Open huddle in Slack", "Open in Discord"). On a phone it is a row in `⋯` instead, except a huddle that is running. In a call the button is the call area's "Leave" (`07-calls.md`), radius 6, no pill.
 - **Back/forward** are `text_faint` at 35% when empty; never folded.
 - **Overflow**, by conversation width `C`: ≥ 600 everything; 480–599 the call button drops its label (28 square,
   tooltip keeps the words); < 480 search and threads fold into a `⋯` 28 menu (members and details never fold). The

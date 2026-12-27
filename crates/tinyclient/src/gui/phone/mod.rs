@@ -4,6 +4,7 @@
 //! thread, a profile). Menus open as bottom sheets, the switcher full-screen.
 
 pub mod conversation;
+pub mod swipe;
 pub mod tokens;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod sharing;
@@ -13,8 +14,9 @@ use crate::gui::state::{Shell, Snapshot};
 use crate::gui::theme;
 use crate::gui::phone::tokens::PhoneType;
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, MouseButton, Pixels, Point, Window};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// This window is a phone, set once per frame from its width. One window, one form, read by
 /// deep modules that would otherwise have to thread the width through every signature — the
@@ -130,8 +132,21 @@ pub fn token(parts: &[&str]) -> u64 {
     })
 }
 
+/// The conversation whose row a finger is swiping, told apart by its key: the row itself changes
+/// as messages land.
+#[derive(Clone)]
+pub struct SwipedRow(pub Rc<protocol::Conversation>);
+
+impl PartialEq for SwipedRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.key == other.0.key
+    }
+}
+
 #[derive(Default)]
 pub struct State {
+    /// The list row swiped open, or on its way.
+    pub(in crate::gui) swipe: swipe::Swipe<SwipedRow>,
     /// The list may use the whole screen. Separate from desktop's saved column choice.
     pub(in crate::gui) rail_hidden: bool,
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -206,9 +221,11 @@ impl State {
 }
 
 /// A bottom sheet over the screen: the scrim behind it closes it, a grabber on top, 12 pt top
-/// corners, and the home indicator's room under its last row. `tall` caps it below the status bar.
+/// corners, and the home indicator's room under its last row. `tall` caps it below the status bar;
+/// while the keyboard is up it stands on that.
 pub fn sheet(id: &'static str, tall: f32, body: impl IntoElement, close: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static) -> Div {
-    let cap = tall - tokens::safe_top() - 24.;
+    let keyboard = tokens::keyboard();
+    let cap = tall - tokens::safe_top() - 24. - keyboard;
     div()
         .absolute()
         .top_0()
@@ -233,7 +250,7 @@ pub fn sheet(id: &'static str, tall: f32, body: impl IntoElement, close: impl Fn
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().flex_none().h(px(20.)).flex().items_center().justify_center().child(div().w(px(36.)).h(px(4.)).rounded(px(2.)).bg(theme::border_strong())))
-                .child(fade_in(id, 120, div().id(id).flex_1().min_h_0().overflow_y_scroll().px(px(8.)).pb(px(8. + tokens::safe_bottom())).child(body))),
+                .child(fade_in(id, 120, div().id(id).flex_1().min_h_0().overflow_y_scroll().px(px(8.)).pb(px(8. + tokens::bottom_padding(tokens::safe_bottom(), keyboard))).child(body))),
         )
 }
 
@@ -356,9 +373,30 @@ impl Shell {
         } else {
             self.sidebar(snapshot, rest, window, cx).into_any_element()
         };
+        if self.phone_state.swipe.moving(Instant::now()) {
+            window.request_animation_frame();
+        }
         div().size_full().flex().bg(theme::sidebar())
             .when(!hidden, |home| home.child(self.rail(snapshot, window, cx)))
             .child(list)
+            .child(swipe::listen(cx.listener(|this, event, _, cx| this.phone_swipe(event, cx))))
+    }
+
+    /// A pan over the home's lists, heard before they are.
+    fn phone_swipe(&mut self, event: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+        match self.phone_state.swipe.hear(event, Instant::now()) {
+            swipe::Heard::Pass(shut) => {
+                if shut {
+                    cx.notify();
+                }
+                return;
+            }
+            swipe::Heard::Spent => return cx.stop_propagation(),
+            swipe::Heard::Taken => {}
+            swipe::Heard::Act(SwipedRow(row)) => self.toggle_row_read(&row, cx),
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// A pushed page: the status bar's band in the strip's color, then the page.
@@ -442,7 +480,8 @@ impl Shell {
             .child(div().flex_none().w_full().h(px(tokens::safe_top())))
             .child(strip)
             .child(div().flex_1().min_h_0().child(body))
-            .child(div().flex_none().h(px(tokens::safe_bottom())))
+            // A thread ends in its composer, which keeps the home indicator's room itself.
+            .when(pane.kind != crate::gui::layout::RightKind::Thread, |page| page.child(div().flex_none().h(px(tokens::safe_bottom()))))
             .child(self.phone_edge(cx))
     }
 
@@ -489,6 +528,10 @@ impl Shell {
         if self.panes_back(cx) {
             return true;
         }
+        // The composer's sheets: the emoji picker, `+`, and what holding the mic or Send opens.
+        if self.composer_back(cx) {
+            return true;
+        }
         // Server Settings: a page of it goes back to the list, the list closes; a Tiny dialog or
         // card closes first.
         if self.tiny_back(cx) {
@@ -515,6 +558,10 @@ impl Shell {
                 snapshot.open = None;
             }
             self.phone_state.press_cancel();
+            cx.notify();
+            return true;
+        }
+        if self.phone_state.swipe.shut(Instant::now()) {
             cx.notify();
             return true;
         }

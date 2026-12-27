@@ -361,7 +361,13 @@ impl Picker {
         let released = cx.on_release_in(window, |this: &mut Picker, window, cx| {
             this.images.clear(window, cx);
         });
-        window.focus(&input.focus_handle(cx), cx);
+        // A phone's keyboard would come up over the picker's sheet: there the search takes the keys
+        // when it is tapped, and the sheet stands on the keyboard.
+        if crate::gui::phone::active() {
+            window.blur(cx);
+        } else {
+            window.focus(&input.focus_handle(cx), cx);
+        }
         let customs = setup
             .known
             .iter()
@@ -2137,11 +2143,33 @@ pub(in crate::gui) fn sheet_panel() -> gpui::Div {
         .child(div().flex_none().h(px(12.)).flex().justify_center().child(div().w(px(36.)).h(px(4.)).rounded_full().bg(theme::border_strong())))
 }
 
-/// What a sheet stands on: the window, dimmed, its content at the bottom. The caller closes the
-/// sheet on a press of the returned scrim.
+/// What a sheet stands on: the window, dimmed, its content at the bottom, over the keyboard while
+/// it is up. The caller closes the sheet on a press of the returned scrim.
 pub(in crate::gui) fn sheet_scrim(window: &Window) -> gpui::Stateful<gpui::Div> {
     let size = window.viewport_size();
-    div().id("sheet-scrim").w(size.width).h(size.height).bg(theme::scrim()).occlude().flex().flex_col().justify_end()
+    div()
+        .id("sheet-scrim")
+        .w(size.width)
+        .h(size.height)
+        .pb(px(crate::gui::phone::tokens::keyboard()))
+        .bg(theme::scrim())
+        .occlude()
+        .flex()
+        .flex_col()
+        .justify_end()
+}
+
+/// The tallest a [`sheet_panel`] may be: under the status bar, over the keyboard.
+pub(in crate::gui) fn sheet_room(window: &Window) -> f32 {
+    use crate::gui::phone::tokens;
+    f32::from(window.viewport_size().height) - tokens::safe_top() - 24. - tokens::keyboard()
+}
+
+/// The picker's height in its sheet: 60% of the window, less when the keyboard leaves less.
+pub(in crate::gui) fn sheet_height(window: &Window) -> f32 {
+    use crate::gui::phone::tokens;
+    let chrome = 29. + tokens::bottom_padding(tokens::safe_bottom(), tokens::keyboard());
+    (f32::from(window.viewport_size().height) * 0.6).min(HEIGHT).min(sheet_room(window) - chrome)
 }
 
 #[cfg(test)]

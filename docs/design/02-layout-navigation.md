@@ -94,6 +94,20 @@ A conversation is listed once: one under Needs you is not repeated by day. Count
 - **Thread** opens in the right pane from a message's reply line; the channel keeps its scroll. The **member list** toggles from the conversation strip into the same slot.
 - **Back / forward** replay 50 locations: sidebar mode, conversation, scroll anchor, right pane.
 
+### On a phone
+- **Header,** 52: back, the picture, then the title over one line: typing in `accent_text`, else how the person is, the
+  place, how many are in a group, or the network. Whether it is encrypted and its timer lead that line. The title is one
+  44 button that opens Details. After it at most three actions of 44: the call, a meeting, Add people, Members, `⋯`.
+  Add people goes first, then Members. Encryption and the way to the network's own app are in `⋯`.
+- **A conversation's row, swiped left,** follows the finger and uncovers **Mute** (`selected`) and **Read** or **Unread**
+  (`accent`) at its right edge, 72 each. Let go past 48 it stays open; past 60% of the row Read fills the space and
+  letting go does it. Mute offers the lengths the row's menu offers. The next tap anywhere else, a scroll, another
+  row's swipe or Back shuts it.
+- **A message, swiped right,** moves up to 72 and uncovers the reply arrow, `text_faint`, then `accent_text` from 56.
+  Letting go there replies. Code scrolls sideways under the finger instead.
+- Resting on a row or a message offers all of this too. A swipe never begins from a vertical scroll, and the 20 at the left
+  edge of a page stay Back's.
+
 ## 5. Quick switcher (`cmd-K`, frame d)
 
 Sheet 600 wide (or `W − 48`), 96 px from the top, centred, radius 14, `overlay` fill, 1 px `hairline` border, `shadow_overlay`, over a flat `scrim`.

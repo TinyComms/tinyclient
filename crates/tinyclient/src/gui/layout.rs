@@ -497,6 +497,7 @@ impl Shell {
         self.layout_state.mute_target = None;
         self.layout_state.menu_popup = Default::default();
         self.layout_state.menu = Some(menu);
+        self.phone_state.swipe.shut(std::time::Instant::now());
         cx.notify();
     }
 
@@ -2060,8 +2061,7 @@ impl Shell {
         let star = key.clone();
         let words = if starred { "Unpin from Inbox" } else { "Pin to top of Inbox" };
         items.push(act("row-star", "icons/pin.svg", words.into(), Box::new(move |this, cx| this.star(star.clone(), !starred, cx))));
-        // CONTRACT: muting has a request on Discord, Slack, Teams and Telegram, and is kept locally on Tiny.
-        if matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Telegram | Network::Tiny) {
+        if super::sidebar::chat::mutes(network) {
             let timed_mute = self
                 .snapshot
                 .as_ref()

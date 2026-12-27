@@ -1201,7 +1201,7 @@ fn icon(name: &'static str, size: f32, color: Rgba, hover: Option<(&'static str,
     }
 }
 
-fn handoff_label(network: Network) -> String {
+pub(in crate::gui) fn handoff_label(network: Network) -> String {
     match network {
         Network::Slack => "Open huddle in Slack".to_owned(),
         Network::Telegram => "Open chat in Telegram".to_owned(),

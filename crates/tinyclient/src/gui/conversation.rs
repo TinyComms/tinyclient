@@ -441,6 +441,8 @@ pub struct Pane {
     announced_messages: usize,
     read: ReadMark,
     active: bool,
+    /// The message a finger is dragging right to reply to, on a phone.
+    swipe: super::phone::swipe::Swipe<String>,
     watching_window: Option<Subscription>,
 
     images: Images,
@@ -714,6 +716,7 @@ impl Pane {
             announced_messages: 0,
             read: ReadMark::default(),
             active: false,
+            swipe: Default::default(),
             watching_window: None,
             images: Images::default(),
             wiki: wiki::Cache::default(),
@@ -4337,6 +4340,31 @@ impl Render for Pane {
             .children(ephemeral_strip)
             .children(self.viewer_layer(window, cx))
             .children(self.text_viewer_layer(window, cx))
+            .when(self.metrics == Metrics::PHONE, |body| {
+                if self.swipe.moving(Instant::now()) {
+                    window.request_animation_frame();
+                }
+                body.child(super::phone::swipe::listen(cx.listener(Self::hear_swipe)))
+            })
+    }
+}
+
+impl Pane {
+    /// A pan over the messages, heard before they are: one that went right on a message replies.
+    fn hear_swipe(&mut self, event: &gpui::ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        use super::phone::swipe::Heard;
+        match self.swipe.hear(event, Instant::now()) {
+            Heard::Pass(_) => return,
+            Heard::Spent => return cx.stop_propagation(),
+            Heard::Taken => {}
+            Heard::Act(id) => {
+                if let Some(message) = self.find(&id) {
+                    self.reply(&message, window, cx);
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 

@@ -99,6 +99,8 @@ const DRAFTS: usize = 64;
 const CARD: f32 = 44.;
 /// The narrowest the field gets beside the controls. Below it they take a line of their own.
 const FIELD_MIN: f32 = 140.;
+/// The same on a phone, where a second row costs more of the screen.
+const PHONE_FIELD_MIN: f32 = 120.;
 
 /// The card's height: 44 on the desktop, 48 on a phone, where a thumb needs the room.
 fn card_height() -> f32 {
@@ -827,11 +829,15 @@ pub(super) struct LeftActions {
     pub thread: bool,
     pub subject: bool,
     pub video_note: bool,
+    /// On a phone, whose row has no room for "Aa".
+    pub format: bool,
+    /// On a phone, where Send is not there to be held until something is written.
+    pub scheduled: bool,
 }
 
 impl LeftActions {
     pub(super) fn count(self) -> usize {
-        [self.attach, self.gif_file, self.location, self.poll, self.thread, self.subject, self.video_note]
+        [self.attach, self.gif_file, self.location, self.poll, self.thread, self.subject, self.video_note, self.format, self.scheduled]
             .into_iter()
             .filter(|&on| on)
             .count()
@@ -878,6 +884,14 @@ pub(super) fn has_send_menu_for(silent: bool, schedule: bool, importance: bool, 
 }
 
 /// Whether a network accepts markdown-style formatting in the composer.
+/// A menu of the card's, `wide` on the desktop. On a phone its rows are the sheet's own.
+fn menu_of(wide: f32, window: &Window) -> Div {
+    if crate::gui::phone::active() {
+        return div().w_full().flex().flex_col();
+    }
+    menu().w(px(wide.min((f32::from(window.viewport_size().width) - 16.).max(180.))))
+}
+
 fn supports_formatting(network: Network) -> bool {
     format::supports_any(network)
 }
@@ -3189,6 +3203,7 @@ impl Composer {
         let active_importance = if controls.importance { self.importance } else { protocol::Importance::Normal };
         let active_effect = if controls.effects { self.effect.as_deref() } else { None };
         let show_broadcast = controls.broadcast && self.thread;
+        let phone = crate::gui::phone::active();
         if !send_options_visible(active_importance, active_effect.is_some(), show_broadcast) {
             return None;
         }
@@ -3209,6 +3224,7 @@ impl Composer {
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(px(theme::R_CONTROL))
+                    .when(phone, |chip| chip.min_h(px(card_control())).px(px(12.)))
                     .bg(theme::raised())
                     .border_1()
                     .border_color(theme::border())
@@ -3252,6 +3268,7 @@ impl Composer {
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(px(theme::R_CONTROL))
+                    .when(phone, |chip| chip.min_h(px(card_control())).px(px(12.)))
                     .bg(theme::raised())
                     .border_1()
                     .border_color(theme::border())
@@ -3288,6 +3305,7 @@ impl Composer {
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(px(theme::R_CONTROL))
+                    .when(phone, |chip| chip.min_h(px(card_control())).px(px(12.)))
                     .bg(theme::raised())
                     .border_1()
                     .border_color(theme::border())
@@ -5452,6 +5470,10 @@ impl Composer {
 
     /// The bar that stands where the card would be, at the card's height.
     fn bar(&self, locked: Locked, network: Network, cx: &mut Context<Self>) -> Div {
+        let phone = crate::gui::phone::active();
+        let edge = if phone { 1. } else { 6. };
+        // A thumb's height, inside the bar's own.
+        let button = |id, kind, label| button(id, kind, label).when(phone, |button| button.h(px(card_control())).px(px(14.)).rounded(px(theme::R_FLOAT - 1.)));
         if matches!(locked, Locked::NotJoined) {
             let key = self.target.as_ref().map(|t| t.key.clone());
             let kind = self.target.as_ref().map(|t| t.kind).unwrap_or(ConversationKind::Channel);
@@ -5460,7 +5482,7 @@ impl Composer {
             return div()
                 .h(px(card_height()))
                 .pl(px(12.))
-                .pr(px(6.))
+                .pr(px(edge))
                 .rounded(px(theme::R_FLOAT))
                 .bg(theme::raised())
                 .border_1()
@@ -5502,7 +5524,7 @@ impl Composer {
             return div()
                 .h(px(card_height()))
                 .pl(px(12.))
-                .pr(px(6.))
+                .pr(px(edge))
                 .rounded(px(theme::R_FLOAT))
                 .bg(theme::raised())
                 .border_1()
@@ -5533,7 +5555,7 @@ impl Composer {
             return div()
                 .h(px(card_height()))
                 .pl(px(12.))
-                .pr(px(6.))
+                .pr(px(edge))
                 .rounded(px(theme::R_FLOAT))
                 .bg(theme::raised())
                 .border_1()
@@ -5597,7 +5619,7 @@ impl Composer {
         div()
             .h(px(card_height()))
             .pl(px(12.))
-            .pr(px(6.))
+            .pr(px(edge))
             .rounded(px(theme::R_FLOAT))
             .bg(if expired { theme::danger_soft() } else { theme::raised() })
             .border_1()
@@ -5736,7 +5758,8 @@ impl Composer {
         let mut bar = div()
             .flex()
             .items_center()
-            .flex_wrap()
+            // A phone's one line scrolls sideways.
+            .when(!phone, |bar| bar.flex_wrap())
             .gap(px(2.));
         for (group_ix, group) in groups.into_iter().enumerate() {
             for (ix, spec) in group.into_iter().enumerate() {
@@ -5796,6 +5819,7 @@ impl Composer {
 
     fn left_actions(&self, controls: &Controls) -> LeftActions {
         let video_note = controls.voice && self.target.as_ref().is_some_and(|t| t.can.video_notes);
+        let phone = crate::gui::phone::active();
         LeftActions {
             attach: controls.attach,
             gif_file: controls.gif && !controls.tabs.contains(&Tab::Gifs),
@@ -5804,6 +5828,8 @@ impl Composer {
             thread: self.can_create_thread(),
             subject: self.can_add_subject(),
             video_note,
+            format: phone && self.target.as_ref().is_some_and(|t| supports_formatting(t.key.network)),
+            scheduled: phone && controls.schedule && self.editing.is_none(),
         }
     }
 
@@ -5819,12 +5845,13 @@ impl Composer {
             return None;
         }
         let focus = self.subject.focus_handle(cx);
+        let phone = crate::gui::phone::active();
         Some(
             div()
-                .h(px(32.))
+                .h(px(if phone { card_control() } else { 32. }))
                 .flex_none()
                 .pl(px(12.))
-                .pr(px(4.))
+                .pr(px(if phone { 0. } else { 4. }))
                 .border_b_1()
                 .border_color(theme::hairline())
                 .flex()
@@ -5846,7 +5873,7 @@ impl Composer {
                         .aria_label("Remove subject")
                         .tab_index(0)
                         .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
-                        .size(px(24.))
+                        .size(px(if phone { card_control() } else { 24. }))
                         .flex_none()
                         .rounded(px(theme::R_CONTROL))
                         .flex()
@@ -5869,12 +5896,12 @@ impl Composer {
 
     /// The 32 pt bar inside the card that says what Return will do: reply, or save an edit.
     fn mode_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        // A phone's bar is the same line at the phone's run, 40 tall, its close a 36 pt target.
+        // A phone's bar is the same line at the phone's run, 44 tall as its buttons are.
         let phone = crate::gui::phone::active();
         let bar = div()
             .relative()
             .overflow_hidden()
-            .h(px(if phone { (crate::gui::phone::tokens::scaled(18.) + 22.).max(40.) } else { 32. }))
+            .h(px(if phone { (crate::gui::phone::tokens::scaled(18.) + 22.).max(45.) } else { 32. }))
             .flex_none()
             .pl(px(12.))
             .pr(px(4.))
@@ -5925,7 +5952,7 @@ impl Composer {
                 div()
                     .id("edit-replace-file")
                     .flex_none()
-                    .h(px(if phone { 32. } else { 22. }))
+                    .h(px(if phone { card_control() } else { 22. }))
                     .px(px(6.))
                     .rounded(px(theme::R_CONTROL))
                     .flex()
@@ -5967,8 +5994,8 @@ impl Composer {
             div()
                 .id("reply-ping")
                 .flex_none()
-                .h(px(if phone { 36. } else { 24. }))
-                .px(px(6.))
+                .h(px(if phone { card_control() } else { 24. }))
+                .px(px(if phone { 8. } else { 6. }))
                 .rounded(px(theme::R_CONTROL))
                 .flex()
                 .items_center()
@@ -6358,8 +6385,16 @@ impl Composer {
             tip_text
         };
         let actions = self.left_actions(&controls);
+        let fmt_network = self
+            .target
+            .as_ref()
+            .map(|target| target.key.network)
+            .filter(|&network| supports_formatting(network));
         let leading = if !actions.any() {
             None
+        } else if let Some(network) = fmt_network.filter(|_| actions.format && actions.count() == 1) {
+            // An edit that takes no files: "Aa" is all there is behind `+`.
+            Some(self.format_toggle(network, cx))
         } else if actions.uses_menu() {
             let active = self.actions_menu
                 || self.poll_composer.is_some()
@@ -6397,7 +6432,21 @@ impl Composer {
                     this.toggle_picker(Tab::Emoji, window, cx);
                 }))
         });
-        let mic = self.mic_button(controls.voice, cx);
+        let phone = crate::gui::phone::active();
+        // A phone has one place at the row's end: Send once there is something to send, else the
+        // mic. A recording keeps its stop button there, beside what is written.
+        let recording = self.recording.as_ref().is_some_and(|recording| {
+            Some(&recording.conversation) == self.target.as_ref().map(|target| &target.key) && matches!(recording.state, RecordState::Active)
+        });
+        let voice_blocked = self.target.as_ref().is_some_and(|target| rec::blocked_reason(&target.voice_notes_forbidden).is_some());
+        let something = ready
+            || self.sending
+            || slowmode_wait > 0
+            || self.editing.is_some()
+            || !self.tray.is_empty()
+            || !self.input.read(cx).text().trim().is_empty();
+        let mic = self.mic_button(controls.voice && (!phone || recording || (!something && !voice_blocked)), cx);
+        let shows_send = !phone || something || mic.is_none();
         let sim_btn = self
             .target
             .as_ref()
@@ -6452,7 +6501,6 @@ impl Composer {
                     }))
             });
         let anchors = self.anchors.clone();
-        let phone = crate::gui::phone::active();
         // A phone's send is the desktop's filled square drawn at 36 inside a 44 pt target, so a
         // ready one reads as a button and not as a slab beside the field.
         let send_body: gpui::AnyElement = if slowmode_wait > 0 {
@@ -6512,19 +6560,14 @@ impl Composer {
             .child(send_body)
             .when(phone, |send| send.child(crate::gui::phone::long_press(cx.listener(|this, _: &gpui::LongPressEvent, _, cx| this.open_send_menu(cx)))))
             .child(canvas(move |bounds, _, _| anchors.send.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
-        let fmt_network = self
-            .target
-            .as_ref()
-            .map(|target| target.key.network)
-            .filter(|&network| supports_formatting(network));
         // The field: grows up to MAX_ROWS lines at any text size, and never wider than its container.
         let field = div()
             .flex_1()
             .min_w_0()
             .flex()
             .items_center()
-            .when(phone && fmt_network.is_some(), |field| field.min_h(px(28.)))
-            .when(phone && fmt_network.is_none(), |field| field.min_h(px(44.)).py(px(2.)).pl(px(2.)))
+            // One line stands level with the controls beside it, which stay on the last.
+            .when(phone, |field| field.min_h(px(card_control())).py(px(8.)).pl(px(2.)))
             .when(!phone, |field| field.py(px(4.)))
             .type_body()
             // The phone's typing size follows its run, as the messages above it do.
@@ -6541,11 +6584,11 @@ impl Composer {
             .child(self.input.clone());
         let has_leading = leading.is_some();
         let has_mic = mic.is_some();
-        let toggle = fmt_network.map(|network| self.format_toggle(network, cx));
+        let toggle = fmt_network.filter(|_| !phone).map(|network| self.format_toggle(network, cx));
         let tools = fmt_network.filter(|_| self.format_open()).map(|network| self.format_controls(network, cx));
         // The dock includes both outside gutters. Only the card is available to the controls.
         let card_w = self.anchors.card.get().map(|b| f32::from(b.size.width)).unwrap_or(0.);
-        let buttons = [has_leading, toggle.is_some(), smile.is_some(), has_mic, true].into_iter().filter(|shown| *shown).count();
+        let buttons = [has_leading, toggle.is_some(), smile.is_some(), has_mic, shows_send].into_iter().filter(|shown| *shown).count();
         // The card's own padding is the field's too: a wheel over it scrolls the words.
         let wheel = cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
             if this.input.update(cx, |input, cx| input.scroll_wheel(event, cx)) {
@@ -6590,71 +6633,52 @@ impl Composer {
                         .child(div().w_full().px(px(13.)).pt(px(5.)).child(field))
                         .child(div().w_full().px(px(7.)).pb(px(7.)).flex().items_center().children(leading).child(div().flex_1()).child(trailing))
                 })
-        } else if fmt_network.is_some() {
+        } else {
+            // One row: `[+] field [emoji] [mic or send]`. A real flex row: every button keeps its
+            // size and only the field gives way, so nothing can overlap at any text size. Where
+            // that leaves the field too little (a second SIM's selector on a narrow phone) the
+            // controls take a row of their own.
+            let taken = buttons as f32 * card_control() + if sim_btn.is_some() { SEND_AS_WIDTH } else { 0. } + 8.;
+            let one_row = card_w <= 0. || card_w - taken >= PHONE_FIELD_MIN;
+            let trailing = div().flex_none().flex().items_center().children(sim_btn).children(smile).children(mic).children(shows_send.then_some(send));
             div()
                 .flex()
                 .flex_col()
-                .child(div().w_full().px(px(10.)).pt(px(8.)).pb(px(4.)).on_scroll_wheel(wheel).child(field))
-                .children(tools.map(|tools| div().w_full().px(px(6.)).py(px(4.)).border_t_1().border_color(theme::hairline()).child(tools)))
-                .child(
+                .children(tools.map(|tools| {
                     div()
                         .w_full()
-                        .px(px(4.))
-                        .pt(px(2.))
-                        .pb(px(4.))
+                        .pl(px(2.))
+                        .border_b_1()
+                        .border_color(theme::hairline())
                         .flex()
                         .items_center()
-                        .children(leading.map(|btn| btn.mr(px(2.))))
-                        .children(toggle)
-                        .child(div().flex_1())
-                        .children(sim_btn.map(|btn| btn.mr(px(4.))))
-                        .children(smile.map(|smile| smile.mr(px(if has_mic { 2. } else { 4. }))))
-                        .children(mic.map(|mic| mic.mr(px(4.))))
-                        .child(send),
-                )
-        } else {
-            // Keep the text field at least 140 pt wide on phones with extra controls (e.g. the
-            // dual-SIM selector) by stacking controls onto row 2.
-            let controls_w = buttons as f32 * 46. + if sim_btn.is_some() { SEND_AS_WIDTH } else { 0. } + 24.;
-            if card_w - controls_w < FIELD_MIN {
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().w_full().px(px(10.)).pt(px(6.)).pb(px(2.)).child(field))
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(5.))
-                            .pb(px(5.))
-                            .flex()
-                            .items_center()
-                            .children(leading.map(|btn| btn.mr(px(2.))))
-                            .child(div().flex_1())
-                            .children(sim_btn.map(|btn| btn.mr(px(4.))))
-                            .children(smile.map(|smile| smile.mr(px(if has_mic { 2. } else { 4. }))))
-                            .children(mic.map(|mic| mic.mr(px(4.))))
-                            .child(send),
-                    )
-            } else {
-                // A real flex row. Every button keeps its size; only the field gives way, so nothing
-                // can overlap at 100% or at 200%. Leading actions sit behind one `+` (or paperclip);
-                // right side is always `[🙂] [🎙️] [➤]`.
-                div()
-                    .min_h(px(52.))
-                    // Without the leading button (an edit), the words keep the desktop's 12 from the edge.
-                    .pl(px(if has_leading { 4. } else { 10. }))
-                    .pr(px(4.))
-                    .py(px(4.))
-                    .flex()
-                    .items_end()
-                    .gap(px(2.))
-                    .children(leading)
-                    .child(field)
-                    .children(sim_btn)
-                    .children(smile)
-                    .children(mic)
-                    .child(send)
-            }
+                        .child(div().id("format-tools").flex_1().min_w_0().overflow_x_scroll().child(tools))
+                        .child(
+                            self.card_button("format-close", "icons/x.svg", false, None)
+                                .aria_label("Hide formatting")
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_format(cx))),
+                        )
+                }))
+                .child(if one_row {
+                    div()
+                        // Without the leading button the words keep the desktop's 12 from the edge.
+                        .pl(px(if has_leading { 1. } else { 10. }))
+                        .pr(px(1.))
+                        .py(px(1.))
+                        .flex()
+                        .items_end()
+                        .on_scroll_wheel(wheel)
+                        .children(leading)
+                        .child(field)
+                        .child(trailing)
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .on_scroll_wheel(wheel)
+                        .child(div().w_full().px(px(10.)).child(field))
+                        .child(div().w_full().px(px(1.)).pb(px(1.)).flex().items_center().children(leading).child(div().flex_1()).child(trailing))
+                })
         };
         let armed = self.armed.is_some();
         let (border_color, has_halo) = card_focus_style(armed, focused);
@@ -6999,10 +7023,10 @@ impl Composer {
         if crate::gui::phone::active() {
             // A phone: a bottom sheet the window's width, over a dimmed conversation.
             let size = window.viewport_size();
-            let (wide, tall) = (f32::from(size.width), f32::from(size.height));
+            let (wide, tall) = (f32::from(size.width), picker::sheet_height(window));
             picking.picker.update(cx, |picker, cx| {
                 picker.set_width(wide, cx);
-                picker.set_height((tall * 0.6).min(picker::HEIGHT), cx);
+                picker.set_height(tall, cx);
             });
             let panel = picker::sheet_panel().child(picking.picker.clone());
             let scrim = picker::sheet_scrim(window)
@@ -7110,8 +7134,7 @@ impl Composer {
         if !actions.uses_menu() {
             return None;
         }
-        let max_w = (f32::from(window.viewport_size().width) - 16.).max(160.);
-        let mut items = menu().w(px(220.0_f32.min(max_w)));
+        let mut items = menu_of(220., window);
         if actions.attach {
             items = items.child(
                 menu_item("action-attach", Some("icons/paperclip.svg"), "Attach files", Some("⌘U")).on_click(
@@ -7204,11 +7227,20 @@ impl Composer {
                 );
             }
         }
-        let items = items.on_mouse_down_out(cx.listener(|this, _, _, cx| {
-            this.actions_menu = false;
-            cx.notify();
-        }));
-        Some(placed("composer-actions-menu", Place::Below(anchor), Layer::Menu, window, items))
+        if actions.format {
+            let words = if self.format_open() { "Hide formatting" } else { "Formatting" };
+            items = items.child(menu_item("action-format", Some("icons/bold.svg"), words, None).on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_format(cx);
+                this.focus_next = true;
+            })));
+        }
+        if actions.scheduled {
+            items = items.child(menu_item("action-scheduled", Some("icons/clock.svg"), "Scheduled messages", None).on_click(cx.listener(|this, _, _, cx| {
+                this.open_send_menu(cx);
+                this.open_scheduled(cx);
+            })));
+        }
+        Some(self.menu_layer("composer-actions-menu", Place::Below(anchor), items, window, cx))
     }
 
     /// Right-click on the mic button: switch between voice message and round video message.
@@ -7221,9 +7253,7 @@ impl Composer {
         if !can_video {
             return None;
         }
-        let max_w = (f32::from(window.viewport_size().width) - 16.).max(160.);
-        let items = menu()
-            .w(px(200.0_f32.min(max_w)))
+        let items = menu_of(200., window)
             .child(
                 menu_item_check("mic-mode-voice", !self.video_note, "Voice message", None).on_click(
                     cx.listener(|this, _, _, cx| {
@@ -7241,12 +7271,8 @@ impl Composer {
                         cx.notify();
                     }),
                 ),
-            )
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.mic_menu = false;
-                cx.notify();
-            }));
-        Some(placed("composer-mic-menu", Place::Above(anchor), Layer::Menu, window, items))
+            );
+        Some(self.menu_layer("composer-mic-menu", Place::Above(anchor), items, window, cx))
     }
 
     /// Right-click on Send: send quietly, schedule, set importance, or pick a message effect.
@@ -7254,14 +7280,14 @@ impl Composer {
         if !self.send_menu {
             return None;
         }
-        let anchor = self.anchors.send.get()?;
+        // A phone's Send may not have been drawn yet when the `+` sheet opens Scheduled messages.
+        let anchor = self.anchors.send.get().or(self.anchors.actions.get())?;
         let controls = self.controls();
         if !self.has_send_menu(&controls) {
             return None;
         }
         let now = now();
-        let max_w = (f32::from(window.viewport_size().width) - 16.).max(180.);
-        let mut items = menu().w(px(260.0_f32.min(max_w)));
+        let mut items = menu_of(260., window);
         if let Some(scheduled) = &self.scheduled {
             items = items.child(menu_item("scheduled-back", Some("icons/calendar.svg"), "Scheduled messages", None).on_click(cx.listener(|this, _, _, cx| {
                 this.scheduled = None;
@@ -7450,13 +7476,37 @@ impl Composer {
                 }
             }
         }
-        let items = items.on_mouse_down_out(cx.listener(|this, _, _, cx| {
-            this.send_menu = false;
-            this.schedule_day = None;
-            this.scheduled = None;
+        Some(self.menu_layer("send-menu", Place::Above(anchor), items, window, cx))
+    }
+
+    /// One of the card's menus: at the control that opened it, or a bottom sheet on a phone.
+    fn menu_layer(&self, id: &'static str, place: Place, items: Div, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if !crate::gui::phone::active() {
+            return placed(id, place, Layer::Menu, window, items.on_mouse_down_out(cx.listener(|this, _, _, cx| { this.close_menus(cx); })));
+        }
+        let panel = picker::sheet_panel()
+            .max_h(px(picker::sheet_room(window)))
+            .child(div().id("composer-menu-rows").flex_1().min_h_0().overflow_y_scroll().px(px(8.)).child(items));
+        let scrim = picker::sheet_scrim(window)
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| { this.close_menus(cx); }))
+            .child(panel);
+        gpui::deferred(gpui::anchored().position(gpui::point(px(0.), px(0.))).child(crate::gui::components::fade_in(id, 160, scrim)))
+            .priority(Layer::Modal as usize)
+            .into_any_element()
+    }
+
+    /// Closes the card's menus. True when one was open.
+    fn close_menus(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.chip_menu.take().is_some() | self.actions_menu | self.mic_menu | self.send_menu;
+        self.actions_menu = false;
+        self.mic_menu = false;
+        self.send_menu = false;
+        self.schedule_day = None;
+        self.scheduled = None;
+        if open {
             cx.notify();
-        }));
-        Some(placed("send-menu", Place::Above(anchor), Layer::Menu, window, items))
+        }
+        open
     }
 
     /// The frame over the conversation while files are dragged over it.
@@ -7668,6 +7718,10 @@ impl Composer {
                 };
                 self.dispatch(out, with, cx);
             }
+        } else if staged("actions") {
+            self.actions_menu = true;
+        } else if staged("format") {
+            self.phone_format_open = true;
         } else if staged("full") {
             let mut tray = Vec::new();
             let left = attach::admit(&mut tray, (0..12).map(|n| shot_chip(&target, n, &format!("trail-{n}.pdf"), Found::File(1_200_000 + n * 1000))).collect(), &target.can);
@@ -8012,6 +8066,17 @@ impl Render for Composer {
 }
 
 impl Shell {
+    /// Back on a phone closes what the composer has open over the page: its picker or a menu.
+    pub(super) fn composer_back(&self, cx: &mut Context<Self>) -> bool {
+        self.composers().into_iter().any(|composer| {
+            composer.update(cx, |composer, cx| {
+                let picking = composer.picking.is_some();
+                composer.close_picker(cx);
+                composer.close_menus(cx) || picking
+            })
+        })
+    }
+
     /// The main composer, the thread's, and each conversation window's.
     fn composers(&self) -> Vec<Entity<Composer>> {
         let state = &self.composer_state;

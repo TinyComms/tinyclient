@@ -20,8 +20,18 @@ One row, bottom-aligned, inside the dock (`px 20`, `pb 16`, the 20 typing slot a
 **Formatting row.** Closed until asked for. "Aa" opens it above the field, inside the card, so the words and the
 controls under it stay where they were: pad 7 4, buttons 28 two apart, groups 8 more, a hairline below; it wraps before
 it clips. A style the caret stands in is `selected`. The choice is one for the whole app: threads and pop-out windows
-follow it, and it is kept across restarts. The shortcuts work either way. On a phone the row opens under the field and
-starts closed each time.
+follow it, and it is kept across restarts. The shortcuts work either way. On a phone the row is one line that scrolls
+sideways, with a cross at its end that closes it, and it starts closed each time.
+
+**On a phone** the card is one row 48 tall: `+`, the field, emoji, and one place at the end, each 44. That place is the
+mic while there is nothing to send and Send once there is; a recording keeps its stop button beside Send. A network with
+no voice messages shows Send, `text_disabled` until something is written. The field grows upward to 5 lines and the
+controls stay on its last. `+` opens a bottom sheet: files, polls and the rest, then **Formatting** (there is no "Aa" in
+the row) and **Scheduled messages**. An edit that takes no files has "Aa" in place of `+`. The reply and edit bars are 45
+tall with 44 buttons. Under 120 for the field the controls take a row of their own.
+
+The emoji picker, `+`, and what holding the mic or Send opens are bottom sheets. Opening the picker puts the keyboard
+away; a tap in its search brings it back, and the sheet then stands on it. Back closes a sheet first.
 
 **Narrow.** The controls share the field's row while the field keeps 140; under that they take a row of their own below.
 

@@ -1,0 +1,14 @@
+{
+  "id": "phone-swipes-and-composer",
+  "title": "Swipe a conversation to mute it, swipe a message to reply, and pick an emoji with the keyboard away",
+  "platforms": ["android"],
+  "not_applicable": {
+    "windows": "Swipes and the one-row composer are the phone's; a desktop has no touch rows.",
+    "macos": "Swipes and the one-row composer are the phone's; a desktop has no touch rows.",
+    "linux": "Swipes and the one-row composer are the phone's; a desktop has no touch rows.",
+    "ios": "Uses Android's system Back event; the rows and the composer are the same code on iOS."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

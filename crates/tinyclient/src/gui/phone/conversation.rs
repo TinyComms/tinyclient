@@ -47,8 +47,8 @@ pub fn phone_words(encryption: protocol::Encryption) -> &'static str {
 
 impl Shell {
     /// The desktop strip at a phone's size: back where the desktop has its travel buttons, the
-    /// conversation's picture and title, the call, then Members, Details and More as the desktop
-    /// strip has them. Under it the banner when the link is in trouble.
+    /// conversation's picture and title, which open Details, the call, then Members and More.
+    /// Under it the banner when the link is in trouble.
     pub(in crate::gui) fn phone_strip(&self, open: &Conversation, link: Link, window: &Window, cx: &mut Context<Self>) -> Div {
         let direct = open.kind == ConversationKind::Direct;
         let size = 28.;
@@ -71,57 +71,11 @@ impl Shell {
         } else {
             base_face.into_any_element()
         };
-        // The network's icon leads the title where networks are mixed, as on the desktop.
-        let mixed = open.space.is_none();
-        let place = open.space_title.trim().to_owned();
-        // Whether it is end-to-end encrypted, where the network says: the desktop strip's chip,
-        // as the subtitle's line here (a lock and the words, or that the server can read it).
-        // A tap opens Encryption, where the safety numbers are.
-        let encryption = (!open.encryption.is_unknown()).then(|| {
-            let sealed = open.encryption.is_sealed();
-            let (icon, tone) = if sealed { ("icons/lock.svg", theme::online()) } else { ("icons/triangle-alert.svg", theme::warning()) };
-            let conversation = open.key.clone();
-            div()
-                .id("phone-encryption")
-                .role(gpui::Role::Button)
-                .aria_label(format!("Encryption: {}", phone_words(open.encryption)))
-                .tab_index(0)
-                .px(px(4.))
-                .mx(px(-4.))
-                .rounded(px(theme::R_CONTROL))
-                .focus_visible(|style| style.shadow(theme::focus_ring()))
-                .flex_initial()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .phone_stamp()
-                .font_weight(theme::REGULAR)
-                .text_color(tone)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| this.tiny_open_encryption(&conversation, sealed, window, cx)))
-                .child(div().flex_none().child(glyph(icon, 11., tone)))
-                .child(div().min_w_0().truncate().child(phone_words(open.encryption)))
-        });
-        let disappearing = open.disappearing.filter(|&s| s > 0).map(|secs| {
-            let label = protocol::format_disappearing(secs);
-            div()
-                .id("phone-disappearing")
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .phone_stamp()
-                .font_weight(theme::REGULAR)
-                .text_color(theme::text_soft())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx)))
-                .child(div().flex_none().child(glyph("icons/clock.svg", 11., theme::text_soft())))
-                .child(label)
-        });
         // The call is one of the strip's glyphs (`call_pill` draws it so on a phone): 44 pt, no
-        // box, beside Members and Details.
-        let call = self.snapshot.as_ref().and_then(|snapshot| self.call_pill(snapshot, false, cx));
+        // box, beside Members.
+        // One that is only a way to the network's own app is in More.
+        let elsewhere = open.call == protocol::CallSupport::Handoff && crate::gui::call::running_huddle(open).is_none();
+        let call = self.snapshot.as_ref().filter(|_| !elsewhere).and_then(|snapshot| self.call_pill(snapshot, false, cx));
         let meeting = self.meeting_button(open, link, true, cx);
         let action = |id: &'static str, icon: &'static str| {
             icon_button(id, icon, false).size(px(tokens::TOUCH)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -135,22 +89,15 @@ impl Shell {
                 .aria_label("Add people")
                 .on_click(cx.listener(move |this, _, window, cx| this.open_add_people(&conversation, window, cx)))
         });
-        // On narrow 360 pt phones, cap trailing actions at 3 so the title stays readable: Details
-        // moves into More, then Add people and Members go (both are in Details, Add people in More).
-        let width = f32::from(window.viewport_size().width) - tokens::safe_left() - tokens::safe_right();
-        let narrow = width <= 360.;
-        if narrow {
-            let count = |add: bool, mem: bool| usize::from(call.is_some()) + usize::from(meeting.is_some()) + usize::from(add) + usize::from(mem) + 1;
-            if count(add_people.is_some(), members.is_some()) > 3 {
-                add_people = None;
-            }
-            if count(add_people.is_some(), members.is_some()) > 3 {
-                members = None;
-            }
+        // Three actions at most, so the title stays readable: Add people goes first, then Members.
+        // Both are in Details, and Add people in More.
+        let count = |add: bool, mem: bool| usize::from(call.is_some()) + usize::from(meeting.is_some()) + usize::from(add) + usize::from(mem) + 1;
+        if count(add_people.is_some(), members.is_some()) > 3 {
+            add_people = None;
         }
-        let details = (!narrow).then(|| action("phone-details", if direct { "icons/user.svg" } else { "icons/info.svg" })
-            .aria_label(if direct { "Profile details" } else { "Conversation details" })
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))));
+        if count(add_people.is_some(), members.is_some()) > 3 {
+            members = None;
+        }
         // Search, pins, threads and the network's own actions: the desktop's More, as a sheet.
         let more = action("phone-more", "icons/ellipsis.svg")
             .aria_label("More conversation actions")
@@ -160,24 +107,29 @@ impl Shell {
                 window.focus(&this.focus, cx);
                 this.set_header_more(true, cx);
             }));
-        let actions = [call.is_some(), meeting.is_some(), add_people.is_some(), members.is_some(), details.is_some(), true]
-            .into_iter().filter(|&shown| shown).count();
-        let room = width - 6. - size - 10. - tokens::TOUCH * (1 + actions) as f32;
-        let meta_dot = || div().flex_none().phone_stamp().text_color(theme::text_faint()).child("·");
-        let mut meta_items: Vec<gpui::AnyElement> = Vec::new();
-        // A long server name yields to encryption and expiry. Don't leave a stray separator
-        // beside a label squeezed down to a single ellipsis.
-        let reserve = if encryption.is_some() { tokens::scaled(112.) } else { 0. }
-            + if disappearing.is_some() { tokens::scaled(56.) } else { 0. };
-        if !direct && !place.is_empty() && room - reserve >= tokens::scaled(36.) {
-            meta_items.push(div().min_w_0().max_w(px(room - reserve)).truncate().phone_stamp()
-                .font_weight(theme::REGULAR).text_color(theme::text_faint()).child(place).into_any_element());
-        }
-        for item in [encryption.map(|item| item.into_any_element()), disappearing.map(|item| item.into_any_element())].into_iter().flatten() {
-            if !meta_items.is_empty() {
-                meta_items.push(meta_dot().into_any_element());
-            }
-            meta_items.push(item);
+        // Under the title, one line: whether it is end-to-end encrypted and its timer where the
+        // network says, then who or where it is. Encryption's page is in More.
+        let encryption = (!open.encryption.is_unknown()).then(|| {
+            let (icon, tone) = if open.encryption.is_sealed() { ("icons/lock.svg", theme::online()) } else { ("icons/triangle-alert.svg", theme::warning()) };
+            div().flex_none().flex().items_center().gap(px(4.)).text_color(tone).child(glyph(icon, 11., tone)).child(phone_words(open.encryption))
+        });
+        let disappearing = open.disappearing.filter(|&s| s > 0).map(|secs| {
+            div().flex_none().flex().items_center().gap(px(3.)).child(glyph("icons/clock.svg", 11., theme::text_faint())).child(protocol::format_disappearing(secs))
+        });
+        let (words, live) = self.phone_subtitle(open);
+        let spoken = format!("{}, {}{words}. Details", open.title, encryption.as_ref().map_or(String::new(), |_| format!("{}, ", phone_words(open.encryption))));
+        let words = div().min_w_0().truncate().when(live, |line| line.text_color(theme::accent_text())).child(words);
+        let mut line = div().min_w_0().flex().items_center().gap(px(5.)).phone_stamp().font_weight(theme::REGULAR).text_color(theme::text_faint())
+            // The network's icon leads the line where networks are mixed, as it leads the desktop's title.
+            .children(open.space.is_none().then(|| div().flex_none().child(network_icon(open.key.network, 12.))));
+        // Beside those the place goes rather than be cut to a letter or two.
+        let actions = 1 + [call.is_some(), meeting.is_some(), add_people.is_some(), members.is_some()].into_iter().filter(|&shown| shown).count();
+        let room = f32::from(window.viewport_size().width) - tokens::safe_left() - tokens::safe_right() - 6. - size - 10. - tokens::TOUCH * (1 + actions) as f32
+            - if encryption.is_some() { tokens::scaled(124.) } else { 0. }
+            - if disappearing.is_some() { tokens::scaled(56.) } else { 0. };
+        let words = (live || room >= tokens::scaled(56.)).then_some(words);
+        for (ix, item) in encryption.into_iter().chain(disappearing).chain(words).enumerate() {
+            line = line.children((ix > 0).then(|| div().flex_none().child("·"))).child(item);
         }
         let strip = div()
             .flex_none()
@@ -200,32 +152,33 @@ impl Shell {
                     })),
             )
             .child(div().flex_none().mr(px(10.)).child(face))
+            // The title is the way to Details: the whole of it, at a thumb's height.
             .child(
                 div()
+                    .id("phone-conversation-title")
+                    .role(gpui::Role::Button)
+                    .aria_label(spoken)
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
                     .flex_1()
                     .min_w_0()
+                    .min_h(px(tokens::TOUCH))
+                    .px(px(6.))
+                    .mx(px(-6.))
+                    .rounded(px(theme::R_CONTROL))
+                    .active(|style| style.bg(theme::pressed()))
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .children((mixed && room >= tokens::scaled(132.)).then(|| div().flex_none().child(network_icon(open.key.network, 14.))))
-                            .child(div().id("phone-conversation-title").role(gpui::Role::Heading).aria_label(open.title.clone())
-                                .min_w_0().truncate().phone_title().child(open.title.clone())),
-                    )
-                    // One line under the title: where it is, whether it is encrypted, and disappearing timer.
-                    .when(!meta_items.is_empty(), |column| {
-                        column.child(div().min_w_0().flex().items_center().gap(px(5.)).children(meta_items))
-                    }),
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx)))
+                    .child(div().min_w_0().truncate().phone_title().child(open.title.clone()))
+                    .child(line),
             )
             .children(call)
             .children(meeting)
             .children(add_people)
             .children(members)
-            .children(details)
             .child(more);
         let ended_soon = self.ended_soon_of(&open.key).then(|| open.key.network.label());
         let state = trouble(link, ended_soon).map(|(words, tone, sign_in)| {
@@ -234,7 +187,7 @@ impl Shell {
                 // The same sign-in entry the desktop's banner uses for an expired or signed-out
                 // network: it opens that network's own window.
                 let account = open.key.account();
-                row.child(banner_action("phone-sign-in-again", "Sign in").on_click(cx.listener(move |this, _, _, cx| this.sign_in_account(account.clone(), cx))))
+                row.child(banner_action("phone-sign-in-again", "Sign in").h(px(tokens::TOUCH)).my(px(-6.)).px(px(12.)).on_click(cx.listener(move |this, _, _, cx| this.sign_in_account(account.clone(), cx))))
             } else {
                 row
             };

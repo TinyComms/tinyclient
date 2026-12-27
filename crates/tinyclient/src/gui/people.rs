@@ -517,7 +517,6 @@ impl Shell {
     }
 
     /// The same line as one string: `Online · heads down until 4`.
-    #[allow(dead_code)]
     pub(super) fn header_status(&self, conversation: &Key) -> Option<SharedString> {
         let line = self.peer_line(conversation)?;
         header_line(line.word, &line.extra, false).map(SharedString::from)

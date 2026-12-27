@@ -24,7 +24,8 @@
 //!   from the first conversation drawn (use with `--open`), before the picture: `open:N` (row N of the list on show), `members`,
 //!   `details`, `search` (the header's buttons), `format` (the composer's "Aa"), `thread` (the first thread in the open conversation),
 //!   `back`, `forward`, `close` (the pane's ✕), `escape` (in the composer, with nothing of its
-//!   own up), `members-on` (the channel switch, as a wider window left it), `wait:ms` (let `--mode` and `--open` land first), `play:<message id>` (press play on its voice message or audio file). Prints the pane after each.
+//!   own up), `members-on` (the channel switch, as a wider window left it), `wait:ms` (let `--mode` and `--open` land first), `play:<message id>` (press play on its voice message or audio file),
+//!   `touch:x1,y1,x2,y2` (a finger down, moved and held there), `lift` (that finger up), `keyboard:<points>` (a phone keyboard that tall). Prints the pane after each.
 
 use super::media;
 use super::{Pane, PaneEvent};
@@ -326,6 +327,7 @@ pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
     };
     cx.spawn(async move |this, cx| {
         cx.background_executor().timer(Duration::from_millis(100)).await;
+        let mut lifted = (0., 0.);
         for step in steps.split(';').map(str::trim).filter(|step| !step.is_empty()) {
             // `wait:1500` lets the shot's own staging (`--mode`, `--open`) land first.
             if let Some(ms) = step.strip_prefix("wait:").and_then(|ms| ms.parse().ok()) {
@@ -342,6 +344,45 @@ pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
                         this.update(cx, |shell, cx| shell.toggle_conversation_search(window, cx))
                     });
                 }
+                continue;
+            }
+            // `touch:x1,y1,x2,y2`: a finger goes down at one point and drags to the other, through
+            // gpui's own recognizer, and stays there; `lift` takes it off, a tap when it did not move. `keyboard:<pt>` says a
+            // soft keyboard that tall is up.
+            let finger = |phase: gpui::TouchPhase, x: f32, y: f32, cx: &mut gpui::AsyncApp| {
+                for handle in cx.update(|cx| cx.windows()) {
+                    let event = gpui::TouchEvent { id: gpui::TouchId(1), phase, position: gpui::point(px(x), px(y)), predicted_position: None, force: None };
+                    let _ = gpui::AppContext::update_window(cx, handle, |_, window, cx| {
+                        window.dispatch_event(gpui::PlatformInput::Touch(event), cx);
+                        drop(window.draw(cx));
+                    });
+                }
+            };
+            if let Some(points) = step.strip_prefix("touch:") {
+                let points: Vec<f32> = points.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                let [x1, y1, x2, y2] = points[..] else {
+                    tracing::warn!("shot: touch takes four numbers");
+                    continue;
+                };
+                finger(gpui::TouchPhase::Started, x1, y1, cx);
+                for at in 1..=(if (x1, y1) == (x2, y2) { 0 } else { 10 }) {
+                    let part = at as f32 / 10.;
+                    cx.background_executor().timer(Duration::from_millis(16)).await;
+                    finger(gpui::TouchPhase::Moved, x1 + (x2 - x1) * part, y1 + (y2 - y1) * part, cx);
+                }
+                lifted = (x2, y2);
+                continue;
+            }
+            if step == "lift" {
+                // Held still first, so letting go is not a fling.
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                finger(gpui::TouchPhase::Ended, lifted.0, lifted.1, cx);
+                continue;
+            }
+            if let Some(tall) = step.strip_prefix("keyboard:").and_then(|tall| tall.parse().ok()) {
+                use crate::gui::phone::tokens as phone;
+                phone::set_insets(phone::Insets { top: phone::SAFE_TOP, bottom: phone::SAFE_BOTTOM, keyboard: tall, left: 0., right: 0. });
+                cx.update(|cx| cx.refresh_windows());
                 continue;
             }
             // `play:<message id>`: goes to the message and presses play on its voice message or audio file,

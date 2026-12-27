@@ -73,6 +73,7 @@ Easing is ease-out for entering, linear for leaving. Reduce Motion sets every du
 | Menu, popover | opacity 0 to 1 and 4 pt toward its anchor, 120 ms. Leaves in 80 ms |
 | Modal and scrim | opacity and 8 pt rise, 160 ms. Leaves in 100 ms |
 | Toast | opacity and 8 pt rise, 160 ms. Leaves in 100 ms |
+| A row let go after a swipe (phone) | eases open or back in 160 ms. While the finger is down it follows the finger |
 | Scrollbar thumb | stays visible while content overflows; hover and drag feedback is instant |
 
 Never animates: hover, press, selection, focus, tab and segment changes, tooltips (appear whole after 500 ms), a message arriving, badges, presence, typing ("Wren is typing…" is static text), skeletons, progress (the bar moves only when the value does), connection state. No spinner exists. Reason: the idle budget, and instant state change is what reads as fast. The one thing that breathes is a server page's loading mark (§3, Loading), because a screen with nothing on it yet has no other way to say it is working.

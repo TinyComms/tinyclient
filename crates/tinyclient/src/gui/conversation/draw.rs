@@ -15,7 +15,7 @@ use super::tokens::{self, Metrics, MEASURE};
 use super::{edited_tip, Pane, PaneEvent, Selection, Then};
 use crate::gui::anim::{self, Play};
 use crate::gui::components::{button, glyph, sensitive_cover, tip, Avatar, ButtonKind, Shape};
-use crate::gui::phone::tokens as tokens_phone;
+use crate::gui::phone::{swipe, tokens as tokens_phone};
 use crate::gui::theme::{self, Type};
 use crate::gui::time;
 use crate::view::now;
@@ -31,7 +31,7 @@ use protocol::{Attachment, Card, Forwarded, InviteState, Key, MediaFile, Mention
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the tint on a jump's target takes to fade.
 pub const FLASH: Duration = Duration::from_millis(1200);
@@ -1716,8 +1716,40 @@ impl Pane {
             })
             // Last, so it is over the row; it rises past the row's top edge, which nothing clips.
             .children(self.toolbar(message, cx));
+        let swiped = self.swipe.offset(&message.id, Instant::now(), crate::gui::app::reduce_motion());
+        let inner = inner.when(phone && can.reply && !selecting, |row| {
+            let held = message.id.clone();
+            row.left(px(swiped)).on_scroll_wheel(cx.listener(move |this, event, _, cx| {
+                if this.swipe.take(held.clone(), swipe::Kind::Message, swipe::sideways(event)) {
+                    this.release_message();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+        });
         // The gap above a group is outside the row, so it does not light up on hover.
-        div().w_full().when(head && !root, |row| row.pt(px(8.))).child(inner).into_any_element()
+        div()
+            .w_full()
+            .when(head && !root, |row| row.pt(px(8.)))
+            .when(swiped > 0., |row| {
+                // Uncovered as the message moves; the accent says letting go now replies.
+                let color = if swiped >= swipe::REPLY_AT { theme::accent_text() } else { theme::text_faint() };
+                row.relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(swiped))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity((swiped / swipe::REPLY_AT).min(1.))
+                        .child(glyph("icons/corner-up-left.svg", 18., color)),
+                )
+            })
+            .child(inner)
+            .into_any_element()
     }
 
     /// Discord sender names open the same profile as @mentions. On phones, other networks
@@ -2798,7 +2830,7 @@ impl Pane {
         // A phone: the block is the column's width and the code scrolls sideways inside it; its
         // copy button is a thumb's 36 and the code follows the phone's run.
         let phone = self.metrics == Metrics::PHONE;
-        let mut body = div().id(("code", block)).overflow_x_scroll().px(px(12.)).pt(px(2.)).pb(px(9.));
+        let mut body = swipe::keep(div().id(("code", block))).overflow_x_scroll().px(px(12.)).pt(px(2.)).pb(px(9.));
         // The wheel over a code block still scrolls the conversation; only sideways scrolls the code.
         body.style().restrict_scroll_to_axis = Some(true);
         div()
@@ -3637,7 +3669,7 @@ impl Pane {
         if attachment.file.bytes > 0 {
             meta = format!("{meta} · {}", media::size_label(attachment.file.bytes));
         }
-        let mut body = div().id(("text-preview-body", block_id)).overflow_x_scroll().px(px(12.)).pt(px(2.)).pb(px(9.));
+        let mut body = swipe::keep(div().id(("text-preview-body", block_id))).overflow_x_scroll().px(px(12.)).pt(px(2.)).pb(px(9.));
         body.style().restrict_scroll_to_axis = Some(true);
 
         let footer = if folded {
