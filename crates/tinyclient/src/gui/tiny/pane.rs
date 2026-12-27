@@ -3,7 +3,7 @@
 
 use super::{Modal, Page};
 use crate::gui::chrome::{self, End};
-use crate::gui::components::{glyph, icon_button, pane_title, segment_compact, segmented, tip};
+use crate::gui::components::{badge_for, glyph, icon_button, pane_title, segment_compact, segmented, tip};
 use crate::gui::layout::{drags_window, RAIL_WIDTH, TOP_BAR};
 use crate::gui::phone::tokens;
 use crate::gui::state::Shell;
@@ -20,6 +20,7 @@ pub(in crate::gui) fn inline_directory_shown(beside: bool, phone: bool, sidebar_
 pub(super) enum PhoneTab {
     #[default]
     Channels,
+    Messages,
     Home,
 }
 
@@ -27,7 +28,7 @@ impl PhoneTab {
     fn back(self, in_room: bool) -> Option<Self> {
         match (in_room, self) {
             (true, tab) => Some(tab),
-            (false, Self::Home) => Some(Self::Channels),
+            (false, Self::Messages | Self::Home) => Some(Self::Channels),
             (false, Self::Channels) => None,
         }
     }
@@ -38,12 +39,17 @@ impl Shell {
     /// room's page only changes what's visible, never the call itself.
     pub(in crate::gui) fn tiny_phone_channels(&mut self, cx: &mut Context<Self>) {
         self.tiny_state.phone_tab = PhoneTab::Channels;
+        self.tiny_clear_find(cx);
         if self.tiny_state.channel.is_some() {
             self.show_channel(None, cx);
         }
     }
 
     pub(in crate::gui) fn tiny_phone_server_back(&mut self, cx: &mut Context<Self>) -> bool {
+        // What was found goes first, and leaves the tab it was asked on.
+        if self.tiny_state.channel.is_none() && self.tiny_state.phone_tab != PhoneTab::Home && self.tiny_clear_find(cx) {
+            return true;
+        }
         let Some(tab) = self.tiny_state.phone_tab.back(self.tiny_state.channel.is_some()) else {
             return false;
         };
@@ -53,7 +59,7 @@ impl Shell {
     }
 
     /// A phone has only one column next to the network rail. Keep the server
-    /// menu and People available on both tabs, and mount only the selected body.
+    /// menu and People available on every tab, and mount only the selected body.
     fn tiny_phone_server(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tab = self.tiny_state.phone_tab;
         let header = div()
@@ -72,26 +78,43 @@ impl Shell {
                     .aria_label("Show people")
                     .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx))),
             );
-        let mut tabs = segmented().mx(px(8.)).mb(px(6.)).h(px(tokens::TOUCH + 4.));
+        let mut tabs = segmented().mx(px(8.)).mb(px(8.)).h(px(tokens::TOUCH + 4.));
         for (target, id, label) in [
             (PhoneTab::Channels, "tiny-tab-channels", "Channels"),
+            (PhoneTab::Messages, "tiny-tab-messages", "Messages"),
             (PhoneTab::Home, "tiny-tab-home", "Home"),
         ] {
+            let badge = (target == PhoneTab::Messages).then(|| badge_for(super::messages::waiting(&self.tiny_chats()))).flatten();
+            let mut said = label.to_owned();
+            if badge.is_some() {
+                said.push_str(", unread");
+            }
+            if target == tab {
+                said.push_str(", selected");
+            }
             tabs = tabs.child(
                 segment_compact(id, label, target == tab)
                     .role(gpui::Role::Button)
-                    .aria_label(if target == tab { format!("{label}, selected") } else { label.to_owned() })
+                    .aria_label(said)
+                    // Room goes by the word's length: the count beside Messages fits at every text size.
+                    .flex_auto()
+                    .gap(px(6.))
+                    .children(badge)
                     .h(px(tokens::TOUCH))
                     .type_ui()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tiny_state.phone_tab = target;
+                        this.tiny_clear_find(cx);
                         cx.notify();
                     })),
             );
         }
-        let body = match tab {
-            PhoneTab::Channels => self.tiny_directory(cx),
-            PhoneTab::Home => self.tiny_home(page, window, cx),
+        let found = (tab != PhoneTab::Home).then(|| self.tiny_phone_found(page, cx)).flatten();
+        let body = match (found, tab) {
+            (Some(found), _) => found,
+            (None, PhoneTab::Channels) => self.tiny_directory(cx),
+            (None, PhoneTab::Messages) => self.tiny_phone_messages(page, cx),
+            (None, PhoneTab::Home) => self.tiny_home(page, window, cx),
         };
         div()
             .size_full()
@@ -99,6 +122,7 @@ impl Shell {
             .flex_col()
             .child(header)
             .child(tabs)
+            .when(tab != PhoneTab::Home, |column| column.child(self.tiny_phone_find(window, cx)))
             .children(super::settings::passkeys::migration_banner(self, page, cx))
             .child(div().flex_1().min_h_0().when(tab == PhoneTab::Home, |el| el.bg(theme::canvas())).child(body))
     }
@@ -294,5 +318,7 @@ mod tests {
         assert_eq!(start.back(true), Some(PhoneTab::Channels));
         assert_eq!(PhoneTab::Home.back(true), Some(PhoneTab::Home));
         assert_eq!(PhoneTab::Home.back(false), Some(PhoneTab::Channels));
+        assert_eq!(PhoneTab::Messages.back(true), Some(PhoneTab::Messages));
+        assert_eq!(PhoneTab::Messages.back(false), Some(PhoneTab::Channels));
     }
 }

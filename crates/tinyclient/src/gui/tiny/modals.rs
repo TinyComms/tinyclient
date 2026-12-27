@@ -19,7 +19,7 @@ fn words(text: impl Into<SharedString>) -> Div {
 }
 
 fn label(text: &'static str) -> Div {
-    div().mt(px(16.)).mb(px(6.)).type_micro().text_color(theme::text_faint()).child(text.to_uppercase())
+    div().mt(px(16.)).mb(px(6.)).type_micro().text_color(theme::text_faint()).child(if crate::gui::phone::active() { text.to_owned() } else { text.to_uppercase() })
 }
 
 fn step(number: usize, text: &'static str) -> Div {
@@ -307,22 +307,30 @@ impl Shell {
                     let mine = user_id == page.me;
                     let id = user_id.clone();
                     let pictured = member.avatar.is_some();
+                    let phone = crate::gui::phone::active();
+                    let tall = if phone { crate::gui::phone::tokens::TOUCH } else { 32. };
+                    let call = phone && model::person_menu(page.community, user_id).call && !model::in_call_with(self.tiny_call().as_ref(), page.account, user_id);
                     let mut actions = div().mt(px(20.)).flex().justify_end().gap(px(8.));
                     if mine {
-                        actions = actions.child(button("tiny-profile-picture", ButtonKind::Secondary, "Change picture").h(px(32.)).on_click(cx.listener(|this, _, _, cx| {
+                        actions = actions.child(button("tiny-profile-picture", ButtonKind::Secondary, "Change picture").h(px(tall)).on_click(cx.listener(|this, _, _, cx| {
                             this.close_modal(cx);
                             this.tiny_pick_avatar(cx);
                         })));
                         if pictured {
-                            actions = actions.child(button("tiny-profile-picture-remove", ButtonKind::Ghost, "Remove picture").h(px(32.)).on_click(cx.listener(|this, _, _, cx| {
+                            actions = actions.child(button("tiny-profile-picture-remove", ButtonKind::Ghost, "Remove picture").h(px(tall)).on_click(cx.listener(|this, _, _, cx| {
                                 this.close_modal(cx);
                                 this.tiny_send_avatar(None, cx);
                             })));
                         }
                     } else {
-                        actions = actions.child(button("tiny-profile-message", ButtonKind::Primary, "Message").h(px(32.)).on_click(cx.listener(move |this, _, _, cx| this.tiny_message(id.clone(), cx))));
+                        let ring = user_id.clone();
+                        actions = actions
+                            .child(button("tiny-profile-message", ButtonKind::Primary, "Message").h(px(tall)).on_click(cx.listener(move |this, _, _, cx| this.tiny_message(id.clone(), cx))))
+                            .when(call, |actions| {
+                                actions.child(button("tiny-profile-call", ButtonKind::Secondary, "Call").h(px(tall)).on_click(cx.listener(move |this, _, _, cx| this.tiny_call_person(ring.clone(), cx))))
+                            });
                     }
-                    actions = actions.child(button("tiny-profile-close", ButtonKind::Secondary, "Close").h(px(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))));
+                    actions = actions.child(button("tiny-profile-close", ButtonKind::Secondary, "Close").h(px(tall)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))));
                     modal("Profile").w(px(400.)).child(div().mt(px(16.)).child(self.tiny_person_card(page, member, true))).child(actions)
                 }
                 None => modal("Profile")

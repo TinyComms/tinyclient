@@ -11,6 +11,7 @@
 //! chatd demo's own public-domain set (`crates/chatd/src/demo/photos`, credited there).
 //!
 //! `--demo-empty` is the same made-up chatd with nothing signed in: the first-run screen.
+//! `--tiny-empty` leaves the Tiny server with me alone on it and nothing said.
 //! `--composer media-chat` puts local media in Discord's #general. `picker-gifs` and
 //! `picker-stickers` open its offline catalogs. Native demo builds use #trail-cams.
 
@@ -44,6 +45,11 @@ fn empty() -> bool {
     *EMPTY.get_or_init(|| std::env::args().any(|arg| arg == "--demo-empty"))
 }
 
+fn tiny_empty() -> bool {
+    static EMPTY: OnceLock<bool> = OnceLock::new();
+    *EMPTY.get_or_init(|| std::env::args().any(|arg| arg == "--tiny-empty"))
+}
+
 fn media_scene() -> Option<&'static str> {
     static SCENE: OnceLock<Option<String>> = OnceLock::new();
     SCENE.get_or_init(|| {
@@ -75,6 +81,7 @@ fn photo(name: &str) -> String {
         "avatar-ana-ruiz.jpg", "avatar-dita-novak.jpg", "avatar-grandma-rosa.jpg", "avatar-halvard-eide.jpg",
         "avatar-ines-marchetti.jpg", "avatar-kofi-asante.jpg", "avatar-mara-okafor.jpg", "avatar-priya-raman.jpg",
         "avatar-robin-vale.jpg", "avatar-tomasz-brandt.jpg", "avatar-yusuf-demirci.jpg", "group-design-crit.webp",
+        "avatar-leila-haddad.jpg", "avatar-jonas-feldt.jpg", "avatar-sofia-lindgren.jpg", "avatar-ben-okoro.jpg",
         "group-foray-carpool.webp", "icon-moss-lichen.webp", "icon-night-shift.webp", "logo-harbor-labs.png",
         "moss-frost.webp", "preview-creek.webp", "weir-dawn.webp",
         "gif-horse.gif", "gif-jump.webp", "gif-greyhound.webp", "gif-lion.webp", "pigeons.webp",
@@ -201,6 +208,7 @@ fn telegram() -> AccountKey {
 fn account(key: AccountKey, name: &str, attention: u32, unread: bool, presence: Presence) -> AccountStatus {
     let translate = key.network == Network::Telegram;
     let media = media_enabled(key.network);
+    let groups = if key.network == Network::Tiny { u32::MAX } else { 0 };
     AccountStatus {
         key,
         name: name.into(),
@@ -231,6 +239,7 @@ fn account(key: AccountKey, name: &str, attention: u32, unread: bool, presence: 
             gifs: media,
             stickers: media,
             translate,
+            groups,
             ..Capabilities::default()
         },
         send_as: Vec::new(),
@@ -262,6 +271,11 @@ const PEOPLE: &[Who] = &[
     Who { id: "halvard", name: "Halvard Eide", network: Network::Tiny, presence: Presence::Online, photo: Some("avatar-halvard-eide.jpg"), status: "", title: "" },
     Who { id: "ana", name: "Ana Ruiz", network: Network::Tiny, presence: Presence::Dnd, photo: Some("avatar-ana-ruiz.jpg"), status: "Focus time", title: "" },
     Who { id: "rosa", name: "Grandma Rosa", network: Network::Tiny, presence: Presence::Offline, photo: Some("avatar-grandma-rosa.jpg"), status: "", title: "" },
+    Who { id: "leila", name: "Leila Haddad", network: Network::Tiny, presence: Presence::Online, photo: Some("avatar-leila-haddad.jpg"), status: "", title: "" },
+    Who { id: "sofia", name: "Sofia Lindgren", network: Network::Tiny, presence: Presence::Online, photo: Some("avatar-sofia-lindgren.jpg"), status: "", title: "" },
+    Who { id: "jonas", name: "Jonas Feldt", network: Network::Tiny, presence: Presence::Offline, photo: Some("avatar-jonas-feldt.jpg"), status: "", title: "" },
+    Who { id: "ben", name: "Ben Okoro", network: Network::Tiny, presence: Presence::Offline, photo: Some("avatar-ben-okoro.jpg"), status: "", title: "" },
+    Who { id: "wren", name: "Wren Halloran", network: Network::Tiny, presence: Presence::Online, photo: None, status: "", title: "" },
     Who { id: "nadia", name: "Nadia Sokolova", network: Network::Telegram, presence: Presence::Offline, photo: None, status: "", title: "" },
 ];
 
@@ -345,6 +359,26 @@ fn direct(account: &AccountKey, id: &str, peer: &str, updated: i64) -> Conversat
     // Tiny and Discord calls are made here (the demo's own, `live`); a Slack huddle is Slack's.
     row.call = if matches!(account.network, Network::Tiny | Network::Discord) { protocol::CallSupport::Native } else { protocol::CallSupport::Handoff };
     row
+}
+
+/// Someone in a call, with their picture.
+fn occupant(account: &AccountKey, id: &str) -> Occupant {
+    let who = who(id).expect("a person of the fixture");
+    Occupant {
+        person: Key::new(account, id),
+        name: who.name.into(),
+        avatar: who.photo.map(|name| face(who.id, name)),
+        muted: false,
+        deafened: false,
+        server_muted: false,
+        server_deafened: false,
+        suppressed: false,
+        streaming: false,
+        camera: false,
+        speaking: false,
+        hand_raised: false,
+        is_channel: false,
+    }
 }
 
 fn said(row: &mut Conversation, from: &str, preview: &str) {
@@ -543,7 +577,8 @@ fn build() -> Fixture {
     lobby.encryption = protocol::Encryption::Plain;
     said(&mut lobby, "halvard", "who's up for a call later?");
 
-    let mut ana = direct(&t, "dm-ana", "ana", ago(400));
+    let tiny_direct = |row: Conversation, position: i32| in_space(row, premier, "Premier", "directs", "Direct messages", position);
+    let mut ana = tiny_direct(direct(&t, "dm-ana", "ana", ago(400)), 2);
     ana.unread = 1;
     // A Tiny server encrypts its direct messages end to end; its rooms stay readable by the server.
     ana.encryption = protocol::Encryption::EndToEnd;
@@ -576,7 +611,7 @@ fn build() -> Fixture {
     design.avatar = Some(picture("group-design", MediaKind::Avatar, "group-design-crit.webp", 192, 192));
     said(&mut design, "theo", "I moved the offsite agenda into the shared doc");
 
-    let mut rosa = direct(&t, "dm-rosa", "rosa", on_day(4, 18, 30));
+    let mut rosa = tiny_direct(direct(&t, "dm-rosa", "rosa", on_day(4, 18, 30)), 5);
     rosa.title = "Grandma Rosa 🌻".into();
     said(&mut rosa, "rosa", "Call me when you're back from the woods 💛");
 
@@ -610,12 +645,46 @@ fn build() -> Fixture {
     let mut random = in_space(row(&s, "c-random", ConversationKind::Channel, "random", on_day(1, 12, 0)), harbor, "Harbor Labs", "eng", "Engineering", 1);
     said(&mut random, "theo", "who left the oat milk out");
 
+    let channel = |id: &str, name: &str, at: i64, from: &str, words: &str, position: i32| {
+        let mut row = in_space(row(&t, id, ConversationKind::Channel, name, at), premier, "Premier", "rooms", "Rooms", position);
+        row.encryption = protocol::Encryption::Plain;
+        said(&mut row, from, words);
+        row
+    };
+    let music = channel("c-music", "music", ago(520), "leila", "Friday's playlist is up", 1);
+    let mut clips = channel("c-clips", "clips", ago(95), "sofia", "That last round, from my side", 2);
+    clips.unread = 2;
+    let league = channel("c-league", "thursday-league", on_day(1, 19, 40), "halvard", "Same teams next week", 3);
+    let mut news = channel("c-news", "server-news", on_day(2, 9, 0), "halvard", "Updated overnight, nothing to do", 4);
+    news.muted = true;
+    news.unread = 1;
+
+    let mut crew = tiny_direct(row(&t, "g-crew", ConversationKind::Group, "Game night crew", ago(9)), 0);
+    crew.unread = 3;
+    crew.encryption = protocol::Encryption::EndToEnd;
+    crew.call = protocol::CallSupport::Native;
+    crew.occupants = Some(Occupants { people: ["leila", "sofia"].into_iter().map(|id| occupant(&t, id)).collect(), total: 2, ..Occupants::default() });
+    said(&mut crew, "leila", "Dialling in now, bring snacks");
+    let mut halvard = tiny_direct(direct(&t, "dm-halvard", "halvard", ago(48)), 1);
+    halvard.encryption = protocol::Encryption::EndToEnd;
+    halvard.seen = true;
+    said(&mut halvard, ME, "I'll bring the second controller");
+    // Sent before this device joined: chatd says so in words, never what it was.
+    let mut sofia = tiny_direct(direct(&t, "dm-sofia", "sofia", on_day(1, 22, 5)), 3);
+    sofia.encryption = protocol::Encryption::EndToEnd;
+    said(&mut sofia, "sofia", "Encrypted message");
+    let mut jonas = tiny_direct(direct(&t, "dm-jonas", "jonas", on_day(3, 13, 30)), 4);
+    jonas.muted = true;
+    jonas.unread = 6;
+    said(&mut jonas, "jonas", "Found six more memes for you");
+
     let inbox_rows = vec![
         carpool_row, yusuf, nadia, platform, priya, lobby, ana, lichen, cams, imogen, design, rosa, kofi, theo, showcase,
     ];
     let inbox: Vec<Key> = inbox_rows.iter().map(|row| row.key.clone()).collect();
     let mut rows = inbox_rows;
     rows.extend([general, announcements, campfire, random]);
+    rows.extend([music, clips, league, news, crew, halvard, sofia, jonas]);
 
     let mut messages = Vec::new();
     for row in &rows {
@@ -654,6 +723,14 @@ fn build() -> Fixture {
                 (ME, "Sent you an invite to the Premier server", 600),
                 ("ana", "Did the invite come through?", 0),
             ],
+            "c-music" => vec![("wren", "Anything slower this time?", 40), ("leila", "Friday's playlist is up", 0)],
+            "c-clips" => vec![("halvard", "Who saved the final?", 30), ("sofia", "That last round, from my side", 0)],
+            "c-league" => vec![("ben", "Good games all", 20), ("halvard", "Same teams next week", 0)],
+            "c-news" => vec![("halvard", "Updated overnight, nothing to do", 0)],
+            "g-crew" => vec![("halvard", "Lobby's open", 14), ("sofia", "Five minutes", 6), ("leila", "Dialling in now, bring snacks", 0)],
+            "dm-halvard" => vec![("halvard", "Are we short a controller tonight?", 12), (ME, "I'll bring the second controller", 0)],
+            "dm-sofia" => vec![("sofia", "Encrypted message", 0)],
+            "dm-jonas" => vec![("jonas", "Found six more memes for you", 0)],
             "th-lichen" => vec![
                 ("dita", "Found this on the fence posts by the second footbridge.", 30),
                 ("kofi", "Ooh, those little cups are lovely", 20),
@@ -769,7 +846,7 @@ fn build() -> Fixture {
     ];
     let directs = |name: &str| Group { kind: GroupKind::Directs, ..Group::new("directs", name, 9) };
     let groups = vec![
-        (Key::new(&t, premier), vec![Group::new("rooms", "Rooms", 0)]),
+        (Key::new(&t, premier), vec![Group::new("rooms", "Rooms", 0), directs("Direct messages")]),
         (Key::new(&d, moss), vec![Group::new("info", "Information", 0), Group::new("text", "Text channels", 1), Group::new("voice", "Voice", 2)]),
         (Key::new(&s, harbor), vec![Group::new("eng", "Engineering", 0), directs("Direct messages")]),
     ];
@@ -982,7 +1059,8 @@ fn hits(query: &str, only: Option<&Key>) -> Vec<MessageHit> {
     out
 }
 
-/// The Tiny server "Premier", as its owner sees it: three people, two rooms, one open invite.
+/// The Tiny server "Premier", as its owner sees it: nine people, channels and voice rooms in two
+/// categories, one open invite. With `--tiny-empty`, its owner alone.
 fn premier() -> protocol::TinyCommunity {
     let member = |user_id: &str, name: &str, email: &str, role: &str, days: i64| protocol::TinyMember {
         user_id: user_id.into(),
@@ -990,14 +1068,25 @@ fn premier() -> protocol::TinyCommunity {
         display_name: name.into(),
         role: role.into(),
         created_at: stamp(on_day(days, 12, 0)),
+        avatar_path: if user_id == ME { photo("avatar-robin-vale.jpg") } else { who(user_id).and_then(|who| who.photo).map(photo).unwrap_or_default() },
         ..Default::default()
     };
-    protocol::TinyCommunity {
+    let text = |id: &str, name: &str, category: &str, position: i32| protocol::TinyChannel { category_id: Some(category.into()), position, ..protocol::TinyChannel::new(id, name) };
+    let voice = |id: &str, name: &str, category: &str, position: i32| protocol::TinyRoom { category_id: Some(category.into()), position, ..protocol::TinyRoom::new(id, name) };
+    let seat = |user_id: &str| protocol::TinySeat { user_id: user_id.into(), ..Default::default() };
+    let category = |id: &str, name: &str, position: i32| protocol::TinyCategory { id: id.into(), name: name.into(), position };
+    let mut community = protocol::TinyCommunity {
         role: "owner".into(),
         members: vec![
             member(ME, ME_NAME, "robin@example.com", "owner", 120),
             member("halvard", "Halvard Eide", "halvard@example.com", "admin", 90),
             member("ana", "Ana Ruiz", "", "member", 12),
+            member("rosa", "Grandma Rosa", "", "member", 80),
+            member("leila", "Leila Haddad", "", "member", 75),
+            member("sofia", "Sofia Lindgren", "", "member", 60),
+            member("jonas", "Jonas Feldt", "", "member", 41),
+            member("ben", "Ben Okoro", "", "member", 33),
+            member("wren", "Wren Halloran", "", "member", 5),
         ],
         invites: vec![protocol::TinyInvite {
             id: "inv-1".into(),
@@ -1031,18 +1120,29 @@ fn premier() -> protocol::TinyCommunity {
         },
         origin: "https://premier.example".into(),
         rooms: vec![
-            protocol::TinyRoom::new("r-lounge", "lounge"),
+            // A made-up call in a room (`TINYCLIENT_SHOT_CALL=tiny_…`) has me sitting in it.
             protocol::TinyRoom {
-                participants: vec![protocol::TinySeat { user_id: "halvard".into(), ..Default::default() }],
-                ..protocol::TinyRoom::new("r-games", "game night")
+                participants: std::env::var("TINYCLIENT_SHOT_CALL").is_ok_and(|call| call.starts_with("tiny_")).then(|| seat(ME)).into_iter().collect(),
+                ..voice("r-lounge", "lounge", "cat-hangout", 0)
             },
+            protocol::TinyRoom {
+                participants: vec![protocol::TinySeat { speaking: true, ..seat("halvard") }, protocol::TinySeat { muted: true, ..seat("leila") }],
+                ..voice("r-games", "game night", "cat-hangout", 1)
+            },
+            protocol::TinyRoom { participants: vec![seat("wren")], user_limit: 4, ..voice("r-focus", "quiet corner", "cat-league", 0) },
         ],
         // The inbox's "#lobby" row is this text channel.
-        channels: vec![protocol::TinyChannel { topic: "Say hi, plan game nights, share clips".into(), ..protocol::TinyChannel::new("c-lobby", "lobby") }],
-        online: vec![ME.into(), "halvard".into()],
+        channels: vec![
+            protocol::TinyChannel { topic: "Say hi, plan game nights, share clips".into(), ..text("c-lobby", "lobby", "cat-hangout", 0) },
+            text("c-music", "music", "cat-hangout", 1),
+            text("c-clips", "clips", "cat-hangout", 2),
+            text("c-league", "thursday-league", "cat-league", 0),
+            text("c-news", "server-news", "cat-league", 1),
+        ],
+        online: [ME, "halvard", "ana", "leila", "sofia", "wren"].map(String::from).to_vec(),
         media: "up".into(),
         // It speaks end-to-end encrypted text, so Encryption is one of its settings' pages.
-        capabilities: protocol::TinyCapabilities { version: String::new(), features: vec![protocol::TINY_FEATURE_E2EE_TEXT.into()], multi_video: None },
+        capabilities: protocol::TinyCapabilities { version: String::new(), features: [protocol::TINY_FEATURE_E2EE_TEXT, protocol::TINY_FEATURE_DIRECT_CALLS, protocol::TINY_FEATURE_GROUPS, protocol::TINY_FEATURE_CATEGORIES].map(String::from).to_vec(), multi_video: None },
         access: None,
         me: ME.into(),
         server: Some(protocol::TinyServerInfo {
@@ -1052,12 +1152,21 @@ fn premier() -> protocol::TinyCommunity {
             ..Default::default()
         }),
         roles: Vec::new(),
-        categories: Vec::new(),
+        categories: vec![category("cat-hangout", "Hangout", 0), category("cat-league", "Thursday league", 1)],
         bans: Vec::new(),
         provider: String::new(),
         new_devices: Vec::new(),
         unavailable: Vec::new(),
+    };
+    if tiny_empty() {
+        community.members.truncate(1);
+        community.online.truncate(1);
+        community.audit.clear();
+        community.channels.clear();
+        community.rooms.clear();
+        community.categories.clear();
     }
+    community
 }
 
 /// My passkeys on Premier: one synced and used this morning, one flagged and never used, with
@@ -1282,6 +1391,7 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
                 .rows
                 .iter()
                 .filter(|row| row.key.account() == space.account() && row.space.as_deref() == Some(space.id.as_str()))
+                .filter(|_| !(tiny_empty() && space.network == Network::Tiny))
                 .cloned()
                 .collect();
             rows.sort_by_key(|row| {
@@ -1522,6 +1632,15 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
         Request::Storage => Response::Storage { messages: 48_213, files: 734_003_200, chats: Vec::new() },
         Request::Prunable { .. } => Response::Prunable { messages: 0, bytes: 0 },
         Request::SignIn { .. } => Response::Error { code: protocol::ErrorCode::SignIn, detail: "The sign-in window was closed.".into() },
+        // A conversation begun here is only as long-lived as its page: no list holds it.
+        Request::StartDirect { person } | Request::StartDirectCall { person } => match who(&person.id) {
+            Some(who) => Response::Conversation { conversation: direct(&person.account(), &format!("dm-new-{}", who.id), who.id, now()) },
+            None => Response::Ok,
+        },
+        Request::StartGroup { account, people, .. } => {
+            let names: Vec<&str> = people.iter().filter_map(|key| who(&key.id)).map(|who| who.name.split(' ').next().unwrap_or(who.name)).collect();
+            Response::Conversation { conversation: row(account, "g-new", ConversationKind::Group, &names.join(", "), now()) }
+        }
         Request::TinyCommunity { .. } => Response::TinyCommunity { community: premier() },
         Request::TinyPasskeysRead { .. } => Response::TinyPasskeys { passkeys: my_passkeys() },
         Request::TinyE2ee { ask: protocol::E2eeAsk::Status, .. } => Response::TinyE2ee { status: e2ee_status() },
@@ -1645,6 +1764,21 @@ mod tests {
         assert!(media_catalog(CatalogKind::Gifs, "no-such-animal").is_empty());
         for item in browse.iter().chain(media_catalog(CatalogKind::Stickers, "").iter()) {
             assert!(item.file.as_ref().and_then(|f| f.path.as_deref()).is_some_and(|path| std::path::Path::new(path).is_file()));
+        }
+    }
+
+    #[test]
+    fn the_tiny_server_is_lived_in_and_every_person_in_it_exists() {
+        let community = premier();
+        assert!(community.members.len() >= 8);
+        for id in community.online.iter().chain(community.rooms.iter().flat_map(|room| room.participants.iter().map(|seat| &seat.user_id))) {
+            assert!(community.member(id).is_some(), "{id} is online or seated but not a member");
+        }
+        let fixture = build();
+        let directs: Vec<_> = fixture.rows.iter().filter(|row| row.key.network == Network::Tiny && row.kind.is_direct()).collect();
+        assert!(directs.len() >= 5 && directs.iter().all(|row| row.space.as_deref() == Some("server")), "a DM outside the space is in no list of the server");
+        for channel in &community.channels {
+            assert!(fixture.rows.iter().any(|row| row.key.id == channel.id), "#{} has no row", channel.name);
         }
     }
 

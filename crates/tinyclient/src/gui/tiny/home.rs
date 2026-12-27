@@ -409,8 +409,8 @@ pub(super) fn heading(words: &'static str, count: Option<usize>) -> Div {
         .gap(px(6.))
         .type_micro()
         .text_color(theme::text_faint())
-        .child(words.to_uppercase())
-        .children(count.map(|count| div().text_color(theme::text_faint()).child(format!("— {count}"))))
+        .child(if phone::active() { words.to_owned() } else { words.to_uppercase() })
+        .children(count.filter(|_| !phone::active()).map(|count| div().text_color(theme::text_faint()).child(format!("— {count}"))))
 }
 
 fn tone_color(tone: Tone) -> gpui::Rgba {
@@ -458,10 +458,7 @@ impl Shell {
     /// which every member may read.
     fn tiny_home_go(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         match target {
-            Target::Chat { key, title } => {
-                self.tiny_state.drawer_asked = false;
-                self.select(key, &title, cx);
-            }
+            Target::Chat { key, title } => self.select(key, &title, cx),
             Target::Voice(room_id) => self.tiny_pick_channel(Some(room_id), cx),
             Target::Profile(user_id) => self.tiny_open_modal(super::Modal::Profile(user_id), window, cx),
             Target::Settings(wanted) => {
@@ -491,9 +488,13 @@ impl Shell {
             .type_small()
             .text_color(theme::text_faint())
             .when_some(role_color, |line, color| line.child(div().size(px(8.)).flex_none().rounded_full().bg(color)))
-            .when(compact, |line| line.flex_wrap())
-            .child(div().max_w_full().truncate().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(role_name))
-            .child(div().min_w_0().when(!compact, |label| label.truncate()).child(format!("· {}", counts(page))));
+            // One run of words on a phone, so a line that wraps never starts with the dot.
+            .map(|line| match compact {
+                true => line.child(div().min_w_0().whitespace_normal().child(format!("{role_name} · {}", counts(page)))),
+                false => line
+                    .child(div().max_w_full().truncate().font_weight(theme::MEDIUM).text_color(theme::text_soft()).child(role_name))
+                    .child(div().min_w_0().truncate().child(format!("· {}", counts(page)))),
+            });
 
         let mut actions = div().flex_none().flex().flex_wrap().items_center().gap(px(6.)).max_w_full();
         if let Some(default) = server.and_then(|server| server.default_room_id.as_ref()).and_then(|id| page.community.rooms.iter().find(|room| room.id == *id)) {
@@ -634,6 +635,7 @@ impl Shell {
         } else {
             let key = chat.key.clone();
             button(SharedString::from(format!("tiny-home-group-join-{}", chat.key.id)), ButtonKind::Secondary, "Join")
+                .when(phone::active(), |button| button.min_h(px(44.)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -645,10 +647,7 @@ impl Shell {
         call_row(SharedString::from(format!("tiny-home-group-{}", chat.key.id)), first)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    this.tiny_state.drawer_asked = false;
-                    this.select(key.clone(), &title, cx);
-                }),
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select(key.clone(), &title, cx)),
             )
             .child(glyph("icons/users.svg", 16., theme::text_soft()))
             .child(div().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(chat.title.clone()))
@@ -668,7 +667,7 @@ impl Shell {
             card = card.child(
                 div()
                     .id(SharedString::from(format!("tiny-home-attention-{}", item.id)))
-                    .h(px(36.))
+                    .h(px(if phone::active() { 44. } else { 36. }))
                     .px(px(12.))
                     .when(ix > 0, |row| row.border_t_1().border_color(theme::hairline()))
                     .flex()
@@ -724,7 +723,7 @@ impl Shell {
         for group in group_by_day(items, at) {
             // Rows sit on the page under their day, lit on hover, with no box around them.
             section = section
-                .child(div().pt(px(8.)).type_micro().text_color(theme::text_faint()).child(group.label.to_uppercase()))
+                .child(div().pt(px(8.)).type_micro().text_color(theme::text_faint()).child(if phone::active() { group.label.to_owned() } else { group.label.to_uppercase() }))
                 .child(div().flex().flex_col().mx(px(-8.)).children(group.items.iter().map(|item| self.tiny_timeline_row(page, item, cx))));
         }
         if page.may.read_audit {
@@ -876,7 +875,7 @@ fn home_welcome(welcome: String) -> gpui::Stateful<Div> {
         .flex_col()
         .gap(px(2.))
         .tooltip(tip(welcome.clone(), None))
-        .child(div().type_micro().text_color(theme::text_faint()).child("WELCOME"))
+        .child(div().type_micro().text_color(theme::text_faint()).child(if phone::active() { "Welcome" } else { "WELCOME" }))
         .child(div().line_clamp(2).type_ui().text_color(theme::text_soft()).child(welcome))
 }
 

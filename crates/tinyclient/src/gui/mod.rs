@@ -1240,13 +1240,17 @@ pub(crate) fn dispatch_binding(id: &str, window: &mut gpui::Window, cx: &mut App
 /// `out-1.png` …, to see moving pictures move). On a Tiny server (`--mode tiny`): `--tiny-room
 /// N` (the Nth channel), `--tiny-menu header|channel|person:N` (N: the Nth seat, `:sub` adds its
 /// Move submenu), `--tiny-stream` (my own stream filling the stage, with `TINYCLIENT_SHOT_CALL=tiny_sharing`),
-/// `--tiny-modal invite|code|kick|ban|profile`, `--tiny-settings`, `--tiny-card N`
+/// `--tiny-modal invite|code|kick|ban|profile|new-message` (`--tiny-pick N` ticks N people on a
+/// phone), `--tiny-tab messages|home`, `--tiny-find WORDS`, `--tiny-people` (its People page),
+/// `--tiny-message ID` (Message on that member) and `--tiny-menu message` (a direct message's
+/// sheet), all on a phone, `--tiny-settings`, `--tiny-card N`
 /// (the Nth member's hover card), `--tiny-setup first|custom|refused|checklist|links|privacy|change|change-anyway|member` (first-run
 /// setup, or Server Settings › Privacy, over a made-up outline), `--tiny-confirm transfer|codes`.
 ///
 /// `--demo` draws made-up data instead of live data: a fake chatd answers every request
 /// (`shot_demo`), chatd is never started or asked, and nobody's real chats are read.
-/// `--demo-empty` is the same with nothing signed in (first run). With either:
+/// `--demo-empty` is the same with nothing signed in (first run), `--tiny-empty` with nobody but
+/// me on the Tiny server. With any:
 /// `--compose WORDS` (the open
 /// conversation's composer, typed). Other states come from the views' own shot hooks:
 /// `TINYCLIENT_SHOT_HOVER=<message id>` (the message toolbar, as a long press shows it),

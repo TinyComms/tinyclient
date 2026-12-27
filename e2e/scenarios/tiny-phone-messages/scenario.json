@@ -1,0 +1,14 @@
+{
+  "id": "tiny-phone-messages",
+  "title": "Open a direct message from a Tiny server's Messages tab and from People, and Back returns to where it was opened",
+  "platforms": ["android"],
+  "not_applicable": {
+    "windows": "The tabs and the People page are the phone's layout; a desktop has the People drawer.",
+    "macos": "The tabs and the People page are the phone's layout; a desktop has the People drawer.",
+    "linux": "The tabs and the People page are the phone's layout; a desktop has the People drawer.",
+    "ios": "Uses Android's system Back event; the screens are the same code on iOS."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

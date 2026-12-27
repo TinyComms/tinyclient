@@ -25,6 +25,7 @@ mod layer;
 mod loading;
 pub(in crate::gui) mod members;
 mod menus;
+mod messages;
 mod modals;
 pub(super) mod model;
 pub(in crate::gui) mod pane;
@@ -322,7 +323,11 @@ pub struct State {
     label_input: Entity<TextInput>,
     reason_input: Entity<TextInput>,
     search_input: Entity<TextInput>,
+    /// A phone's "Find in <server>", under its tabs.
+    find_input: Entity<TextInput>,
     new_direct_input: Entity<TextInput>,
+    /// Who is ticked on a phone's New message page, by id, in the order they were ticked.
+    new_direct_picks: Vec<String>,
     /// Last-read encryption status for an account, used by the Create channel modal.
     e2ee_status: Option<(AccountKey, protocol::E2eeStatus)>,
 
@@ -343,6 +348,7 @@ impl State {
         let label_input = cx.new(|cx| TextInput::new("Who it's for (optional)", cx));
         let reason_input = cx.new(|cx| TextInput::new("Reason (optional, goes in the audit log)", cx));
         let search_input = cx.new(|cx| TextInput::new("Search DMs & members", cx));
+        let find_input = cx.new(|cx| TextInput::new("Find", cx));
         let new_direct_input = cx.new(|cx| TextInput::new("Search members", cx));
         for input in [&name_input, &topic_input] {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| match event {
@@ -362,7 +368,13 @@ impl State {
             })
             .detach();
         }
-        for input in [&search_input, &new_direct_input] {
+        cx.subscribe(&find_input, |this, _, event: &InputKey, cx| {
+            if *event == InputKey::Escape {
+                this.tiny_clear_find(cx);
+            }
+        })
+        .detach();
+        for input in [&search_input, &find_input, &new_direct_input] {
             cx.subscribe(input, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Changed) {
                     cx.notify();
@@ -433,7 +445,9 @@ impl State {
             label_input,
             reason_input,
             search_input,
+            find_input,
             new_direct_input,
+            new_direct_picks: Vec::new(),
             e2ee_status: None,
             settings: None,
             settings_fields,
@@ -904,7 +918,11 @@ impl Shell {
             self.tiny_warm(cx);
         }
         if first {
+            self.tiny_clear_find(cx);
             self.tiny_settings_loaded(cx);
+        }
+        if let Some(name) = self.tiny_page_facts().map(|page| page.name) {
+            self.tiny_state.find_input.update(cx, |input, _| input.set_placeholder(format!("Find in {name}")));
         }
         if check_passkeys {
             self.tiny_passkeys_read(cx);
@@ -2070,6 +2088,7 @@ impl Shell {
                 None
             }
             Modal::NewDirect => {
+                self.tiny_state.new_direct_picks.clear();
                 self.tiny_state.new_direct_input.update(cx, |input, cx| input.set_text("", cx));
                 Some(self.tiny_state.new_direct_input.clone())
             }
@@ -2249,8 +2268,24 @@ impl Shell {
             .collect();
         let seats: Vec<String> = community.rooms.iter().flat_map(|room| room.participants.iter().map(|seat| seat.user_id.clone())).filter(|id| *id != community.me).collect();
         let at = Point::new(gpui::px(420.), gpui::px(220.));
-        if flag("--tiny-tab").as_deref() == Some("home") {
-            self.tiny_state.phone_tab = pane::PhoneTab::Home;
+        let tab = flag("--tiny-tab");
+        if tab.is_some() {
+            // A tab asked for is what the shot is of: a call up at the same time is its bar.
+            self.call_phone_minimise(cx);
+        }
+        match tab.as_deref() {
+            Some("home") => self.tiny_state.phone_tab = pane::PhoneTab::Home,
+            Some("messages") => self.tiny_state.phone_tab = pane::PhoneTab::Messages,
+            _ => {}
+        }
+        if let Some(words) = flag("--tiny-find") {
+            self.tiny_state.find_input.clone().update(cx, |input, cx| input.set_text(&words, cx));
+        }
+        if std::env::args().any(|arg| arg == "--tiny-people") {
+            self.tiny_state.drawer_asked = true;
+        }
+        if let Some(user_id) = flag("--tiny-message") {
+            self.tiny_message(user_id, cx);
         }
         if let Some(ix) = flag("--tiny-room").and_then(|n| n.parse::<usize>().ok()) {
             self.tiny_state.channel = rooms.get(ix).cloned();
@@ -2276,6 +2311,12 @@ impl Shell {
             }
             Some("header") => self.tiny_open_float(Float::Header, cx),
             Some("stats") => self.tiny_open_float(Float::Stats, cx),
+            Some("message") => {
+                let chat = self.tiny_chats().into_iter().find(|chat| chat.kind == protocol::ConversationKind::Direct);
+                if let Some(chat) = chat {
+                    self.open_menu(crate::gui::layout::Menu::Row(chat, at), cx);
+                }
+            }
             Some("channel") => {
                 if let Some(room_id) = self.tiny_state.channel.clone().or_else(|| rooms.first().cloned()) {
                     self.tiny_open_float(Float::Channel { room_id, at }, cx);
@@ -2303,6 +2344,12 @@ impl Shell {
             Some("kick") => self.tiny_open_modal(Modal::Kick(target), window, cx),
             Some("ban") => self.tiny_open_modal(Modal::Ban(target), window, cx),
             Some("profile") => self.tiny_open_modal(Modal::Profile(target), window, cx),
+            Some("new-message") => {
+                self.tiny_open_modal(Modal::NewDirect, window, cx);
+                if let Some(picked) = flag("--tiny-pick").and_then(|n| n.parse::<usize>().ok()) {
+                    self.tiny_state.new_direct_picks = seats.iter().take(picked).cloned().collect();
+                }
+            }
             _ => {}
         }
         if std::env::args().any(|arg| arg == "--tiny-owner") {

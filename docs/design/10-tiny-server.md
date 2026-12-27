@@ -322,3 +322,41 @@ draws first-run setup (with Privacy picked and the choices open, after a refusal
 checklist, or with passkey links handed out) or the Privacy page (`change-anyway` with Privacy
 picked, so Save reads "Switch anyway"), over a made-up outline. `--tiny-settings signin` draws
 the Sign-in page with its Passkeys section. The demo's Night Shift has data for every page.
+
+## 6. On a phone
+
+The rail stays beside the list, and the server is one column under its header: icon, name and
+chevron (the menu), then People. Under it, three segments, each as wide as its word: **Channels**,
+**Messages**, **Home**. Messages carries the unread direct messages as the house badge, right of
+the word; all three fit at the largest text step in 326. The tab is kept while a conversation is
+open. Back clears the find field first, then goes from Messages or Home to Channels. Labels are in
+sentence case with no count after them.
+
+- **Find,** on Channels and Messages: the Inbox's field and its compose button, 44 each, "Find in
+  Premier". It filters in place, as you type, over text channels, voice rooms, direct messages
+  and members. Results stay in groups of those names; the group holding the best match leads, and
+  the best match leads its group. A member who already has a direct message is found under
+  Messages only. An address matches by the part before the `@` until one is typed. Clear is the
+  field's cross; nothing found reads "Nothing here called “zebra”".
+- **Channels:** an unread text channel is `text` 600 with a dot. A voice room lists its people under
+  it, so it has a number only where it has a limit. **Join** is 34 high on `quiet_fill` inside 44,
+  and is absent when the room is full; the room I am in reads "You're here" in `positive` instead.
+- **Messages:** the Inbox's own row, with presence, preview, time, badge, and the live pill (people
+  in the call) after the name; newest first, muted as the Inbox shows it. Resting on a row opens
+  the Inbox's sheet. **People** follows: members with no direct message yet, online first. A tap
+  starts one, resting opens the person sheet of §3. With no direct messages one plain line stands
+  above them.
+- **New message,** from compose or People's `+`: a page with the search focused and members online
+  first. A tap on a name opens the direct message. The box at the right of a row, 44, picks it for
+  a group instead; from then on a tap on any row picks, and the foot has the one primary button,
+  "Message" for one person and "Start group with 3 people" for more. The boxes are absent where
+  the server has no groups.
+- **People** is a page: back, search and `+` are 44, the direct messages are the rows of Messages.
+  A tap on a member opens the profile, with Call beside Message where the server has direct
+  calls. Resting on one opens the person sheet. Opening a conversation from anywhere closes the page.
+
+`--tiny-tab channels|messages|home` picks the tab (and draws a call that is up as its bar),
+`--tiny-find <words>` fills the find field, `--tiny-people` opens People, `--tiny-message <user id>`
+then chooses Message on a member, `--tiny-menu message` rests on a direct message,
+`--tiny-modal new-message` opens the picker with `--tiny-pick n` people picked, and `--tiny-empty`
+is the server before anyone or anything is in it.

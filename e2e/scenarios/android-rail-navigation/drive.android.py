@@ -105,7 +105,7 @@ def main():
     # reachable directly from the directory without going through server activity.
     tap(32 * density, 331 * density)
     channels = screen("08-premier.png", "Open Premier from the network rail", lambda f: difference(inbox, f) > 5)
-    tap(145 * density, 221 * density)
+    tap(145 * density, 275 * density)
     chat = screen("09-lobby.png", "Open the lobby text channel", lambda f: difference(channels, f) > 6)
     # With a hardware keyboard attached Android can report mInputShown=true
     # even though the IME has no visible window. Back would close the chat.

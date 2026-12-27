@@ -33,6 +33,11 @@ pub struct Look {
     pub status: bool,
     /// The network's own pins are said on the row (Telegram's home).
     pub pin: bool,
+    /// A call is up in it, with this many people, said after the name (a Tiny server's Messages
+    /// on a phone). The caller knows: a row's own occupants leave out a call I am in.
+    pub live: Option<u32>,
+    /// Their presence as the caller knows it, for a face the people hub says nothing about.
+    pub presence: Option<protocol::Presence>,
 }
 
 /// The time on a row, in the one date table (`polish/01-system.md` §2): the clock today, then
@@ -405,7 +410,7 @@ impl Shell {
 
     /// One two-line row. `context` is the faint words after the name; `trailing` replaces the
     /// badge (a Join button, a close on hover).
-    pub(super) fn chat_row(&self, id: &'static str, c: &Rc<Conversation>, look: Look, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(in crate::gui) fn chat_row(&self, id: &'static str, c: &Rc<Conversation>, look: Look, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let selected = self.open.as_ref() == Some(&c.key);
         let tone = row_tone(c, selected, false);
         let surface = theme::row_surface(selected);
@@ -431,7 +436,7 @@ impl Shell {
         };
         // The Space gives way first and goes when fewer than six letters of it would show (C11).
         let avatar_size = theme::row_avatar();
-        let badge = name_mark(c);
+        let badge = look.live.map(crate::gui::tiny::members::live_pill).or_else(|| name_mark(c));
         let mark_w = if badge.is_some() { 56. } else { 0. };
         let pin_w = if look.pin && c.pin.is_some() { 18. } else { 0. };
         let scale = f32::from(theme::sized(13.)) / 13.;
@@ -491,9 +496,11 @@ impl Shell {
             });
         let badge = row_badge(c);
         let ring = presence::Ring::row(theme::sidebar(), selected, "list-row");
+        let known = self.presence_dot(c).is_some();
+        let dot = look.presence.filter(|_| !known).and_then(presence::Shape::of).and_then(|shape| presence::dot(shape, avatar_size, &ring));
         let content = div()
             .gap(px(10.))
-            .child(self.conversation_avatar_with_ring(c, avatar_size, surface, &ring, cx))
+            .child(self.conversation_avatar_with_ring(c, avatar_size, surface, &ring, cx).children(dot))
             .child(
                 div()
                     .flex_1()

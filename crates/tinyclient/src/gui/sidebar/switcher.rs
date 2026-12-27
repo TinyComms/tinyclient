@@ -587,7 +587,7 @@ pub fn group_candidate(target: &Target) -> Option<Person> {
 }
 
 /// What chatd's answer to a group being started means: the row to open, or the words to show.
-fn group_started(answer: std::io::Result<Response>) -> Result<(Key, String), String> {
+pub(in crate::gui) fn group_started(answer: std::io::Result<Response>) -> Result<(Key, String), String> {
     match answer {
         Ok(Response::Conversation { conversation }) => Ok((conversation.key, conversation.title)),
         Ok(Response::Error { detail, .. }) => Err(detail),

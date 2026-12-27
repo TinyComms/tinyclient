@@ -1079,6 +1079,8 @@ impl Shell {
             crate::mobile_share::note_recent(&key, title);
         }
         if self.open.as_ref() == Some(&key) {
+            // Asked for from a page over it: that page goes, and the conversation shows.
+            self.tiny_state.drawer_asked = false;
             return;
         }
         self.remember();
@@ -1088,6 +1090,9 @@ impl Shell {
     /// Opens without adding to history: what back and forward do.
     pub(super) fn open_now(&mut self, key: Key, title: &str, cx: &mut Context<Self>) {
         self.sidebar_state.navigation_changed();
+        // A Tiny server's People, where it is the whole pane, is drawn over the conversation:
+        // opening one from anywhere puts it away.
+        self.tiny_state.drawer_asked = false;
         let row = self.sidebar_state.find(&self.trees, &key);
         let catch_up = row.as_ref().and_then(|row| {
             if row.unread == 0 && row.mentions == 0 {

@@ -15,6 +15,9 @@ use protocol::{Conversation, ConversationKind, Key, Network, TinyLayoutItem, Tin
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+/// A phone's Join, inside a thumb's 44.
+const JOIN_HEIGHT: f32 = 34.;
+
 /// Text channels and direct (or group) conversations of the server. The column lists the channels;
 /// the People drawer lists the direct ones.
 fn in_the_server(chats: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
@@ -42,7 +45,7 @@ fn directory_row_height() -> f32 {
 
 /// A text channel row. Picking it opens the conversation pane in place; right-clicking opens its
 /// menu. With `draggable`, it is a drag source and a drop target for mixed channel/room layout.
-fn text_row(shell: &Shell, chat: &Rc<Conversation>, draggable: bool, cx: &mut Context<Shell>) -> Stateful<Div> {
+pub(super) fn text_row(shell: &Shell, chat: &Rc<Conversation>, draggable: bool, cx: &mut Context<Shell>) -> Stateful<Div> {
     let selected = shell.open.as_ref() == Some(&chat.key);
     let badge = badge_for(badge_look(chat));
     let unread = !chat.muted && (chat.unread > 0 || badge.is_some());
@@ -382,7 +385,7 @@ impl Shell {
             .text_size(theme::sized(11.))
             .line_height(theme::sized(14.))
             .font_weight(theme::SEMIBOLD)
-            .child(name.to_uppercase());
+            .child(if phone { name.to_owned() } else { name.to_uppercase() });
         let mut row = div()
             .id(SharedString::from(format!("tiny-cat-{key}")))
             .group("tiny-cat")
@@ -456,14 +459,16 @@ impl Shell {
         row.into_any_element()
     }
 
-    fn room_row(&self, page: &Page, room: &TinyRoom, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn room_row(&self, page: &Page, room: &TinyRoom, cx: &mut Context<Self>) -> AnyElement {
         // A text channel or DM open in the pane holds the highlight, not the voice room last picked.
         let selected = self.open.is_none() && self.tiny_state.channel.as_deref() == Some(room.id.as_str());
         let mine = page.mine == Some(room.id.as_str());
         let empty = room.participants.is_empty();
         let tone = if mine || selected { theme::text() } else if empty { theme::text_soft() } else { theme::text() };
         let icon_tone = if mine { theme::positive() } else { theme::text_faint() };
-        let count = (!empty || room.user_limit > 0).then(|| {
+        let phone = crate::gui::phone::active();
+        // On a phone the people inside are listed right under the row: only a limit needs a number.
+        let count = (room.user_limit > 0 || !empty && !phone).then(|| {
             div()
                 .flex_none()
                 .px(px(5.))
@@ -476,16 +481,50 @@ impl Shell {
                 .text_color(if model::full(room) { theme::warning() } else { theme::text_faint() })
                 .child(model::occupancy(room))
         });
-        let joinable = page.mine != Some(room.id.as_str()) && page.community.allowed("community.calls.join");
-        let phone = crate::gui::phone::active();
+        let joinable = page.mine != Some(room.id.as_str()) && page.community.allowed("community.calls.join") && !(phone && model::full(room));
         let join_btn = joinable.then(|| {
             let join_id = room.id.clone();
+            if phone {
+                // A quiet button in a thumb's reach: the row's own tap opens the room.
+                let join = div()
+                    .id(SharedString::from(format!("tiny-room-join-{}", room.id)))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Join {}", room.name))
+                    .flex_none()
+                    .h(px(tokens::TOUCH))
+                    .flex()
+                    .items_center()
+                    .group("tiny-room-join")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.tiny_join(join_id.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .id("tiny-room-join-face")
+                            .min_w(px(tokens::TOUCH))
+                            .h(px(JOIN_HEIGHT))
+                            .px(px(14.))
+                            .rounded(px(theme::R_CONTROL))
+                            .bg(theme::quiet_fill())
+                            .group_active("tiny-room-join", |style| style.bg(theme::pressed()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .type_small()
+                            .font_weight(theme::MEDIUM)
+                            .text_color(theme::text())
+                            .child("Join"),
+                    );
+                return div().flex_none().child(join);
+            }
             let pill = div()
                 .id(SharedString::from(format!("tiny-room-join-{}", room.id)))
                 .role(gpui::Role::Button)
                 .aria_label(format!("Join {}", room.name))
-                .h(px(if phone { tokens::TOUCH } else { 22. }))
-                .px(px(if phone { 10. } else { 8. }))
+                .h(px(22.))
+                .px(px(8.))
                 .rounded(px(theme::R_CONTROL))
                 .bg(theme::accent_soft())
                 .hover(|style| style.bg(theme::accent()).text_color(theme::on_accent()))
@@ -502,25 +541,20 @@ impl Shell {
                     cx.stop_propagation();
                     this.tiny_join(join_id.clone(), cx);
                 }))
-                .when(phone, |pill| pill.bg(gpui::transparent_black()).type_small())
                 .child("Join");
-            if phone {
-                div().flex_none().child(pill)
-            } else {
-                let row_bg = theme::over(if selected { theme::selected() } else { theme::hover() }, theme::sidebar());
-                div()
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .pl(px(8.))
-                    .bg(row_bg)
-                    .flex()
-                    .items_center()
-                    .invisible()
-                    .group_hover("list-row", |style| style.visible())
-                    .child(pill)
-            }
+            let row_bg = theme::over(if selected { theme::selected() } else { theme::hover() }, theme::sidebar());
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .pl(px(8.))
+                .bg(row_bg)
+                .flex()
+                .items_center()
+                .invisible()
+                .group_hover("list-row", |style| style.visible())
+                .child(pill)
         });
         let trailing = (room.ptt_only || count.is_some()).then(|| {
             div()
@@ -537,6 +571,7 @@ impl Shell {
             .gap(px(8.))
             .child(glyph("icons/volume-2.svg", 16., icon_tone))
             .child(div().flex_1().min_w_0().truncate().type_ui().when(mine, |name| name.font_weight(theme::MEDIUM)).text_color(tone).child(room.name.clone()))
+            .when(phone && mine, |row| row.child(div().flex_none().type_small().text_color(theme::positive()).child("You're here")))
             .children(trailing)
             .children(join_btn);
         let (pick, join, menu) = (room.id.clone(), room.id.clone(), room.id.clone());
