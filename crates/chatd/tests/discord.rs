@@ -20,7 +20,15 @@ use protocol::ChatStream;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 
-fn process_rss_kb(pid: u32) -> u64 {
+/// The memory a process holds. On Linux only what it allocated: a debug build maps some 60 MB of
+/// its own program file, and how much of that is resident moves by megabytes from run to run.
+fn process_memory_kb(pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("RssAnon:")).expect("RssAnon");
+        return line.trim().trim_end_matches(" kB").parse().unwrap();
+    }
     #[cfg(windows)]
     {
         let out = Command::new("powershell")
@@ -30,7 +38,7 @@ fn process_rss_kb(pid: u32) -> u64 {
         let bytes: u64 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
         return bytes / 1024;
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let out = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().unwrap();
         String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
@@ -4593,7 +4601,7 @@ fn a_ready_of_real_size_connects_quickly_within_the_memory_budget_and_is_not_kep
     let started = Instant::now();
     let world = World::launch(&[], |shared| *shared.ready.lock().unwrap() = ready.clone());
     let rss = || {
-        process_rss_kb(world.child.id())
+        process_memory_kb(world.child.id())
     };
     // Sampled through the whole connect: the peak is while READY is held as text and parsed.
     let mut peak = 0;
@@ -4625,12 +4633,19 @@ fn a_ready_of_real_size_connects_quickly_within_the_memory_budget_and_is_not_kep
     eprintln!("READY of {payload} KB: connected in {connected:?}, peak {peak} KB, settled {settled} KB");
     assert!(connected < Duration::from_secs(8), "connecting took {connected:?}");
     // The budget for the peak while connecting (docs/product/07-budgets-and-risk.md).
-    // Unoptimized debug builds fault in substantially more ELF .text/.rodata across all 7 adapters
-    // into Linux VmRSS than stripped release binaries; keep the strict 64 MB cap for release builds.
-    let budget_kb: u64 = if cfg!(debug_assertions) { 84 * 1024 } else { 64 * 1024 };
-    assert!(peak < budget_kb, "peak RSS {peak} KB (budget {budget_kb} KB)");
+    // Linux counts only allocated memory: 23 MB at the peak on 2026-12-27, so a READY that is kept
+    // goes over. Elsewhere the program file counts too, and a debug build has much more of it.
+    let budget_kb: u64 = if cfg!(target_os = "linux") {
+        26 * 1024
+    } else if cfg!(debug_assertions) {
+        84 * 1024
+    } else {
+        64 * 1024
+    };
+    assert!(peak < budget_kb, "peak {peak} KB (budget {budget_kb} KB)");
+    assert!(settled < budget_kb, "settled at {settled} KB (budget {budget_kb} KB)");
     let released = settled + payload < peak + 4 * 1024 || settled < 32 * 1024;
-    let kept_by_allocator = settled < budget_kb && settled < peak.saturating_add(8 * 1024);
+    let kept_by_allocator = settled < peak.saturating_add(8 * 1024);
     assert!(released || kept_by_allocator, "settled at {settled} KB after a peak of {peak} KB");
 
     // The first thirty seconds: five unread conversations fetched ahead, at a person's pace,
