@@ -543,16 +543,15 @@ pub(crate) fn prove_responsive_shell_ux() -> Result<(), &'static str> {
 }
 
 /// The lab's clean-composer-bar driver. Verifies TextInput draws no inset focus outline when
-/// typing, the composer card uses subtle `border_strong` focus without a glow halo, no default
+/// typing, the composer card draws no edge at rest, no default
 /// floating pills appear above the composer at rest, left-side actions stay consolidated behind
 /// a single button, and the Teams subject bar stays hidden until requested.
 pub(crate) fn prove_clean_composer() -> Result<(), &'static str> {
     if input::text_input_inner_focus_ring().is_some() {
         return Err("TextInput still draws an inner inset focus ring while typing");
     }
-    let (focused_border, focused_halo) = composer::card_focus_style(false, true);
-    if focused_border != theme::border_strong() || focused_halo {
-        return Err("focused composer card still draws an accent border or halo");
+    if composer::card_edge(false).alpha != 0. {
+        return Err("the composer card draws an edge with nothing waiting to be confirmed");
     }
     if composer::send_options_visible(protocol::Importance::Normal, false, false) {
         return Err("default floating pills still render above the composer at rest");

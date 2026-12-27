@@ -12,7 +12,6 @@ use gpui::{
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     RenderImage, StrikethroughStyle, StyledText, TextLayout, TextRun, UnderlineStyle, Window,
 };
-use protocol::MentionKind;
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -43,10 +42,6 @@ pub struct Look<'a> {
     pub hovered: Option<usize>,
     /// Spoilers the user has opened, by the span's start.
     pub revealed: &'a dyn Fn(u32) -> bool,
-    /// My own id on this account: a mention of it is drawn stronger.
-    pub me: &'a str,
-    /// The message as a whole mentions me, which is what makes `@everyone` mine.
-    pub mentions_me: bool,
     /// The image of a custom emoji, once decoded.
     pub emoji: Decoded<'a>,
     pub selection: Option<Range<usize>>,
@@ -138,20 +133,10 @@ impl Rich {
             if run.mark && look.history {
                 hot.push((range.clone(), ix));
             }
-            if let Some((kind, id)) = &run.mention {
-                let mine = match kind {
-                    MentionKind::User => !look.me.is_empty() && id == look.me,
-                    MentionKind::Everyone | MentionKind::Role => look.mentions_me,
-                    MentionKind::Channel | MentionKind::Command => false,
-                };
-                face.weight = FontWeight::MEDIUM;
-                color = if mine {
-                    theme::mention_me_text().into_color()
-                } else {
-                    tokens::link().into_color()
-                };
-                let fill: Hsla = if mine { tokens::mention_me().into_color() } else { theme::accent_soft().into_color() };
-                boxes.push((range.clone(), fill));
+            // Ink and weight, no chip: a mention of me is said by the row's own wash.
+            if run.mention.is_some() {
+                face.weight = FontWeight::SEMIBOLD;
+                color = tokens::link().into_color();
                 if run.link.is_none() {
                     hot.push((range.clone(), ix));
                 }

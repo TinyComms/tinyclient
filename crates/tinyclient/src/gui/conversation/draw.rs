@@ -14,7 +14,7 @@ use super::text::{Look, Rich, TextEvent};
 use super::tokens::{self, Metrics, MEASURE};
 use super::{edited_tip, Pane, PaneEvent, Selection, Then};
 use crate::gui::anim::{self, Play};
-use crate::gui::components::{button, glyph, sensitive_cover, tip, Avatar, ButtonKind, Shape};
+use crate::gui::components::{button, glyph, sensitive_cover, tint_of, tip, Avatar, ButtonKind, Shape};
 use crate::gui::phone::{swipe, tokens as tokens_phone};
 use crate::gui::theme::{self, Type};
 use crate::gui::time;
@@ -210,6 +210,9 @@ fn code_highlights(text: &str, runs: &[super::highlight::Paint]) -> Vec<(std::op
 const CARDS: usize = 3;
 /// Reaction chips drawn before the rest are counted.
 const CHIPS: usize = 12;
+const CHIP_RADIUS: f32 = 9.;
+/// The faces on one chip. More would push the next chip off the line.
+const REACTOR_FACES: usize = 3;
 
 /// What a reaction chip's tooltip shows: the emoji (a custom one as its picture) with a `✦` for a
 /// super reaction, who reacted, and one faint line saying what a click does.
@@ -391,25 +394,21 @@ fn day_line(at: i64, metrics: Metrics) -> Div {
         .child(rule())
 }
 
-/// The line above the first unread message: an accent rule anchored with a compact "New" pill.
+/// The line above the first unread message: a thin accent rule that ends in the word "New".
 fn new_line(metrics: Metrics) -> Div {
     let phone = metrics == Metrics::PHONE;
     div()
         .w_full()
         .when(phone, |line| line.pt(px(12.)).pb(px(6.)))
-        .when(!phone, |line| line.pt(px(8.)).pb(px(4.)))
+        .when(!phone, |line| line.py(px(5.)))
         .px(px(metrics.inset))
         .flex()
         .items_center()
-        .gap(px(8.))
-        .child(div().flex_1().h(px(if phone { 2. } else { 1. })).rounded(px(1.)).bg(theme::accent()))
+        .gap(px(12.))
+        .child(div().flex_1().h(px(1.)).bg(theme::accent()))
         .child(
             div()
                 .flex_none()
-                .px(px(6.))
-                .py(px(1.))
-                .rounded_full()
-                .bg(theme::accent_soft())
                 .text_size(if phone { px(tokens_phone::scaled(12.)) } else { theme::sized(11.) })
                 .line_height(if phone { px(tokens_phone::scaled(16.)) } else { theme::line(14.) })
                 .font_weight(theme::SEMIBOLD)
@@ -1258,13 +1257,8 @@ impl Pane {
     ) -> AnyElement {
         let metrics = self.metrics;
         let failed = matches!(message.state, SendState::Failed { .. });
-        let pending = message.state == SendState::Pending;
         let mentioned = message.mentions_me && !failed;
-        let bar = match (failed, message.mentions_me) {
-            (true, _) => Some(theme::danger()),
-            (false, true) => Some(theme::accent()),
-            (false, false) => None,
-        };
+        let bar = failed.then(theme::danger);
         let flashing = self.flash.as_deref() == Some(message.id.as_str());
         // The message in the composer for editing is marked, so it is plain which one is changing.
         let editing = self.shell.upgrade().zip(self.key()).and_then(|(shell, key)| shell.read(cx).composer_editing_in(key, cx));
@@ -1570,9 +1564,6 @@ impl Pane {
                 .children(self.message_buttons(message, cx))
                 .children(self.cards(message, window, cx));
         }
-        if pending {
-            sent = sent.opacity(0.55);
-        }
         // Mine reads as everyone's does, as on the desktop: left, face in the gutter, "You".
         // My newest message's mark goes after its time, or at the row's right edge on its first
         // line when it is grouped under an earlier one and has no header.
@@ -1624,14 +1615,18 @@ impl Pane {
             }))
             .group("row")
             .relative()
-            .px(px(metrics.inset))
-            .when(head, |row| row.pt(px(3.)).pb(px(3.)))
+            // What fills the row (hover, a mention of me) stands in from the pane's edges and is
+            // rounded; the words stay on the inset.
+            .mx(px(metrics.fill_inset()))
+            .px(px(metrics.inset - metrics.fill_inset()))
+            .rounded(px(tokens::R_ROW))
+            .when(head, |row| row.py(px(if phone { 3. } else { 5. })))
             // A phone gives messages of one group comfortable air; the desktop keeps a clean
             // paragraph flow without clipping ascenders/descenders on hover.
             .when(!head, |row| row.py(px(if metrics == Metrics::PHONE { 5. } else { 2. })))
             .when(editing, |row| row.bg(theme::accent_soft()))
             .when(failed && !editing && !owns, |row| row.bg(theme::danger_soft()))
-            .when(mentioned && !editing && !failed, |row| row.bg(theme::accent_wash()))
+            .when(mentioned && !editing && !failed, |row| row.bg(tokens::mention_row()))
             // The row that owns an open menu, picker or dialog keeps `selected` (polish/01 §2).
             .when(owns && !editing, |row| row.bg(theme::selected()))
             .when(!mentioned && !editing && !owns && !failed && row_hovered, |row| row.bg(tokens::row_hover()))
@@ -1646,11 +1641,13 @@ impl Pane {
                     }
                 }),
             )
-            .children(bar.map(|color| div().absolute().top_0().bottom_0().w(px(2.)).left_0().bg(color)))
+            // Clear of the fill's round corners.
+            .children(bar.map(|color| div().absolute().top(px(6.)).bottom(px(6.)).left_0().w(px(3.)).rounded(px(2.)).bg(color)))
             .children(flashing.then(|| {
                 div()
                     .absolute()
                     .inset_0()
+                    .rounded(px(tokens::R_ROW))
                     .bg(theme::accent_soft())
                     .with_animation(name_id("flash", &message.id), Animation::new(FLASH), |tint, done| tint.opacity(1. - done))
             }))
@@ -1694,7 +1691,7 @@ impl Pane {
                 }))
             })
             .children((!row_hovered && !owns).then_some(at_edge).flatten().map(|receipt| {
-                div().absolute().top(px(1.)).right(px(metrics.inset)).h(px(20.)).flex().items_center().child(receipt_mark(&message.id, receipt))
+                div().absolute().top(px(1.)).right(px(metrics.inset - metrics.fill_inset())).h(px(20.)).flex().items_center().child(receipt_mark(&message.id, receipt))
             }))
             // On a phone the actions come up on a long press that holds still (`press_message`),
             // not on a hover a finger never makes. A press that moves past the slop is a scroll.
@@ -1730,7 +1727,7 @@ impl Pane {
         // The gap above a group is outside the row, so it does not light up on hover.
         div()
             .w_full()
-            .when(head && !root, |row| row.pt(px(8.)))
+            .when(head && !root, |row| row.pt(px(if phone { 8. } else { 2. })))
             .when(swiped > 0., |row| {
                 // Uncovered as the message moves; the accent says letting go now replies.
                 let color = if swiped >= swipe::REPLY_AT { theme::accent_text() } else { theme::text_faint() };
@@ -1752,11 +1749,17 @@ impl Pane {
             .into_any_element()
     }
 
-    /// Discord sender names open the same profile as @mentions. On phones, other networks
-    /// also let a person open someone else's profile from their name or face.
+    /// A sender's name and face open the same profile as an @mention of them. A bot has one on
+    /// Discord only, and on a phone my own face is no target.
     fn author_tap(&self, part: Div, what: &'static str, message: &Message, cx: &mut Context<Self>) -> AnyElement {
-        let discord_name = what == "author-name" && self.key().is_some_and(|key| key.network == protocol::Network::Discord);
-        let person = self.person(&message.sender.id).filter(|_| discord_name || (self.metrics == Metrics::PHONE && !message.outgoing && !message.sender.bot));
+        let discord = self.key().is_some_and(|key| key.network == protocol::Network::Discord);
+        let phone = self.metrics == Metrics::PHONE;
+        let opens = if phone {
+            (discord && what == "author-name") || !(message.outgoing || message.sender.bot)
+        } else {
+            discord || !message.sender.bot
+        };
+        let person = self.person(&message.sender.id).filter(|_| opens);
         let Some(person) = person else {
             return part.into_any_element();
         };
@@ -1885,9 +1888,28 @@ impl Pane {
         div().pt(px(2.)).flex_none().when(message.deleted, |avatar| avatar.opacity(0.4)).child(face)
     }
 
+    /// What a person's name is written in: the colour the place gives their role, else their own
+    /// ink. Mine is plain, so it reads apart from everyone's.
+    fn name_ink(&self, id: &str, role: Option<u32>, mine: bool) -> gpui::Rgba {
+        if mine {
+            return theme::text();
+        }
+        match (role, self.person(id)) {
+            (Some(color), _) => theme::role_color(color),
+            (None, Some(key)) => theme::person_ink(tint_of(&key)),
+            (None, None) => theme::text(),
+        }
+    }
+
     /// The mark this message carries: only my newest, once the network has it, and only while
     /// it is the newest here, as the conversation's row says of it. A thread's replies carry none.
     fn receipt_on(&self, message: &Message) -> Option<Receipt> {
+        // On its way: the clock stands where the check will, so nothing moves when it arrives.
+        // Files have their bar, and one written offline says who it waits for.
+        let uploading = message.client_id.as_ref().is_some_and(|id| self.uploads.contains_key(id));
+        if message.state == SendState::Pending && !message.waiting && !uploading {
+            return Some(Receipt::Sending);
+        }
         let receipt = self.open.as_ref()?.receipt.filter(|_| !self.is_thread());
         receipt_for(message, &self.window, receipt)
     }
@@ -1916,6 +1938,7 @@ impl Pane {
 
     fn header(&self, message: &Message, receipt: Option<Receipt>, cx: &mut Context<Self>) -> Div {
         let name = message.shown_sender().to_owned();
+        let ink = self.name_ink(&message.sender.id, message.sender.role_color, message.outgoing);
         let phone = self.metrics == Metrics::PHONE;
         let current = now();
         let ts_tip = message_timestamp_tooltip(message, current);
@@ -1958,7 +1981,7 @@ impl Pane {
                             .type_body()
                             .when(phone, |name| name.text_size(px(tokens_phone::scaled(15.))).line_height(px(tokens_phone::scaled(20.))))
                             .font_weight(theme::SEMIBOLD)
-                            .when_some(message.sender.role_color, |name, color| name.text_color(theme::role_color(color)))
+                            .text_color(ink)
                             .child(name),
                         "author-name",
                         message,
@@ -1972,35 +1995,9 @@ impl Pane {
                     }))
                     .children(message.sender.role_icon.is_none().then(|| {
                         message.sender.role_emoji.as_deref().filter(|e| !e.is_empty()).map(|emoji| {
-                            div().flex_none().text_size(px(13.)).line_height(px(14.)).child(emoji.to_owned())
+                            div().flex_none().text_size(theme::sized(13.)).line_height(theme::line(14.)).child(emoji.to_owned())
                         })
-                    }).flatten())
-                    .child(
-                        div()
-                            .id(name_id("ts", &message.id))
-                            .flex_none()
-                            .text_size(if phone { px(tokens_phone::scaled(12.)) } else { theme::sized(11.) })
-                            .line_height(if phone { px(tokens_phone::scaled(20.)) } else { theme::line(20.) })
-                            .font_weight(theme::MEDIUM)
-                            .text_color(theme::text_faint())
-                            .when(!phone, |ts| ts.tooltip(tip(ts_tip, None)))
-                            .child(time::clock(message.sent)),
-                    )
-                    .children(receipt.map(|receipt| receipt_mark(&message.id, receipt)))
-                    .children(silent_mark(message))
-                    .children(inline_expiry.map(|(exp, label)| {
-                        div()
-                            .id(name_id("expires", &message.id))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.))
-                            .type_micro()
-                            .text_color(theme::text_faint())
-                            .when(!phone, |el| el.tooltip(tip(expiry_tooltip(exp, current), None)))
-                            .child(glyph("icons/clock.svg", 11., theme::text_faint()))
-                            .child(label)
-                    })),
+                    }).flatten()),
             )
             .children(message.sender.bot.then(|| tag("App")))
             .children(message.saved_history.then(|| tag("Saved")))
@@ -2038,6 +2035,43 @@ impl Pane {
                     .child(glyph("icons/star.svg", 12., theme::text_faint()))
                     .child("Starred")
             }))
+            // The time ends the line, at the row's right edge, with what is said of the sending
+            // before it: a mark that comes or goes moves neither the time nor the name.
+            .child(
+                div()
+                    .flex_none()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(inline_expiry.map(|(exp, label)| {
+                        div()
+                            .id(name_id("expires", &message.id))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .type_micro()
+                            .text_color(theme::text_faint())
+                            .when(!phone, |el| el.tooltip(tip(expiry_tooltip(exp, current), None)))
+                            .child(glyph("icons/clock.svg", 11., theme::text_faint()))
+                            .child(label)
+                    }))
+                    .children(silent_mark(message))
+                    .children(receipt.map(|receipt| receipt_mark(&message.id, receipt)))
+                    .child(
+                        div()
+                            .id(name_id("ts", &message.id))
+                            .relative()
+                            // Its smaller letters sit a point above the name's baseline without it.
+                            .top(px(1.))
+                            .text_size(if phone { px(tokens_phone::scaled(12.)) } else { theme::sized(11.) })
+                            .line_height(if phone { px(tokens_phone::scaled(20.)) } else { theme::line(20.) })
+                            .text_color(theme::text_faint())
+                            .when(!phone, |ts| ts.tooltip(tip(ts_tip, None)))
+                            .child(time::clock(message.sent)),
+                    ),
+            )
     }
 
     // Words.
@@ -2571,7 +2605,6 @@ impl Pane {
         let selection = selected.and_then(|s| s.within(block));
         let dragging = self.dragging && selected.is_some();
         let revealed: Vec<u32> = self.revealed.iter().filter(|(id, _)| *id == message.id).map(|(_, span)| *span).collect();
-        let me = self.open.as_ref().map(|open| open.me.clone()).unwrap_or_default();
         let edge = media::square_size(18., window.scale_factor());
         let this = cx.weak_entity();
         let id = message.id.clone();
@@ -2584,8 +2617,6 @@ impl Pane {
             color,
             hovered,
             revealed: &|span| revealed.contains(&span),
-            me: &me,
-            mentions_me: message.mentions_me,
             emoji: &mut emoji,
             selection,
             dragging,
@@ -3142,14 +3173,14 @@ impl Pane {
         let shape = media::shape(attachment);
         let is_video = media::is_video(attachment);
         let mut still = media::poster(attachment).cloned();
-        let edge_line = || div().absolute().inset_0().rounded(px(theme::R_CARD)).border_1().border_color(theme::hairline());
+        let edge_line = || div().absolute().inset_0().rounded(px(tokens::R_ROW)).border_1().border_color(theme::hairline());
         let tile = div()
             .id(("tile", index))
             .relative()
             .w(px(width))
             .h(px(height))
             .flex_none()
-            .rounded(px(theme::R_CARD))
+            .rounded(px(tokens::R_ROW))
             .bg(tokens::media_fill())
             .overflow_hidden()
             .cursor_pointer();
@@ -3261,7 +3292,7 @@ impl Pane {
         let placed = |tile: Stateful<Div>, image, object_fit| {
             tile.child(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
-                    div().w(px(wide)).h(px(tall)).flex_none().child(anim::picture(image, object_fit, theme::R_CARD, play)),
+                    div().w(px(wide)).h(px(tall)).flex_none().child(anim::picture(image, object_fit, tokens::R_ROW, play)),
                 ),
             )
         };
@@ -3407,7 +3438,7 @@ impl Pane {
             div()
                 .absolute()
                 .inset_0()
-                .rounded(px(theme::R_CARD))
+                .rounded(px(tokens::R_ROW))
                 .bg(theme::media_dim())
                 .flex()
                 .items_center()
@@ -3842,7 +3873,6 @@ impl Pane {
     fn card_text(&mut self, message: &Message, ix: usize, card: &Card, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let key = format!("{}/card{ix}", message.id);
         let revealed: Vec<u32> = self.revealed.iter().filter(|(id, _)| *id == key).map(|(_, span)| *span).collect();
-        let me = self.open.as_ref().map(|open| open.me.clone()).unwrap_or_default();
         let edge = media::square_size(18., window.scale_factor());
         let color = theme::text_soft().into_color();
         let mut out = Vec::new();
@@ -3865,8 +3895,6 @@ impl Pane {
                 color,
                 hovered: None,
                 revealed: &|span| revealed.contains(&span),
-                me: &me,
-                mentions_me: false,
                 emoji: &mut emoji,
                 selection: None,
                 dragging: false,
@@ -5587,30 +5615,25 @@ impl Pane {
         // A phone's chip is a thumb's target: 32 tall, its glyph and count a step larger.
         let phone = self.metrics == Metrics::PHONE;
         let me = self.open.as_ref().map(|open| open.me.clone()).unwrap_or_default();
-        let mine_hover_bg = theme::over(theme::hover(), theme::over(theme::accent_soft(), theme::canvas()));
+        // Solid fills and no edge: the faces on a chip are ringed in the colour of the chip, so
+        // a face's group moves to the hover fill with it.
+        let fill = |mine: bool| if mine { theme::over(gpui::Rgba { alpha: 0.28, ..theme::accent() }, theme::canvas()) } else { theme::raised() };
+        let lit = move |mine: bool| theme::over(theme::hover(), fill(mine));
         let chip = |id: ElementId, mine: bool| {
-            let chip = div()
+            div()
                 .id(id)
+                .group("chip")
                 .flex_none()
-                .h(px(if phone { 32. } else { 26. }))
+                .h(px(if phone { 32. } else { 28. }))
                 .min_w(px(if phone { 48. } else { 0. }))
-                .px(px(if phone { 10. } else { 7. }))
+                .px(px(if phone { 10. } else { 8. }))
                 .justify_center()
-                .rounded_full()
-                .border_1()
+                .rounded(px(CHIP_RADIUS))
+                .bg(fill(mine))
                 .flex()
                 .items_center()
                 .gap(px(5.))
-                .when(acts, |chip| chip.cursor_pointer());
-            if mine {
-                chip.bg(theme::accent_soft())
-                    .border_color(theme::accent_halo())
-                    .when(acts, move |chip| chip.hover(move |style| style.bg(mine_hover_bg).border_color(theme::accent())))
-            } else {
-                chip.bg(theme::raised())
-                    .border_color(theme::hairline())
-                    .when(acts, |chip| chip.hover(|style| style.bg(theme::hover()).border_color(tokens::border_strong())))
-            }
+                .when(acts, |chip| chip.cursor_pointer().hover(move |style| style.bg(lit(mine))))
         };
         let burst_chip = |id: ElementId, mine: bool, colors: &[String]| {
             let parsed = colors
@@ -5626,11 +5649,11 @@ impl Pane {
                 div()
                     .id(id)
                     .flex_none()
-                    .h(px(if phone { 32. } else { 26. }))
+                    .h(px(if phone { 32. } else { 28. }))
                     .min_w(px(if phone { 48. } else { 0. }))
                     .px(px(if phone { 10. } else { 8. }))
                     .justify_center()
-                    .rounded_full()
+                    .rounded(px(CHIP_RADIUS))
                     .border_1()
                     .bg(fill)
                     .border_color(edge_color)
@@ -5642,7 +5665,7 @@ impl Pane {
                 accent,
             )
         };
-        let mut row = div().mt(px(6.)).mb(px(3.)).flex().flex_wrap().gap(px(if phone { 8. } else { 6. }));
+        let mut row = div().mt(px(7.)).mb(px(3.)).flex().flex_wrap().gap(px(if phone { 8. } else { 6. }));
         // Flatten each reaction into its burst chip (if any) and normal chip (if any), so a
         // message with both normal and super reactions for the same emoji shows both distinctly.
         let mut entries: Vec<(usize, bool)> = Vec::new();
@@ -5681,7 +5704,7 @@ impl Pane {
             };
             // A custom emoji is its name until its image is here.
             let emoji = picture.unwrap_or_else(|| {
-                let (size, line) = if phone { (17., 22.) } else { (15., 20.) };
+                let (size, line) = if phone { (17., 22.) } else { (16., 20.) };
                 div().text_size(px(size)).line_height(px(line)).child(emoji::display(&reaction.emoji)).into_any_element()
             });
             let mine = if is_burst { reaction.mine_burst } else { reaction.mine };
@@ -5785,6 +5808,22 @@ impl Pane {
                     .child(emoji)
                     .child(count)
             } else {
+                // Who reacted, as faces while every one of them is known and few; the count is
+                // for the rest.
+                let people = self.reactor_faces(&reaction.who, window, cx);
+                let all = people.len() as u32 == shown_count;
+                let has_faces = !people.is_empty();
+                let faces = div().flex_none().flex().items_center().children(people.into_iter().enumerate().map(|(at, face)| {
+                    // An 18 px face in a 2 px ring, each 13 on from the one before.
+                    div()
+                        .size(px(22.))
+                        .p(px(2.))
+                        .ml(px(if at == 0 { -2. } else { -9. }))
+                        .rounded_full()
+                        .bg(fill(mine))
+                        .when(acts, |ring| ring.group_hover("chip", move |style| style.bg(lit(mine))))
+                        .child(face)
+                }));
                 let count = div()
                     .type_small()
                     .when(phone, |count| count.text_size(px(tokens_phone::scaled(14.))).line_height(px(tokens_phone::scaled(18.))))
@@ -5793,7 +5832,10 @@ impl Pane {
                     .child(shown_count.to_string());
                 chip(("chip", chip_ix).into(), mine)
                     .child(emoji)
-                    .child(count)
+                    .when(has_faces, |chip| chip.child(faces))
+                    // The ring's own 2 px stand at the chip's right edge.
+                    .when(all && !phone, |chip| chip.pr(px(4.)))
+                    .when(!all, |chip| chip.child(count))
             };
             row = row.child(
                 built
@@ -5854,6 +5896,28 @@ impl Pane {
         Some(row.child(add).into_any_element())
     }
 
+    /// The small pictures of who reacted: the first three it can name. Someone the hub has yet
+    /// to name has no face, and the chip counts them.
+    fn reactor_faces(&mut self, who: &[String], window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+        let me = self.open.as_ref().map(|open| open.me.clone()).unwrap_or_default();
+        let mut faces = Vec::new();
+        for id in who {
+            if faces.len() == REACTOR_FACES {
+                break;
+            }
+            let Some(key) = self.person(id) else { continue };
+            let (name, mut file) = self.who(&key, cx);
+            if *id == me && file.is_none() {
+                file = self.own_picture(cx);
+            }
+            if name.is_empty() && file.is_none() {
+                continue;
+            }
+            faces.push(self.face(Avatar::new(&key, &name, 18.), file.as_ref(), 18., Shape::Person, window, cx));
+        }
+        faces
+    }
+
     fn reply_line(&mut self, reply: &protocol::ReplyTo, message_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let metrics = self.metrics;
         let target = reply.id.clone();
@@ -5901,6 +5965,14 @@ impl Pane {
                 _ => None,
             }
         }).flatten();
+        let me = self.open.as_ref().map(|open| open.me.clone()).unwrap_or_default();
+        let ink = match &reply.person {
+            Some(person) => {
+                let role = said_by(self.root(), &self.window.messages, &person.id).and_then(|message| message.sender.role_color);
+                self.name_ink(&person.id, role, person.id == me)
+            }
+            None => theme::text_soft(),
+        };
         // The elbow runs from the middle of the avatar column up and across to the quote.
         let reach = metrics.avatar / 2. + metrics.gap - 4.;
         div()
@@ -5941,7 +6013,7 @@ impl Pane {
                     .when(!snippet.is_empty(), |sender| sender.max_w(gpui::relative(0.35)))
                     .truncate()
                     .font_weight(theme::SEMIBOLD)
-                    .text_color(theme::text_soft())
+                    .text_color(ink)
                     .child(label)
             }))
             .children(thumb)
@@ -6038,8 +6110,8 @@ impl Pane {
         Some(div().flex().child(line).into_any_element())
     }
 
-    /// Under one of my messages still going: "Sending…", or for files the bar of what has
-    /// gone, moved only by chatd's `Upload` changes, and Cancel.
+    /// Under one of my messages whose files are still going: the bar of what has gone, moved
+    /// only by chatd's `Upload` changes, and Cancel. Words alone have the clock by their time.
     fn sending(&self, message: &Rc<Message>, cx: &mut Context<Self>) -> Option<AnyElement> {
         if message.state != SendState::Pending {
             return None;
@@ -6049,10 +6121,8 @@ impl Pane {
             return self.waiting_mark(client_id, cx);
         }
         let client_id = message.client_id.clone()?;
+        let &(sent, total) = self.uploads.get(&client_id)?;
         let words = div().type_small().text_color(theme::text_faint()).font_family(theme::FONT);
-        let Some(&(sent, total)) = self.uploads.get(&client_id) else {
-            return Some(div().h(px(18.)).flex().items_center().child(words.child("Sending…")).into_any_element());
-        };
         let conversation = self.key()?.clone();
         let done = if total == 0 { 0. } else { (sent as f32 / total as f32).clamp(0., 1.) };
         let bar = div()
@@ -6236,7 +6306,8 @@ fn receipt_mark(id: &str, receipt: Receipt) -> AnyElement {
     let (icon, color, words) = match receipt {
         Receipt::Read => ("icons/check-check.svg", theme::accent(), "Read"),
         Receipt::Delivered => ("icons/check-check.svg", theme::text_faint(), "Delivered"),
-        Receipt::Sent | Receipt::Sending => ("icons/check.svg", theme::text_faint(), "Sent"),
+        Receipt::Sent => ("icons/check.svg", theme::text_faint(), "Sent"),
+        Receipt::Sending => ("icons/clock.svg", theme::text_faint(), "Sending…"),
     };
     div()
         .id(name_id("receipt", id))
@@ -6339,7 +6410,7 @@ fn last_reply_label(now: i64, last: i64) -> Option<String> {
 fn post_line(signature: &str, views: Option<u32>, shares: Option<u32>) -> Option<String> {
     let parts: Vec<String> = [
         (!signature.is_empty()).then(|| signature.to_owned()),
-        views.map(|views| format!("{} views", views_short(views))),
+        views.map(|views| format!("{} {}", views_short(views), if views == 1 { "view" } else { "views" })),
         shares.filter(|shares| *shares > 0).map(|shares| format!("{} {}", views_short(shares), if shares == 1 { "share" } else { "shares" })),
     ]
     .into_iter()
