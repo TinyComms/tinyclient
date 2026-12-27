@@ -71,25 +71,32 @@ impl Conn {
 
     /// Reads what is waiting and hands each whole frame to `frame`. False once the stream is
     /// over: the server closed it, it failed, or it sent a bad frame.
-    pub fn read(&mut self, mut frame: impl FnMut(Vec<u8>)) -> bool {
+    pub fn read(&mut self, frame: impl FnMut(Vec<u8>)) -> bool {
+        self.read_batch(usize::MAX, frame) != Some(false)
+    }
+
+    /// None means there may still be data waiting. The caller must schedule another look
+    /// because edge-triggered polling need not wake it again for the same bytes.
+    pub(crate) fn read_batch(&mut self, chunks: usize, mut frame: impl FnMut(Vec<u8>)) -> Option<bool> {
         let mut buf = [0; CHUNK];
-        loop {
+        for _ in 0..chunks {
             let n = match self.socket.read(&mut buf) {
-                Ok(0) => return false,
+                Ok(0) => return Some(false),
                 Ok(n) => n,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => return true,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return Some(true),
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return false,
+                Err(_) => return Some(false),
             };
             self.framer.push(&buf[..n]);
             loop {
                 match self.framer.next_frame() {
                     Ok(Some(packet)) => frame(packet),
                     Ok(None) => break,
-                    Err(BadFrame) => return false,
+                    Err(BadFrame) => return Some(false),
                 }
             }
         }
+        None
     }
 
     /// Queues one packet and writes what it can. WouldBlock reports a packet dropped

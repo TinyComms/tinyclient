@@ -119,6 +119,8 @@ pub struct Controls {
     /// A Tiny server call's next connection, answered and not yet taken up: the server
     /// restarted and the call joined again.
     pub(crate) tiny_link: Mutex<Option<crate::tiny::Link>>,
+    /// The newest LiveKit room grant, waiting for the call thread.
+    pub(crate) livekit_join: Mutex<Option<protocol::LiveKitJoin>>,
     /// A Tiny server's newest slot map, not yet applied.
     pub(crate) tiny_slots: Mutex<Option<Vec<TinySlot>>>,
     /// Remote ICE candidates delivered for an active Signal WebRTC call.

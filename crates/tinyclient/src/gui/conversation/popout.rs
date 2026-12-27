@@ -875,7 +875,7 @@ impl Shell {
             return;
         }
         let can = self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&window_key.account())).map(|status| status.can).unwrap_or_default();
-        if window_key.network != Network::Discord || !super::actions::starts_thread(&root, &can, kind) {
+        if !layout::has_servers(window_key.network) || !super::actions::starts_thread(&root, &can, kind) {
             return;
         }
         let request = Request::StartThread {

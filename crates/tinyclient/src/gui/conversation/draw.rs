@@ -1713,10 +1713,10 @@ impl Pane {
         div().w_full().when(head && !root, |row| row.pt(px(8.))).child(inner).into_any_element()
     }
 
-    /// Discord sender names open the same profile as @mentions. On phones, other networks
+    /// Discord and Fluxer sender names open the same profile as @mentions. On phones, other networks
     /// also let a person open someone else's profile from their name or face.
     fn author_tap(&self, part: Div, what: &'static str, message: &Message, cx: &mut Context<Self>) -> AnyElement {
-        let discord_name = what == "author-name" && self.key().is_some_and(|key| key.network == protocol::Network::Discord);
+        let discord_name = what == "author-name" && self.key().is_some_and(|key| crate::gui::layout::has_servers(key.network));
         let person = self.person(&message.sender.id).filter(|_| discord_name || (self.metrics == Metrics::PHONE && !message.outgoing && !message.sender.bot));
         let Some(person) = person else {
             return part.into_any_element();

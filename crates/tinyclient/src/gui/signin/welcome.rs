@@ -35,6 +35,7 @@ fn line(network: Network) -> &'static str {
         Network::Messages => "Pair by QR from an Android phone; arrives while open",
         Network::Tiny => "An invite, or your own",
         Network::Mattermost => "Your server, user name and password",
+        Network::Fluxer => "Your account on fluxer.com or your own instance",
     }
 }
 
@@ -212,7 +213,7 @@ mod tests {
     #[test]
     fn a_phone_offers_every_network() {
         let offered: Vec<Network> = phone_networks().collect();
-        assert_eq!(offered, vec![Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny, Network::Mattermost]);
+        assert_eq!(offered, vec![Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny, Network::Mattermost, Network::Fluxer]);
         assert!(on_phone(Network::Signal) && on_phone(Network::Messages));
         assert!(line(Network::Messages).contains("QR"));
         assert!(line(Network::Messages).contains("while open"));

@@ -55,6 +55,8 @@ pub fn message_link(conversation: &protocol::Key, space: Option<&str>, message: 
         protocol::Network::Slack => space.map(|team| format!("slack://channel?team={team}&id={channel}&message={id}")),
         protocol::Network::Tiny => space.and_then(|origin| protocol::message_link(origin, channel, id)),
         protocol::Network::Telegram | protocol::Network::Teams | protocol::Network::Signal | protocol::Network::Messages | protocol::Network::Mattermost => None,
+        // A Fluxer link starts with its instance's own address, which is not known here.
+        protocol::Network::Fluxer => None,
     }
 }
 

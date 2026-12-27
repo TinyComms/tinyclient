@@ -32,11 +32,10 @@ use crate::audio::{level, Audio};
 use crate::cue::Clip;
 use crate::framing::Conn;
 use crate::hear::{Ear, Limiter};
-use crate::media::{self, announce, finish_cue, listen, mixdown, Devices, Gate, Send, Stream, MICROPHONE_DENIED};
+use crate::media::{self, announce, finish_cue, listen, mixdown, Devices, Gate, Stream, MICROPHONE_DENIED};
 use crate::opus::Encoder;
 use crate::permission::{microphone, Microphone};
 use crate::process::Processor;
-use crate::rtp::SILENCE;
 use crate::session::Controls;
 use crate::stats::Meter;
 use crate::video::{self, Rates, Received, Track, Video, Wants, Word};
@@ -263,7 +262,7 @@ fn ingress_loss(fraction: Option<f32>, pictured: bool) -> Option<f32> {
 }
 
 /// The jitter buffer's sequence for an RTP timestamp at 48 kHz. One 20 ms frame is 960.
-fn frame_sequence(timestamp: u64) -> u16 {
+pub(crate) fn frame_sequence(timestamp: u64) -> u16 {
     (timestamp / FRAME as u64) as u16
 }
 
@@ -287,7 +286,7 @@ fn paced(rtc: &mut Rtc, due: Instant, now: Instant, sent: &mut usize) -> bool {
     due <= now + Duration::from_micros(100) && *sent <= BURST && rtc.handle_input(Input::Timeout(due.max(now))).is_ok()
 }
 
-fn bind_udp() -> io::Result<UdpSocket> {
+pub(crate) fn bind_udp() -> io::Result<UdpSocket> {
     let bound = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
     let buffers = socket2::SockRef::from(&bound);
     if let Err(err) = buffers.set_recv_buffer_size(SOCKET_BUFFER).and_then(|()| buffers.set_send_buffer_size(SOCKET_BUFFER)) {
@@ -297,7 +296,7 @@ fn bind_udp() -> io::Result<UdpSocket> {
     Ok(UdpSocket::from_std(bound))
 }
 /// The discard port, which an active TCP candidate advertises (RFC 6544).
-const ACTIVE_PORT: u16 = 9;
+pub(crate) const ACTIVE_PORT: u16 = 9;
 /// Receive slots held at most, whatever a server sends.
 const SLOTS: usize = 64;
 /// How long media has to start once the answer is in. The server gives up at 15 s
@@ -309,7 +308,7 @@ const ENGINE: &str = "The call engine could not start. Try again.";
 
 /// Which candidates to offer. `TINYCLIENT_MEDIAD_ICE` makes a test offer one kind alone: `udp`,
 /// or `tcp`, which is how a network that blocks UDP looks to the server.
-fn transports() -> (bool, bool) {
+pub(crate) fn transports() -> (bool, bool) {
     match crate::out::var("TINYCLIENT_MEDIAD_ICE").as_deref() {
         Some("udp") => (true, false),
         Some("tcp") => (false, true),
@@ -747,21 +746,7 @@ impl Slot {
 
     /// One opened frame of this voice, with the RTP time and arrival it came with.
     fn hear(&mut self, time: u64, arrived: Instant, opus: Vec<u8>, deafened: bool) {
-        let stream = &mut self.stream;
-        let now = Instant::now();
-        stream.last_packet = now;
-        // The RTP clock is 48 kHz, as ours.
-        stream.arrivals.arrived(time as u32, arrived);
-        stream.heard |= opus[..] != SILENCE[..];
-        if opus[..] == SILENCE[..] {
-            stream.arrivals.paused();
-        }
-        if !deafened {
-            // The SFU writes a fresh sequence, so a lost frame is a hole in the RTP
-            // time and not in `seq_range`. The jitter buffer only sees sequence numbers.
-            stream.took(now.saturating_duration_since(arrived));
-            stream.jitter.insert(frame_sequence(time), opus);
-        }
+        self.stream.packet_at(time, arrived, opus, deafened);
     }
 }
 
@@ -1742,17 +1727,7 @@ impl Call {
         if !self.connected || (muted && step.send.is_none() && step.early.is_empty()) {
             return heard;
         }
-        let early = step.early.len() as u64;
-        for (n, frame) in step.early.iter().enumerate() {
-            self.encode(frame, self.ticks.saturating_sub(early - n as u64), true);
-        }
-        match step.send {
-            Some(Send::Frame(frame)) => self.encode(&frame, self.ticks, true),
-            // The trail is what ends a spurt for the far decoder: five frames of real silence
-            // in the encoder's mode, not the fixed CELT packet, so there is no mode switch.
-            Some(Send::Silence) => self.encode(&[0i16; FRAME_SAMPLES], self.ticks, false),
-            None => {}
-        }
+        step.frames(self.ticks, |frame, tick, voice| self.encode(frame, tick, voice));
         heard
     }
 
@@ -1940,7 +1915,7 @@ impl Call {
 /// them only once media flowed. The microphone is opened stopped, so nothing is captured and no
 /// recording indicator shows before the call is up. The noise-suppression model is built here
 /// too. `None` when the thread did not start: the devices then open when media flows.
-fn open_beside_connecting(controls: &Arc<Controls>) -> Option<std::sync::mpsc::Receiver<Result<Audio, crate::audio::AudioError>>> {
+pub(crate) fn open_beside_connecting(controls: &Arc<Controls>) -> Option<std::sync::mpsc::Receiver<Result<Audio, crate::audio::AudioError>>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let controls = controls.clone();
     // `out::spawn`, not a bare thread: in process the thread must join this call's instance, or it

@@ -3,7 +3,7 @@
 //! about its connection: trouble shows as a banner in the pane concerned.
 
 use super::components::{badge_dot, divider, glyph, menu_step, network_icon, tip, Avatar, Shape};
-use super::layout::{drags_window, rail_width, Menu, TOP_BAR};
+use super::layout::{drags_window, has_servers, rail_width, Menu, TOP_BAR};
 use super::phone::tokens;
 use super::people::presence;
 use super::sidebar::Mode;
@@ -81,7 +81,7 @@ impl Shell {
         const KEYS: [&str; 9] = ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"];
         let label = format!("{name}{}", waiting(attention, unread));
         let flies = !phone
-            && matches!(mode, Mode::Network(net @ (Network::Slack | Network::Mattermost | Network::Discord))
+            && matches!(mode, Mode::Network(net @ (Network::Slack | Network::Mattermost | Network::Discord | Network::Fluxer))
                 if self.spaces.iter().filter(|s| s.key.network == net).count() >= 2);
         let flyout_open = matches!(mode, Mode::Network(network) if self.layout_state.flyout.as_ref().is_some_and(|flyout| flyout.network == network));
         div()
@@ -202,7 +202,7 @@ impl Shell {
         .detach();
     }
 
-    /// The list that hangs off a rail icon: the network's servers (Discord, Mattermost) or
+    /// The list that hangs off a rail icon: the network's servers (Discord, Fluxer, Mattermost) or
     /// workspaces (Slack), the current one marked. Picking one goes there.
     pub(super) fn rail_flyout_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (network, anchor) = {
@@ -210,7 +210,7 @@ impl Shell {
             (flyout.network, flyout.at)
         };
         let here: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == network).collect();
-        let single = network != Network::Discord;
+        let single = !has_servers(network);
         if here.len() < if single { 2 } else { 1 } {
             return None;
         }
@@ -365,7 +365,7 @@ impl Shell {
 
     fn choose_rail_space(&mut self, network: Network, key: protocol::Key, window: &mut Window, cx: &mut Context<Self>) {
         self.close_rail_flyout(window, cx);
-        if network == Network::Discord {
+        if has_servers(network) {
             self.visit(Mode::Space(key), window, cx);
         } else {
             match network {
@@ -451,7 +451,7 @@ impl Shell {
             let workspaces = snapshot.accounts_of(network);
             let name = match (link, workspaces) {
                 (Link::Connected, 0 | 1) => network.label().to_owned(),
-                (Link::Connected, n) => format!("{} · {n} {}", network.label(), if matches!(network, Network::Discord | Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost) { "accounts" } else { "workspaces" }),
+                (Link::Connected, n) => format!("{} · {n} {}", network.label(), if matches!(network, Network::Discord | Network::Fluxer | Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost) { "accounts" } else { "workspaces" }),
                 (other, _) => format!("{} · {}", network.label(), super::components::link_word(other)),
             };
             let trouble = snapshot.accounts.iter().any(|a| a.key.network == network && (a.link == Link::Expired || !a.required.is_empty()));
@@ -691,6 +691,9 @@ mod tests {
         assert!(!should_show_flyout(Network::Discord, 1));
         // Discord with 2 servers: flyout appears (can switch to the other)
         assert!(should_show_flyout(Network::Discord, 2));
+        // Fluxer as Discord
+        assert!(!should_show_flyout(Network::Fluxer, 1));
+        assert!(should_show_flyout(Network::Fluxer, 2));
         // Other networks: no flyout
         assert!(!should_show_flyout(Network::Telegram, 5));
         assert!(!should_show_flyout(Network::Signal, 5));
@@ -698,7 +701,7 @@ mod tests {
 
     /// Helper replicating the `flies` condition from `rail_button`.
     fn should_show_flyout(network: Network, count: usize) -> bool {
-        matches!(network, Network::Slack | Network::Mattermost | Network::Discord) && count >= 2
+        matches!(network, Network::Slack | Network::Mattermost | Network::Discord | Network::Fluxer) && count >= 2
     }
 
     /// Test menu_step wrap-around behavior for flyout navigation.

@@ -141,10 +141,12 @@ pub enum Network {
     Tiny,
     /// A Mattermost server the owner signs in to with a user name and password.
     Mattermost,
+    /// A Fluxer instance, `fluxer.com` or one somebody runs. The owner signs in in the browser.
+    Fluxer,
 }
 
 impl Network {
-    pub const ALL: [Network; 8] = [
+    pub const ALL: [Network; 9] = [
         Network::Telegram,
         Network::Discord,
         Network::Slack,
@@ -153,6 +155,7 @@ impl Network {
         Network::Messages,
         Network::Tiny,
         Network::Mattermost,
+        Network::Fluxer,
     ];
 
     /// The lowercase word stored in JSON, scopes, and the local store.
@@ -166,6 +169,7 @@ impl Network {
             Network::Messages => "messages",
             Network::Tiny => "tiny",
             Network::Mattermost => "mattermost",
+            Network::Fluxer => "fluxer",
         }
     }
 
@@ -180,6 +184,7 @@ impl Network {
             Network::Messages => "Messages",
             Network::Tiny => "Tiny server",
             Network::Mattermost => "Mattermost",
+            Network::Fluxer => "Fluxer",
         }
     }
 }

@@ -28,13 +28,13 @@ mod manage;
 mod commands;
 mod interactions;
 mod members;
-mod model;
-mod polls;
+pub(super) mod model;
+pub(super) mod polls;
 mod picker;
 mod proto;
-mod ready;
+pub(super) mod ready;
 mod rest;
-mod send;
+pub(super) mod send;
 mod voice;
 mod voice_ux;
 

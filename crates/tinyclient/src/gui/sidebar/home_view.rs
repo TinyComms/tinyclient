@@ -2,7 +2,7 @@
 
 use super::chat::Look;
 use super::home::{self, Act, Drill, Item, Section};
-use super::super::layout::Menu;
+use super::super::layout::{has_servers, Menu};
 use super::{joins_from_list, on_screen, respliced, Mode};
 use crate::client::ask;
 use crate::gui::components::{badge_dot, button, empty_state, glyph, icon_button, list_row, rollup_badge, section_header, tip, Avatar, ButtonKind, Shape};
@@ -113,7 +113,7 @@ impl Shell {
     pub(in crate::gui) fn load_home(&mut self, cx: &mut Context<Self>) {
         let network = match &self.sidebar_state.mode {
             Mode::Network(network) => *network,
-            Mode::Space(space) if space.network == Network::Discord => Network::Discord,
+            Mode::Space(space) if has_servers(space.network) => space.network,
             _ => return,
         };
         // Discover is its own list. Mapping it onto the main shelf would draw the home's chats.
@@ -226,7 +226,7 @@ impl Shell {
                 None => {}
             }
             match network {
-                Network::Discord => {
+                Network::Discord | Network::Fluxer => {
                     read.chats = whole(network, None, Shelf::Main)?.0;
                     let requests = Request::Home { network, account: None, folder: None, shelf: Shelf::Requests, offset: 0, limit: 1 };
                     read.requests = conversations(&requests)?.1;
@@ -547,7 +547,7 @@ impl Shell {
                 })
                 .unwrap_or_default(),
             (Mode::Network(_), Some(_)) => state.home.drilled.iter().cloned().map(Item::Chat).collect(),
-            (Mode::Network(Network::Discord), None) | (Mode::Space(Key { network: Network::Discord, .. }), None) => {
+            (Mode::Network(network) | Mode::Space(Key { network, .. }), None) if has_servers(*network) => {
                 let open_space = match &state.mode {
                     Mode::Space(space) => Some(space.id.as_str()),
                     _ => self.snapshot.as_ref().and_then(|s| s.open.as_ref()).and_then(|open| open.space.as_deref()),
@@ -568,7 +568,7 @@ impl Shell {
             }
             _ => Vec::new(),
         };
-        let news = if self.sidebar_state.mode.network() == Some(Network::Discord) && self.sidebar_state.drill.is_none() {
+        let news = if self.sidebar_state.mode.network().is_some_and(has_servers) && self.sidebar_state.drill.is_none() {
             let state = &self.sidebar_state;
             home::discord(&state.home, &self.spaces, None, true).iter().filter(|item| matches!(item, Item::Chat(_) | Item::Space { .. } | Item::Folder { .. })).count() as u32
         } else {
@@ -653,13 +653,15 @@ impl Shell {
             }
             Item::Action { act, .. } => match act {
                 Act::Friends => {
+                    let network = home.network;
                     self.go(Mode::People, cx);
-                    self.people_scope(Some(Network::Discord), cx);
+                    self.people_scope(network, cx);
                     return;
                 }
                 Act::Requests => {
-                    if matches!(self.sidebar_state.mode, Mode::Space(_)) {
-                        self.go(Mode::Network(Network::Discord), cx);
+                    if let Mode::Space(space) = &self.sidebar_state.mode {
+                        let network = space.network;
+                        self.go(Mode::Network(network), cx);
                     }
                     return self.drill(Drill::Requests, cx);
                 },
@@ -896,8 +898,8 @@ impl Shell {
         match item {
             Item::Header { label, first } => {
                 let mut row = section_header(label, first);
-                if label == "Direct messages" && network == Some(Network::Discord) {
-                    let can_group = self.snapshot.as_ref().is_some_and(|s| home::offers_new_group(Network::Discord, &s.accounts));
+                if let Some(network) = network.filter(|network| label == "Direct messages" && has_servers(*network)) {
+                    let can_group = self.snapshot.as_ref().is_some_and(|s| home::offers_new_group(network, &s.accounts));
                     if can_group {
                         row = row.justify_between().child(
                             icon_button("discord-new-group", "icons/plus.svg", false)
@@ -924,11 +926,11 @@ impl Shell {
                     .tab_index(0)
                     .child(glyph(chevron, 12., theme::text_faint()))
                     .child(div().flex_1());
-                if which == Section::Dms && network == Some(Network::Discord) {
+                if let Some(network) = network.filter(|network| which == Section::Dms && has_servers(*network)) {
                     let can_group = self.snapshot.as_ref().is_some_and(|s| {
                         s.accounts
                             .iter()
-                            .any(|a| a.key.network == Network::Discord && a.link == protocol::Link::Connected && a.can.groups > 0)
+                            .any(|a| a.key.network == network && a.link == protocol::Link::Connected && a.can.groups > 0)
                     });
                     if can_group {
                         row = row.child(
@@ -955,7 +957,7 @@ impl Shell {
             }
             Item::Chat(c) => {
                 let look = match network {
-                    Some(Network::Discord) if self.sidebar_state.drill.is_none() => Look { status: true, ..Look::default() },
+                    Some(Network::Discord | Network::Fluxer) if self.sidebar_state.drill.is_none() => Look { status: true, ..Look::default() },
                     // The Telegram home says the network's own pins on its rows; a list drilled
                     // into (the archive, a forum's topics) is drawn plain.
                     Some(Network::Telegram) if self.sidebar_state.drill.is_none() => Look { time: true, context: false, pin: true, ..Look::default() },
@@ -1108,7 +1110,7 @@ impl Shell {
             Item::Space { index, child, open } => {
                 let mut row = self.space_row(ix, index, child, open, focused);
                 let dragged = self.spaces.get(index).and_then(|space| {
-                    (space.key.network == Network::Discord).then(|| (space.key.clone(), space.name.clone()))
+                    has_servers(space.key.network).then(|| (space.key.clone(), space.name.clone()))
                 });
                 if let Some((key, name)) = dragged.filter(|(key, _)| self.manages_space_folders(&key.account())) {
                     let target = key.clone();
@@ -1521,8 +1523,8 @@ impl Shell {
                 ("icons/search.svg", "Discovery isn't available".into(), state.home.discover_error.clone())
             }
             (_, Some(Drill::Discover)) => ("icons/search.svg", "No public servers".into(), "Search finds servers Discord lists as public.".into()),
-            (Some(Network::Discord), None) if state.home_unread => ("icons/check.svg", "Nothing unread".into(), String::new()),
-            (Some(Network::Discord), None) => ("icons/hash.svg", "No servers yet".into(), "Servers you join in Discord show up here.".into()),
+            (Some(Network::Discord | Network::Fluxer), None) if state.home_unread => ("icons/check.svg", "Nothing unread".into(), String::new()),
+            (Some(network @ (Network::Discord | Network::Fluxer)), None) => ("icons/hash.svg", "No servers yet".into(), format!("Servers you join in {} show up here.", network.label())),
             (Some(Network::Telegram), None) => match state.home.folder.as_ref().and_then(|id| state.home.folders.iter().find(|f| &f.key.id == id)) {
                 Some(folder) => ("icons/list.svg", format!("Nothing in {}", folder.name), "Chats you add to this folder in Telegram show up here.".into()),
                 None => ("icons/message-circle.svg", "No chats yet".into(), "Type a @username to find someone.".into()),

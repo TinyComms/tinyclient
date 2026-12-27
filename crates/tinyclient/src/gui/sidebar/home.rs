@@ -4,6 +4,7 @@
 //! Meetings and teams. Slack's home is its workspace's tree (`tree.rs`). Rows are 48 and 28
 //! mixed, so the list is a GPUI `list` whose heights are known from each item's kind.
 
+use crate::gui::layout::has_servers;
 use protocol::{AccountStatus, Badge, Conversation, Folder, Key, Link, MeetingEvent, Network, Space, Special};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -265,7 +266,7 @@ impl Home {
     }
 
     pub fn for_network(network: Network) -> Home {
-        let section_order = if network == Network::Discord {
+        let section_order = if has_servers(network) {
             // Order is intentional: In voice, then Servers, then Direct messages (changed from
             // the previous In voice, Direct messages, Servers).
             vec![Section::Voice, Section::Servers, Section::Dms]
@@ -305,7 +306,7 @@ fn header(out: &mut Vec<Item>, label: &'static str) {
     out.push(Item::Header { label, first: out.is_empty() });
 }
 
-/// The Discord home: Friends and Message requests, then In voice, DMs and servers in the user's
+/// The Discord or Fluxer home: Friends and Message requests, then In voice, DMs and servers in the user's
 /// section order. `open_space`: the Space of the open conversation. `unread`: the Unread segment,
 /// which keeps only what has news.
 pub fn discord(home: &Home, spaces: &[Space], open_space: Option<&str>, unread: bool) -> Vec<Item> {
@@ -318,7 +319,8 @@ pub fn discord(home: &Home, spaces: &[Space], open_space: Option<&str>, unread: 
         let after = if home.online > 0 { format!("{} online", home.online) } else { String::new() };
         out.push(Item::Action { act: Act::Friends, icon: "icons/users.svg", words: "Friends".into(), after, dot: None });
     }
-    if !unread {
+    // Only Discord lists its public servers here.
+    if !unread && home.network == Some(Network::Discord) {
         out.push(Item::Action { act: Act::Discover, icon: "icons/search.svg", words: "Discover".into(), after: String::new(), dot: None });
     }
     if home.requests > 0 && !unread {
@@ -349,7 +351,7 @@ pub fn discord(home: &Home, spaces: &[Space], open_space: Option<&str>, unread: 
         }
     }
     let mut server_rows = Vec::new();
-    let servers = servers(spaces, &home.folders, &home.opened, open_space, unread);
+    let servers = servers(home.network, spaces, &home.folders, &home.opened, open_space, unread);
     if !servers.is_empty() {
         let open = !home.servers_folded || unread;
         server_rows.push(Item::Section { which: Section::Servers, open, first: false });
@@ -406,27 +408,27 @@ pub fn shown_dms(chats: &[Rc<Conversation>], all: bool, unread: bool) -> (Vec<Rc
     (shown, more)
 }
 
-/// Servers in the user's order, folders as groups. A folder starts collapsed and still lists
+/// The network's servers in the user's order, folders as groups. A folder starts collapsed and still lists
 /// the open server and every server holding a number (rule 3).
-pub fn servers(spaces: &[Space], folders: &[Folder], opened: &HashSet<String>, open_space: Option<&str>, unread: bool) -> Vec<Item> {
+pub fn servers(network: Option<Network>, spaces: &[Space], folders: &[Folder], opened: &HashSet<String>, open_space: Option<&str>, unread: bool) -> Vec<Item> {
     let mut out = Vec::new();
     let mut done: HashSet<&str> = HashSet::new();
     let news = |space: &Space| space.attention > 0 || space.unread;
     let wanted = |space: &Space| !unread || news(space) || open_space == Some(space.key.id.as_str());
     // Keep indices into the shell's mixed-network list. Look up each folder member
     // by account and id without rescanning the list or cloning the servers.
-    let discord = spaces.iter().enumerate().filter(|(_, s)| s.key.network == Network::Discord);
+    let own = spaces.iter().enumerate().filter(|(_, s)| Some(s.key.network) == network);
     let mut by_folder = HashMap::new();
     let mut by_server = HashMap::new();
     for folder in folders {
         by_folder.entry((folder.key.account.as_str(), folder.key.id.as_str())).or_insert(folder);
     }
     if !folders.is_empty() {
-        for (index, space) in discord.clone() {
+        for (index, space) in own.clone() {
             by_server.entry((space.key.account.as_str(), space.key.id.as_str())).or_insert((index, space));
         }
     }
-    for (index, space) in discord {
+    for (index, space) in own {
         if done.contains(space.key.id.as_str()) {
             continue;
         }
@@ -722,14 +724,14 @@ mod tests {
         wrong.key.account = "other".into();
         let folders = [wrong, folder("trail", &["first", "missing", "last"])];
         let open = HashSet::from(["trail".to_owned()]);
-        let rows = servers(&spaces, &folders, &open, None, false);
+        let rows = servers(Some(Network::Discord), &spaces, &folders, &open, None, false);
         assert_eq!(shape(&rows, &spaces), ["vtrail", ".first", ".last", "lobby"]);
         let indices: Vec<_> = rows.iter().filter_map(|row| match row {
             Item::Space { index, .. } => Some(*index),
             _ => None,
         }).collect();
         assert_eq!(indices, [3, 1, 2]);
-        let unread = servers(&spaces, &folders, &open, None, true);
+        let unread = servers(Some(Network::Discord), &spaces, &folders, &open, None, true);
         assert_eq!(shape(&unread, &spaces), ["vtrail", ".first", "lobby"]);
     }
 
@@ -743,13 +745,13 @@ mod tests {
             space("d", Some("trail"), 0, false),
         ];
         let folders = [folder("trail", &["a", "b", "c", "d"])];
-        let closed = servers(&spaces, &folders, &HashSet::new(), Some("d"), false);
+        let closed = servers(Some(Network::Discord), &spaces, &folders, &HashSet::new(), Some("d"), false);
         // `a` is plain unread and hidden: the folder itself lights up.
         assert_eq!(shape(&closed, &spaces), ["loose", ">trail*", ".b", ".d"]);
-        let opened = servers(&spaces, &folders, &HashSet::from(["trail".to_owned()]), None, false);
+        let opened = servers(Some(Network::Discord), &spaces, &folders, &HashSet::from(["trail".to_owned()]), None, false);
         assert_eq!(shape(&opened, &spaces), ["loose", "vtrail", ".a", ".b", ".c", ".d"]);
         // Unread keeps only what has news.
-        let news = servers(&spaces, &folders, &HashSet::from(["trail".to_owned()]), None, true);
+        let news = servers(Some(Network::Discord), &spaces, &folders, &HashSet::from(["trail".to_owned()]), None, true);
         assert_eq!(shape(&news, &spaces), ["vtrail", ".a", ".b"]);
     }
 
@@ -768,6 +770,15 @@ mod tests {
         let got = shape(&discord(&home, &spaces, None, false), &spaces);
         assert_eq!(got, ["<Friends>", "<Discover>", "<Message requests>", "[In voice]", "v0", "v1", "v2", "<2 more>", "[Servers]", "moss", "[Direct messages]", "ines", "kofi"]);
         assert_eq!(shape(&discord(&home, &spaces, None, true), &spaces), ["[Direct messages]", "ines"]);
+    }
+
+    #[test]
+    fn the_fluxer_home_has_the_same_sections_its_own_servers_and_no_discover() {
+        let mut dune = space("dune", None, 0, false);
+        dune.key.network = Network::Fluxer;
+        let spaces = [space("moss", None, 0, false), dune];
+        let home = Home { chats: vec![chat("ines", 1)], loaded: true, loaded_once: true, ..Home::for_network(Network::Fluxer) };
+        assert_eq!(shape(&discord(&home, &spaces, None, false), &spaces), ["<Friends>", "[Servers]", "dune", "[Direct messages]", "ines"]);
     }
 
     #[test]

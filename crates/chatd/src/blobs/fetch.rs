@@ -56,8 +56,10 @@ impl Hosts {
         if network == Network::Tiny {
             return Some(Trust::Session);
         }
-        if network == Network::Mattermost {
-            // Mattermost refuses cleartext HTTP over the open internet; local/private/test hosts
+        // Fluxer is the same: an instance is any host, and its adapter fetches only from the
+        // addresses that instance named, with the session only for its API.
+        if matches!(network, Network::Mattermost | Network::Fluxer) {
+            // Cleartext HTTP is refused over the open internet; local/private/test hosts
             // stay allowed, and the adapter still checks `same_server` before adding its bearer.
             if secure || protocol::reach(url) != protocol::Reach::Open || self.local.iter().any(|(local, _)| *local == host) {
                 return Some(Trust::Session);
@@ -100,6 +102,7 @@ impl Hosts {
             Network::Tiny => (&[], &[]),
             // Returned above, with Tiny.
             Network::Mattermost => (&[], &[]),
+            Network::Fluxer => (&[], &[]),
         };
         if session.iter().any(|name| under(&host, name)) {
             Some(Trust::Session)
@@ -297,10 +300,10 @@ fn get(hosts: &Hosts, agent: &ureq::Agent, want: &Want, from: &Download, buffer:
         if let Some(limit) = ranged {
             request = request.header("Range", &format!("bytes=0-{}", limit.saturating_sub(1)));
         }
-        // Self-hosted servers (Tiny, Mattermost) can be any host, so a redirect could lead
+        // Self-hosted servers (Tiny, Mattermost, Fluxer) can be any host, so a redirect could lead
         // anywhere (SSRF or bearer leak). Headers stay with the origin the adapter approved, and
         // 3xx redirects are refused outright, matching `tiny.rs` and `mattermost/api.rs`.
-        let self_hosted = matches!(want.network, Network::Tiny | Network::Mattermost);
+        let self_hosted = matches!(want.network, Network::Tiny | Network::Mattermost | Network::Fluxer);
         let same_server = !self_hosted || origin(&url).is_some_and(|to| Some(to) == origin(&from.url));
         if trust == Trust::Session && same_server {
             for (name, value) in &from.headers {
@@ -909,7 +912,7 @@ mod tests {
 
         // Self-hosted servers (Mattermost, Tiny) refuse 3xx redirects completely so a cross-origin
         // 302 can never receive the Authorization header or trigger SSRF.
-        for network in [Network::Mattermost, Network::Tiny] {
+        for network in [Network::Mattermost, Network::Fluxer, Network::Tiny] {
             let target = format!("http://localhost:{port}/stolen.png");
             let first = via(&target);
             let (commands, _) = adapter(first.clone());

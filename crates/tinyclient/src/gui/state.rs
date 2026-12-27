@@ -355,7 +355,7 @@ impl Shell {
             },
             layout_state: layout::State::new(
                 cx.focus_handle().tab_index(0).tab_stop(true),
-                [Network::Slack, Network::Mattermost, Network::Discord]
+                [Network::Slack, Network::Mattermost, Network::Discord, Network::Fluxer]
                     .into_iter()
                     .map(|network| (network, cx.focus_handle().tab_index(0).tab_stop(true)))
                     .collect(),

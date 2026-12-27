@@ -39,7 +39,7 @@ const VOICE_FILENAME: &str = "voice-message.ogg";
 
 /// Encodes a voice message's loudness bars (capped at `protocol::WAVEFORM_LIMIT` = 256 bytes)
 /// as base64, matching the format `content::waveform()` decodes.
-pub(super) fn encode_waveform(bars: &[u8]) -> String {
+pub(in crate::adapters) fn encode_waveform(bars: &[u8]) -> String {
     let capped = &bars[..bars.len().min(protocol::WAVEFORM_LIMIT)];
     let slice = if capped.is_empty() { &[0u8][..] } else { capped };
     base64::engine::general_purpose::STANDARD.encode(slice)

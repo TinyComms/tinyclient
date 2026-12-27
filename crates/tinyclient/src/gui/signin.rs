@@ -1,4 +1,4 @@
-//! The Telegram, Signal, Messages, and Tiny server sign-in sheet (`docs/design/08-first-run-settings.md`, section 2).
+//! The Telegram, Signal, Messages, Tiny server, Mattermost and Fluxer sign-in sheet (`docs/design/08-first-run-settings.md`, section 2).
 //! tinyclient draws each step and opens web sign-in where needed. Telegram: a code to
 //! scan, or a phone number, the code Telegram sends and, for accounts that have one, the two-step
 //! password. Signal: only the code to scan from the phone, which links this computer as one more
@@ -8,6 +8,8 @@
 //! confirmation on the phone. A Tiny
 //! server takes the code someone on it gave, or the address of one you already belong to; the
 //! rest happens in the system browser, at the server's sign-in provider, while the sheet waits.
+//! Fluxer takes the instance's address, then waits on the browser too, and shows the code the
+//! page there has to show.
 //!
 //! chatd owns the sign-in. The sheet asks it to begin, draws the step it is told
 //! (`protocol::SignInStep`) and answers it; while the sheet is open its own loop asks `Wait` and
@@ -187,6 +189,8 @@ pub struct Sheet {
     reauth: Option<(AccountKey, Option<String>)>,
     /// A sign-in link's server, not yet on this device: put on the address step for the user to confirm.
     signin_server: Option<String>,
+    /// The browser step's code that was last copied, so its button can say so.
+    copied: Option<String>,
 }
 
 struct Holder(Entity<Sheet>);
@@ -223,7 +227,7 @@ fn open_target(network: Network, reauth: Option<(AccountKey, Option<String>)>, c
     }
     // On a phone there is no helper window to come back from: Discord, Slack and Teams get a page
     // of their own that says what happens next, then hand over (`Face::Web`).
-    let native = matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost);
+    let native = matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost | Network::Fluxer);
     if !native && !phone::active() {
         return false;
     }
@@ -302,8 +306,9 @@ fn problem_words(network: Network, problem: &SignInProblem) -> String {
     let name = network.label();
     let tiny = network == Network::Tiny;
     let mattermost = network == Network::Mattermost;
+    let fluxer = network == Network::Fluxer;
     match problem {
-        SignInProblem::Unreachable if tiny || mattermost => "Couldn't reach that server. Check the address and your connection.".to_owned(),
+        SignInProblem::Unreachable if tiny || mattermost || fluxer => "Couldn't reach that server. Check the address and your connection.".to_owned(),
         SignInProblem::Unreachable => format!("Couldn't reach {name}. Check your connection."),
         SignInProblem::PhoneInvalid => "That doesn't look like a phone number.".to_owned(),
         SignInProblem::PhoneUnknown => format!("No {name} account uses this number. Create one in the {name} app first."),
@@ -314,6 +319,7 @@ fn problem_words(network: Network, problem: &SignInProblem) -> String {
         SignInProblem::PasswordInvalid if mattermost => "That user name or password isn't right.".to_owned(),
         SignInProblem::PasswordInvalid => "That password isn't right.".to_owned(),
         SignInProblem::UrlInvalid if mattermost => "Type your server's address, like chat.example.com.".to_owned(),
+        SignInProblem::UrlInvalid if fluxer => "Type your instance's address, like fluxer.com.".to_owned(),
         SignInProblem::UrlInvalid => "Type a host, like tiny.example.com.".to_owned(),
         SignInProblem::NotMember => "You're not a member of this server yet. Ask for an invite.".to_owned(),
         SignInProblem::TooMany { .. } if tiny => "Too many tries. Wait a minute, then try again.".to_owned(),
@@ -419,7 +425,7 @@ fn qr_steps(network: Network) -> [&'static str; 3] {
         Network::Signal => ["Open Signal on your phone.", "Go to Settings > Linked devices > Link new device.", "Point the phone at this code."],
         Network::Messages => ["Open Messages on your Android phone.", "Go to Settings > Device pairing > QR code scanner.", "Point your phone at this code."],
         Network::Tiny => ["Paste the code you were given.", "Continue in your browser.", "Come back here when it's done."],
-        Network::Telegram | Network::Discord | Network::Slack | Network::Teams | Network::Mattermost => ["Open Telegram on your phone.", "Go to Settings > Devices > Link Desktop Device.", "Point the phone at this code."],
+        Network::Telegram | Network::Discord | Network::Slack | Network::Teams | Network::Mattermost | Network::Fluxer => ["Open Telegram on your phone.", "Go to Settings > Devices > Link Desktop Device.", "Point the phone at this code."],
     }
 }
 
@@ -443,6 +449,7 @@ fn waiting_for_target(network: Network, phone_mode: bool, reauth_server: Option<
                 provider: String::new(),
                 waiting: false,
                 problem: None,
+                code: String::new(),
             };
         }
     }
@@ -462,13 +469,13 @@ fn validate_server_url(raw: &str) -> Option<SignInProblem> {
 fn waiting_for_mode(network: Network, phone_mode: bool) -> SignInStep {
     if network == Network::Tiny {
         SignInStep::Invite { server: String::new(), problem: None }
-    } else if network == Network::Mattermost {
+    } else if matches!(network, Network::Mattermost | Network::Fluxer) {
         SignInStep::Server { problem: None }
     } else if network == Network::Messages {
         if messages_starts_on_qr(phone_mode) {
             waiting()
         } else {
-            SignInStep::Browser { server: "https://messages.google.com".into(), provider: "Google".into(), waiting: false, problem: None }
+            SignInStep::Browser { server: "https://messages.google.com".into(), provider: "Google".into(), waiting: false, problem: None, code: String::new() }
         }
     } else {
         waiting()
@@ -477,7 +484,7 @@ fn waiting_for_mode(network: Network, phone_mode: bool) -> SignInStep {
 
 /// `TINYCLIENT_SIGNIN` names a sheet. Tiny's label is "Tiny server"; `tiny` opens it too.
 fn asked_network(word: &str) -> Option<Network> {
-    [Network::Telegram, Network::Signal, Network::Messages, Network::Tiny, Network::Mattermost]
+    [Network::Telegram, Network::Signal, Network::Messages, Network::Tiny, Network::Mattermost, Network::Fluxer]
         .into_iter()
         .find(|network| network.label().eq_ignore_ascii_case(word) || (*network == Network::Tiny && word.eq_ignore_ascii_case("tiny")))
 }
@@ -485,6 +492,9 @@ fn asked_network(word: &str) -> Option<Network> {
 fn failed(reason: &str) -> Face {
     Face::Step(SignInStep::Failed { reason: reason.to_owned() })
 }
+
+/// The address the Fluxer sheet starts with. Anyone can run an instance, so it stays editable.
+const FLUXER_ADDRESS: &str = "https://fluxer.com";
 
 const NO_CHATD: &str = "tinyclient's background service isn't answering. Try again in a moment.";
 
@@ -598,6 +608,7 @@ impl Sheet {
             pass: None,
             reauth: None,
             signin_server: None,
+            copied: None,
         }
     }
 
@@ -647,7 +658,7 @@ impl Sheet {
         self.reauth = (network == Network::Tiny).then_some(reauth).flatten();
         self.local_servers = None;
         self.clear_fields(cx);
-        if !matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost) {
+        if !matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost | Network::Fluxer) {
             self.face = Some(Face::Web { started: false });
             self.refocus = true;
             cx.notify();
@@ -659,6 +670,7 @@ impl Sheet {
                 self.url.update(cx, |input, cx| input.set_text(&shown, cx));
             }
         }
+        self.fill_address(cx);
         // The tile is up at once, saying a code is on its way (or waiting on the browser for Tiny re-auth).
         let reauth_hint = self.reauth.as_ref().map(|(_, s)| s.as_deref().unwrap_or(""));
         self.face = Some(Face::Step(waiting_for_target(network, phone::active(), reauth_hint)));
@@ -725,6 +737,13 @@ impl Sheet {
         self.url.update(cx, |input, cx| input.set_text("", cx));
         self.invite.update(cx, |input, cx| input.set_text("", cx));
         self.login.update(cx, |input, cx| input.set_text("", cx));
+    }
+
+    /// Puts Fluxer's own address in an empty address field. What was typed stays.
+    fn fill_address(&mut self, cx: &mut Context<Sheet>) {
+        if self.network == Network::Fluxer && self.url.read(cx).text().trim().is_empty() {
+            self.url.update(cx, |input, cx| input.set_text(FLUXER_ADDRESS, cx));
+        }
     }
 
     /// Drops a typed code and password. They live nowhere else.
@@ -968,7 +987,10 @@ impl Sheet {
         match &step {
             SignInStep::EmailSetup { .. } => self.url.update(cx, |input, _| input.set_placeholder("name@example.com")),
             SignInStep::SignUp { .. } => self.url.update(cx, |input, _| input.set_placeholder("First and last name")),
-            SignInStep::Server { .. } => self.url.update(cx, |input, _| input.set_placeholder("e.g. chat.example.com")),
+            SignInStep::Server { .. } => {
+                self.url.update(cx, |input, _| input.set_placeholder("e.g. chat.example.com"));
+                self.fill_address(cx);
+            }
             SignInStep::Browser { server, .. } if self.network == Network::Tiny && !server.is_empty() => {
                 if self.url.read(cx).text().trim().is_empty() {
                     let host = shown_host(server);
@@ -1651,21 +1673,21 @@ impl Sheet {
     fn server_step(&self, problem: Option<&SignInProblem>, window: &mut Window, cx: &Context<Sheet>) -> Div {
         let focused = self.url.focus_handle(cx).is_focused(window);
         let input = tall_field(focused, problem.is_some()).child(self.url.clone());
-        let mattermost = self.network == Network::Mattermost;
+        let tiny = self.network == Network::Tiny;
         div()
             .flex()
             .flex_col()
-            .child(self.header(if mattermost { self.title() } else { "Sign in to a server" }, !mattermost, cx))
+            .child(self.header(if tiny { "Sign in to a server" } else { self.title() }, tiny, cx))
             .child(
                 div()
                     .mt(px(6.))
                     .mb(px(16.))
                     .whitespace_normal()
                     .text_color(theme::text_soft())
-                    .child(if mattermost {
-                        "Type the address of your Mattermost server. Add a port when it is not the usual one."
-                    } else {
-                        "Enter the host address of a Tiny server you already belong to, like chat.example.com. Add :port if it uses a custom port."
+                    .child(match self.network {
+                        Network::Mattermost => "Type the address of your Mattermost server. Add a port when it is not the usual one.",
+                        Network::Fluxer => "Use fluxer.com, or type the address of your own instance.",
+                        _ => "Enter the host address of a Tiny server you already belong to, like chat.example.com. Add :port if it uses a custom port.",
                     }),
             )
             .child(input)
@@ -1673,9 +1695,9 @@ impl Sheet {
             .children(problem.map(|problem| error_line(problem_words(self.network, problem)).mt(px(6.))))
             .child(
                 footer(22.)
-                    .child(if mattermost { div().into_any_element() } else { self.have_code(cx).into_any_element() })
+                    .child(if tiny { self.have_code(cx).into_any_element() } else { div().into_any_element() })
                     .child(buttons().child(self.cancel("Cancel", cx)).child(self.primary(
-                        if mattermost { "Continue" } else { "Continue in your browser" },
+                        if self.network == Network::Mattermost { "Continue" } else { "Continue in your browser" },
                         Sheet::send_url,
                         cx,
                     ))),
@@ -1769,8 +1791,9 @@ impl Sheet {
     }
 
     /// The rest is in the browser. While chatd waits: what to do there, and the page again.
-    /// After it stopped: why, and a way to begin again with the same provider.
-    fn browser_step(&self, server: &str, provider: &str, waiting: bool, problem: Option<&SignInProblem>, cx: &Context<Sheet>) -> Div {
+    /// After it stopped: why, and a way to begin again with the same provider. `code` is what the
+    /// page has to show, where the network gives one.
+    fn browser_step(&self, server: &str, provider: &str, code: &str, waiting: bool, problem: Option<&SignInProblem>, cx: &Context<Sheet>) -> Div {
         if self.network == Network::Messages {
             let qr_link = self.answer_link("signin-use-qr", "Scan a QR code", || SignInInput::UseQr, cx);
             return div().flex().flex_col()
@@ -1798,7 +1821,11 @@ impl Sheet {
                     })
                 });
         }
-        let (title, line) = if waiting {
+        // A code belongs to the page that is open. Once that stopped, the next one brings its own.
+        let code = if waiting { code.trim() } else { "" };
+        let (title, line) = if !code.is_empty() {
+            ("Waiting for your browser…", code_words(server))
+        } else if waiting {
             ("Waiting for your browser…", waiting_words(server, provider))
         } else {
             ("Continue in your browser", stopped_words(server, provider))
@@ -1811,7 +1838,7 @@ impl Sheet {
             footer(22.).child(div()).child(
                 buttons()
                     .child(self.cancel("Cancel", cx))
-                    .child(self.primary(continue_words(provider), |this, cx| this.answer(SignInInput::OpenBrowser, cx), cx)),
+                    .child(self.primary(if self.network == Network::Fluxer { "Open browser".to_owned() } else { continue_words(provider) }, |this, cx| this.answer(SignInInput::OpenBrowser, cx), cx)),
             )
         };
         div()
@@ -1819,9 +1846,44 @@ impl Sheet {
             .flex_col()
             .child(self.header(title, true, cx))
             .child(div().mt(px(6.)).whitespace_normal().text_color(theme::text_soft()).child(line))
+            .children((!code.is_empty()).then(|| self.browser_code(code, cx)))
             .children(plain_http_note(server).map(note_line))
             .children(problem.map(|problem| error_line(problem_words(self.network, problem)).mt(px(12.))))
             .child(footer)
+    }
+
+    /// The code to compare with the one in the browser, large enough to read across the two
+    /// windows, and a way to copy it.
+    fn browser_code(&self, code: &str, cx: &Context<Sheet>) -> Div {
+        let copied = self.copied.as_deref() == Some(code);
+        let copy = code.to_owned();
+        div()
+            .mt(px(16.))
+            .px(px(16.))
+            .py(px(14.))
+            .rounded(px(theme::R_CONTROL))
+            .bg(theme::raised())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .id("signin-browser-code")
+                    .role(gpui::Role::Label)
+                    .aria_label(format!("Code {code}"))
+                    .font_family(theme::MONO)
+                    .text_size(theme::sized(24.))
+                    .line_height(theme::sized(32.))
+                    .text_color(theme::text())
+                    .child(code.to_owned()),
+            )
+            .child(button("signin-copy-code", ButtonKind::Secondary, if copied { "Copied" } else { "Copy" }).on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                this.copied = Some(copy.clone());
+                cx.notify();
+            })))
     }
 
     fn transfer_step(
@@ -1888,6 +1950,7 @@ impl Sheet {
             Network::Messages => "Sign in to Messages",
             Network::Tiny => "Sign in to Tiny server",
             Network::Mattermost => "Sign in to Mattermost",
+            Network::Fluxer => "Sign in to Fluxer",
             Network::Discord | Network::Slack | Network::Teams => "Sign in to Telegram",
         }
     }
@@ -2082,6 +2145,11 @@ fn waiting_words(server: &str, provider: &str) -> String {
         provider => format!(" with {provider}"),
     };
     format!("Sign in to {}{with} in the page that opened. This moves on by itself when you're done.", shown_host(server))
+}
+
+/// The same, where the page shows a code to compare with the sheet's.
+fn code_words(server: &str) -> String {
+    format!("Sign in to {} in your browser. When it asks, check that it shows this code.", shown_host(server))
 }
 
 /// Above the problem, once the browser is no longer waited for.
@@ -2290,7 +2358,7 @@ impl Render for Sheet {
             SignInStep::Login { server, .. } => self.login_step(server, problem, window, cx),
             SignInStep::Mfa { server, .. } => self.mfa_step(server, problem, window, cx),
                     SignInStep::Invite { server, .. } => self.invite_step(server, problem, window, cx),
-                    SignInStep::Browser { server, provider, waiting, .. } => self.browser_step(server, provider, *waiting, problem, cx),
+                    SignInStep::Browser { server, provider, waiting, code, .. } => self.browser_step(server, provider, code, *waiting, problem, cx),
                     SignInStep::Emoji { emoji } => div().flex().flex_col()
                         .child(self.header("Confirm on your phone", false, cx))
                         .child(div().mt(px(16.)).mb(px(16.)).text_size(px(64.)).text_center().child(emoji.clone()))
@@ -2410,6 +2478,9 @@ mod tests {
         assert_eq!(problem_words(Network::Tiny, &SignInProblem::NotMember), "You're not a member of this server yet. Ask for an invite.");
         assert_eq!(problem_words(Network::Tiny, &SignInProblem::Unreachable), "Couldn't reach that server. Check the address and your connection.");
         assert_eq!(problem_words(Network::Tiny, &SignInProblem::TooMany { until }), "Too many tries. Wait a minute, then try again.");
+        assert_eq!(problem_words(Network::Fluxer, &SignInProblem::UrlInvalid), "Type your instance's address, like fluxer.com.");
+        assert_eq!(problem_words(Network::Fluxer, &SignInProblem::Unreachable), "Couldn't reach that server. Check the address and your connection.");
+        assert_eq!(asked_network("fluxer"), Some(Network::Fluxer));
         assert_eq!(asked_network("tiny"), Some(Network::Tiny));
         assert_eq!(asked_network("Tiny server"), Some(Network::Tiny));
     }
@@ -2454,7 +2525,7 @@ mod tests {
         assert_eq!(step_problem(&code), problem.as_ref());
         assert_eq!(step_problem(&waiting()), None);
         assert_eq!(step_problem(&SignInStep::Failed { reason: "no".into() }), None);
-        let told = SignInStep::Browser { server: "https://chat.example".into(), provider: "Tinyauth".into(), waiting: false, problem: Some(SignInProblem::NotMember) };
+        let told = SignInStep::Browser { server: "https://chat.example".into(), provider: "Tinyauth".into(), waiting: false, problem: Some(SignInProblem::NotMember), code: String::new() };
         assert_eq!(step_problem(&told), Some(&SignInProblem::NotMember));
     }
 
@@ -2470,6 +2541,8 @@ mod tests {
             waiting_words("http://127.0.0.1:8080", ""),
             "Sign in to 127.0.0.1:8080 in the page that opened. This moves on by itself when you're done."
         );
+        assert_eq!(code_words("https://fluxer.com"), "Sign in to fluxer.com in your browser. When it asks, check that it shows this code.");
+        assert_eq!(code_words("http://localhost:8088"), "Sign in to localhost:8088 in your browser. When it asks, check that it shows this code.");
         assert_eq!(stopped_words("https://chat.example", "Tinyauth"), "chat.example signs you in with Tinyauth, in your browser.");
     }
 }
@@ -2568,6 +2641,10 @@ mod tests {
         assert_eq!(validate_server_url("   \t\n "), Some(SignInProblem::UrlInvalid));
         assert_eq!(validate_server_url("chat.example.com"), None);
 
+        // Fluxer starts on the address, and the address it is filled with is one that may be sent.
+        assert_eq!(waiting_for_target(Network::Fluxer, false, None), SignInStep::Server { problem: None });
+        assert_eq!(validate_server_url(FLUXER_ADDRESS), None);
+
         // Fresh Tiny sign-in starts on the invite prompt.
         assert_eq!(
             waiting_for_target(Network::Tiny, false, None),
@@ -2581,6 +2658,7 @@ mod tests {
                 provider: String::new(),
                 waiting: false,
                 problem: None,
+                code: String::new(),
             }
         );
     }

@@ -211,7 +211,7 @@ fn sends_typing(account: &protocol::AccountKey) -> bool {
 /// How often a network needs to hear that we are still typing for its line to stay up.
 fn typing_interval(network: Network) -> Duration {
     Duration::from_secs(match network {
-        Network::Discord | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => 8,
+        Network::Discord | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost | Network::Fluxer => 8,
         Network::Teams => 6,
         Network::Slack | Network::Telegram => 4,
     })
@@ -3345,7 +3345,7 @@ impl Composer {
         !self.thread
             && self.editing.is_none()
             && self.target.as_ref().is_some_and(|target| {
-                target.key.network == Network::Discord
+                crate::gui::layout::has_servers(target.key.network)
                     && matches!(target.kind, ConversationKind::Channel | ConversationKind::Announcement)
                     && (target.rights.create_public_threads || target.rights.create_private_threads)
             })
@@ -3537,7 +3537,7 @@ impl Composer {
         let Some(target) = self.target.as_ref() else {
             return;
         };
-        if target.key.network != Network::Discord
+        if !crate::gui::layout::has_servers(target.key.network)
             || target.kind != ConversationKind::Thread
             || !(target.rights.manage_threads || target.rights.rename)
         {
@@ -4565,7 +4565,7 @@ impl Composer {
         self.armed = None;
         self.focus_next = true;
         if live() {
-            if let Some(target) = self.target.as_ref().filter(|t| t.key.network == Network::Discord) {
+            if let Some(target) = self.target.as_ref().filter(|t| crate::gui::layout::has_servers(t.key.network)) {
                 let key = target.key.clone();
                 let id = message.id.clone();
                 let msg = message.clone();

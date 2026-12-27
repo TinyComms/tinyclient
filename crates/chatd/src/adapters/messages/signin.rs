@@ -89,6 +89,7 @@ fn browser(waiting: bool) -> SignInStep {
     SignInStep::Browser {
         server: "https://messages.google.com".into(), provider: "Google".into(),
         waiting, problem: None,
+        code: String::new(),
     }
 }
 

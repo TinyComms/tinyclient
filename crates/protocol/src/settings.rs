@@ -594,6 +594,7 @@ fn network_word(network: Network) -> &'static str {
         Network::Messages => "messages",
         Network::Tiny => "tiny",
         Network::Mattermost => "mattermost",
+        Network::Fluxer => "fluxer",
     }
 }
 
@@ -633,7 +634,7 @@ pub fn account_of(scope: &str) -> Option<AccountKey> {
 /// has no switch (P1). Signal has one, but it is a local stop only: the phone's setting still
 /// decides on top of it, and nothing here is written back to the account.
 pub fn typing_choice(network: Network) -> bool {
-    matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Signal | Network::Tiny)
+    matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Signal | Network::Tiny | Network::Fluxer)
 }
 
 /// P1's default: Discord off (its typing is loud in busy channels), the rest on.

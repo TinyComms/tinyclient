@@ -8,7 +8,7 @@
 
 use super::chrome::{self, End};
 use super::components::{button_with_icon, ended_soon_words, glyph, network_icon, scroll::scroll_page, tip, ButtonKind};
-use super::layout::{drags_window, TOP_BAR};
+use super::layout::{drags_window, has_servers, TOP_BAR};
 use super::sidebar::inbox::{days_ago, Day};
 use super::sidebar::Mode;
 use super::state::{Shell, Snapshot};
@@ -265,7 +265,7 @@ impl Shell {
         let mut facts = vec![format!("{} {}", accounts.len(), if accounts.len() == 1 { "account" } else { "accounts" })];
         facts.push(format!("{unread} unread"));
         facts.push(format!("{mentions} {}", if mentions == 1 { "mention" } else { "mentions" }));
-        if network == Network::Discord && home.online > 0 {
+        if has_servers(network) && home.online > 0 {
             facts.push(format!("{} online", home.online));
         }
 

@@ -5,7 +5,7 @@ use crate::gui::pane::Layer;
 use crate::gui::components::place::{placed, Layer as OverlayLayer, Place};
 use crate::gui::components::{glyph, icon_button, menu, menu_item, menu_separator, network_icon, tip, Avatar, Shape};
 use crate::gui::chrome::{self, End};
-use crate::gui::layout::{drags_window, TOP_BAR};
+use crate::gui::layout::{drags_window, has_servers, TOP_BAR};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, MouseButton, Window};
@@ -452,9 +452,13 @@ impl Shell {
     ) -> gpui::Stateful<Div> {
         let direct = open.kind == ConversationKind::Direct;
         let can_add = self.can_add_people(open);
-        let can_threads = open.key.network == Network::Discord
+        // A Fluxer instance may be without threads, and then its account says so.
+        let threads_served = open.key.network == Network::Discord
+            || self.snapshot.as_ref().and_then(|s| s.account(&open.key.account())).is_some_and(|a| a.can.threads);
+        let can_threads = has_servers(open.key.network)
+            && threads_served
             && matches!(open.kind, ConversationKind::Channel | ConversationKind::Announcement);
-        let can_thread_settings = open.key.network == Network::Discord
+        let can_thread_settings = has_servers(open.key.network)
             && open.kind == ConversationKind::Thread
             && (open.rights.manage_threads || open.rights.rename);
         let can_setup = open.key.network == Network::Discord && open.space.is_some();
@@ -493,7 +497,7 @@ impl Shell {
         }
         let can_follow = open.kind == ConversationKind::Announcement
             && self.snapshot.as_ref().and_then(|s| s.account(&open.key.account())).is_some_and(|a| a.can.announcement_follow);
-        let discord_thread = open.key.network == Network::Discord && open.kind == ConversationKind::Thread;
+        let discord_thread = has_servers(open.key.network) && open.kind == ConversationKind::Thread;
         if can_add || can_follow || discord_thread || can_thread_settings || can_setup {
             items = items.child(menu_separator());
         }
@@ -555,13 +559,13 @@ impl Shell {
         items
     }
 
-    /// The Discord account's name, when two Discord accounts are signed in.
+    /// The Discord or Fluxer account's name, when two of that network are signed in.
     fn discord_account_label(&self, key: &Key) -> Option<String> {
-        if key.network != Network::Discord {
+        if !has_servers(key.network) {
             return None;
         }
         let snapshot = self.snapshot.as_ref()?;
-        let signed: Vec<_> = snapshot.accounts.iter().filter(|account| account.key.network == Network::Discord && account.link != Link::SignedOut).collect();
+        let signed: Vec<_> = snapshot.accounts.iter().filter(|account| account.key.network == key.network && account.link != Link::SignedOut).collect();
         if signed.len() < 2 {
             return None;
         }

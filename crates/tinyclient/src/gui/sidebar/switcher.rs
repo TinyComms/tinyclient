@@ -9,6 +9,7 @@ use super::Mode;
 use crate::client::ask;
 use crate::gui::components::{fade_in, glyph, keycap, place::switcher_frame, row_badge, rollup_badge, Avatar, Shape};
 use crate::gui::input::{InputEvent, InputKey, TextInput};
+use crate::gui::layout::has_servers;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use crate::view::now;
@@ -214,7 +215,7 @@ fn match_person(query: &str, name: &str, handle: &str) -> Option<(u32, Vec<Range
 
 fn space_word(network: Network) -> &'static str {
     match network {
-        Network::Discord => "Server",
+        Network::Discord | Network::Fluxer => "Server",
         Network::Slack => "Workspace",
         Network::Teams => "Team",
         Network::Telegram => "Folder",
@@ -1209,7 +1210,7 @@ impl Shell {
                         .and_then(|sw| sw.group_people.first())
                         .is_none_or(|first| first.key.account() == account);
                     let picked = switcher.is_some_and(|sw| sw.group_people.iter().any(|p| p.key == person.key));
-                    let discord_non_friend = person.key.network == Network::Discord && person.relation != protocol::Relation::Friend;
+                    let discord_non_friend = has_servers(person.key.network) && person.relation != protocol::Relation::Friend;
                     (cap > 0 && same_account && !discord_non_friend).then(|| {
                         let who = person.clone();
                         div()
@@ -1287,7 +1288,7 @@ impl Shell {
         if let Some(pos) = switcher.group_people.iter().position(|p| p.key == person.key) {
             switcher.group_people.remove(pos);
         } else {
-            if person.key.network == Network::Discord && person.relation != protocol::Relation::Friend {
+            if has_servers(person.key.network) && person.relation != protocol::Relation::Friend {
                 return;
             }
             let cap = self
@@ -1509,7 +1510,7 @@ impl Shell {
                     );
                 }
                 let network = switcher.group_people.first().map(|p| p.key.network);
-                let discord_group = network == Some(Network::Discord);
+                let friends_only = network.filter(|network| has_servers(*network));
                 // A Messages group is said to be RCS or MMS before it is made, and needs two people.
                 let messages_group = network == Some(Network::Messages);
                 let few = switcher.group_people.len() < network.map_or(1, group_minimum);
@@ -1523,12 +1524,12 @@ impl Shell {
                         .flex_col()
                         .gap(px(6.))
                         .child(chips)
-                        .when(discord_group, |box_| {
+                        .when_some(friends_only, |box_, network| {
                             box_.child(
                                 div()
                                     .type_micro()
                                     .text_color(theme::text_faint())
-                                    .child("Only Discord friends can join a group DM (up to 10 people including you)."),
+                                    .child(format!("Only {} friends can join a group DM (up to 10 people including you).", network.label())),
                             )
                         })
                         .when(messages_group, |box_| {
@@ -1627,20 +1628,21 @@ fn command_morning(now: i64) -> i64 {
     now - now.rem_euclid(60) + until * 60
 }
 
-/// Names the Discord account on a row when two of them are signed in.
+/// Names the Discord or Fluxer account on a row when two of that network are signed in.
 fn tag_discord(hits: &mut [Hit], accounts: &[AccountStatus]) {
-    let discord: Vec<&AccountStatus> = accounts.iter().filter(|account| account.key.network == Network::Discord && account.link != Link::SignedOut).collect();
-    if discord.len() < 2 {
+    let signed = |network: Network| accounts.iter().filter(move |account| account.key.network == network && account.link != Link::SignedOut);
+    let several: Vec<Network> = Network::ALL.into_iter().filter(|network| has_servers(*network) && signed(*network).count() > 1).collect();
+    if several.is_empty() {
         return;
     }
     for hit in hits {
         let Target::Conversation(conversation) = &hit.target else {
             continue;
         };
-        if conversation.key.network != Network::Discord {
+        if !several.contains(&conversation.key.network) {
             continue;
         }
-        let name = discord.iter().find(|account| account.key == conversation.key.account()).map(|account| account.name.as_str()).unwrap_or("");
+        let name = signed(conversation.key.network).find(|account| account.key == conversation.key.account()).map(|account| account.name.as_str()).unwrap_or("");
         hit.context = discord_context(&hit.context, name, true);
     }
 }

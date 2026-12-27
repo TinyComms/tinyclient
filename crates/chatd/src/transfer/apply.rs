@@ -834,7 +834,7 @@ fn tiny_commit(host: &dyn Host, item: &TinyIncoming, link_id: &[u8]) -> (Result<
 // The offline transfer file.
 
 /// Writes a `TNYT1` file. Never a Tiny private key, MLS state or Signal vault: Tiny servers go as
-/// origins, and only the sessions the design allows in a file (Discord and Mattermost; Slack and
+/// origins, and only the sessions the design allows in a file (Discord, Mattermost and Fluxer; Slack and
 /// Teams in Move mode). A file cannot say it arrived, so nothing is ever signed out here.
 pub(crate) fn export_file(
     host: &dyn Host,
@@ -882,7 +882,7 @@ pub(crate) fn export_file_with(
     for account in &catalog.networks {
         let network = account.account.network;
         let allowed = match network {
-            Network::Discord | Network::Mattermost => true,
+            Network::Discord | Network::Mattermost | Network::Fluxer => true,
             Network::Slack | Network::Teams => mode == DeviceTransferMode::Move,
             // Google Messages too: a file never signs this device out, so a copied pairing
             // would run on two devices.

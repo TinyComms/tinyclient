@@ -206,12 +206,12 @@ impl Quiet {
 /// channels first, then each category's, text before voice, each in Discord's own order. It is
 /// computed from the channel alone so that one created later lands in the right place without
 /// the tree being held.
-fn place(category: Option<i32>, voice: bool, position: i32) -> i32 {
+pub(in crate::adapters) fn place(category: Option<i32>, voice: bool, position: i32) -> i32 {
     let rank = category.map_or(0, |position| position.clamp(0, 998) + 1);
     rank * 2_000_000 + i32::from(voice) * 1_000_000 + position.clamp(0, 9_999) * 100
 }
 
-fn kind_of(channel: &Channel) -> Option<ConversationKind> {
+pub(in crate::adapters) fn kind_of(channel: &Channel) -> Option<ConversationKind> {
     Some(match channel.kind {
         model::TEXT => ConversationKind::Channel,
         model::NEWS => ConversationKind::Announcement,
@@ -223,17 +223,17 @@ fn kind_of(channel: &Channel) -> Option<ConversationKind> {
 }
 
 /// A category's header: just above the first row `place` puts under it.
-pub(super) fn header(id: &str, name: &str, position: i32) -> Group {
+pub(in crate::adapters) fn header(id: &str, name: &str, position: i32) -> Group {
     Group::new(id, name, place(Some(position), false, 0) - 1)
 }
 
 /// A topic as one line.
-fn one_line(topic: Option<&str>) -> String {
+pub(in crate::adapters) fn one_line(topic: Option<&str>) -> String {
     topic.unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Human-readable reason for a server timeout.
-pub(super) fn timeout_reason(until: i64, now: i64) -> String {
+pub(in crate::adapters) fn timeout_reason(until: i64, now: i64) -> String {
     let left = until.saturating_sub(now);
     if left <= 0 {
         return String::new();
@@ -254,7 +254,7 @@ pub(super) fn timeout_reason(until: i64, now: i64) -> String {
 }
 
 /// Discord exempts moderators and channel/thread managers from slowmode.
-pub(super) fn slowmode_exempt(perms: u64, thread: bool) -> bool {
+pub(in crate::adapters) fn slowmode_exempt(perms: u64, thread: bool) -> bool {
     let mask = if thread {
         MANAGE_MESSAGES | MANAGE_CHANNELS | MANAGE_THREADS
     } else {
@@ -265,7 +265,7 @@ pub(super) fn slowmode_exempt(perms: u64, thread: bool) -> bool {
 
 /// A thread is read-only while this account is timed out, while it is locked and this account
 /// cannot manage threads, or while this account cannot send in threads.
-pub(super) fn thread_read_only(timed_out: Option<i64>, now: i64, locked: bool, rights: &protocol::ConversationRights) -> (bool, String) {
+pub(in crate::adapters) fn thread_read_only(timed_out: Option<i64>, now: i64, locked: bool, rights: &protocol::ConversationRights) -> (bool, String) {
     if let Some(until) = timed_out {
         (true, timeout_reason(until, now))
     } else if locked && !rights.manage_threads {

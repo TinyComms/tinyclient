@@ -168,7 +168,7 @@ pub fn flatten(space: &Key, groups: &[Group], conversations: &[Rc<Conversation>]
     let listed: Vec<&Rc<Conversation>> = conversations.iter().filter(|c| !is_thread(c) && visible(c)).collect();
 
     let emit = |rows: &mut Vec<Row>, members: &[&Rc<Conversation>], depth: u8, collapsed: bool| {
-        if collapsed && space.network == Network::Discord && !slack {
+        if collapsed && crate::gui::layout::has_servers(space.network) && !slack {
             return;
         }
         for conversation in members {

@@ -23,6 +23,9 @@ serde_json = { workspace = true, features = ["raw_value"] }
 # tables below. The shared entries carry only what every target needs.
 ureq = { version = "3", default-features = false, features = ["json"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# The Fluxer SDK's own types, for what is sent to Fluxer's gateway (`adapters/fluxer/gateway.rs`).
+# Only the models: the SDK's HTTP and gateway crates bring tokio and a second TLS stack.
+neptunium-model = { version = "0.10.4", default-features = false }
 # Without a backend feature keyring quietly uses an in-memory mock and finds no sessions
 # (`session::persistent` refuses to run on it). On Linux the Secret Service keeps sign-ins on disk;
 # `linux-native` alone is the kernel keyring, emptied at every reboot. The sync flavour needs no

@@ -74,6 +74,7 @@ pub mod signal;
 pub(crate) mod slack;
 pub(crate) mod teams;
 pub mod telegram;
+pub mod fluxer;
 pub mod mattermost;
 pub mod tiny;
 pub mod tiny_bots;
@@ -4056,6 +4057,12 @@ impl Context {
         self.hub.calls.join(&self.hub, &self.key(conversation_id), voice);
     }
 
+    /// The network handed out a seat in a LiveKit room for the call the user started, or a new
+    /// one for a call that is already up: mediad is told to join, or to move there.
+    pub fn livekit_voice(&self, conversation_id: &str, join: protocol::LiveKitJoin) {
+        self.hub.calls.join_livekit(&self.hub, &self.key(conversation_id), join);
+    }
+
     /// Everyone in the call but us, with their mute and deafen as the network shows them.
     pub fn participants(&self, conversation_id: &str, participants: Vec<Participant>) {
         self.hub.calls.set_participants(&self.hub, &self.key(conversation_id), participants);
@@ -4614,6 +4621,7 @@ pub fn supported(network: Network) -> bool {
         Network::Messages => messages::supported(),
         Network::Tiny => tiny::supported(),
         Network::Mattermost => mattermost::supported(),
+        Network::Fluxer => fluxer::supported(),
     }
 }
 
@@ -4634,6 +4642,7 @@ pub fn accounts(network: Network, session: &str) -> Result<Vec<Signed>, String> 
         Network::Messages => messages::accounts(session)?,
         Network::Tiny => tiny::accounts(session)?,
         Network::Mattermost => mattermost::accounts(session)?,
+        Network::Fluxer => fluxer::accounts(session)?,
     };
     match found.iter().find(|signed| !safe(&signed.account)) {
         Some(bad) => Err(format!("{}: unusable account id {:?}", network.label(), bad.account)),
@@ -4649,6 +4658,7 @@ pub fn fold(network: Network, existing: &str, fresh: &str) -> Result<String, Str
         Network::Discord => discord::combine(existing, fresh),
         Network::Teams => teams::combine(existing, fresh),
         Network::Mattermost => mattermost::combine(existing, fresh),
+        Network::Fluxer => fluxer::combine(existing, fresh),
         Network::Tiny => tiny::combine(existing, fresh),
         Network::Signal | Network::Messages | Network::Telegram => Err(format!("{} keeps one account per device.", network.label())),
     }
@@ -4666,6 +4676,7 @@ pub fn without(network: Network, session: &str, account: &str) -> Option<String>
         Network::Messages => messages::without(session, account),
         Network::Tiny => tiny::without(session, account),
         Network::Mattermost => mattermost::without(session, account),
+        Network::Fluxer => fluxer::without(session, account),
     }
 }
 
@@ -4706,6 +4717,7 @@ pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>, follows: Follows
         Network::Messages => messages::start(ctx.clone(), session, inbox),
         Network::Tiny => tiny::start(ctx.clone(), session, inbox),
         Network::Mattermost => mattermost::start(ctx.clone(), session, inbox),
+        Network::Fluxer => fluxer::start(ctx.clone(), session, inbox),
     };
     if let Err(why) = started {
         // Stay Offline with the reason. SignedOut made shows() false, so messages() answered

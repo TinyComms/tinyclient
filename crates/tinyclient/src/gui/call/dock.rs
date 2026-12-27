@@ -554,7 +554,7 @@ impl Shell {
         let right = state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| state.right_width);
         let discord = matches!(
             &self.sidebar_state.mode,
-            crate::gui::sidebar::Mode::Space(space) if space.network == Network::Discord
+            crate::gui::sidebar::Mode::Space(space) if crate::gui::layout::has_servers(space.network)
         );
         let overview = crate::gui::layout::discord_overview_width(width, state.sidebar_width, state.sidebar_hidden || state.overview_hidden, right, discord);
         let planned = crate::gui::layout::plan(width - overview, state.sidebar_width, state.sidebar_hidden, right);
@@ -1410,7 +1410,7 @@ impl Shell {
     ) -> Option<Stateful<Div>> {
         (joined
             && enabled
-            && ((matches!(call.conversation.network, Network::Discord | Network::Signal)
+            && ((matches!(call.conversation.network, Network::Discord | Network::Fluxer | Network::Signal)
                 && subject.kind.is_direct()
                 && alone)
                 || (call.conversation.network == Network::Signal && subject.kind == ConversationKind::Group)))
@@ -1985,7 +1985,7 @@ impl Shell {
         });
         let picker = self.call_add_picker(call, subject.kind);
         let discord_add = !picker
-            && call.conversation.network == Network::Discord
+            && crate::gui::layout::has_servers(call.conversation.network)
             && subject.kind.is_direct()
             && joined
             && enabled

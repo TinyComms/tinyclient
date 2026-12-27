@@ -148,6 +148,8 @@ fn parse_export_scope(target: &str) -> Result<protocol::ExportScope, String> {
         "signal" => protocol::Network::Signal,
         "messages" => protocol::Network::Messages,
         "tiny" => protocol::Network::Tiny,
+        "mattermost" => protocol::Network::Mattermost,
+        "fluxer" => protocol::Network::Fluxer,
         _ => return Err(format!("unknown network `{net_str}`")),
     };
     Ok(protocol::ExportScope::Conversation {

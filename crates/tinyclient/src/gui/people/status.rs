@@ -55,7 +55,7 @@ fn own_keys(scene: &Scene) -> Vec<Key> {
 /// other; Slack has two. A Tiny server offers states only when it advertises `presence_status`.
 pub fn states(network: Network, can: &protocol::Capabilities) -> &'static [Presence] {
     match network {
-        Network::Discord => &[Presence::Online, Presence::Idle, Presence::Dnd, Presence::Offline],
+        Network::Discord | Network::Fluxer => &[Presence::Online, Presence::Idle, Presence::Dnd, Presence::Offline],
         Network::Teams => &[Presence::Online, Presence::Idle, Presence::Busy, Presence::Dnd, Presence::Offline],
         Network::Slack => &[Presence::Online, Presence::Idle],
         Network::Tiny if can.presence_status => &[Presence::Online, Presence::Idle, Presence::Dnd, Presence::Offline],
@@ -75,7 +75,7 @@ fn has_status_text(network: Network, can: &protocol::Capabilities) -> bool {
 /// The word for a state of our own: choosing to look offline has the network's name for it.
 pub fn state_word(presence: Presence, network: Network) -> &'static str {
     match (presence, network) {
-        (Presence::Offline, Network::Discord | Network::Tiny) => "Invisible",
+        (Presence::Offline, Network::Discord | Network::Fluxer | Network::Tiny) => "Invisible",
         (Presence::Offline, Network::Teams) => "Appear offline",
         _ => presence::word(presence, network),
     }
@@ -1084,7 +1084,7 @@ impl StatusMenu {
         let personal = scene
             .accounts
             .iter()
-            .find(|own| matches!(own.key.network, Network::Discord | Network::Telegram) && !own.name.is_empty());
+            .find(|own| matches!(own.key.network, Network::Discord | Network::Fluxer | Network::Telegram) && !own.name.is_empty());
         match (me, personal) {
             (Some(me), _) => me.name,
             (None, Some(own)) => own.name.clone(),

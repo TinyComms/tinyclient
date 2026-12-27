@@ -56,9 +56,16 @@ pub fn rail_width() -> f32 {
 /// Height of the strip that starts every region, level with the traffic lights.
 pub const TOP_BAR: f32 = 52.;
 /// Networks in the order the rail and first launch list them.
-pub const NETWORK_ORDER: [Network; 8] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny, Network::Mattermost];
+pub const NETWORK_ORDER: [Network; 9] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny, Network::Mattermost, Network::Fluxer];
 /// The networks tinyclient signs in to today. The others are shown as coming later.
-pub const AVAILABLE: [Network; 8] = NETWORK_ORDER;
+pub const AVAILABLE: [Network; 9] = NETWORK_ORDER;
+
+/// Whether the network is made of servers: friends and direct messages in one home, and servers
+/// with categories and voice channels beside them. Fluxer has the shape Discord has, so both draw
+/// the same lists. What only Discord's product has asks for Discord by name instead.
+pub fn has_servers(network: Network) -> bool {
+    matches!(network, Network::Discord | Network::Fluxer)
+}
 
 /// Lets a strip of chrome move the window, as a title bar would. Windows does it all itself
 /// from the drag area: move, snap, double-click to maximize, the window menu. Elsewhere a press
@@ -609,7 +616,7 @@ impl Shell {
         let right_open = self.layout_state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| self.layout_state.right_width);
         let rail = docked_rail(viewport, self.snapshot.as_ref().is_some_and(|s| s.open.is_some() && !self.call_view_active(s)),
             self.layout_state.sidebar_hidden, cfg!(target_os = "macos") && !window.is_fullscreen());
-        let overview = discord_overview_width(viewport, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden || self.layout_state.overview_hidden, right_open, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
+        let overview = discord_overview_width(viewport, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden || self.layout_state.overview_hidden, right_open, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if has_servers(space.network)));
         let current_plan = plan_with_rail(viewport - overview, self.layout_state.sidebar_width, self.layout_state.sidebar_hidden, right_open, rail);
         let tiny_drawer_w = self
             .snapshot
@@ -803,6 +810,7 @@ impl Shell {
                 (_, _, Network::Messages) => "Pair from your Android phone. It has to stay online.".into(),
                 (_, _, Network::Tiny) => "A server you already run".into(),
                 (_, _, Network::Mattermost) => "Your server, user name and password".into(),
+                (_, _, Network::Fluxer) => "Your account on fluxer.com or your own instance".into(),
             };
             let failed = self.sign_in_failed.as_ref().filter(|(failed, _)| *failed == network);
             let action = match (available, waiting) {
@@ -1014,7 +1022,7 @@ impl Shell {
         // Discord, a multi-server Tiny title, and a server name are the buttons on the left.
         // The 28-point box at the strip's right is the ellipsis, and it sits under Unread.
         let named = match open {
-            Menu::Network(Network::Discord) => true,
+            Menu::Network(network) if has_servers(*network) => true,
             Menu::Network(Network::Tiny) => snapshot.accounts_of(Network::Tiny) > 1,
             Menu::Space(_) => true,
             _ => false,
@@ -1233,13 +1241,13 @@ impl Shell {
                                 .into_any_element(),
                         );
                     }
-                    if network == Network::Discord && snapshot.accounts_of(network) > 0 {
+                    if let Some((title, _)) = another_account(network).filter(|_| has_servers(network) && snapshot.accounts_of(network) > 0) {
                         items.push(menu_separator().into_any_element());
                         items.push(
-                            menu_item("add-discord", Some("icons/plus.svg"), "Add another Discord account", None)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            menu_item("add-account", Some("icons/plus.svg"), title, None)
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.close_menu(cx);
-                                    this.sign_in(Network::Discord, cx);
+                                    this.sign_in(network, cx);
                                 }))
                                 .into_any_element(),
                         );
@@ -1358,12 +1366,8 @@ impl Shell {
                             .into_any_element(),
                     );
                 }
-                if space.network == Network::Discord {
-                    let space_row = self.spaces.iter().find(|s| &s.key == space);
-                    let space_muted = space_row.is_some_and(|s| s.muted);
-                    let opt_in_on = space_row.is_some_and(|s| s.opt_in_channels);
-                    let hide_muted = space_row.is_some_and(|s| s.hide_muted);
-                    let manage_channels = space_row.is_some_and(|s| s.rights.manage_channels);
+                if has_servers(space.network) {
+                    let manage_channels = found_space.is_some_and(|s| s.rights.manage_channels);
                     if manage_channels {
                         let cat_space = space.clone();
                         let move_space = space.clone();
@@ -1384,6 +1388,12 @@ impl Shell {
                                 .into_any_element(),
                         );
                     }
+                }
+                // Discord alone lets each person choose which channels a server lists.
+                if space.network == Network::Discord {
+                    let space_row = found_space;
+                    let opt_in_on = space_row.is_some_and(|s| s.opt_in_channels);
+                    let hide_muted = space_row.is_some_and(|s| s.hide_muted);
                     let browse_space = space.clone();
                     let view_all_space = space.clone();
                     let hide_muted_space = space.clone();
@@ -1436,8 +1446,10 @@ impl Shell {
                             }))
                             .into_any_element(),
                     );
+                }
+                if has_servers(space.network) {
                     items.push(menu_separator().into_any_element());
-                    if space_muted {
+                    if found_space.is_some_and(|s| s.muted) {
                         let unmute_space = space.clone();
                         items.push(
                             menu_item("space-unmute", Some("icons/bell.svg"), "Unmute server", None)
@@ -1471,10 +1483,11 @@ impl Shell {
                 }
             }
             Menu::Group { space, id, name, muted, .. } => {
-                if space.network == Network::Discord {
+                if has_servers(space.network) {
                     let space_row = self.spaces.iter().find(|s| &s.key == space);
                     let manage_channels = space_row.is_some_and(|s| s.rights.manage_channels);
-                    let manage_roles = space_row.is_some_and(|s| s.rights.manage_roles);
+                    // The permissions sheet speaks Discord's permission list.
+                    let manage_roles = space.network == Network::Discord && space_row.is_some_and(|s| s.rights.manage_roles);
                     if manage_channels || manage_roles {
                         if manage_channels {
                             let create_space = space.clone();
@@ -1766,10 +1779,12 @@ impl Shell {
                             this.open_voice_status(&row, cx);
                         })).into_any_element());
                 }
-                if conversation.key.network == Network::Discord
+                // The permissions sheet speaks Discord's permission list.
+                let permissions = conversation.key.network == Network::Discord && conversation.rights.manage_permissions;
+                if has_servers(conversation.key.network)
                     && !conversation.kind.is_direct()
                     && conversation.kind != protocol::ConversationKind::Thread
-                    && (conversation.rights.rename || conversation.rights.manage_permissions || conversation.rights.delete_channel)
+                    && (conversation.rights.rename || permissions || conversation.rights.delete_channel)
                 {
                     items.push(menu_separator().into_any_element());
                     if conversation.rights.rename {
@@ -1783,7 +1798,7 @@ impl Shell {
                                 .into_any_element(),
                         );
                     }
-                    if conversation.rights.manage_permissions {
+                    if permissions {
                         let perm_key = conversation.key.clone();
                         items.push(
                             menu_item("discord-channel-perms", Some("icons/lock.svg"), "Permissions…", None)
@@ -2045,8 +2060,8 @@ impl Shell {
         let star = key.clone();
         let words = if starred { "Unpin from Inbox" } else { "Pin to top of Inbox" };
         items.push(act("row-star", "icons/pin.svg", words.into(), Box::new(move |this, cx| this.star(star.clone(), !starred, cx))));
-        // CONTRACT: muting has a request on Discord, Slack, Teams and Telegram, and is kept locally on Tiny.
-        if matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Telegram | Network::Tiny) {
+        // CONTRACT: muting has a request on Discord, Fluxer, Slack, Teams and Telegram, and is kept locally on Tiny.
+        if matches!(network, Network::Discord | Network::Fluxer | Network::Slack | Network::Teams | Network::Telegram | Network::Tiny) {
             let timed_mute = self
                 .snapshot
                 .as_ref()
@@ -2284,8 +2299,8 @@ impl Shell {
                 add(network, "Add a Slack workspace", "Sign in to another workspace", true, false);
             } else if network == Network::Telegram {
                 add(network, "Add another Telegram account", "Sign in to another account", true, false);
-            } else if network == Network::Discord {
-                let (title, line) = another_account(Network::Discord).unwrap();
+            } else if has_servers(network) {
+                let (title, line) = another_account(network).unwrap();
                 add(network, title, line, true, false);
             } else if network == Network::Teams {
                 let (title, line) = another_account(Network::Teams).unwrap();
@@ -2525,7 +2540,7 @@ impl Render for Shell {
         let call_view = self.call_view_active(snapshot);
         let rail = docked_rail(width, snapshot.open.is_some() && !call_view, state.sidebar_hidden,
             cfg!(target_os = "macos") && !window.is_fullscreen());
-        let overview = discord_overview_width(width, state.sidebar_width, state.sidebar_hidden || state.overview_hidden, right_width, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if space.network == Network::Discord));
+        let overview = discord_overview_width(width, state.sidebar_width, state.sidebar_hidden || state.overview_hidden, right_width, matches!(&self.sidebar_state.mode, super::sidebar::Mode::Space(space) if has_servers(space.network)));
         // Too narrow for the pane beside the conversation: sticky Details hides (07 §4).
         self.note_room(narrow(width - overview, rail, state.sidebar_width, state.sidebar_hidden, state.right_width), None);
         let mut plan = plan_with_rail(width - overview, state.sidebar_width, state.sidebar_hidden, right_width, rail);
@@ -3169,10 +3184,11 @@ impl Shell {
 }
 
 /// An extra sign-in once the usual one exists. Teams is a personal Microsoft account, not a
-/// second work sign-in. Discord is another Discord account.
+/// second work sign-in. Discord and Fluxer are another account of the same kind.
 pub(crate) fn another_account(network: Network) -> Option<(&'static str, &'static str)> {
     match network {
         Network::Discord => Some(("Add another Discord account", "Sign in to another account")),
+        Network::Fluxer => Some(("Add another Fluxer account", "On fluxer.com or your own instance")),
         Network::Teams => Some(("Personal Microsoft account", "Teams free, teams.live.com")),
         _ => None,
     }
@@ -3204,9 +3220,10 @@ mod tests {
     }
 
     #[test]
-    fn another_account_names_discord_and_personal_teams() {
+    fn another_account_names_discord_fluxer_and_personal_teams() {
         assert_eq!(another_account(Network::Discord), Some(("Add another Discord account", "Sign in to another account")));
         assert_eq!(another_account(Network::Teams), Some(("Personal Microsoft account", "Teams free, teams.live.com")));
+        assert_eq!(another_account(Network::Fluxer), Some(("Add another Fluxer account", "On fluxer.com or your own instance")));
         assert_eq!(another_account(Network::Slack), None);
     }
 

@@ -57,7 +57,7 @@ pub enum Broadcast {
 /// The widest broadcast mention in the text, where the network has one.
 pub fn broadcast(text: &str, network: Network) -> Option<Broadcast> {
     let words: &[(&str, Broadcast)] = match network {
-        Network::Discord => &[("@everyone", Broadcast::All), ("@here", Broadcast::Here)],
+        Network::Discord | Network::Fluxer => &[("@everyone", Broadcast::All), ("@here", Broadcast::Here)],
         Network::Slack => &[("@channel", Broadcast::All), ("@everyone", Broadcast::All), ("@here", Broadcast::Here)],
         Network::Teams => &[("@everyone", Broadcast::All), ("@team", Broadcast::All), ("@channel", Broadcast::All)],
         Network::Telegram | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => &[],

@@ -43,6 +43,7 @@ fn the_network_matrix_is_the_designs() {
         (Network::Teams, true, true),
         (Network::Telegram, true, true),
         (Network::Mattermost, true, true),
+        (Network::Fluxer, true, true),
         (Network::Messages, false, true),
         (Network::Signal, false, false),
         (Network::Tiny, false, false),

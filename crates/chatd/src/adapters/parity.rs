@@ -7,7 +7,7 @@ use protocol::{CallOffer, ConversationKind, Network};
 const MISSING: &str = "\u{2013}";
 
 /// Column order is the one the product table uses. [`Network::ALL`] is a different order.
-const ORDER: [Network; 8] = [
+const ORDER: [Network; 9] = [
     Network::Discord,
     Network::Slack,
     Network::Telegram,
@@ -16,6 +16,7 @@ const ORDER: [Network; 8] = [
     Network::Messages,
     Network::Tiny,
     Network::Mattermost,
+    Network::Fluxer,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,7 @@ fn ceiling(network: Network) -> protocol::Capabilities {
         Network::Messages => super::messages::capability_ceiling(),
         Network::Tiny => super::tiny::capability_ceiling(),
         Network::Mattermost => super::mattermost::capability_ceiling(),
+        Network::Fluxer => super::fluxer::capability_ceiling(),
     }
 }
 
@@ -95,6 +97,9 @@ fn offer(network: Network, kind: Audio) -> CallOffer {
         (Network::Tiny, Stage) => CallOffer::Absent,
         // Mattermost's calls are a server plugin, which tinyclient does not speak.
         (Network::Mattermost, _) => CallOffer::Absent,
+        // A stage is listed and read, not joined.
+        (Network::Fluxer, Stage) => CallOffer::Missing,
+        (Network::Fluxer, _) => super::fluxer::call_support().into(),
     }
 }
 

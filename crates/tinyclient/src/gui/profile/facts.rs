@@ -3,6 +3,7 @@
 //! here ever yields a label without one.
 
 use crate::gui::time;
+use crate::gui::layout::has_servers;
 use protocol::{
     Activity, ActivityKind, CallSupport, Contact, ContactKind, Conversation, ConversationInfo, ConversationKind, Mark,
     Network, Person, Presence, Profile, Relation, Warning,
@@ -93,7 +94,7 @@ pub fn call_label(call: &Call, network: Network, beside_message: bool) -> String
 /// from the same `CallSupport`), so the pane and the card leave it out there.
 pub fn actions(person: &Person, seen: &Seen, surface: Surface) -> Actions {
     let network = person.key.network;
-    let request = person.relation == Relation::Incoming && network == Network::Discord;
+    let request = person.relation == Relation::Incoming && has_servers(network);
     let gone = person.mark == Some(Mark::Deactivated);
     let call = match (request || person.bot || gone || seen.in_their_dm, seen.direct.map(|(call, _)| call)) {
         (true, _) => None,
@@ -101,10 +102,10 @@ pub fn actions(person: &Person, seen: &Seen, surface: Surface) -> Actions {
         (false, Some(CallSupport::Handoff)) => Some(Call::Handoff(handoff_words(network))),
         (false, Some(CallSupport::Restricted)) => Some(Call::Restricted),
         (false, Some(CallSupport::None)) => None,
-        // No direct conversation held yet: Discord rings from here; a Telegram person's call
+        // No direct conversation held yet: Discord and Fluxer ring from here; a Telegram person's call
         // opens in Telegram's own app, as their DM's does.
         (false, None) => match network {
-            Network::Discord => Some(Call::Native),
+            Network::Discord | Network::Fluxer => Some(Call::Native),
             Network::Tiny if seen.native_calls => Some(Call::Native),
             Network::Telegram if person.mark != Some(Mark::Verified) => Some(Call::Handoff(handoff_words(network))),
             _ => None,
@@ -119,9 +120,9 @@ pub fn actions(person: &Person, seen: &Seen, surface: Surface) -> Actions {
     }
 }
 
-/// A profile offers a request only to active Discord people without a relationship.
+/// A profile offers a request only to active Discord and Fluxer people without a relationship.
 pub fn friendship_action(person: &Person) -> Option<(protocol::RelateAction, &'static str)> {
-    if person.key.network != Network::Discord || person.bot || person.mark == Some(Mark::Deactivated) {
+    if !has_servers(person.key.network) || person.bot || person.mark == Some(Mark::Deactivated) {
         return None;
     }
     match person.relation {
@@ -160,8 +161,8 @@ pub fn heads_up(person: &Person, profile: Option<&Profile>, online: bool) -> Opt
     if let Some(profile) = profile.filter(|profile| !profile.away.is_empty() || profile.away_until.is_some()) {
         return Some(HeadsUp::Away { until: profile.away_until, note: profile.away.clone() });
     }
-    // Discord is the network where a stranger's message can go unseen in requests.
-    let stranger = person.key.network == Network::Discord && person.relation == Relation::None && !person.bot;
+    // Discord and Fluxer are where a stranger's message can go unseen in requests.
+    let stranger = has_servers(person.key.network) && person.relation == Relation::None && !person.bot;
     stranger.then_some(HeadsUp::NotFriends)
 }
 
@@ -421,9 +422,9 @@ pub fn mask_email(email: &str) -> String {
     format!("{head}•••@{domain_masked}")
 }
 
-/// The Contact section's lines. Never on Discord, which shares neither.
+/// The Contact section's lines. Never on Discord or Fluxer, which share neither.
 pub fn contacts(person: &Person, profile: &Profile) -> Vec<Contact> {
-    if person.key.network == Network::Discord || person.bot {
+    if has_servers(person.key.network) || person.bot {
         return Vec::new();
     }
     profile.contacts.iter().filter(|contact| !contact.value.trim().is_empty()).cloned().collect()
@@ -464,8 +465,8 @@ pub struct InCommon {
 
 pub fn place_word(network: Network, count: u32) -> &'static str {
     match (network, count) {
-        (Network::Discord, 1) => "server",
-        (Network::Discord, _) => "servers",
+        (Network::Discord | Network::Fluxer, 1) => "server",
+        (Network::Discord | Network::Fluxer, _) => "servers",
         (Network::Slack, 1) => "workspace",
         (Network::Slack, _) => "workspaces",
         (Network::Teams, 1) => "team",
@@ -699,8 +700,8 @@ pub fn offers(person: &Person) -> (bool, bool) {
 }
 
 pub fn offers_with(person: &Person, can_block: bool) -> (bool, bool) {
-    let remove = person.relation == Relation::Friend && person.key.network == Network::Discord;
-    let block = (matches!(person.key.network, Network::Discord | Network::Telegram | Network::Signal) || can_block)
+    let remove = person.relation == Relation::Friend && has_servers(person.key.network);
+    let block = (matches!(person.key.network, Network::Discord | Network::Fluxer | Network::Telegram | Network::Signal) || can_block)
         && person.relation != Relation::Blocked
         && !person.bot;
     (remove, block)
@@ -759,7 +760,7 @@ pub fn person_menu(person: &Person, seen: &Seen, alt: bool, pane: bool) -> Vec<I
     if block {
         items.push(Item::Block);
     } else if person.relation == Relation::Blocked
-        && (matches!(person.key.network, Network::Discord | Network::Telegram | Network::Signal) || seen.can_block)
+        && (matches!(person.key.network, Network::Discord | Network::Fluxer | Network::Telegram | Network::Signal) || seen.can_block)
     {
         items.push(Item::Unblock);
     }
@@ -1034,7 +1035,8 @@ pub fn conversation_link(conversation: &Conversation, info: Option<&Conversation
             Some(format!("https://discord.com/channels/{place}/{id}"))
         }
         Network::Slack => conversation.space.as_ref().map(|team| format!("slack://channel?team={team}&id={id}")),
-        Network::Telegram | Network::Teams | Network::Signal => told,
+        // A Fluxer link starts with its instance's own address, which only the account knows.
+        Network::Telegram | Network::Teams | Network::Signal | Network::Fluxer => told,
         Network::Messages | Network::Tiny | Network::Mattermost => None,
     }
 }
@@ -1097,7 +1099,7 @@ pub fn space_link(space: &protocol::Key) -> Option<String> {
     match space.network {
         Network::Discord => Some(format!("https://discord.com/channels/{}", space.id)),
         Network::Slack => Some(format!("https://app.slack.com/client/{}", space.id)),
-        Network::Telegram | Network::Teams | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => None,
+        Network::Telegram | Network::Teams | Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost | Network::Fluxer => None,
     }
 }
 
@@ -1190,7 +1192,7 @@ pub fn confirm_words(act: Act, name: &str, network: Network) -> (String, String,
         Act::Block => (
             format!("Block {name} on {net}?"),
             match network {
-                Network::Discord => "They won't be able to message you, and their messages in shared servers are hidden. You can unblock them from their profile or Blocked.".to_owned(),
+                Network::Discord | Network::Fluxer => "They won't be able to message you, and their messages in shared servers are hidden. You can unblock them from their profile or Blocked.".to_owned(),
                 Network::Teams => "They won't be able to message or call you on Teams. You can unblock them from their profile or Blocked.".to_owned(),
                 Network::Tiny => "They won't be able to message or call you, and their messages in channels are hidden. You can unblock them from their profile or Blocked.".to_owned(),
                 _ => format!("They won't be able to message or call you on {net}. You can unblock them in {net}."),
@@ -1264,7 +1266,7 @@ pub fn notify_control(conversation: &Conversation) -> NotifyControl {
                 NotifyControl::LocalSwitch
             }
         }
-        Network::Discord if conversation.kind == ConversationKind::Thread => NotifyControl::Segmented,
+        Network::Discord | Network::Fluxer if conversation.kind == ConversationKind::Thread => NotifyControl::Segmented,
         _ => {
             if channel && conversation.key.network != Network::Telegram {
                 NotifyControl::Segmented

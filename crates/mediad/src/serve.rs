@@ -67,12 +67,20 @@ impl Video {
     }
 }
 
+/// Work released only after the grant's Done is queued for chatd.
+enum LiveKitAccepted {
+    Start(std::sync::mpsc::SyncSender<()>),
+    Replace(protocol::LiveKitJoin),
+}
+
 /// The call this process exists for.
 #[derive(Default)]
 struct Call {
     video: Video,
     controls: Arc<Controls>,
     voice: Option<JoinHandle<()>>,
+    livekit: bool,
+    livekit_accepted: Option<LiveKitAccepted>,
     /// Go Live: one connection that sends the screen, and one per watched share keyed by stream owner.
     share_leg: Option<JoinHandle<()>>,
     watch_legs: std::collections::HashMap<String, JoinHandle<()>>,
@@ -223,6 +231,39 @@ impl Call {
                 if self.voice.is_some() && self.tiny.is_none() {
                     self.controls.set_speaker(source);
                 }
+            }
+            MediaRequest::LiveKitJoin(join) => {
+                if !crate::livekit::valid(&join) {
+                    return MediaResponse::Refused { detail: "The LiveKit voice grant is invalid.".to_owned() };
+                }
+                if self.livekit {
+                    self.livekit_accepted = Some(LiveKitAccepted::Replace(join));
+                    return MediaResponse::Done;
+                }
+                if self.voice.is_some() {
+                    return MediaResponse::Refused { detail: "This call is already connecting.".to_owned() };
+                }
+                self.controls.muted.store(join.muted, Ordering::Relaxed);
+                self.controls.deafened.store(join.deafened, Ordering::Relaxed);
+                self.video = Video::default();
+                let controls = self.controls.clone();
+                let (accepted, start) = std::sync::mpsc::sync_channel(1);
+                let spawned = out::spawn(std::thread::Builder::new().name("livekit".to_owned()), move || {
+                    if start.recv().is_err() {
+                        return;
+                    }
+                    out::or_fail(CallFailure::Engine, ENGINE_STOPPED, || crate::livekit::run(join, controls));
+                    out::exit(0);
+                });
+                match spawned {
+                    Ok(voice) => {
+                        self.voice = Some(voice);
+                        self.livekit = true;
+                        self.livekit_accepted = Some(LiveKitAccepted::Start(accepted));
+                    }
+                    Err(_) => return MediaResponse::Refused { detail: ENGINE.to_owned() },
+                }
+                return MediaResponse::Done;
             }
             MediaRequest::Join(join) => {
                 if self.voice.is_some() {
@@ -878,6 +919,11 @@ fn serve() -> io::Result<()> {
             Err(err) => return Err(err),
         };
         out::send(&call.apply(request));
+        match call.livekit_accepted.take() {
+            Some(LiveKitAccepted::Start(accepted)) => { let _ = accepted.send(()); }
+            Some(LiveKitAccepted::Replace(grant)) => *call.controls.livekit_join.lock().unwrap() = Some(grant),
+            None => {}
+        }
     }
     // Hang-up. The voice thread says goodbye to the network and exits the process itself; if
     // the network is slow about it, we leave anyway, well inside chatd's two seconds.
