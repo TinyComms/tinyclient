@@ -267,6 +267,7 @@ pub struct Shell {
     pub(super) tiny_state: super::tiny::State,
     /// Per-network / space Home timeline filter state.
     pub(super) network_home_state: super::network_home::State,
+    pub(super) catch_up_state: super::catch_up::State,
     /// Discord server settings overlay, when open.
     pub(super) discord_settings: super::discord_settings::State,
     /// Discord admin modals (permissions, audit log, AutoMod & safety).
@@ -372,6 +373,7 @@ impl Shell {
             playing_state: super::playing::State::default(),
             tiny_state: super::tiny::State::new(cx),
             network_home_state: super::network_home::State::default(),
+            catch_up_state: super::catch_up::State::default(),
             discord_settings: super::discord_settings::State::default(),
             discord_admin_state: super::discord_admin::State::default(),
             discord_admin: super::discord_manage::State::default(),
@@ -781,6 +783,7 @@ impl Shell {
         }
         if dirty.inbox {
             self.inbox_arrived(&dirty.rows, cx);
+            self.catch_up_changed(&dirty.rows, cx);
         }
         for space in dirty.trees {
             if self.trees.contains_key(&space) {

@@ -209,6 +209,7 @@ fn account(key: AccountKey, name: &str, attention: u32, unread: bool, presence: 
     let translate = key.network == Network::Telegram;
     let media = media_enabled(key.network);
     let groups = if key.network == Network::Tiny { u32::MAX } else { 0 };
+    let timed_mute = key.network == Network::Discord;
     AccountStatus {
         key,
         name: name.into(),
@@ -240,6 +241,7 @@ fn account(key: AccountKey, name: &str, attention: u32, unread: bool, presence: 
             stickers: media,
             translate,
             groups,
+            timed_mute,
             ..Capabilities::default()
         },
         send_as: Vec::new(),
@@ -775,6 +777,11 @@ fn build() -> Fixture {
                 }
             }
         }
+        if row.key.id == "dm-yusuf" {
+            if let Some(last) = said.last_mut() {
+                last.attachments = vec![Attachment::new("weir-dawn.webp", local_media("weir-dawn.webp", MediaKind::Image, 640, 480))];
+            }
+        }
         if row.key.id == "c-showcase" {
             if let Some(last) = said.last_mut() {
                 last.attachments = vec![Attachment::new("moss-frost.webp", picture("moss-frost", MediaKind::Image, "moss-frost.webp", 640, 480))];
@@ -947,6 +954,20 @@ fn inbox(network: Option<Network>, filter: InboxFilter) -> Vec<Conversation> {
         .collect();
     rows.sort_by(|a, b| b.starred.cmp(&a.starred).then(b.updated.cmp(&a.updated)));
     rows
+}
+
+/// What Catch up asks for: every waiting conversation with its newest unread messages.
+fn all_unreads() -> Response {
+    let groups = inbox(None, InboxFilter::Unread)
+        .into_iter()
+        .filter(|row| !row.muted)
+        .map(|row| {
+            let theirs: Vec<Message> = messages_of(&row.key).iter().filter(|message| !message.outgoing).cloned().collect();
+            let messages = theirs[theirs.len().saturating_sub(row.unread as usize)..].to_vec();
+            protocol::UnreadGroup { total_unread: row.unread, conversation: row, messages }
+        })
+        .collect();
+    Response::AllUnreads { groups }
 }
 
 fn page(key: &Key, page: &Page, limit: u32) -> Response {
@@ -1455,6 +1476,7 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
         Request::SearchNetwork { conversation, query, .. } => Response::MessageHits { hits: hits(query, conversation.as_ref()), cursor: None, not_searched: Vec::new(), total: None },
         Request::SearchCalendar { .. } => Response::SearchCalendar { days: Vec::new() },
         Request::Messages { conversation, page: at, limit } => page(conversation, at, *limit),
+        Request::AllUnreads { .. } => all_unreads(),
         Request::Pinned { conversation } => Response::Pinned {
             conversation: conversation.clone(),
             messages: messages_of(conversation).iter().filter(|m| m.id == "m07").cloned().collect(),

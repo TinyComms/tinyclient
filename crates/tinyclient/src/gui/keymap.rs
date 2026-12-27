@@ -1,4 +1,4 @@
-//! Shortcut chords and the command list behind `>` in the quick switcher.
+//! Shortcut chords and the commands the quick switcher lists.
 //!
 //! A stock map names every default. Settings stores a change in the support directory and the
 //! shell binds that chord. Message letters apply only while a message row has focus. `Up` on an
@@ -54,7 +54,7 @@ impl BindError {
     }
 }
 
-/// What picking a `>` row does.
+/// What picking a command does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandRun {
     /// Dispatch the action this shortcut already has.
@@ -67,12 +67,13 @@ pub enum CommandRun {
     SignIn(protocol::Network),
     /// A settings section's own name.
     OpenSettings(&'static str),
+    Theme(super::theme::ThemeId),
+    MarkAllRead,
 }
 
 pub struct Command {
     pub id: &'static str,
     pub title: String,
-    pub detail: &'static str,
     pub run: CommandRun,
 }
 
@@ -90,7 +91,7 @@ struct Spec {
     context: Option<&'static str>,
     act: Option<MessageAct>,
     mac_only: bool,
-    /// Listed after `>` . Message letters and list navigation stay out.
+    /// Listed in the quick switcher. Message letters and list navigation stay out.
     palette: bool,
 }
 
@@ -317,7 +318,7 @@ const CATALOG: &[Spec] = &[
         None,
         None,
         false,
-        true,
+        false,
     ),
     spec(
         "place-2",
@@ -327,7 +328,7 @@ const CATALOG: &[Spec] = &[
         None,
         None,
         false,
-        true,
+        false,
     ),
     spec(
         "place-3",
@@ -544,6 +545,26 @@ const CATALOG: &[Spec] = &[
         "Keyboard Shortcuts",
         &["secondary-/"],
         "⌘/",
+        None,
+        None,
+        false,
+        true,
+    ),
+    spec(
+        "catch-up",
+        "Catch up",
+        &["secondary-j"],
+        "⌘J",
+        None,
+        None,
+        false,
+        true,
+    ),
+    spec(
+        "mark-unread",
+        "Mark Unread",
+        &["alt-secondary-u"],
+        "⌥⌘U",
         None,
         None,
         false,
@@ -857,6 +878,20 @@ fn sign_in_id(network: protocol::Network) -> &'static str {
     }
 }
 
+fn theme_id(theme: super::theme::ThemeId) -> &'static str {
+    use super::theme::ThemeId;
+    match theme {
+        ThemeId::Graphite => "theme-graphite",
+        ThemeId::Paper => "theme-paper",
+        ThemeId::Midnight => "theme-midnight",
+        ThemeId::Nord => "theme-nord",
+        ThemeId::Mocha => "theme-mocha",
+        ThemeId::Stone => "theme-stone",
+        ThemeId::Dusk => "theme-dusk",
+        ThemeId::Forest => "theme-forest",
+    }
+}
+
 fn listed() -> Vec<Command> {
     let mut out = Vec::new();
     for spec in CATALOG.iter().filter(|spec| {
@@ -870,7 +905,6 @@ fn listed() -> Vec<Command> {
         out.push(Command {
             id: spec.id,
             title: spec.command.to_owned(),
-            detail: "Shortcut",
             run,
         });
     }
@@ -884,7 +918,6 @@ fn listed() -> Vec<Command> {
         out.push(Command {
             id,
             title: title.to_owned(),
-            detail: "Status",
             run: CommandRun::Status(word),
         });
     }
@@ -906,22 +939,31 @@ fn listed() -> Vec<Command> {
         out.push(Command {
             id,
             title: title.to_owned(),
-            detail: "Notifications",
             run: CommandRun::Pause(word),
         });
     }
     out.push(Command {
         id: "toggle-mute",
-        title: "Toggle mute".to_owned(),
-        detail: "Call",
+        title: "Mute or unmute the microphone".to_owned(),
         run: CommandRun::Mute,
     });
     for network in protocol::Network::ALL {
         out.push(Command {
             id: sign_in_id(network),
             title: format!("Sign in to {}", network.label()),
-            detail: "Account",
             run: CommandRun::SignIn(network),
+        });
+    }
+    out.push(Command {
+        id: "mark-all-read",
+        title: "Mark all read".to_owned(),
+        run: CommandRun::MarkAllRead,
+    });
+    for theme in super::theme::ThemeId::PICKER_ORDER {
+        out.push(Command {
+            id: theme_id(theme),
+            title: format!("Theme: {}", theme.name()),
+            run: CommandRun::Theme(theme),
         });
     }
     for name in [
@@ -954,7 +996,6 @@ fn listed() -> Vec<Command> {
                 _ => "settings-about",
             },
             title: format!("Open settings: {name}"),
-            detail: "Settings",
             run: CommandRun::OpenSettings(name),
         });
     }
@@ -981,6 +1022,7 @@ fn listed() -> Vec<Command> {
             "Mute…",
             CommandRun::Binding("conversation-mute"),
         ),
+        ("copy-link", "Copy link", CommandRun::Binding("copy-link")),
     ];
     if cfg!(target_os = "macos") {
         menu.push(("show-all", "Show All", CommandRun::Binding("show-all")));
@@ -990,7 +1032,6 @@ fn listed() -> Vec<Command> {
         out.push(Command {
             id,
             title: title.to_owned(),
-            detail: "Menu",
             run,
         });
     }

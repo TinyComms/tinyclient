@@ -2858,7 +2858,7 @@ impl Shell {
                 // The filter track has 2 pt padding per side.
                 let inner = self.sidebar_state.width.get();
                 let inline = inner - theme::PANE_PAD - end_pad - measure("Inbox", theme::sized(16.), theme::SEMIBOLD)
-                    - 8. - if fit.mark_all { theme::CONTROL + 8. } else { 0. };
+                    - 8. - if fit.mark_all { theme::CONTROL + 8. } else { 0. } - if phone { 0. } else { theme::CONTROL + 8. };
                 let stacked = fit.stacked || names.iter().sum::<f32>() + 6. + 4. > inline;
                 let track = if stacked { inner - 2. * tabs_inset() } else { inline };
                 let (widths, show_counts) = inbox_filter_widths((track - 4.).floor().max(0.), names, numbers);
@@ -2870,15 +2870,16 @@ impl Shell {
                         .tooltip(tip("Mark all as read", None))
                         .on_click(cx.listener(|this, _, _, cx| this.mark_all_read(cx)))
                 });
+                let catch_up = (!phone).then(|| quiet(self.catch_up_button(cx)));
                 if stacked {
                     return div()
                         .flex_none()
                         .flex()
                         .flex_col()
-                        .child(strip.child(title).child(div().flex_1()).children(mark))
+                        .child(strip.child(title).child(div().flex_1()).children(catch_up).children(mark))
                         .child(div().flex_none().px(px(tabs_inset())).pb(px(8.)).flex().child(segments));
                 }
-                strip.child(title).child(div().flex_1().min_w_0().child(segments)).children(mark)
+                strip.child(title).child(div().flex_1().min_w_0().child(segments)).children(catch_up).children(mark)
             }
             Mode::People => strip.child(pane_title("People")),
             Mode::Network(Network::Slack) => self.slack_title(strip, effective_width, cx),

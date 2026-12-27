@@ -110,6 +110,7 @@ Results take the right pane, so the conversation stays readable while you walk h
 | Keys | Action |
 | --- | --- |
 | `cmd-K` | Quick switcher |
+| `cmd-J` | Catch up (`11-catch-up.md`, with its own letters) |
 | `cmd-1`, `cmd-2`, `cmd-3…9` | Inbox, People, then networks and pins in rail order |
 | `alt-down` / `alt-up` | Open the next / previous row of the sidebar list |
 | `alt-shift-down` / `-up` | Next / previous unread; past the end of a list it continues into the next Space or network with unread, and the sidebar follows |
@@ -134,7 +135,7 @@ All static, using the empty-state component centred in the list. The tree is dra
 | Space | `No channels you can read` | `Loading Driftwood…` over six 28 px rows of `raised` bars (60/45/70/50/65/40% wide), no shimmer |
 | Search | `No messages match “xyz”` · `Try Everywhere.` | footer line; cached rows stay |
 | Thread pane | `No replies yet` | `Loading thread…` |
-| No conversation open | `Pick a conversation` · `⌘K jumps anywhere.` | `chatd isn't running` |
+| No conversation open | Inbox: Catch up (`11-catch-up.md`). Elsewhere: `Pick a conversation` · `⌘K jumps anywhere.` | `chatd isn't running` |
 
 ## New tokens
 

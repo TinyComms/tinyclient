@@ -1,0 +1,12 @@
+{
+  "id": "catch-up-triage",
+  "title": "A person clears unread conversations from Catch up with the keyboard and answers one of them there",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone keeps its list with nothing open and has no Catch up pane.",
+    "ios": "The phone keeps its list with nothing open and has no Catch up pane."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

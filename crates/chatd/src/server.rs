@@ -8045,7 +8045,7 @@ impl Chat {
                     let messages = self
                         .hub
                         .store()
-                        .unread_messages(&conv.key, conv.last_read.as_deref().unwrap_or(""), 50, now)
+                        .unread_messages(&conv.key, conv.last_read.as_deref().unwrap_or(""), conv.unread, 50, now)
                         .unwrap_or_default();
                     let total_unread = conv.unread.max(messages.len() as u32);
                     groups.push(protocol::UnreadGroup {

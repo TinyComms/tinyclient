@@ -53,7 +53,7 @@ pub fn row_time(now: i64, at: i64) -> String {
 pub(in crate::gui) const AGE_GATE_LINE: &str = "Age-restricted channel";
 
 /// Sidebar text occupies one visual line, even when a message or draft has paragraphs.
-pub(super) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+pub(in crate::gui) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     if text.chars().any(|c| c.is_whitespace() && c != ' ') {
         std::borrow::Cow::Owned(text.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {
@@ -197,7 +197,7 @@ pub fn name_mark(c: &Conversation) -> Option<Div> {
 
 impl Shell {
     /// Whether rows in a list that mixes networks carry the network's mark (C5).
-    pub(super) fn marks_shown(&self) -> bool {
+    pub(in crate::gui) fn marks_shown(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|snapshot| snapshot.signed_in().len() >= 2)
     }
 

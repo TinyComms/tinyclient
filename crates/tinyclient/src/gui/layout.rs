@@ -428,7 +428,10 @@ impl Shell {
 
     /// The conversation region with nothing open: its strip still brings the sidebar back and
     /// goes back and forward.
-    fn nothing_open(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn nothing_open(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if let Some(pane) = self.catch_up(window, cx) {
+            return pane;
+        }
         div()
             .size_full()
             .flex()
@@ -1083,6 +1086,13 @@ impl Shell {
                 )
                 .child(placed),
         )
+    }
+
+    /// Opens the mute durations for a conversation at `at`.
+    pub(super) fn open_mute(&mut self, row: Rc<Conversation>, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let target = MuteTarget::Chat(row.key.clone());
+        self.open_menu(Menu::Row(row, at), cx);
+        self.layout_state.mute_target = Some(target);
     }
 
     fn mute_action(&self, title: &'static str, target: MuteTarget, cx: &Context<Self>) -> AnyElement {

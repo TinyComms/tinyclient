@@ -2294,11 +2294,13 @@ impl Store {
     }
 
     /// Cached unread messages for a conversation (oldest first), used by All Unreads for networks
-    /// without a live per-channel fetch or while offline (#606).
+    /// without a live per-channel fetch or while offline (#606). When the read marker is not
+    /// among the cached messages, the newest `unread` from others stand in: anything older was read.
     pub fn unread_messages(
         &self,
         conversation: &Key,
         last_read: &str,
+        unread: u32,
         limit: u32,
         now: i64,
     ) -> rusqlite::Result<Vec<Message>> {
@@ -2316,11 +2318,14 @@ impl Store {
             )?
             .collect::<rusqlite::Result<_>>()?;
         messages.reverse();
-        if !last_read.is_empty() {
-            if let Some(pos) = messages.iter().position(|m| m.id == last_read) {
-                messages = messages.split_off(pos + 1);
-            } else if last_read.contains('.') && last_read.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                messages.retain(|m| m.id.as_str() > last_read);
+        if let Some(pos) = messages.iter().position(|m| m.id == last_read) {
+            messages = messages.split_off(pos + 1);
+        } else if last_read.contains('.') && last_read.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            messages.retain(|m| m.id.as_str() > last_read);
+        } else {
+            let first = messages.iter().enumerate().rev().filter(|(_, m)| !m.outgoing).nth(unread.max(1) as usize - 1);
+            if let Some((pos, _)) = first {
+                messages = messages.split_off(pos);
             }
         }
         Ok(messages)
@@ -7079,6 +7084,21 @@ mod tests {
     /// middle of three messages counts it and the newer one, and puts the marker on the oldest:
     /// the order the window lists them in. By text the middle one has the smallest id, which
     /// left nothing before it and put all three after it.
+    #[test]
+    fn unread_messages_without_a_cached_marker_are_the_newest_unread_and_nothing_older() {
+        let (mut store, key) = store();
+        for (at, (id, outgoing)) in [("a", false), ("b", false), ("c", true), ("d", false), ("e", false)].into_iter().enumerate() {
+            store.ingest(&key, &Message { outgoing, ..said(id, "said", 10 + at as i64) }, false).unwrap();
+        }
+        let ids = |last_read: &str, unread: u32| -> Vec<String> {
+            store.unread_messages(&key, last_read, unread, 50, 100).unwrap().into_iter().map(|m| m.id).collect()
+        };
+        assert_eq!(ids("d", 1), ["e"]);
+        assert_eq!(ids("long-gone", 2), ["d", "e"]);
+        assert_eq!(ids("", 1), ["e"]);
+        assert_eq!(ids("", 9), ["a", "b", "c", "d", "e"]);
+    }
+
     #[test]
     fn marking_unread_from_a_uuid_message_goes_by_time_not_by_the_ids_text() {
         let (mut store, key) = store();

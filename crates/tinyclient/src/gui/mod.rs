@@ -8,6 +8,7 @@ mod anim;
 mod app;
 mod attention;
 mod assets;
+mod catch_up;
 mod autostart;
 // `pub(crate)` so the mobile layer can reach the call's platform hooks (`call::phone::hooks`).
 pub(crate) mod call;
@@ -925,7 +926,7 @@ gpui::actions!(
         AttachFile, CloseWindow, SearchConversation, SearchEverywhere, BiggerText, SmallerText,
         ActualSize, FullScreen, MarkUnread, MarkSpaceRead, ShowDetails, Star, Mute, StartCall,
         OpenInNetwork, CopyLink, Minimize, Zoom, ShowWindow, KeyboardShortcuts, ReleaseNotes,
-        CopyDiagnostics, ReportProblem, ShowLogs
+        CopyDiagnostics, ReportProblem, ShowLogs, CatchUp
     ]
 );
 
@@ -969,6 +970,7 @@ impl Shell {
     /// The window's keys, on its root so they work wherever focus is. A text field's own keys
     /// win while it has focus.
     fn keys(&self, root: Div, cx: &mut Context<Self>) -> Div {
+        self.catch_up_frame(cx);
         components::dialog_scope(cx);
         macro_rules! places {
             ($root:expr, $($action:ty => $index:expr),*) => {
@@ -997,6 +999,8 @@ impl Shell {
                 this.people_state.hub().watch_input(cx);
             }))
             .on_key_down(cx.listener(Self::typed))
+            .on_key_down(cx.listener(Self::catch_up_typed))
+            .on_action(cx.listener(|this, _: &CatchUp, window, cx| this.open_catch_up(window, cx)))
             .on_key_down(cx.listener(Self::page_sidebar))
             .on_action(cx.listener(|this, _: &CloseRight, window, cx| this.close_right(Some(window), cx)))
             .on_action(cx.listener(|this, _: &ShowDetails, _, cx| this.toggle_details(cx)))
@@ -1004,7 +1008,7 @@ impl Shell {
             .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.search_everywhere(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTop, window, cx| {
                 // With no layer to close, Escape belongs to the conversation.
-                if !this.close_top(window, cx) {
+                if !this.catch_up_escape(cx) && !this.close_top(window, cx) {
                     cx.propagate();
                 }
             }))
@@ -1017,7 +1021,7 @@ impl Shell {
                     cx.propagate();
                     return;
                 }
-                if !this.first_run_key("down", cx) {
+                if !this.first_run_key("down", cx) && !this.catch_up_key("down", window, cx) {
                     this.move_cursor(true, cx);
                 }
             }))
@@ -1026,7 +1030,7 @@ impl Shell {
                     cx.propagate();
                     return;
                 }
-                if !this.first_run_key("up", cx) {
+                if !this.first_run_key("up", cx) && !this.catch_up_key("up", window, cx) {
                     this.move_cursor(false, cx);
                 }
             }))
@@ -1035,7 +1039,7 @@ impl Shell {
                     cx.propagate();
                     return;
                 }
-                if !this.first_run_key("enter", cx) {
+                if !this.first_run_key("enter", cx) && !this.catch_up_key("enter", window, cx) {
                     this.open_cursor(window, cx);
                 }
             }))
@@ -1054,10 +1058,14 @@ impl Shell {
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
             .on_action(cx.listener(|_, _: &Zoom, window, _| window.zoom_window()))
             .on_action(cx.listener(|this, _: &CopyDiagnostics, _, cx| this.copy_diagnostics(cx)))
-            .when_some(self.snapshot.as_ref().and_then(|s| s.open.as_ref()), |root, open| {
-                let (key, starred) = (open.key.clone(), open.starred);
-                root.on_action(cx.listener(move |this, _: &Star, _, cx| this.star(key.clone(), !starred, cx)))
+            // Only what the open conversation allows, so the menu bar greys out the rest.
+            .when(self.can_here("star"), |root| root.on_action(cx.listener(|this, _: &Star, window, cx| this.act_here("star", window, cx))))
+            .when(self.can_here("conversation-mute"), |root| {
+                root.on_action(cx.listener(|this, _: &Mute, window, cx| this.act_here("conversation-mute", window, cx)))
             })
+            .when(self.can_here("start-call"), |root| root.on_action(cx.listener(|this, _: &StartCall, window, cx| this.act_here("start-call", window, cx))))
+            .when(self.can_here("open-in"), |root| root.on_action(cx.listener(|this, _: &OpenInNetwork, window, cx| this.act_here("open-in", window, cx))))
+            .when(self.can_here("copy-link"), |root| root.on_action(cx.listener(|this, _: &CopyLink, window, cx| this.act_here("copy-link", window, cx))))
     }
 }
 
@@ -1192,6 +1200,9 @@ pub(crate) fn dispatch_binding(id: &str, window: &mut gpui::Window, cx: &mut App
         "minimize" => go!(Minimize),
         "shortcuts-page" => go!(KeyboardShortcuts),
         "show-logs" => go!(ShowLogs),
+        "catch-up" => go!(CatchUp),
+        "mark-unread" => go!(MarkUnread),
+        "copy-link" => go!(CopyLink),
         "hide" => go!(Hide),
         "hide-others" => go!(HideOthers),
         "mute" | "toggle-mute" => go!(call::ToggleMute),
@@ -1233,7 +1244,8 @@ pub(crate) fn dispatch_binding(id: &str, window: &mut gpui::Window, cx: &mut App
 /// `--state starting|keychain|denied|reconnecting|failed` (a window state, forced),
 /// `--crash-toast` (the toast after a crash relaunch), `--menu row-right|row-bottom` (the row
 /// menu opened at the window's edges), `--text-step N`, `--mark-all` (marks the inbox read,
-/// then waits so the shot shows the cleared list), `--start-chatd` (let the shot start
+/// then waits so the shot shows the cleared list), `--catch-up 2,reply` (Catch up two conversations
+/// down with the reply field open; also `later`, `done`, `all`, `last`, `loading`), `--start-chatd` (let the shot start
 /// chatd when it is not running; off by default so a shot leaves no process behind),
 /// `--autoplay always|hover|never` (when GIFs play), `--frames N` (N frames 150 ms apart, as
 /// `out-1.png` …, to see moving pictures move). On a Tiny server (`--mode tiny`): `--tiny-room
@@ -1615,6 +1627,10 @@ mod shot {
             }
             for _ in 0..flag("--back").and_then(|n| n.parse::<usize>().ok()).unwrap_or(0) {
                 let _ = window.update(cx, |shell, _, cx| shell.travel(true, cx));
+                cx.background_executor().timer(settle).await;
+            }
+            if let Some(state) = flag("--catch-up") {
+                let _ = window.update(cx, |shell, window, cx| shell.catch_up_shot(&state, window, cx));
                 cx.background_executor().timer(settle).await;
             }
             // `--settle 4000` waits that long more before the picture: for steps that take time

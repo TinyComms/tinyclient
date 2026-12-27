@@ -308,6 +308,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     key("View", "Inbox", "⌘1"),
     key("View", "People", "⌘2"),
     key("View", "Quick Switcher", "⌘K"),
+    key("View", "Catch up", "⌘J"),
     key("View", "Hide Sidebar", "⌘\\"),
     key("View", "Close Right Pane", "⌘."),
     key("View", "Bigger Text", "⌘+"),

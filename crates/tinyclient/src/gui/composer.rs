@@ -4456,7 +4456,7 @@ impl Composer {
         self.input.update(cx, |input, cx| input.insert(text, cx));
     }
 
-    fn can_type(&self) -> bool {
+    pub(in crate::gui) fn can_type(&self) -> bool {
         self.target.as_ref().is_some_and(|target| self.locked_for(target).is_none())
     }
 
@@ -8471,7 +8471,11 @@ impl Shell {
 
     /// Starts a message's 60 s wait for its network. False when too much is waiting already.
     fn hold_send(&mut self, held: Held, cx: &mut Context<Self>) -> bool {
+        let conversation = held.conversation.clone();
         let taken = self.composer_state.hold.hold(held, Instant::now());
+        if taken {
+            self.catch_up_sent(&conversation, cx);
+        }
         // chatd refused it a moment ago, but the link may have come back since.
         self.composer_links_changed(cx);
         taken
@@ -8633,6 +8637,7 @@ impl Shell {
         if let Some(message) = message {
             self.conversation_note_sent(conversation, message, cx);
         }
+        self.catch_up_sent(conversation, cx);
         cx.notify();
     }
 

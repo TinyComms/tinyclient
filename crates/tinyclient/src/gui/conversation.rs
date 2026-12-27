@@ -6,6 +6,7 @@
 //! the pictures). A thread is a second, dense `Pane` in the right pane.
 
 mod actions;
+pub(super) use actions::RemindIn;
 pub(super) use actions::message_edit_allowed;
 mod busy;
 pub(super) mod draw;
@@ -24,7 +25,7 @@ mod rows;
 mod shot;
 mod popout;
 mod side;
-mod text;
+pub(in crate::gui) mod text;
 mod text_preview;
 pub(super) mod tokens;
 mod video;

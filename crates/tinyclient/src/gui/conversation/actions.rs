@@ -175,9 +175,9 @@ pub enum RemindIn {
 }
 
 impl RemindIn {
-    const CHOICES: [RemindIn; 4] = [RemindIn::Minutes20, RemindIn::Hour1, RemindIn::Hours3, RemindIn::Tomorrow];
+    pub(in crate::gui) const CHOICES: [RemindIn; 4] = [RemindIn::Minutes20, RemindIn::Hour1, RemindIn::Hours3, RemindIn::Tomorrow];
 
-    fn label(self) -> &'static str {
+    pub(in crate::gui) fn label(self) -> &'static str {
         match self {
             RemindIn::Minutes20 => "In 20 minutes",
             RemindIn::Hour1 => "In 1 hour",
@@ -189,7 +189,7 @@ impl RemindIn {
 
     /// The unix second this fires at, `now` being the current one. `None` to cancel (or when
     /// tomorrow morning cannot be worked out).
-    fn at(self, now: i64) -> Option<i64> {
+    pub(in crate::gui) fn at(self, now: i64) -> Option<i64> {
         match self {
             RemindIn::Minutes20 => Some(now.saturating_add(20 * 60)),
             RemindIn::Hour1 => Some(now.saturating_add(3600)),
