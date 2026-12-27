@@ -517,7 +517,9 @@ impl WindowsWindow {
         let display = if let Some(display_id) = params.display_id {
             WindowsDisplay::new(display_id)
         } else {
-            None
+            // tinyclient: a saved place on another monitor is that monitor's, not a default window
+            // on the primary one.
+            WindowsDisplay::containing(params.bounds)
         }
         .or_else(WindowsDisplay::primary_monitor)
         .context("failed to find any monitor")?;
