@@ -1340,7 +1340,7 @@ impl Shell {
         } else {
             let (now, marks) = (crate::view::now(), self.marks_shown());
             let rows = recent.iter().map(|c| self.home_conversation("people-recent", c, network_home::Shown { mark: marks, one_place: false, place: c.space_title.clone(), time: row_time(now, c.updated) }, cx));
-            network_home::page("people-home", network_home::column().pt(px(16.)).child(network_home::section("Where you left off", None).children(rows)))
+            network_home::page("people-home", network_home::column().pt(px(16.)).child(network_home::section("Where you left off").children(rows)))
         };
         Some(div().size_full().flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(body)))
     }

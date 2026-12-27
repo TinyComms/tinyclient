@@ -1,10 +1,11 @@
 //! The pane on a Tiny server: one top bar across it, then the home or the channel on show. The People
 //! drawer at its right is mounted by the window's layout, not here (`tiny_members_drawer`).
 
-use super::{Modal, Page};
+use super::{look, Modal, Page};
 use crate::gui::chrome::{self, End};
-use crate::gui::components::{badge_for, glyph, icon_button, pane_title, segment_compact, segmented, tip};
+use crate::gui::components::{glyph, icon_button, pane_title, tip, BadgeLook};
 use crate::gui::layout::{drags_window, RAIL_WIDTH, TOP_BAR};
+use crate::gui::network_home as parts;
 use crate::gui::phone::tokens;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
@@ -14,6 +15,22 @@ use gpui::{div, prelude::*, px, Context, Div, MouseButton, Window};
 /// Never forced when the user explicitly hid the sidebar or when the pane is narrower than 580 px.
 pub(in crate::gui) fn inline_directory_shown(beside: bool, phone: bool, sidebar_hidden: bool, width: f32) -> bool {
     !beside && !phone && !sidebar_hidden && width >= 580.
+}
+
+/// The channel list inside the pane, in a window too narrow for the sidebar.
+const INLINE: f32 = 260.;
+
+fn inline_column(head: Div, list: impl IntoElement) -> Div {
+    div()
+        .w(px(INLINE))
+        .h_full()
+        .flex_none()
+        .rounded_l(px(theme::R_SHEET))
+        .flex()
+        .flex_col()
+        .bg(theme::sidebar())
+        .child(head)
+        .child(div().flex_1().min_h_0().child(list))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -69,52 +86,40 @@ impl Shell {
             .pr(px(4.))
             .flex()
             .items_center()
-            .gap(px(4.))
-            .when(self.phone_state.rail_hidden, |bar| bar.child(self.phone_rail_button(cx)))
+            .when(self.phone_state.rail_hidden, |bar| bar.pl(px(2.)).gap(px(4.)).child(self.phone_rail_button(cx)))
             .child(self.tiny_header(cx))
-            .child(
-                icon_button("tiny-members-toggle", "icons/users.svg", false)
-                    .size(px(tokens::TOUCH))
-                    .aria_label("Show people")
-                    .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx))),
-            );
-        let mut tabs = segmented().mx(px(8.)).mb(px(8.)).h(px(tokens::TOUCH + 4.));
+            .child(self.tiny_phone_compose(cx))
+            .child(look::icon_button("tiny-members-toggle", "icons/users.svg", "Show people", false).on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx))));
+        let mut tabs = parts::tabs("tiny-phone-tabs").mx(px(tokens::GUTTER - parts::TAB_PAD));
         for (target, id, label) in [
             (PhoneTab::Channels, "tiny-tab-channels", "Channels"),
             (PhoneTab::Messages, "tiny-tab-messages", "Messages"),
             (PhoneTab::Home, "tiny-tab-home", "Home"),
         ] {
-            let badge = (target == PhoneTab::Messages).then(|| badge_for(super::messages::waiting(&self.tiny_chats()))).flatten();
+            let waits = if target == PhoneTab::Messages { super::messages::waiting(&self.tiny_chats()) } else { BadgeLook::None };
             let mut said = label.to_owned();
-            if badge.is_some() {
+            if waits != BadgeLook::None {
                 said.push_str(", unread");
             }
             if target == tab {
                 said.push_str(", selected");
             }
-            tabs = tabs.child(
-                segment_compact(id, label, target == tab)
-                    .role(gpui::Role::Button)
-                    .aria_label(said)
-                    // Room goes by the word's length: the count beside Messages fits at every text size.
-                    .flex_auto()
-                    .gap(px(6.))
-                    .children(badge)
-                    .h(px(tokens::TOUCH))
-                    .type_ui()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tiny_state.phone_tab = target;
-                        this.tiny_clear_find(cx);
-                        cx.notify();
-                    })),
-            );
+            let count = match waits {
+                BadgeLook::Count(count) => Some(div().font_weight(theme::REGULAR).child(count.to_string())),
+                waits => look::badge(waits),
+            };
+            tabs = tabs.child(parts::tab(id, label, target == tab).aria_label(said).children(count).on_click(cx.listener(move |this, _, _, cx| {
+                this.tiny_state.phone_tab = target;
+                this.tiny_clear_find(cx);
+                cx.notify();
+            })));
         }
         let found = (tab != PhoneTab::Home).then(|| self.tiny_phone_found(page, cx)).flatten();
         let body = match (found, tab) {
             (Some(found), _) => found,
             (None, PhoneTab::Channels) => self.tiny_directory(cx),
             (None, PhoneTab::Messages) => self.tiny_phone_messages(page, cx),
-            (None, PhoneTab::Home) => self.tiny_home(page, window, cx),
+            (None, PhoneTab::Home) => self.tiny_home(page, 0., cx),
         };
         div()
             .size_full()
@@ -124,7 +129,7 @@ impl Shell {
             .child(tabs)
             .when(tab != PhoneTab::Home, |column| column.child(self.tiny_phone_find(window, cx)))
             .children(super::settings::passkeys::migration_banner(self, page, cx))
-            .child(div().flex_1().min_h_0().when(tab == PhoneTab::Home, |el| el.bg(theme::canvas())).child(body))
+            .child(div().flex_1().min_h_0().child(body))
     }
 
     /// `beside`: the sidebar is in the row with the pane. Without it (a narrow window), the
@@ -173,85 +178,90 @@ impl Shell {
         let end_pad = chrome::end_pad(End::Conversation, 12.);
         let header_usable = (width - end_pad).max(0.);
 
-        let title = match room {
-            Some(room) => {
-                // The sidebar beside the pane already names the server, so the crumb to it is a
-                // small icon; only a pane without its sidebar spells the name out.
-                let home = if phone {
-                    icon_button("tiny-crumb-home", "icons/chevron-left.svg", false).size(px(tokens::TOUCH)).aria_label("Back to server")
-                } else if beside {
-                    icon_button("tiny-crumb-home", "icons/server.svg", false).size(px(28.)).tooltip(tip(format!("Back to {} home", page.name), None))
-                } else {
-                    div()
-                        .id("tiny-crumb-home")
-                        .flex_initial()
-                        .min_w(px(48.))
-                        .h(px(28.))
-                        .px(px(6.))
-                        .ml(px(-6.))
-                        .rounded(px(theme::R_CONTROL))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::hover()))
-                        .tooltip(tip("Server home", None))
-                        .child(div().min_w_0().max_w(px(160.)).truncate().type_ui().text_color(theme::text_soft()).child(page.name.clone()))
-                };
-                let room_security = self
-                    .tiny_call()
-                    .filter(|call| call.conversation.id == room.id && call.state == protocol::CallState::Joined)
-                    .and_then(|call| self.call_security_in(&call, crate::gui::call::security::Place::TopBar, Some(window), cx));
+        let people = self.tiny_drawer_visible(window);
+        let Some(room) = room else {
+            // The home's name is over the page itself, not on a strip of the window.
+            let drawer = if people { super::members::MEMBERS_WIDTH } else { 0. };
+            let pane = width - drawer - if inline_directory { INLINE } else { 0. } - theme::SHEET_GAP;
+            let home = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                // A narrow window has no sheet under the pane.
+                .when(!beside, |home| home.rounded_l(px(theme::R_SHEET)).bg(theme::pane()))
+                .child(self.tiny_home_head(&page, pane, people, window, cx))
+                .children(super::settings::passkeys::migration_banner(self, &page, cx))
+                .child(div().flex_1().min_h_0().child(self.tiny_home(&page, pane, cx)));
+            let directory = inline_directory.then(|| inline_column(div().flex_none().p(px(8.)).pl(px(16.)).flex().child(self.tiny_header(cx)), self.tiny_directory(cx)));
+            return div().size_full().flex().children(directory).child(home);
+        };
+        let title = {
+            // The sidebar beside the pane already names the server, so the crumb to it is a
+            // small icon; only a pane without its sidebar spells the name out.
+            let home = if phone {
+                icon_button("tiny-crumb-home", "icons/chevron-left.svg", false).size(px(tokens::TOUCH)).aria_label("Back to server")
+            } else if beside {
+                icon_button("tiny-crumb-home", "icons/server.svg", false).size(px(28.)).tooltip(tip(format!("Back to {} home", page.name), None))
+            } else {
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .id("tiny-crumb-home")
+                    .flex_initial()
+                    .min_w(px(48.))
+                    .h(px(28.))
+                    .px(px(6.))
+                    .ml(px(-6.))
+                    .rounded(px(theme::R_CONTROL))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(
-                        home.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if phone {
-                                    this.tiny_phone_server_back(cx);
-                                } else {
-                                    this.tiny_pick_channel(None, cx);
-                                }
-                            })),
-                    )
-                    .when(!phone, |row| row
-                        .child(div().flex_none().child(glyph("icons/chevron-right.svg", 14., theme::text_faint())))
-                        .child(div().flex_none().child(glyph("icons/volume-2.svg", 18., if page.mine == Some(room.id.as_str()) { theme::positive() } else { theme::text_soft() }))))
-                    .child(div().flex_initial().min_w(px(if phone { 0. } else { 64. })).max_w(px(240.)).truncate().type_title().text_color(theme::text()).child(room.name.clone()))
-                    .when(header_usable >= 560., |row| row.child(self.tiny_channel_facts(&page, room, cx)))
-                    .children(room_security)
-            }
-            None => div()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .tooltip(tip("Server home", None))
+                    .child(div().min_w_0().max_w(px(160.)).truncate().type_ui().text_color(theme::text_soft()).child(page.name.clone()))
+            };
+            let room_security = self
+                .tiny_call()
+                .filter(|call| call.conversation.id == room.id && call.state == protocol::CallState::Joined)
+                .and_then(|call| self.call_security_in(&call, crate::gui::call::security::Place::TopBar, Some(window), cx));
+            div()
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().flex_none().child(glyph("icons/server.svg", 18., theme::text_soft())))
-                .child(div().min_w_0().truncate().type_title().text_color(theme::text()).child(page.name.clone()))
-                .child(div().flex_none().type_ui().text_color(theme::text_faint()).child("Home")),
+                .child(
+                    home.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if phone {
+                                this.tiny_phone_server_back(cx);
+                            } else {
+                                this.tiny_pick_channel(None, cx);
+                            }
+                        })),
+                )
+                .when(!phone, |row| row
+                    .child(div().flex_none().child(glyph("icons/chevron-right.svg", 14., theme::text_faint())))
+                    .child(div().flex_none().child(glyph("icons/volume-2.svg", 18., if page.mine == Some(room.id.as_str()) { theme::positive() } else { theme::text_soft() }))))
+                .child(div().flex_initial().min_w(px(if phone { 0. } else { 64. })).max_w(px(240.)).truncate().type_title().text_color(theme::text()).child(room.name.clone()))
+                .when(header_usable >= 560., |row| row.child(self.tiny_channel_facts(&page, room, cx)))
+                .children(room_security)
         };
-        let people = self.tiny_drawer_visible(window);
         let toggle = icon_button("tiny-members-toggle", "icons/users.svg", people)
             .when(phone, |button| button.size(px(tokens::TOUCH)).aria_label("Show people"))
             .tooltip(tip(if people { "Hide people" } else { "Show people" }, None))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.tiny_toggle_drawer(Some(window), cx)));
-        // The home has its own Invite button.
-        let invite = (page.may.invite && room.is_some()).then(|| {
+        let invite = page.may.invite.then(|| {
             icon_button("tiny-invite", "icons/user-plus.svg", false)
                 .when(phone, |button| button.size(px(tokens::TOUCH)).aria_label("Invite people"))
                 .tooltip(tip("Invite people", None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.tiny_open_modal(Modal::Invite, window, cx)))
         });
-        let copy_link = room.map(|room| {
+        let copy_link = {
             let link = protocol::room_link(&page.community.origin, &room.id)
                 .unwrap_or_else(|| format!("tinyclient://room?server={}&id={}", protocol::join_host(&page.community.origin), room.id));
             icon_button("tiny-copy-channel-link", "icons/link.svg", false)
@@ -259,7 +269,7 @@ impl Shell {
                 .tooltip(tip("Copy channel link", None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| this.tiny_copy(link.clone(), "Channel link copied", cx)))
-        });
+        };
         // The window's own buttons sit over this strip's right end: a hairline keeps Members off them.
         let window_buttons = end_pad > 12.;
         let bar = drags_window(div())
@@ -277,16 +287,10 @@ impl Shell {
             // A phone has no sidebar to hide and goes back with its own gesture.
             .when(!phone, |bar| bar.child(self.strip_controls(window, cx)))
             .child(title)
-            .child(div().flex_none().flex().items_center().gap(px(4.)).children(copy_link).children(invite).child(toggle))
+            .child(div().flex_none().flex().items_center().gap(px(4.)).child(copy_link).children(invite).child(toggle))
             .when(window_buttons, |bar| bar.child(div().flex_none().w(px(1.)).h(px(16.)).bg(theme::hairline())));
-        let room_popover = room.and_then(|room| {
-            let call = self.tiny_call().filter(|call| call.conversation.id == room.id)?;
-            self.call_view_popover_layer(&call, window, cx)
-        });
-        let main = match room {
-            Some(room) => self.tiny_channel(&page, room, cx),
-            None => self.tiny_home(&page, window, cx),
-        };
+        let room_popover = self.tiny_call().filter(|call| call.conversation.id == room.id).and_then(|call| self.call_view_popover_layer(&call, window, cx));
+        let main = self.tiny_channel(&page, room, cx);
         let passkey_banner = super::settings::passkeys::migration_banner(self, &page, cx);
         div()
             .size_full()
@@ -299,7 +303,7 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .when(inline_directory, |row| row.child(div().w(px(260.)).h_full().flex_none().flex().flex_col().bg(theme::sidebar()).border_r_1().border_color(theme::hairline()).child(self.tiny_directory(cx))))
+                    .when(inline_directory, |row| row.child(inline_column(div(), self.tiny_directory(cx))))
                     .child(div().flex_1().min_w_0().h_full().child(main)),
             )
             .children(room_popover)

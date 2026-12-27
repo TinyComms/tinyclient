@@ -23,6 +23,7 @@ pub(super) mod feed;
 mod home;
 mod layer;
 mod loading;
+mod look;
 pub(in crate::gui) mod members;
 mod menus;
 mod messages;
@@ -358,7 +359,7 @@ impl State {
         let topic_input = cx.new(|cx| TextInput::new("Topic (optional)", cx));
         let label_input = cx.new(|cx| TextInput::new("Who it's for (optional)", cx));
         let reason_input = cx.new(|cx| TextInput::new("Reason (optional, goes in the audit log)", cx));
-        let search_input = cx.new(|cx| TextInput::new("Search DMs & members", cx));
+        let search_input = cx.new(|cx| TextInput::new("Find someone", cx));
         let find_input = cx.new(|cx| TextInput::new("Find", cx));
         let new_direct_input = cx.new(|cx| TextInput::new("Search members", cx));
         for input in [&name_input, &topic_input] {
@@ -590,6 +591,8 @@ pub(in crate::gui) struct Page<'a> {
     /// The server's audio is up: a join is a call with sound.
     pub audio: bool,
     pub name: String,
+    /// The server's picture as its network's list has it, for a server that sends none here.
+    pub space_icon: Option<std::path::PathBuf>,
 }
 
 impl Page<'_> {
@@ -602,7 +605,7 @@ impl Page<'_> {
     }
 
     pub fn icon(&self) -> Option<std::path::PathBuf> {
-        self.community.server.as_ref().map(|server| server.icon_path.clone()).filter(|path| !path.is_empty()).map(std::path::PathBuf::from)
+        self.community.server.as_ref().map(|server| server.icon_path.clone()).filter(|path| !path.is_empty()).map(std::path::PathBuf::from).or_else(|| self.space_icon.clone())
     }
 
     /// Their picture on disk, once chatd has fetched it.
@@ -810,6 +813,7 @@ impl Shell {
             mine,
             audio: community.media == "up",
             name: model::server_name(community, &account_name),
+            space_icon: self.spaces.iter().find(|space| space.key.id == "server" && space.key.account() == *account).and_then(|space| self.media_path(&space.key, space.icon.as_ref())),
         })
     }
 

@@ -1134,6 +1134,8 @@ fn premier() -> protocol::TinyCommunity {
             "ana" | "leila" | "sofia" => vec!["role-regular".into()],
             _ => Vec::new(),
         },
+        // The timeout in the audit log still runs.
+        timeout_until: (user_id == "jonas").then(|| stamp(now() + 45 * 60)),
         avatar_path: if user_id == ME { photo("avatar-robin-vale.jpg") } else { who(user_id).and_then(|who| who.photo).map(photo).unwrap_or_default() },
         ..Default::default()
     };
@@ -1184,7 +1186,7 @@ fn premier() -> protocol::TinyCommunity {
                 protocol::TinyAudit { detail: r#"{"added":["role-regular"],"removed":["role-rookie"]}"#.into(), ..row(11, Some(halvard), "member.roles", ana, 55) },
                 protocol::TinyAudit {
                     reason: "Shouting over the music".into(),
-                    detail: format!(r#"{{"until":"{}"}}"#, stamp(now() - 90 * 60 + 3_600)),
+                    detail: format!(r#"{{"until":"{}"}}"#, stamp(now() + 45 * 60)),
                     ..row(2, Some((ME, ME_NAME)), "member.timeout", jonas, 90)
                 },
                 protocol::TinyAudit { detail: r#"{"id":"c-news","role_id":"role-regular","allow":2,"deny":0}"#.into(), ..row(10, Some(halvard), "channel.override", halvard, 130) },

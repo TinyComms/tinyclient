@@ -5,16 +5,15 @@
 //! their role's colour, a role in its own, and all of them open what they name.
 
 use super::layer::Near;
-use super::model;
+use super::{look, model};
 use super::settings::Page as SettingsPage;
 use super::Page;
-use crate::gui::components::{glyph, Avatar};
+use crate::gui::components::glyph;
 use crate::gui::phone;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use palette::IntoColor;
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, ElementId, HighlightStyle, InteractiveText, Rgba, SharedString, StyledText, Window};
-use protocol::TinyCommunity;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -97,15 +96,93 @@ pub(super) fn plain(said: &str) -> String {
     bits(said).into_iter().map(|bit| match bit { Bit::Words(words) => words, Bit::Name { name, .. } => name }).collect()
 }
 
+/// The sentence as said to `me`: "You timed out Jonas", "Halvard moved you to lounge", "Mara
+/// changed your roles".
+pub(super) fn to(me: &str, said: &str) -> String {
+    let mut out = String::new();
+    let mut owned = false;
+    for bit in bits(said) {
+        match bit {
+            Bit::Name { what: What::Person, id, .. } if id == me && !me.is_empty() => {
+                // Whether what follows is mine is known once it is read: the mark is closed there.
+                owned = true;
+                continue;
+            }
+            Bit::Words(words) if owned => {
+                let (you, rest) = match words.strip_prefix("'s") {
+                    Some(rest) => ("your", rest),
+                    None => ("you", words.as_str()),
+                };
+                let begins = out.is_empty();
+                push_me(&mut out, me, you);
+                // "You changed your picture"; what someone typed, in quotes, stays as it is.
+                out.push_str(&if begins && !rest.contains('“') { rest.replace(" their ", " your ") } else { rest.to_owned() });
+            }
+            Bit::Words(words) => out.push_str(&words),
+            Bit::Name { what, id, name } => {
+                if owned {
+                    push_me(&mut out, me, "you");
+                }
+                out.push_str(&match what {
+                    What::Person => person(&id, &name),
+                    What::Role => role(&id, &name),
+                    What::Chat => mark('c', &id, &name),
+                    What::Room => room(&id, &name),
+                });
+            }
+        }
+        owned = false;
+    }
+    if owned {
+        push_me(&mut out, me, "you");
+    }
+    out
+}
+
+fn push_me(out: &mut String, me: &str, word: &str) {
+    let word = if out.is_empty() { format!("Y{}", &word[1..]) } else { word.to_owned() };
+    out.push_str(&person(me, &word));
+}
+
 /// What a name is drawn in: a person in their role's colour and a role in its own, as the People
 /// list has them, anything else in the page's own ink.
-fn ink(community: &TinyCommunity, what: What, id: &str, surface: Rgba) -> Rgba {
-    let color = match what {
-        What::Person => community.member(id).and_then(|member| model::color_of(community, member)),
-        What::Role => community.roles.iter().find(|role| role.id == id).and_then(|role| role.color.as_deref().and_then(model::hex)),
+fn ink(page: &Page, what: What, id: &str, surface: Rgba) -> Rgba {
+    match what {
+        What::Person => look::ink(page, id, surface),
+        What::Role => page.community.roles.iter().find(|role| role.id == id).and_then(|role| role.color.as_deref().and_then(model::hex)).map(|color| theme::role_color_on(color, surface, 4.5)),
         What::Chat | What::Room => None,
-    };
-    color.map_or_else(theme::text, |color| theme::role_color_on(color, surface, 4.5))
+    }
+    .unwrap_or_else(theme::text)
+}
+
+/// The sentence with each name in its own ink, what each name that opens something is of, and
+/// where in the text it stands.
+pub(super) fn styled(page: &Page, said: &str, surface: Rgba) -> (StyledText, Vec<(What, String)>, Vec<Range<usize>>) {
+    let mut text = String::new();
+    let mut looks: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut links: Vec<(What, String)> = Vec::new();
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for bit in bits(said) {
+        let start = text.len();
+        match bit {
+            Bit::Words(words) => text.push_str(&words),
+            Bit::Name { what, id, name } => {
+                if what == What::Role {
+                    // Its dot, as over its people in the drawer: a role beside a person of that role is not more of their name.
+                    // Its dot never stands alone at a line's end.
+                    text.push_str("●\u{A0}");
+                }
+                text.push_str(&name);
+                let span = start..text.len();
+                looks.push((span.clone(), HighlightStyle { color: Some(ink(page, what, &id, surface).into_color()), font_weight: Some(theme::SEMIBOLD), ..HighlightStyle::default() }));
+                if opens(page, what, &id) {
+                    links.push((what, id));
+                    spans.push(span);
+                }
+            }
+        }
+    }
+    (StyledText::new(SharedString::from(text)).with_highlights(looks), links, spans)
 }
 
 /// Whether what is named is still here to be opened.
@@ -122,31 +199,12 @@ impl Shell {
     /// The sentence, each name in its own ink and open to a click. On a phone the row it is in is
     /// the one target: a name is too small for a finger.
     pub(super) fn tiny_said(&self, id: impl Into<ElementId>, page: &Page, said: &str, surface: Rgba, cx: &mut Context<Self>) -> AnyElement {
-        let mut text = String::new();
-        let mut looks: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-        let mut links: Vec<(What, String)> = Vec::new();
-        let mut spans: Vec<Range<usize>> = Vec::new();
-        for bit in bits(said) {
-            let start = text.len();
-            match bit {
-                Bit::Words(words) => text.push_str(&words),
-                Bit::Name { what, id, name } => {
-                    if what == What::Role {
-                        // Its dot, as over its people in the drawer: a role beside a person of that role is not more of their name.
-                        text.push_str("● ");
-                    }
-                    text.push_str(&name);
-                    let span = start..text.len();
-                    looks.push((span.clone(), HighlightStyle { color: Some(ink(page.community, what, &id, surface).into_color()), font_weight: Some(theme::MEDIUM), ..HighlightStyle::default() }));
-                    if opens(page, what, &id) {
-                        links.push((what, id));
-                        spans.push(span);
-                    }
-                }
-            }
-        }
-        let styled = StyledText::new(SharedString::from(text)).with_highlights(looks);
-        let line = div().min_w_0().whitespace_normal().type_ui().text_color(theme::text_soft());
+        self.tiny_said_in(div().min_w_0().whitespace_normal().type_ui().text_color(theme::text_soft()), id, page, said, surface, cx)
+    }
+
+    /// [`Shell::tiny_said`] in a `line` of the caller's: its size, its ink, and whether it wraps.
+    pub(super) fn tiny_said_in(&self, line: Div, id: impl Into<ElementId>, page: &Page, said: &str, surface: Rgba, cx: &mut Context<Self>) -> AnyElement {
+        let (styled, links, spans) = styled(page, said, surface);
         if links.is_empty() || phone::active() {
             return line.child(styled).into_any_element();
         }
@@ -211,24 +269,28 @@ impl Shell {
     }
 }
 
-/// What leads a row of the log: the face of who did it with the act's glyph at its corner, or the
+/// What leads a row of the log: the face of who did it, and over it who it was done to. The act's
 /// glyph alone where the server did it or nobody is named.
 pub(super) fn lead(page: &Page, said: &str, (icon, tone): (&'static str, Rgba), surface: Rgba) -> Div {
-    let size = theme::row_avatar();
-    let Some(Bit::Name { what: What::Person, id, name }) = bits(said).into_iter().next() else {
-        return div().size(px(size)).flex_none().rounded_full().bg(theme::hover()).flex().items_center().justify_center().child(glyph(icon, 16., tone));
+    // Two of them are as wide as one face of the rows around, and end where it does.
+    let box_size = theme::row_avatar();
+    let face = (box_size * 0.7).round();
+    let mut people: Vec<look::Face> = Vec::new();
+    for bit in bits(said) {
+        if let Bit::Name { what: What::Person, id, name } = bit {
+            // The page knows my name where the sentence says "You".
+            let name = page.community.member(&id).map_or(name, model::name_of);
+            if people.len() < 2 && people.iter().all(|(key, ..)| key.id != id) {
+                people.push((page.key(&id), name, page.picture(&id)));
+            }
+        }
+    }
+    let faces = if people.is_empty() {
+        div().size(px(face)).rounded_full().bg(theme::hover()).flex().items_center().justify_center().child(glyph(icon, 14., tone))
+    } else {
+        look::faces(people.into_iter().map(|who| (who, false)), face, 2. * face - box_size, 2.5, surface)
     };
-    div().relative().size(px(size)).flex_none().child(Avatar::new(&page.key(&id), &name, size).image_at(page.picture(&id)).build()).child(
-        div()
-            .absolute()
-            .right(px(-5.))
-            .bottom(px(-4.))
-            .size(px(18.))
-            .rounded_full()
-            .bg(surface)
-            .p(px(2.))
-            .child(div().size_full().rounded_full().bg(theme::over(theme::hover(), surface)).flex().items_center().justify_center().child(glyph(icon, 9., tone))),
-    )
+    div().w(px(box_size)).flex_none().flex().child(faces)
 }
 
 #[cfg(test)]
@@ -245,6 +307,18 @@ mod tests {
         assert_eq!(parts[2], Bit::Name { what: What::Person, id: String::new(), name: "Leila".into() });
         assert_eq!(parts.last(), Some(&Bit::Words(".".into())));
         assert_eq!(plain("The server was set up."), "The server was set up.");
+    }
+
+    #[test]
+    fn a_sentence_about_me_is_said_to_me() {
+        let says = |said: String| plain(&to("me", &said));
+        assert_eq!(says(format!("{} timed out {}.", person("me", "Robin"), person("j", "Jonas"))), "You timed out Jonas.");
+        assert_eq!(says(format!("{} moved {} to {}.", person("h", "Halvard"), person("me", "Robin"), room("r", "lounge"))), "Halvard moved you to lounge.");
+        assert_eq!(says(format!("{} changed {}'s roles.", person("h", "Halvard"), person("me", "Robin"))), "Halvard changed your roles.");
+        assert_eq!(says(format!("{} gave {} {}", person("h", "Halvard"), person("me", "Robin"), role("c", "Captain"))), "Halvard gave you Captain");
+        assert_eq!(says(format!("{} changed their picture", person("me", "Robin"))), "You changed your picture");
+        assert_eq!(says(format!("{} banned {}", person("h", "Halvard"), person("me", "Robin"))), "Halvard banned you");
+        assert_eq!(says(format!("{} joined {}", person("j", "Jonas"), chat("c", "clips"))), "Jonas joined #clips");
     }
 
     #[test]

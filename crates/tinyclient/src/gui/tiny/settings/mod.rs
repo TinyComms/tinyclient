@@ -957,7 +957,7 @@ mod tests {
 
     fn shown(community: &TinyCommunity) -> Vec<&'static str> {
         let account = AccountKey { network: Network::Tiny, account: "me".into() };
-        let facts = Facts { community, account: &account, may: model::may(community), live: true, me: "me", mine: None, audio: false, name: String::new() };
+        let facts = Facts { community, account: &account, may: model::may(community), live: true, me: "me", mine: None, audio: false, name: String::new(), space_icon: None };
         Page::permitted(&facts).map(Page::label).collect()
     }
 
