@@ -46,8 +46,8 @@ const REDACTED: &str = "[redacted]";
 
 /// Prefixes that are the start of a credential: the whole word goes.
 /// `tiny-transfer-1.` is a device transfer code: it carries the session's out-of-band secret.
-const PREFIXED: [&str; 12] = [
-    "xoxc-", "xoxd-", "xoxs-", "xoxp-", "xoxb-", "xoxe-", "xoxe.", "xoxa-", "xoxr-", "xapp-", "mfa.", "tiny-transfer-1.",
+const PREFIXED: [&str; 13] = [
+    "xoxc-", "xoxd-", "xoxs-", "xoxp-", "xoxb-", "xoxe-", "xoxe.", "xoxa-", "xoxr-", "xapp-", "mfa.", "tiny-transfer-1.", "flx_",
 ];
 /// Headers whose value is a credential: the name stays, the value (scheme included) goes.
 const HEADERS: [&str; 5] = ["authorization:", "proxy-authorization:", "x-skypetoken:", "authentication:", "x-ms-skypetoken:"];
@@ -59,8 +59,8 @@ const PARAMS: [&str; 19] = [
 ];
 /// JSON fields whose string value is a credential.
 /// `passphrase` and `pin` are a transfer file's passphrase and a LAN pairing PIN.
-const FIELDS: [&str; 10] =
-    ["token", "access_token", "refresh_token", "id_token", "skypetoken", "authorization", "password", "vault", "passphrase", "pin"];
+const FIELDS: [&str; 12] =
+    ["token", "access_token", "refresh_token", "id_token", "skypetoken", "authorization", "password", "vault", "passphrase", "pin", "poll_secret", "e2ee_key"];
 
 fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
     text.len() >= prefix.len() && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
@@ -302,6 +302,9 @@ mod tests {
             "call https://signal.link/call/#key=[redacted] now"
         );
         assert_eq!(redact(r#"{"aci":"1b2c","vault":"00ff00ff"}"#), r#"{"aci":"1b2c","vault":"[redacted]"}"#);
+        // A Fluxer session, a sign-in's secret and a call's key.
+        assert_eq!(redact("session flx_abcDEF_123 ended"), "session [redacted] ended");
+        assert_eq!(redact(r#"{"poll_secret":"abc","e2ee_key":"def"}"#), r#"{"poll_secret":"[redacted]","e2ee_key":"[redacted]"}"#);
         // A device transfer code, its file's passphrase and a LAN pairing PIN.
         assert_eq!(
             redact("joining tiny-transfer-1.AQEAAAAAAAAAAAAAAAAAAAAAAAI-x_Yz0 over lan"),

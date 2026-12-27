@@ -1087,6 +1087,34 @@ pub fn discord_stream_gain_key(user_id: &str) -> String {
     format!("stream:{user_id}")
 }
 
+/// The room grant for Fluxer voice.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveKitJoin {
+    pub url: String,
+    pub token: String,
+    pub user_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub e2ee_key: String,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub deafened: bool,
+    /// 0 uses the encoder's default.
+    #[serde(default)]
+    pub kbps: u32,
+}
+
+impl std::fmt::Debug for LiveKitJoin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveKitJoin")
+            .field("user_id", &self.user_id)
+            .field("muted", &self.muted)
+            .field("deafened", &self.deafened)
+            .field("kbps", &self.kbps)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What mediad needs to make an offer to a Tiny server's SFU (tinyserver's `docs/calls.md`).
 /// chatd carries the offer to the server's live socket and the answer and slots back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1344,6 +1372,8 @@ pub enum MediaRequest {
     Speaker { source: Option<String> },
     /// Connect the voice session. Progress and the outcome arrive as events.
     Join(VoiceJoin),
+    /// A fresh grant replaces the room without reopening the sound devices.
+    LiveKitJoin(LiveKitJoin),
     /// The network moved a call that is already joined (a new voice server, a new session):
     /// drop the old connection and connect this one, keeping devices, mute and the call itself.
     /// Answered `Done`; then `Interrupted` and `Connected` as for any reconnect.
@@ -1611,6 +1641,18 @@ impl VoiceQuality {
 #[cfg(test)]
 mod quality_tests {
     use super::*;
+
+    #[test]
+    fn livekit_grants_default_controls_and_hide_credentials() {
+        let frame = r#"{"media":"live_kit_join","url":"wss://voice.example/room?private=url-secret","token":"token-secret","user_id":"456"}"#;
+        let request: MediaRequest = serde_json::from_str(frame).unwrap();
+        let MediaRequest::LiveKitJoin(mut join) = request else { panic!("expected a LiveKit grant") };
+        assert!(!join.muted && !join.deafened && join.kbps == 0);
+        assert_eq!(join.e2ee_key, "");
+        assert!(!serde_json::to_string(&join).unwrap().contains("e2ee_key"));
+        join.e2ee_key = "key-secret".to_owned();
+        assert!(!format!("{:?}", MediaRequest::LiveKitJoin(join)).contains("-secret"));
+    }
 
     #[test]
     fn voice_quality_caps_data_saver_and_keeps_room_for_high() {

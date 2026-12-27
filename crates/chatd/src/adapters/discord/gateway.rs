@@ -284,22 +284,22 @@ pub fn random() -> u64 {
 }
 
 /// How a connection ended.
-enum Lost {
+pub(in crate::adapters) enum Lost {
     /// The other side closed it, with its code.
     Closed(u16, String),
     Broken(String),
 }
 
-struct Wire {
+/// A gateway's socket, non-blocking. Fluxer's gateway is read with it too.
+pub(in crate::adapters) struct Wire {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
     poll: Pollable,
 }
 
 impl Wire {
-    fn connect(url: &str, user_agent: &str) -> io::Result<Wire> {
+    pub(in crate::adapters) fn connect(url: &str, headers: &[(&'static str, &str)]) -> io::Result<Wire> {
         let mut request = url.into_client_request().map_err(io::Error::other)?;
-        let headers = [("User-Agent", user_agent), ("Origin", "https://discord.com")];
-        for (name, value) in headers {
+        for (name, value) in headers.iter().copied() {
             request.headers_mut().insert(name, HeaderValue::from_str(value).map_err(io::Error::other)?);
         }
         // READY for an account in many servers is larger than the default frame limit.
@@ -317,7 +317,7 @@ impl Wire {
 
     /// The next text frame already here, or `None` when there is nothing more to read now. The
     /// frame is handed on as it was read: READY is megabytes, and a copy would double its peak.
-    fn read(&mut self) -> Result<Option<Utf8Bytes>, Lost> {
+    pub(in crate::adapters) fn read(&mut self) -> Result<Option<Utf8Bytes>, Lost> {
         loop {
             match self.socket.read() {
                 Ok(Message::Text(text)) => return Ok(Some(text)),
@@ -333,7 +333,7 @@ impl Wire {
         }
     }
 
-    fn send(&mut self, text: String) -> io::Result<()> {
+    pub(in crate::adapters) fn send(&mut self, text: String) -> io::Result<()> {
         let mut sent = self.socket.send(Message::text(text));
         // A full socket buffer keeps the frame queued inside tungstenite; flush until it is out.
         for _ in 0..50 {
@@ -349,7 +349,7 @@ impl Wire {
     }
 
     /// Sleeps until the socket has something, the wake socket is written to, or `limit` passes.
-    fn wait(&self, wake: Pollable, limit: Duration) {
+    pub(in crate::adapters) fn wait(&self, wake: Pollable, limit: Duration) {
         wait_sockets(Instant::now() + limit, &[(self.poll, POLL_IN), (wake, POLL_IN)]);
     }
 }
@@ -489,7 +489,7 @@ impl Discord {
             Some(session) => session.url.clone(),
             None => address("TINYCLIENT_DISCORD_GATEWAY", GATEWAY),
         };
-        let mut wire = Wire::connect(&url, &self.rest.identity().user_agent)?;
+        let mut wire = Wire::connect(&url, &[("User-Agent", &self.rest.identity().user_agent), ("Origin", "https://discord.com")])?;
         lock(&self.outbox.queue).reconnected(session.is_some());
         let mut beat = Beat {
             every: Duration::from_millis(41_250),

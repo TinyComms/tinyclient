@@ -354,6 +354,53 @@ impl Upload {
         self.stream(at, &target, 0, bytes, head.into_bytes(), tail.into_bytes())
     }
 
+    /// Every file in one `multipart/form-data` request, as the fields `files[0]`, `files[1]` and
+    /// so on, after the text fields `fields`: a network whose one request is both the message and
+    /// its files. The answer comes back whatever its status, since it is about the message.
+    pub fn send_forms(&mut self, target: &Target, fields: &[(&str, &str)]) -> Result<Answer, String> {
+        self.check()?;
+        let network = self.account.network;
+        if !uploads_to_account(&self.account, &target.url) {
+            return Err(format!("The files could not be sent: {} does not take files at that address.", network.label()));
+        }
+        let boundary = format!("tinyclient-{:016x}", fnv(&format!("{}{}", self.client_id, self.files.len())));
+        let mut head = String::new();
+        for (name, value) in fields {
+            head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{value}\r\n", quoted(name)));
+        }
+        let mut heads = Vec::with_capacity(self.files.len() + 1);
+        for (at, source) in self.files.iter_mut().enumerate() {
+            source.file.seek(SeekFrom::Start(0)).map_err(|err| format!("{} could not be read: {}.", source.name, plain(&err)))?;
+            head.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"files[{at}]\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+                quoted(&source.name),
+                source.mime
+            ));
+            heads.push(std::mem::take(&mut head).into_bytes());
+            head.push_str("\r\n");
+        }
+        head.push_str(&format!("--{boundary}--\r\n"));
+        heads.push(head.into_bytes());
+        let length = heads.iter().map(|head| head.len() as u64).sum::<u64>() + self.files.iter().map(|file| file.bytes).sum::<u64>();
+        let agent = self.agent();
+        let mut body = Forms { heads, files: &mut self.files, meter: &mut self.meter, at: 0, told: 0, left: None, shrank: None };
+        let mut request = agent.post(&target.url).header("Content-Type", &format!("multipart/form-data; boundary={boundary}"));
+        for (header, value) in &target.headers {
+            request = request.header(header.as_str(), value.as_str());
+        }
+        let sent = request.header("Content-Length", &length.to_string()).send(ureq::SendBody::from_reader(&mut body));
+        if body.meter.stopped() {
+            return Err(CANCELLED.to_owned());
+        }
+        if let Some(name) = body.shrank {
+            return Err(format!("{name} changed while it was being sent."));
+        }
+        let mut response = sent.map_err(|err| format!("The files could not be sent: {}.", crate::adapters::net::redact(&err.to_string())))?;
+        let status = response.status().as_u16();
+        let body = response.body_mut().with_config().limit(ANSWER_KEPT).read_to_string().unwrap_or_default();
+        Ok(Answer { status, body })
+    }
+
     /// File `at` in parts of `size` bytes (at most [`LARGEST_PART`]), from part `from`, each
     /// handed to `each` in order. One buffer of `size` is held, whatever the file's size. A
     /// cancel is honored between parts.
@@ -485,6 +532,61 @@ impl Read for Feed<'_> {
         self.left -= read as u64;
         self.meter.add(self.at, read as u64);
         Ok(read)
+    }
+}
+
+/// Several files as one form's body: what goes before each, the file, and what ends the form.
+struct Forms<'a> {
+    heads: Vec<Vec<u8>>,
+    files: &'a mut [Source],
+    meter: &'a mut Meter,
+    at: usize,
+    /// How much of `heads[at]` went.
+    told: usize,
+    /// Bytes of the file `at` still to send, once its head went.
+    left: Option<u64>,
+    shrank: Option<String>,
+}
+
+impl Read for Forms<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // An error, not an end: a body cut short must never look like a whole request.
+        if self.meter.stopped() {
+            return Err(std::io::Error::other(CANCELLED));
+        }
+        loop {
+            if self.left.is_none() {
+                let Some(head) = self.heads.get(self.at) else { return Ok(0) };
+                let rest = &head[self.told..];
+                if !rest.is_empty() {
+                    let most = rest.len().min(buf.len());
+                    buf[..most].copy_from_slice(&rest[..most]);
+                    self.told += most;
+                    return Ok(most);
+                }
+                let Some(source) = self.files.get(self.at) else { return Ok(0) };
+                self.left = Some(source.bytes);
+                self.meter.set(self.at, 0);
+            }
+            let left = self.left.unwrap_or(0);
+            if left == 0 {
+                (self.at, self.told, self.left) = (self.at + 1, 0, None);
+                continue;
+            }
+            let source = &mut self.files[self.at];
+            let most = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let read = source.file.read(&mut buf[..most])?;
+            if read == 0 {
+                self.shrank = Some(source.name.clone());
+                return Err(std::io::Error::other("the file got shorter"));
+            }
+            self.left = Some(left - read as u64);
+            self.meter.add(self.at, read as u64);
+            return Ok(read);
+        }
     }
 }
 
@@ -743,6 +845,11 @@ fn uploads_to_for(account: Option<&AccountKey>, network: Network, url: &str) -> 
     if network == Network::Tiny {
         return secure || host == "127.0.0.1" || host == "localhost";
     }
+    // A Fluxer instance is the same: the adapter posts only to the API address it signed in at,
+    // which may be on a private line, as its sign-in allows.
+    if network == Network::Fluxer {
+        return secure || protocol::reach(url) != protocol::Reach::Open;
+    }
     if !crate::session::enabled() {
         let local = std::env::var("TINYCLIENT_MEDIA_HOSTS").unwrap_or_default();
         if host == "127.0.0.1" || host == "localhost" || local.split(',').any(|named| named == host) {
@@ -772,6 +879,8 @@ fn uploads_to_for(account: Option<&AccountKey>, network: Network, url: &str) -> 
         Network::Tiny => return false,
         // Files are not sent to Mattermost yet.
         Network::Mattermost => return false,
+        // Handled above, with Tiny.
+        Network::Fluxer => return false,
     };
     hosts.iter().any(|name| super::fetch::under(&host, name))
 }
@@ -904,6 +1013,8 @@ mod tests {
         assert!(!uploads_to(Network::Telegram, "https://core.telegram.org/x"));
         assert!(uploads_to(Network::Tiny, "https://chat.example/v1/media"));
         assert!(!uploads_to(Network::Tiny, "https://chat.example@evil.example/v1/media"));
+        assert!(uploads_to(Network::Fluxer, "http://192.168.1.20:8080/api/v1/channels/1/messages"), "an instance on a private line");
+        assert!(!uploads_to(Network::Fluxer, "http://chat.example/api/v1/channels/1/messages"));
         assert!(!uploads_to(Network::Teams, "https://agency.sharepoint.us/personal/x/_api/upload"));
         assert!(!uploads_to(Network::Teams, "https://cn.sharepoint.cn/personal/x/_api/upload"));
 

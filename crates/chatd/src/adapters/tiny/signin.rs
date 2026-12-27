@@ -459,6 +459,7 @@ impl Flow {
             provider: self.provider.clone(),
             waiting,
             problem,
+            code: String::new(),
         }
     }
 
@@ -616,6 +617,7 @@ impl Wait {
             provider: self.provider.clone(),
             waiting: false,
             problem: Some(problem),
+            code: String::new(),
         };
         let next = match back {
             Back::Stopped => return,
@@ -636,6 +638,7 @@ impl Wait {
                         provider: self.provider.clone(),
                         waiting: false,
                         problem,
+                        code: String::new(),
                     },
                 },
             },
@@ -863,6 +866,7 @@ pub(crate) fn prove_reauth_account_ux() -> Result<(), String> {
         provider: "Pocket ID".into(),
         waiting: true,
         problem: None,
+        code: String::new(),
     };
     if step != expected_browser {
         cancel();
@@ -1305,7 +1309,7 @@ mod tests {
         assert!(heard.lock().unwrap().requests.is_empty());
         assert_eq!(
             step(&hub, Some(SignInInput::Invite { code: format!(" {packed}\n") }), adopt()).unwrap(),
-            SignInStep::Browser { server: base.clone(), provider: "Tinyauth".into(), waiting: true, problem: None }
+            SignInStep::Browser { server: base.clone(), provider: "Tinyauth".into(), waiting: true, problem: None, code: String::new() }
         );
         assert_eq!(
             next_step(&hub, &mut since),
@@ -1365,9 +1369,9 @@ mod tests {
         step(&hub, Some(SignInInput::HaveCode { url: String::new() }), adopt()).unwrap();
         assert_eq!(
             step(&hub, Some(SignInInput::Server { url: base.clone() }), adopt()).unwrap(),
-            SignInStep::Browser { server: base.clone(), provider: "Tinyauth".into(), waiting: true, problem: None }
+            SignInStep::Browser { server: base.clone(), provider: "Tinyauth".into(), waiting: true, problem: None, code: String::new() }
         );
-        let told = SignInStep::Browser { server: base.clone(), provider: "Tinyauth".into(), waiting: false, problem: Some(SignInProblem::NotMember) };
+        let told = SignInStep::Browser { server: base.clone(), provider: "Tinyauth".into(), waiting: false, problem: Some(SignInProblem::NotMember), code: String::new() };
         assert_eq!(next_step(&hub, &mut since), told);
         assert_eq!(step(&hub, None, adopt()).unwrap(), told, "the sheet opened again reads where it stands");
         assert!(first_page(&pages).contains("You&#39;re not a member of this server yet."));
@@ -1440,7 +1444,8 @@ mod tests {
                 server: base.clone(),
                 provider: "Tinyauth".into(),
                 waiting: false,
-                problem: Some(SignInProblem::Other { reason: TIMED_OUT.into() })
+                problem: Some(SignInProblem::Other { reason: TIMED_OUT.into() }),
+                code: String::new(),
             }
         );
         cancel();
@@ -1496,6 +1501,7 @@ mod tests {
                 provider: "Tinyauth".into(),
                 waiting: true,
                 problem: None,
+                code: String::new(),
             }
         );
         assert_eq!(heard.lock().unwrap().opened.len(), 1);
@@ -1598,6 +1604,7 @@ mod tests {
                 provider: "Tinyauth".into(),
                 waiting: true,
                 problem: None,
+                code: String::new(),
             }
         );
         assert_eq!(heard_b.lock().unwrap().opened.len(), 1);

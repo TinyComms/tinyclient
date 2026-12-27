@@ -21,6 +21,11 @@ pub trait Names {
     fn choices(&self, _kind: u8) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// Whether a discord.com channel link leads somewhere in this account. Not for a network
+    /// that writes its messages as Discord does and is another place (Fluxer).
+    fn discord_links(&self) -> bool {
+        true
+    }
 }
 
 /// The files something refers to: each with the address it is fetched from, and the other
@@ -156,7 +161,7 @@ fn discord_channel_link(
     let Some(parsed) = protocol::link::parse_network_link(url) else {
         return false;
     };
-    if parsed.network != protocol::Network::Discord {
+    if parsed.network != protocol::Network::Discord || !names.discord_links() {
         return false;
     }
     let start = rich.text.len();

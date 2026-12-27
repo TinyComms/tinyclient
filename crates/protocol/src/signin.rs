@@ -205,6 +205,10 @@ pub enum SignInStep {
         provider: String,
         #[serde(default)]
         waiting: bool,
+        /// What the user types into the page the browser shows, for a network whose browser cannot
+        /// come back to chatd by itself (Fluxer). Empty when there is nothing to type.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        code: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         problem: Option<SignInProblem>,
     },
@@ -355,9 +359,9 @@ mod tests {
         assert_eq!(serde_json::to_string(&SignInInput::OpenBrowser).unwrap(), r#"{"input":"open_browser"}"#);
         // A step with nothing but its name still reads: every other field is optional.
         assert_eq!(serde_json::from_str::<SignInStep>(r#"{"step":"server"}"#).unwrap(), SignInStep::Server { problem: None });
-        let browser = SignInStep::Browser { server: "http://127.0.0.1:8080".into(), provider: "Tinyauth".into(), waiting: true, problem: None };
+        let browser = SignInStep::Browser { server: "http://127.0.0.1:8080".into(), provider: "Tinyauth".into(), waiting: true, problem: None, code: String::new() };
         assert_eq!(serde_json::to_string(&browser).unwrap(), r#"{"step":"browser","server":"http://127.0.0.1:8080","provider":"Tinyauth","waiting":true}"#);
-        let not_member = SignInStep::Browser { server: "https://chat.example".into(), provider: String::new(), waiting: false, problem: Some(SignInProblem::NotMember) };
+        let not_member = SignInStep::Browser { server: "https://chat.example".into(), provider: String::new(), waiting: false, problem: Some(SignInProblem::NotMember), code: String::new() };
         let json = serde_json::to_string(&not_member).unwrap();
         assert_eq!(json, r#"{"step":"browser","server":"https://chat.example","waiting":false,"problem":{"problem":"not_member"}}"#);
         assert_eq!(serde_json::from_str::<SignInStep>(&json).unwrap(), not_member);

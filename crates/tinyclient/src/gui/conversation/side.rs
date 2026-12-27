@@ -11,7 +11,7 @@ use super::{Pane, PaneEvent};
 use crate::client::ask;
 use crate::gui::components::{button, empty_state, glyph, ButtonKind};
 use crate::gui::input::{InputEvent, InputKey, TextInput};
-use crate::gui::layout::{RightKind, RightPane};
+use crate::gui::layout::{has_servers, RightKind, RightPane};
 use crate::gui::sidebar::chat;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
@@ -159,7 +159,7 @@ fn network_searches(can: &Capabilities, network: Network, scope: Scope) -> bool 
         return false;
     }
     match network {
-        Network::Discord | Network::Slack | Network::Teams => true,
+        Network::Discord | Network::Fluxer | Network::Slack | Network::Teams => true,
         Network::Tiny => scope != Scope::Everywhere,
         Network::Telegram => scope == Scope::Conversation,
         _ => false,
@@ -170,7 +170,7 @@ impl Scope {
     fn label(self, network: Option<Network>) -> &'static str {
         match (self, network) {
             (Scope::Conversation, _) => "This conversation",
-            (Scope::Space, Some(Network::Discord)) => "This server",
+            (Scope::Space, Some(Network::Discord | Network::Fluxer)) => "This server",
             (Scope::Space, Some(Network::Teams)) => "This team",
             (Scope::Space, _) => "This space",
             (Scope::AllDms, _) => "All DMs",
@@ -440,10 +440,10 @@ fn pane_open(open: &protocol::Conversation) -> pane::Open {
 
 /// The key a thread is read and posted under: its own id, on its conversation's account.
 /// Slack's is `{channel}:{root}` and Teams' is `{channel};messageid={root}`, even before the
-/// first reply. Discord's does not exist until the thread channel is created.
+/// first reply. Discord's and Fluxer's do not exist until the thread channel is created.
 pub(super) fn thread_key(conversation: &Key, kind: ConversationKind, root: &Message) -> Option<Key> {
     let caps = Capabilities {
-        threads: matches!(conversation.network, Network::Slack | Network::Teams | Network::Discord | Network::Tiny | Network::Mattermost),
+        threads: matches!(conversation.network, Network::Slack | Network::Teams | Network::Discord | Network::Fluxer | Network::Tiny | Network::Mattermost),
         direct_threads: matches!(conversation.network, Network::Slack | Network::Mattermost),
         ..Capabilities::default()
     };
@@ -719,14 +719,14 @@ impl Shell {
             self.reveal_thread(conversation, root, cx);
             return;
         }
-        // Discord's thread id is a channel that does not exist yet. Creating it is the click.
+        // Discord's and Fluxer's thread id is a channel that does not exist yet. Creating it is the click.
         let can = self
             .snapshot
             .as_ref()
             .and_then(|s| s.account(&conversation.account()))
             .map(|status| status.can)
             .unwrap_or_default();
-        if conversation.network == Network::Discord && super::actions::starts_thread(&root, &can, kind) {
+        if has_servers(conversation.network) && super::actions::starts_thread(&root, &can, kind) {
             self.start_discord_thread(conversation, root, cx);
         }
     }

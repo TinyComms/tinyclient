@@ -1668,10 +1668,10 @@ impl SettingsWindow {
                     .flex_col()
                     .child(group_label(label_of("P2")))
                     .child(rows)
-                    .child(caption("Discord and Slack have no read receipts.")),
+                    .child(caption("Discord, Fluxer and Slack have no read receipts.")),
             ),
-            None if accounts.iter().any(|account| matches!(account.key.network, Network::Discord | Network::Slack)) => {
-                groups.push(div().pt(px(gap)).flex().flex_col().child(group_label(label_of("P2"))).child(caption("Discord and Slack have no read receipts.")));
+            None if accounts.iter().any(|account| matches!(account.key.network, Network::Discord | Network::Fluxer | Network::Slack)) => {
+                groups.push(div().pt(px(gap)).flex().flex_col().child(group_label(label_of("P2"))).child(caption("Discord, Fluxer and Slack have no read receipts.")));
             }
             None => {}
         }
@@ -1754,13 +1754,13 @@ impl SettingsWindow {
         let mut drawn = 0;
         for (ix, account) in accounts.iter().enumerate() {
             let network = account.key.network;
-            // Fixed rows say what the network decides; Discord and Slack have no receipts.
+            // Fixed rows say what the network decides; Discord, Fluxer and Slack have no receipts.
             let (fixed, reason): (Option<&str>, Option<&str>) = match (id, network) {
                 ("P1", Network::Telegram) => (Some("Always on"), Some("Telegram always shares typing and recording status and does not let an app turn this off.")),
                 ("P2", Network::Telegram) => (Some("Always on"), Some("Telegram does not let an app turn this off.")),
                 ("P1", Network::Messages) => (Some("Sent to the phone"), Some("Messages shows typing on your other devices.")),
                 ("P2", Network::Messages) => (Some("On your devices"), Some("Messages does not let tinyclient change read receipts.")),
-                ("P2", Network::Discord | Network::Slack) => continue,
+                ("P2", Network::Discord | Network::Fluxer | Network::Slack) => continue,
                 _ => (None, None),
             };
             let name = if account.name.is_empty() { network_name(network).to_owned() } else { account.name.clone() };

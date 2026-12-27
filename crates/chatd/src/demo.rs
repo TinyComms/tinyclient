@@ -35,6 +35,9 @@
 //!   replies, a mention, reactions and an edited message, and no presence and no calls.
 //! - Mattermost (connected): one server with Field Team and Product Team channels, public and
 //!   private channels, direct and group chats, unread counts, a threaded post and emoji examples.
+//! - Fluxer (connected): an account on an instance of its own, with one server (a category with
+//!   an announcement channel, two text channels and a voice channel with someone in it) and one
+//!   direct chat.
 //! - Tiny server (connected): "Night Shift", with an icon, roles in colour, categories of
 //!   voice channels and people seated in calls in every state (`tiny`). The server answers its
 //!   Tiny requests from the demo, since there is no HTTP server behind it.
@@ -66,6 +69,7 @@
 
 mod adapter;
 mod discord;
+mod fluxer;
 mod live;
 mod mattermost;
 mod photos;
@@ -107,6 +111,7 @@ fn me_of(account: &AccountKey) -> &'static str {
         Network::Messages => "messages-me",
         Network::Tiny => tiny::ME,
         Network::Mattermost => "mattermost-me",
+        Network::Fluxer => fluxer::ME,
     }
 }
 
@@ -266,7 +271,7 @@ fn link_of(account: &AccountKey, id: &str) -> String {
         Network::Teams => format!("https://teams.microsoft.com/l/chat/0/0?users={id}"),
         Network::Discord => format!("discord://-/users/{id}"),
         // Signal opens a person only by their phone number or username, which are not ids.
-        Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost => String::new(),
+        Network::Signal | Network::Messages | Network::Tiny | Network::Mattermost | Network::Fluxer => String::new(),
     }
 }
 
@@ -550,6 +555,7 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
         signal::account(),
         tiny::account(),
         mattermost::account(),
+        fluxer::account(),
     ] {
         seeder.store.forget(&account)?;
         let _ = std::fs::remove_dir_all(crate::blobs::dir_under(&media, &account));
@@ -565,6 +571,7 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
     me.push((signal::account(), signal::seed(&mut seeder)?));
     me.push((tiny::account(), tiny::seed(&mut seeder)?));
     me.push((mattermost::account(), mattermost::seed(&mut seeder)?));
+    me.push((fluxer::account(), fluxer::seed(&mut seeder)?));
     if mode.calls {
         sim_call::enable(dir);
     }
@@ -585,6 +592,7 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
             (signal::account(), Link::Connected, ""),
             (tiny::account(), Link::Connected, ""),
             (mattermost::account(), Link::Connected, ""),
+            (fluxer::account(), Link::Connected, ""),
         ],
         me,
         presence: seeder.presence,

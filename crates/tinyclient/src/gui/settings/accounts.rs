@@ -5,7 +5,7 @@
 use super::controls::{caption, card, group_label, rule};
 use super::{Confirm, SettingsWindow};
 use crate::gui::components::{button, field, glyph, icon_button, link_word, network_icon, ButtonKind};
-use crate::gui::layout::NETWORK_ORDER;
+use crate::gui::layout::{another_account, has_servers, NETWORK_ORDER};
 use crate::gui::phone::{self, tokens::{self, PhoneType}};
 use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, SharedString, Window};
@@ -338,14 +338,14 @@ impl SettingsWindow {
                     group = group.child(self.active_sessions_rows(account, ix, cx));
                 }
             }
-            if network == Network::Discord && !mine.is_empty() {
-                let action = touch(button(("add-discord", network as usize), ButtonKind::Secondary, "Add another"))
-                    .on_click(cx.listener(|this, _, _, cx| this.sign_in(Network::Discord, cx)))
+            if let Some((title, line)) = another_account(network).filter(|_| has_servers(network) && !mine.is_empty()) {
+                let action = touch(button(("add-account", network as usize), ButtonKind::Secondary, "Add another"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.sign_in(network, cx)))
                     .into_any_element();
                 group = group.child(rule()).child(account_row(
                     network,
-                    "Add another Discord account".into(),
-                    "Sign in to another account".into(),
+                    title.into(),
+                    line.into(),
                     None,
                     action,
                     stacked(false),

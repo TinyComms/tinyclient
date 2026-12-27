@@ -22,6 +22,10 @@ openmls = { version = "0.8.1", features = ["js"] }
 # `call.e2ee` payloads, and the MLS ids of users and rooms. Both already in the tree.
 base64 = "0.22"
 sha2 = "0.10"
+# LiveKit uses protobuf signaling, URL grants, and its browser client frame key derivation.
+prost = "0.14"
+url = "2"
+pbkdf2 = "0.12"
 # Transport encryption of RTP. Both share `aead`, `aes` and `ghash` with davey.
 aes = "0.8"
 aes-gcm = "0.10"

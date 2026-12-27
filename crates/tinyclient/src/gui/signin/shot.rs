@@ -4,7 +4,8 @@
 //! `code-toomany`, `code-later`, `password`, `password-wrong`, `failed`, `unsupported`; a Tiny
 //! server's `tiny` (the code to paste), `tiny-error`, `tiny-invite` (a code pasted) and
 //! `tiny-browser` (waiting on the browser); Google Messages' `messages-browser`,
-//! `messages-waiting` and `messages-emoji`; and, as a phone draws them, Discord's, Slack's and
+//! `messages-waiting` and `messages-emoji`; Fluxer's `fluxer` (the address), `fluxer-error`,
+//! `fluxer-browser` (waiting, with the code) and `fluxer-denied`; and, as a phone draws them, Discord's, Slack's and
 //! Teams's own-page sign-in: `discord`, `discord-waiting`, `slack`, `teams`.
 //! chatd is never asked about the sign-in while one is on show.
 
@@ -76,11 +77,11 @@ pub(super) fn canned() -> Option<Canned> {
         }
         "messages-browser" => {
             canned.network = Network::Messages;
-            SignInStep::Browser { server: "https://messages.google.com".into(), provider: "Google".into(), waiting: false, problem: None }
+            SignInStep::Browser { server: "https://messages.google.com".into(), provider: "Google".into(), waiting: false, problem: None, code: String::new() }
         }
         "messages-waiting" => {
             canned.network = Network::Messages;
-            SignInStep::Browser { server: "https://messages.google.com".into(), provider: "Google".into(), waiting: true, problem: None }
+            SignInStep::Browser { server: "https://messages.google.com".into(), provider: "Google".into(), waiting: true, problem: None, code: String::new() }
         }
         "messages-qr" => {
             canned.network = Network::Messages;
@@ -201,7 +202,29 @@ pub(super) fn canned() -> Option<Canned> {
         }
         "tiny-browser" => {
             canned.network = Network::Tiny;
-            SignInStep::Browser { server: TINY.to_owned(), provider: "Pocket ID".to_owned(), waiting: true, problem: None }
+            SignInStep::Browser { server: TINY.to_owned(), provider: "Pocket ID".to_owned(), waiting: true, problem: None, code: String::new() }
+        }
+        "fluxer" => {
+            canned.network = Network::Fluxer;
+            SignInStep::Server { problem: None }
+        }
+        "fluxer-error" => {
+            canned.network = Network::Fluxer;
+            SignInStep::Server { problem: Some(SignInProblem::Unreachable) }
+        }
+        "fluxer-browser" => {
+            canned.network = Network::Fluxer;
+            SignInStep::Browser { server: "https://fluxer.com".to_owned(), provider: String::new(), waiting: true, problem: None, code: "ABCDEF-GHJKMN".to_owned() }
+        }
+        "fluxer-denied" => {
+            canned.network = Network::Fluxer;
+            SignInStep::Browser {
+                server: "https://fluxer.com".to_owned(),
+                provider: String::new(),
+                waiting: false,
+                problem: Some(SignInProblem::Other { reason: "The sign-in was turned down in the browser.".to_owned() }),
+                code: String::new(),
+            }
         }
         "failed" => SignInStep::Failed { reason: "Telegram ended this sign-in. Start again to get a new code.".to_owned() },
         "unsupported" => {

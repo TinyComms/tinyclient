@@ -20,7 +20,7 @@ struct Voters {
     users: Vec<model::User>,
 }
 
-pub(super) fn convert(wire: &model::Poll, previous: Option<&Poll>) -> (Option<Poll>, Vec<(MediaFile, String)>) {
+pub(in crate::adapters) fn convert(wire: &model::Poll, previous: Option<&Poll>) -> (Option<Poll>, Vec<(MediaFile, String)>) {
     let mut files = Vec::new();
     let question = wire.question.as_ref().and_then(|question| question.text.clone())
         .or_else(|| previous.map(|poll| poll.question.clone())).unwrap_or_default();

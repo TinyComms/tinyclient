@@ -1067,9 +1067,10 @@ impl Chat {
     }
 
     /// Rows on screen with no preview line are asked of their network, each once, paced by
-    /// the adapter. Never on Discord: a fetch per DM is the burst that flags accounts there.
+    /// the adapter. Never on Discord: a fetch per DM is the burst that flags accounts there. Never
+    /// on Fluxer: its session gives them all at once.
     fn fill_previews(&self, rows: &[Key]) {
-        let wanted: Vec<Key> = rows.iter().filter(|row| row.network != Network::Discord).cloned().collect();
+        let wanted: Vec<Key> = rows.iter().filter(|row| !matches!(row.network, Network::Discord | Network::Fluxer)).cloned().collect();
         if wanted.is_empty() {
             return;
         }
@@ -1136,7 +1137,7 @@ impl Chat {
         Ok(())
     }
 
-    /// Discord creates the thread channel (attached to a message or standalone). The adapter
+    /// The network creates the thread channel (attached to a message or standalone). The adapter
     /// records the conversation before answering.
     fn start_thread(
         &self,
@@ -1147,7 +1148,7 @@ impl Chat {
         auto_archive_minutes: Option<u32>,
         first_message: String,
     ) -> Response {
-        if conversation.network != Network::Discord {
+        if !matches!(conversation.network, Network::Discord | Network::Fluxer) {
             return error(ErrorCode::Unsupported, format!("{} cannot do this yet", conversation.network.label()));
         }
         if let Err(refused) = self.online(&conversation.account()) {
@@ -1540,7 +1541,7 @@ impl Chat {
             if account.network != Network::Signal && !self.hub.settings().receipts(&account) {
                 continue;
             }
-            if account.network == Network::Discord {
+            if matches!(account.network, Network::Discord | Network::Fluxer) {
                 for chunk in reads.chunks(50) {
                     self.command(&account, Command::AckBulk { reads: chunk.to_vec() });
                 }
@@ -4180,6 +4181,7 @@ impl Chat {
             Network::Messages => adapters::messages::signin::step(&self.hub, input, Box::new(adopt)),
             Network::Tiny => adapters::tiny::signin::step_target(&self.hub, input, target, Box::new(adopt)),
             Network::Mattermost => adapters::mattermost::signin::step(input, Box::new(adopt)),
+            Network::Fluxer => adapters::fluxer::signin::step(&self.hub, input, Box::new(adopt)),
             _ => Err(format!("{} signs in in its own window.", network.label())),
         };
         match step {
@@ -4192,6 +4194,14 @@ impl Chat {
         // Taken out of the map first, so nothing else is asked of it; kept until it has had
         // its time to end the session on the network, since dropping it stops its threads.
         let adapter = lock(&self.adapters).remove(&account);
+        // A call of this account ends with it, a ring too: the microphone does not outlive the
+        // account, whatever the network answers.
+        if let Some(call) = self.hub.calls.describe().0.filter(|call| call.conversation.account() == account) {
+            if let Some(adapter) = &adapter {
+                adapter.command(Command::CallLeave(call.conversation.id.clone()));
+            }
+            self.hub.calls.end_if(&self.hub, &call.conversation);
+        }
         // What the network would not do, in words for the person. The account is signed out
         // either way, so it rides on the answer instead of failing the request.
         let mut notice = String::new();
@@ -5130,8 +5140,8 @@ impl Chat {
                         Err(refused) => *refused,
                     }
                 } else if home {
-                    // One Discord account's direct messages. Not a fan-out across its servers.
-                    let Some(target) = account.filter(|key| key.network == Network::Discord && self.shows(key)) else {
+                    // One account's direct messages, on a network that keeps them apart from its servers. Not a fan-out across its servers.
+                    let Some(target) = account.filter(|key| matches!(key.network, Network::Discord | Network::Fluxer) && self.shows(key)) else {
                         return Response::MessageHits { hits: Vec::new(), cursor: None, not_searched: Vec::new(), total: None };
                     };
                     match self.ask(&target, |reply| Command::Search {
@@ -6755,6 +6765,7 @@ impl Chat {
                     Network::Messages => adapters::messages::signin::cancel(),
                     Network::Tiny => adapters::tiny::signin::cancel(),
                     Network::Mattermost => adapters::mattermost::signin::cancel(),
+                    Network::Fluxer => adapters::fluxer::signin::cancel(),
                     _ => {}
                 }
                 Response::Ok
@@ -8356,7 +8367,7 @@ fn clip_join_request(request: &mut protocol::JoinRequest) {
     clip(&mut request.about, 200);
 }
 
-/// Tiny, Discord, and Teams keep every account in the one item. A second sign-in is folded in
+/// Tiny, Discord, Teams, Mattermost and Fluxer keep every account in the one item. A second sign-in is folded in
 /// before anything is saved, so it does not replace an account already there. Other networks
 /// still replace.
 fn merged(network: Network, session: &str) -> Result<String, String> {
@@ -8365,6 +8376,7 @@ fn merged(network: Network, session: &str) -> Result<String, String> {
         Network::Discord => adapters::discord::combine,
         Network::Teams => adapters::teams::combine,
         Network::Mattermost => adapters::mattermost::combine,
+        Network::Fluxer => adapters::fluxer::combine,
         _ => return Ok(session.to_owned()),
     };
     // A scratch directory has no keychain item to fold into. The session just signed in is the

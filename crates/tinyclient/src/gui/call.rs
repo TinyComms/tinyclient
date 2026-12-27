@@ -277,9 +277,9 @@ const BRIEFLY: Duration = Duration::from_secs(4);
 const MOVE_ASKED: Duration = Duration::from_secs(10);
 /// How often the meter is asked for again while muted, should something have turned it off.
 const METER_AGAIN: Duration = Duration::from_secs(2);
-/// The call went from one room of a Tiny server, or one Discord voice channel, to another of the same account.
+/// The call went from one room of a Tiny server, or one Discord or Fluxer voice channel, to another of the same account.
 fn moved(from: &Key, to: &Key) -> bool {
-    from != to && from.network == to.network && from.account == to.account && matches!(from.network, Network::Tiny | Network::Discord)
+    from != to && from.network == to.network && from.account == to.account && matches!(from.network, Network::Tiny | Network::Discord | Network::Fluxer)
 }
 
 /// Turns the call's microphone meter on or off. Nothing is shown if it is refused.
@@ -2139,7 +2139,7 @@ impl Shell {
                 }
             }
         }
-        if account.network == Network::Discord {
+        if super::layout::has_servers(account.network) {
             if let Some(call) = self.call_now().filter(|call| call.conversation.account() == account) {
                 if let (Some(row), Some(participant)) = (self.discord_voice_row(&call.conversation), call.participants.iter().find(|p| p.id == user_id)) {
                     items = items.children(self.discord_voice_actions(&row, &person_key, participant.server_muted, participant.server_deafened, cx));
@@ -2562,12 +2562,12 @@ impl Shell {
             );
         }
         let can_ring_group = subject.kind == ConversationKind::Group
-            && (call.conversation.network == Network::Discord
+            && (super::layout::has_servers(call.conversation.network)
                 || (call.conversation.network == Network::Tiny
                     && matches!(call.state, CallState::Joined | CallState::Connecting | CallState::Reconnecting)));
         let picker = self.call_add_picker(call, subject.kind);
         let can_add_people = picker
-            || (call.conversation.network == Network::Discord
+            || (super::layout::has_servers(call.conversation.network)
                 && subject.kind.is_direct()
                 && (call.participants.len() + 1) < 10);
         div()

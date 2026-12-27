@@ -305,6 +305,24 @@ impl Stream {
         })
     }
 
+    /// SFUs can rewrite sequence numbers. The 48 kHz clock still has the original gaps.
+    pub(crate) fn packet_at(&mut self, time: u64, arrived: Instant, opus: Vec<u8>, deafened: bool) {
+        let now = Instant::now();
+        self.last_packet = now;
+        // The RTP clock is 48 kHz, as ours.
+        self.arrivals.arrived(time as u32, arrived);
+        self.heard |= opus[..] != SILENCE[..];
+        if opus[..] == SILENCE[..] {
+            self.arrivals.paused();
+        }
+        if !deafened {
+            // The SFU writes a fresh sequence, so a lost frame is a hole in the RTP
+            // time and not in `seq_range`. The jitter buffer only sees sequence numbers.
+            self.took(now.saturating_duration_since(arrived));
+            self.jitter.insert(crate::tiny::frame_sequence(time), opus);
+        }
+    }
+
     /// Adds this tick's frame to the mix at `to`, from where the last frame ended.
     pub(crate) fn mix_into(&mut self, mix: &mut [i32; FRAME_SAMPLES], frame: &[i16], to: f32) {
         hear::add(mix, frame, self.gain.unwrap_or(to), to);
@@ -578,6 +596,22 @@ pub(crate) struct Step {
     /// stamped with the times they were heard at.
     pub early: Vec<[i16; FRAME_SAMPLES]>,
     pub send: Option<Send>,
+}
+
+impl Step {
+    pub(crate) fn frames(self, tick: u64, mut send: impl FnMut(&[i16; FRAME_SAMPLES], u64, bool)) {
+        let early = self.early.len() as u64;
+        for (n, frame) in self.early.iter().enumerate() {
+            send(frame, tick.saturating_sub(early - n as u64), true);
+        }
+        match self.send {
+            Some(Send::Frame(frame)) => send(&frame, tick, true),
+            // Use real silence in the encoder's current mode. Canned Opus silence can make
+            // the decoder switch modes and pop at the end of a talk spurt.
+            Some(Send::Silence) => send(&[0; FRAME_SAMPLES], tick, false),
+            None => {}
+        }
+    }
 }
 
 /// The microphone's gate: sent while we talk, then a trail of silence, then nothing.

@@ -13,7 +13,7 @@ use super::presence::Ring;
 use super::{existing_direct, in_call, only_draws, person_avatar, shown_presence, Hub, Scene};
 use crate::gui::components::{button, glyph, icon_button, sensitive_cover, tip, ButtonKind};
 use crate::gui::input::{InputEvent, TextInput};
-use crate::gui::layout::{RightKind, RightPane};
+use crate::gui::layout::{has_servers, RightKind, RightPane};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, AnyElement, App, ClipboardItem, Context, Div, Entity, Focusable, MouseButton, SharedString, WeakEntity, Window};
@@ -175,7 +175,7 @@ pub struct InfoPane {
 pub(super) fn space_of(open: Option<&Conversation>, person: &Key) -> Option<(Key, String)> {
     let open = open.filter(|open| open.key.account() == person.account())?;
     let id = open.space.clone()?;
-    if open.kind.is_direct() || !matches!(person.network, Network::Discord | Network::Telegram) {
+    if open.kind.is_direct() || !matches!(person.network, Network::Discord | Network::Fluxer | Network::Telegram) {
         return None;
     }
     Some((Key { id, ..open.key.clone() }, open.space_title.clone()))
@@ -913,7 +913,7 @@ impl InfoPane {
                 top = top.child(disappearing.mt(px(12.)));
             }
         }
-        if network == Network::Discord && online && person.relation == protocol::Relation::Friend {
+        if has_servers(network) && online && person.relation == protocol::Relation::Friend {
             if let Some(row) = self.row.as_ref().filter(|r| r.kind == protocol::ConversationKind::Direct) {
                 let dm_key = row.key.clone();
                 top = top.child(
@@ -2152,7 +2152,7 @@ impl InfoPane {
                 if let Some(row) = self.row.as_ref().filter(|r| {
                     r.key == conversation
                         && r.kind == protocol::ConversationKind::Direct
-                        && r.key.network == Network::Discord
+                        && has_servers(r.key.network)
                 }) {
                     let account = row.key.account();
                     let mut keys: Vec<Key> = Vec::new();

@@ -770,7 +770,7 @@ fn manage_prompts(mut top: Div, pane: &InfoPane, row: &Conversation, window: &Wi
     let network = row.key.network;
     if let Some((mkey, mkind, input)) = pane.managing() {
         if mkey == &row.key {
-            let discord_friends_hint = *mkind == ManageKind::AddMembers && row.key.network == Network::Discord;
+            let friends_only = *mkind == ManageKind::AddMembers && crate::gui::layout::has_servers(row.key.network);
             let show_history = *mkind == ManageKind::AddMembers
                 && row.key.network == Network::Teams
                 && row.kind == ConversationKind::Group;
@@ -789,12 +789,12 @@ fn manage_prompts(mut top: Div, pane: &InfoPane, row: &Conversation, window: &Wi
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .when(discord_friends_hint, |box_| {
+                    .when(friends_only, |box_| {
                         box_.child(
                             div()
                                 .type_micro()
                                 .text_color(theme::text_faint())
-                                .child("Only Discord friends can be added (up to 10 people including you)."),
+                                .child(format!("Only {} friends can be added (up to 10 people including you).", network.label())),
                         )
                     })
                     .child(
@@ -1502,7 +1502,7 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
         .and_then(|info| facts::space_boost_line(info.boost_level, info.boosts));
     let (waiting, failed, late) = pane.waiting();
     let line = match (key.network, info.as_ref()) {
-        (Network::Discord, Some(info)) => match (info.members, info.online) {
+        (Network::Discord | Network::Fluxer, Some(info)) => match (info.members, info.online) {
             (Some(members), Some(online)) => Some(
                 div()
                     .flex()

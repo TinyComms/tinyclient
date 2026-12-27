@@ -192,11 +192,11 @@ fn header_line(word: &str, status: &str, in_call: bool) -> Option<String> {
     }
 }
 
-/// Whether tinyclient can ring this person itself. Discord always can. A Tiny person can
+/// Whether tinyclient can ring this person itself. Discord and Fluxer always can. A Tiny person can
 /// when their account advertises direct calls, even before a direct conversation exists.
 fn can_call(scene: &Scene, person: &Key) -> bool {
     match person.network {
-        Network::Discord => true,
+        Network::Discord | Network::Fluxer => true,
         Network::Tiny => scene.callable_accounts.contains(&person.account()),
         _ => false,
     }

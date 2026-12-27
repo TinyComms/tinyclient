@@ -64,7 +64,7 @@ impl Active {
 pub(in crate::gui) fn supports(network: Network, kind: Kind) -> bool {
     match network {
         Network::Messages => false,
-        Network::Discord | Network::Tiny => true,
+        Network::Discord | Network::Fluxer | Network::Tiny => true,
         Network::Slack => !matches!(kind, Kind::Spoiler),
         Network::Telegram => !matches!(kind, Kind::BulletList | Kind::OrderedList),
         Network::Teams => !matches!(kind, Kind::Underline | Kind::Spoiler),
@@ -1606,6 +1606,8 @@ mod tests {
             .map(|b| b.kind)
             .collect();
         assert_eq!(discord.len(), 11);
+        // Fluxer reads the markdown Discord reads.
+        assert_eq!(toolbar_groups(Network::Fluxer).into_iter().flatten().count(), 11);
 
         assert!(!supports(Network::Slack, Kind::Spoiler));
         assert!(supports(Network::Slack, Kind::BulletList));

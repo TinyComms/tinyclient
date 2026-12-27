@@ -8,7 +8,7 @@ How the processes fit together and who may edit what. The contract itself is the
 | Process | Does | Never |
 |---|---|---|
 | `chatd` | Always on, one per support directory (`chatd.lock`). Answers its socket first, then reads the sessions behind it. Holds the sessions, the network sockets, SQLite and the media cache. Call signalling. | Decode media, link a codec or audio code, hold a tree, a member list or history in memory, fetch a link from a message, send anything the user did not ask for. |
-| `mediad` | One call, from "connecting" until it ends: Discord's voice gateway, UDP, Opus and DAVE, or a Tiny call's WebRTC (str0m) with Opus and H.264. Echo cancellation, noise suppression and automatic gain when the three voice switches are on (they default on). Also `mediad --play` (one voice message or audio file), `--sound` (one notification), `test` (microphone test, no call), and `--devices` (list devices and exit). Control frames are stdin and stdout. | Touch SQLite, the keychain or the chat socket. Open the microphone to play a file. |
+| `mediad` | One call, from "connecting" until it ends: Discord's voice gateway, UDP, Opus and DAVE, a Tiny call's WebRTC (str0m) with Opus and H.264, or a LiveKit room (str0m, Opus only). Echo cancellation, noise suppression and automatic gain when the three voice switches are on (they default on). Also `mediad --play` (one voice message or audio file), `--sound` (one notification), `test` (microphone test, no call), and `--devices` (list devices and exit). Control frames are stdin and stdout. | Touch SQLite, the keychain or the chat socket. Open the microphone to play a file. |
 | `tinyclient` | The window. Draws what chatd reports, including a Tiny call's pictures. Decodes images and short animations for rows on screen. Starts chatd when nothing answers (`protocol::launch`). Hands a message video or an MP4 GIF to the system's player. Settings lists audio devices by running `mediad --devices`. While open, asks GitHub whether a newer release exists, and asks Wikipedia for a linked article's summary. | Read the database or keychain, run a socket call, file read or decode on the main thread, link Opus or H.264. |
 | `tinyclient-login` | One sign-in window, then exits with the session on stdout. | Stay running. |
 
@@ -344,6 +344,15 @@ for us with `media_timeout`, `kicked`, `room_deleted` or `joined_elsewhere` fail
 the call in words. After a server restart the live socket sends a fresh `TinyOffer` to the same
 mediad and joins again; mediad keeps its devices and takes up the new connection. str0m, its
 sockets and every packet stay in mediad (`mediad/src/tiny.rs`).
+
+A Fluxer call is a LiveKit room. The adapter sends its voice state on the gateway, which answers
+with a seat: the room's address, a token, and a key when the room is encrypted.
+`Context::livekit_voice(LiveKitJoin {url, token, user_id, e2ee_key, muted, deafened, kbps})` hands
+it to mediad as `MediaRequest::LiveKitJoin`; another one during the call is a new seat, and mediad
+moves to it with its devices open. mediad speaks LiveKit's `/rtc` websocket and holds two str0m
+connections, one to speak and one to hear (`mediad/src/livekit.rs`). Everything about who is in the
+call, and leaving it, stays between the adapter and the gateway. Nothing in the engine is about
+Fluxer but how it reads a person's id from a LiveKit identity (`user_<id>_<connection>`).
 
 `media_lost` while the socket is up is a blip: the seat is taken again with a fresh offer, as
 after a restart, up to three times in two minutes before it fails in words too. A link mediad

@@ -2264,6 +2264,37 @@ impl Calls {
         }
     }
 
+    /// Hands mediad a seat in a LiveKit room. Again during a call it is a new seat for it.
+    pub fn join_livekit(&self, hub: &Hub, conversation: &Key, mut join: protocol::LiveKitJoin) {
+        // The seat goes to the mediad of the call it is for, taken while the slot is held: by the
+        // time it is written another call may be the one going on.
+        let (active, intent) = {
+            let mut slot = crate::hub::lock(&self.slot);
+            let Some(active) = slot.handle() else { return };
+            let intent = {
+                let mut live = crate::hub::lock(&active.live);
+                if live.call.conversation != *conversation || matches!(live.call.state, CallState::Failed { .. }) {
+                    return;
+                }
+                join.muted = live.call.muted || live.call.server_muted || live.call.suppressed;
+                join.deafened = live.call.deafened || live.call.server_deafened;
+                live.joining = true;
+                live.me = join.user_id.clone();
+                live.since = Instant::now();
+                live.intent
+            };
+            (active, intent)
+        };
+        match active.request(&MediaRequest::LiveKitJoin(join)) {
+            Ok(_) => self.tell(hub),
+            Err(err) => {
+                tracing::warn!("chatd: mediad did not take the LiveKit room: {err}");
+                let detail = if err.kind() == io::ErrorKind::Other { err.to_string() } else { ENGINE_SILENT.to_owned() };
+                self.fail_ring_attempt(hub, conversation, intent, CallFailure::Engine, &detail);
+            }
+        }
+    }
+
     /// Updates Telegram group call metadata on the active call snapshot.
     pub fn set_group_call_meta(&self, hub: &Hub, conversation: &Key, meta: GroupCallMeta) {
         let mut changed = false;

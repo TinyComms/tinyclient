@@ -170,11 +170,11 @@ pub fn tone(presence: Presence) -> Rgba {
     }
 }
 
-/// The word that goes with the shape. Slack and Teams say "Away" where Discord says "Idle".
+/// The word that goes with the shape. Slack and Teams say "Away" where Discord and Fluxer say "Idle".
 pub fn word(presence: Presence, network: protocol::Network) -> &'static str {
     match (presence, network) {
         (Presence::Online, _) => "Online",
-        (Presence::Idle, protocol::Network::Discord) => "Idle",
+        (Presence::Idle, protocol::Network::Discord | protocol::Network::Fluxer) => "Idle",
         (Presence::Idle, _) => "Away",
         (Presence::Busy, _) => "Busy",
         (Presence::Dnd, _) => "Do not disturb",

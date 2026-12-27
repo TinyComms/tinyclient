@@ -1301,6 +1301,7 @@ mod shot {
                     Some("discord") => shell.go(Mode::Network(Network::Discord), cx),
                     Some("slack") => shell.go(Mode::Network(Network::Slack), cx),
                     Some("tiny") => shell.go(Mode::Network(Network::Tiny), cx),
+                    Some("fluxer") => shell.go(Mode::Network(Network::Fluxer), cx),
                     Some("space") => {
                         if let Some(space) = shell.spaces.get(space) {
                             shell.go(Mode::Space(space.key.clone()), cx);

@@ -50,7 +50,7 @@ pub enum Item {
     Person(Rc<Person>),
     /// One line of words: a network still being asked, nobody around.
     Note(String),
-    /// "2 friend requests", which opens Discord's Pending.
+    /// "2 friend requests", which opens Pending of the network they came from.
     Requests(u32),
     /// "All Discord friends · Telegram contacts": the full lists, in each network's home.
     Links(Vec<Network>),
@@ -222,7 +222,7 @@ pub fn around_line(person: &Person, status: &str, in_call: bool, title: bool) ->
 /// The chips a scope offers: requests and blocking exist where friends do.
 pub fn chips(scope: Option<Network>, pending: usize) -> Vec<Chip> {
     match scope {
-        Some(Network::Discord) => vec![Chip::Online, Chip::All, Chip::Pending, Chip::Blocked],
+        Some(Network::Discord | Network::Fluxer) => vec![Chip::Online, Chip::All, Chip::Pending, Chip::Blocked],
         Some(Network::Tiny) => vec![Chip::Online, Chip::All, Chip::Blocked],
         None if pending > 0 => vec![Chip::Online, Chip::All, Chip::Pending],
         _ => vec![Chip::Online, Chip::All],
@@ -483,6 +483,12 @@ impl PeopleList {
 
     fn pending(&self) -> usize {
         self.owned.iter().filter(|person| matches!(person.relation, Relation::Incoming | Relation::Outgoing)).count()
+    }
+
+    /// The network the friend requests row opens: the one a request came from, or Discord until
+    /// the people are read.
+    fn requests_from(&self) -> Network {
+        self.owned.iter().find(|person| person.relation == Relation::Incoming).map_or(Network::Discord, |person| person.key.network)
     }
 
     /// `Slack · Harbor Labs`, or the network alone when it has one account that is a person.
@@ -805,6 +811,7 @@ impl PeopleList {
                 .child(div().truncate().child(words))
                 .into_any_element(),
             Item::Requests(count) => {
+                let from = self.requests_from();
                 let words = if count == 1 { "1 friend request".to_owned() } else { format!("{count} friend requests") };
                 div()
                     .id("requests")
@@ -822,10 +829,10 @@ impl PeopleList {
                             .gap(px(8.))
                             .cursor_pointer()
                             .hover(|style| style.bg(theme::hover()))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.pick_scope(Some(Network::Discord), Some(Chip::Pending), cx)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.pick_scope(Some(from), Some(Chip::Pending), cx)))
                             .child(div().size(px(20.)).flex().items_center().justify_center().child(glyph("icons/users.svg", 16., theme::text_soft())))
                             .child(div().flex_1().type_ui().text_color(theme::text()).child(words))
-                            .children(self.marks().then(|| crate::gui::sidebar::chat::mark(Network::Discord, 14., theme::text_faint())))
+                            .children(self.marks().then(|| crate::gui::sidebar::chat::mark(from, 14., theme::text_faint())))
                             .child(glyph("icons/chevron-right.svg", 12., theme::text_faint())),
                     )
                     .into_any_element()
@@ -846,6 +853,7 @@ impl PeopleList {
         for (ix, network) in networks.iter().copied().enumerate() {
             let words = match network {
                 Network::Discord => "All Discord friends",
+                Network::Fluxer => "All Fluxer friends",
                 Network::Telegram => "Telegram contacts",
                 Network::Slack => "Slack",
                 Network::Teams => "Teams",
@@ -861,7 +869,7 @@ impl PeopleList {
                 .text_color(theme::text_soft())
                 .hover(|style| style.text_color(theme::text()))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    if matches!(network, Network::Discord | Network::Telegram) {
+                    if matches!(network, Network::Discord | Network::Fluxer | Network::Telegram) {
                         this.pick_scope(Some(network), Some(Chip::All), cx);
                     } else {
                         let _ = shell.update(cx, |shell, cx| shell.go(Mode::Network(network), cx));
@@ -1065,8 +1073,8 @@ impl PeopleList {
             match (self.chip, self.scope) {
                 (Chip::Pending, _) => ("No pending requests".to_owned(), "Requests you get or send show up here.".to_owned()),
                 (Chip::Blocked, _) => ("Nobody is blocked".to_owned(), "People you block show up here.".to_owned()),
-                (Chip::Online, Some(Network::Discord)) => ("No friends online".to_owned(), "Friends who come online show up here.".to_owned()),
-                (_, Some(Network::Discord)) => ("No friends on Discord yet".to_owned(), "Friends you add in Discord appear here.".to_owned()),
+                (Chip::Online, Some(Network::Discord | Network::Fluxer)) => ("No friends online".to_owned(), "Friends who come online show up here.".to_owned()),
+                (_, Some(network @ (Network::Discord | Network::Fluxer))) => (format!("No friends on {} yet", network.label()), format!("Friends you add in {} appear here.", network.label())),
                 (_, Some(Network::Telegram)) => ("No contacts yet".to_owned(), "Type a @username to find someone.".to_owned()),
                 (_, Some(Network::Tiny)) => ("Nothing here yet".to_owned(), String::new()),
                 (_, Some(_)) => ("No direct messages yet".to_owned(), "Type a name to find anyone.".to_owned()),
@@ -1234,7 +1242,7 @@ impl PeopleList {
             let count = (chip == Chip::Pending && incoming > 0).then(|| div().flex_none().ml(px(4.)).child(badge_count_unread(incoming)));
             switch = switch.child(crate::gui::components::segment_compact(id, label, self.chip == chip).children(count).on_click(cx.listener(move |this, _, _, cx| this.pick_chip(chip, cx))));
         }
-        let word = if scope == Network::Discord { "Friends" } else { "Contacts" };
+        let word = if crate::gui::layout::has_servers(scope) { "Friends" } else { "Contacts" };
         Some(
             div()
                 .flex_none()
@@ -1448,6 +1456,7 @@ mod tests {
         assert_eq!(names(&pending), ["[Incoming 1]", "Rafaela", "[Outgoing 1]", "Hana"]);
         assert!(sections(&friends(), Chip::Blocked, &|person| person.presence).is_empty());
         assert_eq!(chips(Some(Network::Discord), 0), [Chip::Online, Chip::All, Chip::Pending, Chip::Blocked]);
+        assert_eq!(chips(Some(Network::Fluxer), 0), chips(Some(Network::Discord), 0));
         assert_eq!(chips(Some(Network::Slack), 3), [Chip::Online, Chip::All]);
     }
 

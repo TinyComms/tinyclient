@@ -11,7 +11,7 @@ use crate::gui::components::place::{anchor, placed, Layer, Place as OverlayPlace
 use crate::gui::components::{
     button, button_with_icon, glyph, icon_button, tip, Avatar, ButtonKind,
 };
-use crate::gui::layout::{drags_window, TOP_BAR};
+use crate::gui::layout::{drags_window, has_servers, TOP_BAR};
 use crate::gui::state::{Shell, Snapshot};
 use crate::gui::theme::{self, Type};
 use crate::gui::tiny::Float;
@@ -500,7 +500,7 @@ impl Shell {
         });
         let picker = self.call_add_picker(&call, subject.kind);
         let can_add_people = picker
-            || (call.conversation.network == Network::Discord
+            || (has_servers(call.conversation.network)
                 && subject.kind.is_direct()
                 && call.state == CallState::Joined
                 && (call.participants.len() + 1) < 10);
@@ -2089,7 +2089,7 @@ impl Shell {
                     row.child(chip(format!("{percent} %"), theme::text_soft(), theme::hover()))
                 })
         });
-        let stop_ring = (ringing && stage.key.network == Network::Discord && call.is_some_and(|call| {
+        let stop_ring = (ringing && has_servers(stage.key.network) && call.is_some_and(|call| {
             call.participants.iter().any(|who| who.id == seat.id && who.ringing)
         })).then(|| {
             let id = seat.id.clone();

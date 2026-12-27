@@ -4,7 +4,7 @@
 
 use super::row_id;
 use crate::gui::components::{badge_look, glyph, list_row, mute_mark, pair_or, row_badge, row_tone, tint_from, topic_fill, Avatar, Shape};
-use crate::gui::layout::Menu;
+use crate::gui::layout::{has_servers, Menu};
 use crate::gui::people::presence;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
@@ -197,7 +197,7 @@ impl Shell {
     }
 
     /// Try the current account first. A workspace can be named for the workspace itself,
-    /// so only Discord and Telegram fall back to their account names.
+    /// so only Discord, Fluxer and Telegram fall back to their account names.
     fn preview_text<'a>(&self, c: &'a Conversation) -> &'a str {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return &c.preview;
@@ -208,7 +208,7 @@ impl Shell {
         let names = ordered.filter_map(|account| {
             let me = Key::new(&account.key, account.me.clone());
             hub.person(&me).map(|person| person.name)
-                .or_else(|| matches!(account.key.network, Network::Discord | Network::Telegram).then(|| account.name.clone()))
+                .or_else(|| matches!(account.key.network, Network::Discord | Network::Fluxer | Network::Telegram).then(|| account.name.clone()))
         });
         strip_my_mention(&c.preview, names)
     }
@@ -411,7 +411,7 @@ impl Shell {
         let surface = theme::row_surface(selected);
         let several = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.accounts_of(c.key.network) > 1);
         let place = (look.context && (!c.kind.is_direct() || several) && !c.space_title.is_empty()).then(|| c.space_title.clone()).unwrap_or_default();
-        let labeled = if c.key.network == Network::Discord && several {
+        let labeled = if has_servers(c.key.network) && several {
             let account_name = self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&c.key.account()))
                 .map(|account| account.name.as_str()).unwrap_or_default();
             super::switcher::discord_context(&place, account_name, several)

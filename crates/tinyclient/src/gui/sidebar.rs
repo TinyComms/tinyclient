@@ -27,7 +27,7 @@ use super::components::{
     row_tone, segment, segmented, skeleton, tip, Avatar, ButtonKind, Layer, Place, Shape, Tone,
 };
 use super::chrome::{self, End};
-use super::layout::{drags_window, Menu};
+use super::layout::{drags_window, has_servers, Menu};
 use super::state::{Shell, Snapshot, SpaceTree, TROUBLE_SHOWN};
 use super::theme::{self, Type};
 use crate::client::ask;
@@ -475,7 +475,7 @@ impl State {
     fn switch_mode(&mut self, mode: Mode) {
         self.navigation_changed();
         let home_network = match &mode {
-            Mode::Space(space) if space.network == Network::Discord => Some(Network::Discord),
+            Mode::Space(space) if has_servers(space.network) => Some(space.network),
             Mode::Network(network) => Some(*network),
             _ => None,
         };
@@ -834,7 +834,7 @@ impl Shell {
             }
             let state = &self.sidebar_state;
             state.inbox_list.scroll_to(gpui::ListOffset::default());
-            if !matches!(&state.mode, Mode::Space(space) if space.network == Network::Discord) {
+            if !matches!(&state.mode, Mode::Space(space) if has_servers(space.network)) {
                 state.home_list.scroll_to(gpui::ListOffset::default());
             }
             state.tree_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -888,12 +888,13 @@ impl Shell {
                 state.inbox.fill(epoch, fresh, total);
             }
         }
-        let keep_discord = state.mode.network() == Some(Network::Discord) && mode.network() == Some(Network::Discord);
+        // A home and its servers are one place, so its Unread filter holds between them.
+        let same_home = mode.network().is_some_and(has_servers) && state.mode.network() == mode.network();
         state.switch_mode(mode);
         state.cursor = None;
         state.slack_menu = false;
         state.mattermost_menu = false;
-        if !keep_discord {
+        if !same_home {
             state.home_unread = false;
         }
         state.apps_open = false;
@@ -1013,14 +1014,14 @@ impl Shell {
     }
 
     /// Makes the trees held match what the mode shows: one Space, Slack's workspace, or the
-    /// spaces of the Teams and Discord homes that are open or need me. The rest are dropped;
+    /// spaces of the Teams, Discord and Fluxer homes that are open or need me. The rest are dropped;
     /// chatd holds them.
     pub(super) fn show_mode(&mut self, cx: &mut Context<Self>) {
         let wanted: Vec<Key> = match &self.sidebar_state.mode {
             Mode::Space(space) => vec![space.clone()],
             Mode::Network(Network::Slack) => self.slack_space().into_iter().collect(),
             Mode::Network(Network::Mattermost) => self.workspace_space(Network::Mattermost).into_iter().collect(),
-            Mode::Network(net) if matches!(net, Network::Teams | Network::Discord) => self
+            Mode::Network(net) if *net == Network::Teams || has_servers(*net) => self
                 .spaces
                 .iter()
                 .filter(|s| s.key.network == *net)
@@ -1359,7 +1360,7 @@ impl Shell {
             match answer {
                 Ok(Response::Ok) => {
                     let words = match network {
-                        Network::Discord => format!("{title} was deleted from your inbox. A new message brings it back. Discord still has the messages."),
+                        _ if has_servers(network) => format!("{title} was deleted from your inbox. A new message brings it back. {} still has the messages.", network.label()),
                         _ => format!("{title} was deleted from your inbox. A new message brings it back."),
                     };
                     this.toast(Some(("icons/trash-2.svg", theme::text_soft())), words, cx);
@@ -1924,10 +1925,10 @@ impl Shell {
 
     pub(in crate::gui) fn pick_row(&mut self, row: &Conversation, cx: &mut Context<Self>) {
         self.sidebar_state.walked.clear();
-        if row.key.network == Network::Discord && row.kind.is_direct() && matches!(&self.sidebar_state.mode, Mode::Space(space) if space.network == Network::Discord) {
+        if has_servers(row.key.network) && row.kind.is_direct() && matches!(&self.sidebar_state.mode, Mode::Space(space) if space.network == row.key.network) {
             // `go` would close what is open; remembering keeps Back to the server.
             self.remember();
-            self.set_mode(Mode::Network(Network::Discord), cx);
+            self.set_mode(Mode::Network(row.key.network), cx);
         }
         if row.kind == ConversationKind::Forum && row.key.network == Network::Discord {
             // The main pane is the post list. The sidebar still drills into the posts.
@@ -2125,7 +2126,7 @@ impl Shell {
         let hub = self.people_state.hub();
         let home = &self.sidebar_state.home_items;
         let visible = on_screen(&self.sidebar_state.home_list, home.len(), |ix| home[ix].height());
-        let extra = home[visible].iter().filter_map(home::Item::conversation).filter(|_| matches!(&self.sidebar_state.mode, Mode::Space(space) if space.network == Network::Discord));
+        let extra = home[visible].iter().filter_map(home::Item::conversation).filter(|_| matches!(&self.sidebar_state.mode, Mode::Space(space) if has_servers(space.network)));
         let rows = rows.cloned().chain(extra.cloned());
         let peers = rows.clone().filter_map(|c| Some(Key { id: c.peer.clone()?, ..c.key.clone() }));
         hub.watch(WATCH, peers, cx);
@@ -2271,7 +2272,7 @@ impl Shell {
                 let menu_name = name.clone();
                 let menu_muted = *muted;
                 let phone = super::phone::active();
-                let discord = space.network == Network::Discord;
+                let discord = has_servers(space.network);
                 let slack = !phone
                     && space.network == Network::Slack
                     && *kind == GroupKind::Section
@@ -2524,7 +2525,7 @@ impl Shell {
             Some(words) => row.tooltip(tip(words, None)),
             None => row,
         };
-        row.when(c.key.network == Network::Discord && joins_from_list(c), |row| row
+        row.when(has_servers(c.key.network) && joins_from_list(c), |row| row
                 .drag_over::<VoiceMove>(|style, _, _, _| style.bg(theme::accent_soft()))
                 .on_drop(cx.listener(move |this, dragged: &VoiceMove, _, cx| {
                     if this.voice_move_rooms(&dragged.channel).iter().any(|room| room.key == drop.key) {
@@ -2647,6 +2648,8 @@ impl Shell {
                     ).id("account-banner")
                 }
                 Tone::Attention if network == Network::Slack => banner(tone, words).id("account-banner"),
+                // No address of its app is known here, so there is nothing to open.
+                Tone::Attention if network != Network::Tiny && network_app(network).is_empty() => banner(tone, words).id("account-banner"),
                 Tone::Attention => banner(tone, words).child(
                     banner_action("open-network", format!("Open {}", network.label())).on_click(cx.listener(move |this, _, _, cx| {
                         if network == Network::Tiny { this.tiny_reconnect(account.clone(), cx); }
@@ -2923,7 +2926,7 @@ impl Shell {
                                 .child(glyph("icons/chevron-down.svg", 12., theme::text_faint())),
                         )
                     }
-                    Network::Discord => {
+                    Network::Discord | Network::Fluxer => {
                         let unread = self.sidebar_state.home_unread;
                         let choices = [("home-all", "All", 0, !unread), ("home-unread", "Unread", self.sidebar_state.home_news, unread)];
                         let top = strip.child(
@@ -2975,7 +2978,7 @@ impl Shell {
                 let right = panels.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| panels.right_width);
                 let can_split = !super::phone::active() && super::layout::discord_overview_width(
                     f32::from(window.viewport_size().width), panels.sidebar_width, panels.sidebar_hidden, right,
-                    key.network == Network::Discord,
+                    has_servers(key.network),
                 ) > 0.;
                 let icon = space.and_then(|space| self.media_path(&space.key, space.icon.as_ref()));
                 strip
@@ -6033,6 +6036,7 @@ impl Shell {
         let modal = self.sidebar_state.create_channel.as_ref()?;
         let ready = !modal.name.read(cx).text().trim().is_empty();
         let is_discord = modal.space.network == Network::Discord;
+        let is_fluxer = modal.space.network == Network::Fluxer;
         let kind_label = match modal.kind {
             ConversationKind::Voice => "Kind: Voice",
             ConversationKind::Announcement => "Kind: Announcement",
@@ -6079,11 +6083,12 @@ impl Shell {
                                 .hover(|s| s.underline())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(m) = this.sidebar_state.create_channel.as_mut() {
-                                        m.kind = if is_discord {
+                                        m.kind = if is_discord || is_fluxer {
                                             match m.kind {
                                                 ConversationKind::Channel => ConversationKind::Voice,
                                                 ConversationKind::Voice => ConversationKind::Announcement,
-                                                ConversationKind::Announcement => ConversationKind::Forum,
+                                                // Fluxer has no forum channels.
+                                                ConversationKind::Announcement if !is_fluxer => ConversationKind::Forum,
                                                 _ => ConversationKind::Channel,
                                             }
                                         } else if m.kind == ConversationKind::Voice {
@@ -7436,12 +7441,13 @@ impl Shell {
         ))
     }
 
-    /// The persistent Discord parent column, using the same home list and scroll state.
+    /// The persistent parent column of a Discord or Fluxer server, using the same home list and scroll state.
     pub(super) fn discord_overview(&self, snapshot: &Snapshot, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.sidebar_state.width.set(width);
+        let network = self.sidebar_state.mode.network().unwrap_or(Network::Discord);
         div().w(px(width)).h_full().flex_none().overflow_hidden().bg(theme::sidebar()).border_r_1().border_color(theme::hairline()).child(
             div().id("discord-overview").size_full().flex().flex_col()
-                .child(self.title_strip(&Mode::Network(Network::Discord), window, cx))
+                .child(self.title_strip(&Mode::Network(network), window, cx))
                 // The adjacent channel column owns the single Jump to / New message row.
                 .child(div().flex_1().min_h_0().child(self.home_list(snapshot, window, cx)))
         )
@@ -7481,7 +7487,7 @@ impl Shell {
                 Menu::Folder(key.clone(), at)
             } else {
                 let Some(Row::Group { space, id, name, muted, .. }) = state.rows.get(ix) else { return };
-                if space.network != Network::Discord { return; }
+                if !has_servers(space.network) { return; }
                 Menu::Group { space: space.clone(), id: id.clone(), name: name.clone(), muted: *muted, at }
             };
             self.open_menu(menu, cx);
@@ -7602,7 +7608,7 @@ fn stage_line(occupants: &Occupants) -> Option<String> {
 }
 
 fn discord_voice_moderation(row: &Conversation) -> bool {
-    row.key.network == Network::Discord && row.kind == ConversationKind::Voice && row.space.is_some()
+    has_servers(row.key.network) && row.kind == ConversationKind::Voice && row.space.is_some()
         && (row.rights.voice_mute || row.rights.voice_deafen || row.rights.voice_move)
 }
 
@@ -7663,6 +7669,8 @@ fn network_app(network: Network) -> &'static str {
         Network::Tiny => "",
         // Nothing is asked of a Mattermost server's own app from here either.
         Network::Mattermost => "",
+        // The instance may be anyone's, and its address is not known here.
+        Network::Fluxer => "",
     }
 }
 

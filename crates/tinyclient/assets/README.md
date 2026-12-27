@@ -5,7 +5,7 @@
   `signal.svg` puts that set's Signal mark in white on a `#3a76f0` circle, the way Signal's app icon
   shows it, so it sits with the other filled icons. `messages.svg` is not Google's mark: a white
   speech bubble on a `#1a73e8` circle, drawn for this app. `tiny.svg` is the Tiny server's mark, drawn for this app:
-  tinyclient's bubble with "ts" in place of "tc".
+  tinyclient's bubble with "ts" in place of "tc". `fluxer.svg` is not Fluxer's mark: two waves, drawn for this app.
 - `brand/`: tinyclient's own mark (`packaging/icon.svg`), for the window's own screens.
 - `icons/`: interface glyphs from [Lucide](https://lucide.dev) 0.469.0 (ISC), unmodified. They are drawn
   with a 1.5 point stroke at every size: `assets.rs` sets the stroke width from the drawn size.

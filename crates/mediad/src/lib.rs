@@ -39,6 +39,7 @@ pub mod h264;
 pub mod hear;
 pub mod inproc;
 pub mod jitter;
+mod livekit;
 pub mod media;
 /// The machine's own H.264 hardware encoder, ahead of the OpenH264 download. Windows only.
 #[cfg(windows)]

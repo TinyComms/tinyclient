@@ -80,11 +80,11 @@ fn connector() -> io::Result<native_tls::TlsConnector> {
 /// timeout, and tungstenite 0.30 panics ("TLS handshake not blocked") when a handshake runs
 /// into one, which a voice server that is slow to answer is enough to cause.
 #[cfg(not(target_os = "android"))]
-fn secure(url: &str, host: &str, stream: TcpStream) -> io::Result<MaybeTlsStream<TcpStream>> {
+pub(crate) fn secure(url: &str, host: &str, stream: TcpStream) -> io::Result<MaybeTlsStream<TcpStream>> {
     if url.starts_with("ws://") {
         return Ok(MaybeTlsStream::Plain(stream));
     }
-    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    let name = host;
     match connector()?.connect(name, stream) {
         Ok(stream) => Ok(MaybeTlsStream::NativeTls(stream)),
         Err(native_tls::HandshakeError::WouldBlock(_)) => {
@@ -99,12 +99,12 @@ fn secure(url: &str, host: &str, stream: TcpStream) -> io::Result<MaybeTlsStream
 /// the same reason as above, and a read timeout during it is a timeout. The test-only extra root
 /// (`TINYCLIENT_VOICE_TRUST`) is a desktop affair and not read.
 #[cfg(target_os = "android")]
-fn secure(url: &str, host: &str, mut stream: TcpStream) -> io::Result<MaybeTlsStream<TcpStream>> {
+pub(crate) fn secure(url: &str, host: &str, mut stream: TcpStream) -> io::Result<MaybeTlsStream<TcpStream>> {
     use std::sync::Arc;
     if url.starts_with("ws://") {
         return Ok(MaybeTlsStream::Plain(stream));
     }
-    let name = host.rsplit_once(':').map_or(host, |(name, _)| name).to_owned();
+    let name = host.to_owned();
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
@@ -127,14 +127,14 @@ fn secure(url: &str, host: &str, mut stream: TcpStream) -> io::Result<MaybeTlsSt
 
 /// The server's address. The system resolver has no time limit of its own, so it is asked on a
 /// thread that is left behind if it does not answer in `within`.
-fn resolve(address: String, within: Duration) -> io::Result<SocketAddr> {
+pub(crate) fn resolve_all(address: String, within: Duration) -> io::Result<Vec<SocketAddr>> {
     let (found, answer) = channel();
     std::thread::Builder::new().name("resolve".to_owned()).spawn(move || {
-        let _ = found.send(address.to_socket_addrs().map(|mut addresses| addresses.next()));
+        let _ = found.send(address.to_socket_addrs().map(|addresses| addresses.take(8).collect::<Vec<_>>()));
     })?;
     match answer.recv_timeout(within) {
-        Ok(Ok(Some(address))) => Ok(address),
-        Ok(Ok(None)) => Err(io::Error::new(ErrorKind::NotFound, "the voice server's name has no address")),
+        Ok(Ok(addresses)) if !addresses.is_empty() => Ok(addresses),
+        Ok(Ok(_)) => Err(io::Error::new(ErrorKind::NotFound, "the voice server's name has no address")),
         Ok(Err(err)) => Err(err),
         Err(_) => Err(io::Error::new(ErrorKind::TimedOut, "the voice server's name did not resolve in time")),
     }
@@ -147,14 +147,15 @@ impl Socket {
         let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(50));
         let host = endpoint.trim_start_matches("wss://").trim_end_matches('/');
         let address = if host.contains(':') { host.to_owned() } else { format!("{host}:443") };
-        let address = resolve(address, left())?;
+        let address = resolve_all(address, left())?[0];
         let stream = TcpStream::connect_timeout(&address, left())?;
         stream.set_nodelay(true)?;
         // The handshakes share what is left of the time; reads after them poll.
         stream.set_read_timeout(Some(left()))?;
         stream.set_write_timeout(Some(left()))?;
         let url = url(endpoint);
-        let stream = secure(&url, host, stream)?;
+        let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        let stream = secure(&url, name, stream)?;
         let (ws, _) = tungstenite::client(url, stream).map_err(|err| match err {
             tungstenite::HandshakeError::Failure(err) => io::Error::other(err),
             tungstenite::HandshakeError::Interrupted(_) => {
