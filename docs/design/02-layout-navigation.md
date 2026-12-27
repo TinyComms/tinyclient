@@ -55,6 +55,14 @@ Three parts, the same in every mode, 96 px above the list:
 
 **Network home is a tree of Spaces** (frame c). A Space row has two targets: the chevron opens it in place, the name focuses the sidebar on it (Space mode). A network with three or fewer Spaces starts open, so two Slack workspaces are both simply there; fifty servers start closed and read as a list. **Up a level:** `‹`, `cmd-up`, or the network's rail button.
 
+**With nothing open, the pane is the network's timeline.** The strip has the network's icon and name, `6 unread · 1 mention · 4 online` without the zeros, `Mark all read` and New message, both quiet. Under it one column, at most 720, on the canvas with no cards: text tabs `For you · All · Mentions · Unread · Channels · DMs`, then:
+
+- **Happening now:** calls and live chats, a row each: name and place, faces and names, Join or Open.
+- **Needs you:** mentions, then unread direct and group messages from people, newest first; then message requests and accounts that need a sign-in.
+- **By day:** `Today`, `Yesterday`, `This week`, `Earlier`. A row's time is the clock under Today and Yesterday, the weekday or the date after that.
+
+A conversation is listed once: one under Needs you is not repeated by day. Counts are the house badge, filled only for a mention. The server's name follows a title only when the rows come from more than one. Only For you has the first two sections; the other tabs are the timeline alone.
+
 | Row | Height | Anatomy (8 px inset each side; fill radius 10 or 7; 12 px indent per level) |
 | --- | --- | --- |
 | Conversation, Inbox | 48 | avatar 44 with network badge · title 14, presence dot 7 after it · pin 11, bell-off 11, time 11.5 · preview 12.5 `text_soft` · pill or dot. Channel: squared, `Space › #channel`. Thread: `#parent › thread`. |

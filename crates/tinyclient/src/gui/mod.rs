@@ -1441,7 +1441,7 @@ mod shot {
     pub fn sheet() -> gpui::Div {
         use components::*;
         use theme::Type;
-        use protocol::Presence;
+        use protocol::{Network, Presence};
         let line = || div().flex().flex_wrap().items_center().gap(px(8.));
         let column = |w: f32| div().w(px(w)).flex_none().flex().flex_col().gap(px(10.));
         let presences = [Presence::Online, Presence::Idle, Presence::Dnd, Presence::Offline];
@@ -1520,6 +1520,9 @@ mod shot {
                     .child(field(false).child(div().text_color(theme::text_faint()).child("Display name")))
                     .child(field(true).child("Wren Halloran"))
                     .child(search_field(false).child(div().flex_1().text_color(theme::text_faint()).child("Jump to…")).child(keycap("⌘K")))
+                    .child(label("Network marks"))
+                    .children([14., 16., 20.].map(|size| line().gap(px(14.)).children(Network::ALL.map(|network| network_mark(network, size, theme::text_soft())))))
+                    .child(line().gap(px(14.)).children(Network::ALL.map(|network| network_icon(network, 20.))))
                     .child(label("Avatars"))
                     .child(
                         line()

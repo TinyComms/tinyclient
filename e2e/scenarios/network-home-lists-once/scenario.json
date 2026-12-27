@@ -1,0 +1,16 @@
+{
+  "id": "network-home-lists-once",
+  "title": "A network's home lists each conversation once, what needs you first",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "Phone layouts have no network home; the desktop home carries the proof.",
+    "ios": "Phone layouts have no network home; the desktop home carries the proof."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 30
+}

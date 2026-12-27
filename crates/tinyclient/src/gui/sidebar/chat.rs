@@ -144,13 +144,8 @@ pub fn tag(words: &'static str, danger: bool) -> Div {
 }
 
 /// A network's monochrome mark in a mixed list (C5).
-// CONTRACT: the `networks/*-mono.svg` silhouettes are not among the assets yet. Tinting the
-// colour logo flattens Telegram's plane into a plain disc, so its plane glyph stands in.
 pub fn mark(network: Network, size: f32, color: Rgba) -> gpui::AnyElement {
-    match network {
-        Network::Telegram => glyph("icons/send-horizontal.svg", size, color).into_any_element(),
-        other => crate::gui::components::network_mark(other, size, color).into_any_element(),
-    }
+    crate::gui::components::network_mark(network, size, color).into_any_element()
 }
 
 /// What follows a name, at most one thing (C4).

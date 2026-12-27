@@ -16,8 +16,8 @@ and colour is a token of `01-system.md`.
 
 ## 1. Where
 
-- The Inbox with nothing open, on a desktop window. People keeps `Pick a conversation`; a phone
-  shows its list instead of a pane.
+- The Inbox with nothing open, on a desktop window. People has its own pane
+  (`05-people-presence.md`); a phone shows its list instead of a pane.
 - `⌘J`, the list icon in the Inbox title strip, View › Catch up and the palette's `Catch up` open
   it from anywhere: they go to the Inbox and close the open conversation. `⌘[` from a conversation
   opened here comes back to it.
@@ -47,7 +47,7 @@ and colour is a token of `01-system.md`.
   and time where the sender changes; none in a direct message. A picture is a thumbnail, 160 high
   at most, and keeps its place while it loads. A spoiler or view-once file says
   `Hidden until you open it`. A press on a picture, a mention or an unknown link opens the
-  conversation.
+  conversation. Custom emoji are drawn, their name until the picture is here.
 - **Actions:** ghost buttons with their keycap, under the messages. One the conversation cannot do
   is absent: no Reply in a read-only channel, no Mute where the network has no timed mute.
 - **Reply:** the conversation's composer, a card of its own under the raised one; the actions leave
@@ -64,7 +64,7 @@ and colour is a token of `01-system.md`.
 | `J` / `K`, `↓` / `↑` | Next, previous |
 | `E` | Done: marks it read, the next one opens |
 | `R` | Reply here. `↵` sends, marks read and moves on; `esc` leaves, and what was typed stays as the draft |
-| `H` | Later: 20 minutes, 1 hour, 3 hours, tomorrow at 9:00 (`1`–`4`). A reminder on the last unread message, and it leaves the pile until then, still unread |
+| `H` | Later: 20 minutes, 1 hour, 3 hours, tomorrow at 9:00 (`1`–`4`). A reminder on the last unread message, and it leaves the pile until then, still unread. Disabled until a message has loaded |
 | `M` | Mutes for 8 hours and moves on |
 | `↵` | Opens the conversation |
 | `Z` | Brings back the last one put away, where it was: unread again, reminder removed, mute lifted |

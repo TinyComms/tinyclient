@@ -374,7 +374,7 @@ impl Shell {
     }
 
     /// Goes into a list of the home: Threads, Archive, Message requests, a forum's topics.
-    pub(super) fn drill(&mut self, drill: Drill, cx: &mut Context<Self>) {
+    pub(in crate::gui) fn drill(&mut self, drill: Drill, cx: &mut Context<Self>) {
         let state = &mut self.sidebar_state;
         state.enter_drill(drill);
         state.cursor = None;

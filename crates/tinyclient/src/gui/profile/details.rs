@@ -356,7 +356,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
         .flex_col()
         .gap(px(2.))
         .child(
-            draw::foot_action("details-export", "icons/download.svg", "Export cached messages…")
+            draw::foot_action("details-export", "icons/download.svg", "Export cached messages")
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -380,7 +380,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
             div()
                 .type_small()
                 .text_color(theme::text_faint())
-                .child("Writes unencrypted JSON, HTML and cached files, including messages that were end-to-end encrypted in transit. Only cached messages; no member lists."),
+                .child("The copy is not encrypted."),
         );
     body.child(
         div()
@@ -1029,7 +1029,8 @@ fn conversation_members(
                         Presence::Unknown => person.presence,
                         known => known,
                     };
-                    let word = presence::word(shown, network);
+                    let owner = if person.title == "Owner" { "Owner" } else { "" };
+                    let said = [owner, presence::word(shown, network)].into_iter().filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" · ");
                     let avatar = hub.person_picture(person, cx);
                     let face = Avatar::new(&person.key, &person.name, 24.).image_at(avatar).build();
                     let face = face.children(Shape::of(shown).and_then(|shape| presence::dot(shape, 24., &ring)));
@@ -1060,8 +1061,7 @@ fn conversation_members(
                             .hover(|row| row.bg(theme::hover()))
                             .child(face)
                             .child(div().flex_1().min_w(px(90.)).truncate().type_ui().child(person.name.clone()))
-                            .children((person.title == "Owner").then(|| div().flex_none().type_small().text_color(theme::text_faint()).child("Owner")))
-                            .children((!word.is_empty()).then(|| div().flex_none().type_small().text_color(theme::text_faint()).child(format!("· {word}"))))
+                            .children((!said.is_empty()).then(|| div().flex_none().type_small().text_color(theme::text_faint()).child(said)))
                             .when(can_transfer, |item| {
                                 item.child(
                                     button(("details-member-owner", ix), ButtonKind::Ghost, "Make owner")

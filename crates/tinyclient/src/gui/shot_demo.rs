@@ -440,11 +440,14 @@ fn carpool(key: &Key) -> Vec<Message> {
         message("m20", "ines", "If we need a second car, @Robin can you drive?", ago(30)),
         message("m21", ME, "Sure, I can take 4.", ago(25)),
         message("m22", "yusuf", "Perfect. That settles it then", ago(12)),
-        message("m23", "ines", "See everyone at 7:30 sharp ⏰", ago(6)),
+        message("m23", "ines", "See everyone at 7:30 sharp :tailwag:", ago(6)),
         message("m24", "tomasz", "🙌", ago(5)),
         message("m25", "ines", "Oh and bring a basket, not a plastic bag!", ago(4)),
     ];
     let at = |all: &mut Vec<Message>, id: &str| all.iter().position(|m| m.id == id).expect("a fixture message");
+    let i = at(&mut all, "m23");
+    let words = all[i].text.clone();
+    all[i].spans = vec![span(&words, ":tailwag:", Style::Emoji { file: picture("emoji-tailwag", MediaKind::Emoji, "emoji-tailwag.gif", 48, 48) })];
     let i = at(&mut all, "m04");
     all[i].reactions = vec![reaction("👍", 2, true)];
     let i = at(&mut all, "m06");

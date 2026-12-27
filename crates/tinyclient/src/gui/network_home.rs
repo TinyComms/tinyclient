@@ -1,28 +1,37 @@
 //! A network's (or Space's) home when no conversation is open: what is happening now, what needs
-//! me, and the whole activity timeline of the network by day. Parallel to `tiny/home.rs`, which
-//! draws a Tiny server's own home; this one is every other network's.
+//! me, and what else happened there by day. A Tiny server has its own home (`tiny/home.rs`),
+//! drawn from the same column, tabs and rows, which are here; People borrows them too
+//! (`people/list.rs`).
 //!
-//! What goes in the timeline is decided by pure functions below (`scoped`, `matches`,
-//! `by_day`, `happening`), so the merge, the scoping, the filter and the day groups are tested
-//! without a window.
+//! What goes where is decided by pure functions below (`scoped`, `matches`, `split`, `by_day`,
+//! `happening`), so the merge, the scoping, the filter, the two lists having nothing in common
+//! and the day groups are tested without a window.
 
 use super::chrome::{self, End};
-use super::components::{button, button_with_icon, ended_soon_words, glyph, network_icon, scroll::scroll_page, section_label, tip, ButtonKind};
+use super::components::{badge_look, button, ended_soon_words, glyph, icon_button, network_icon, row_badge, row_tone, scroll::scroll_page, section_label, text_tab, text_tabs, tip, Avatar, BadgeLook, ButtonKind};
 use super::layout::{drags_window, TOP_BAR};
+use super::phone::{self, tokens};
+use super::sidebar::chat::{self, row_time};
+use super::sidebar::home::Drill;
 use super::sidebar::inbox::{days_ago, Day};
 use super::sidebar::Mode;
 use super::state::{Shell, Snapshot};
 use super::theme::{self, Type};
+use super::time;
 use crate::client::ask;
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, MouseButton, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, Div, MouseButton, SharedString, Stateful, Window};
 use protocol::{AccountStatus, CallSupport, Conversation, ConversationKind, EventStatus, Key, Link, Network, Request, Response, Special};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 
-/// The home's column is at most this wide, so lines stay readable in a wide window.
-const READABLE: f32 = 760.;
-/// "Needs attention" lists this many before "Show all".
-const ATTENTION_SHOWN: usize = 6;
+/// A home's rows are at most this wide, as Catch up's are, so lines stay readable.
+const READABLE: f32 = 720.;
+/// A row's fill reaches this far past its words, on both sides.
+const PAD: f32 = 12.;
+/// Faces drawn on a call's row; the names after them say how many more.
+const FACES: usize = 4;
+const FACE: f32 = 18.;
 
 /// What the timeline lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,12 +48,24 @@ pub enum TimelineFilter {
 impl TimelineFilter {
     fn label(self) -> &'static str {
         match self {
-            TimelineFilter::Personalized => "Personalized",
+            TimelineFilter::Personalized => "For you",
             TimelineFilter::All => "All",
             TimelineFilter::Mentions => "Mentions",
             TimelineFilter::Unread => "Unread",
             TimelineFilter::Channels => "Channels",
             TimelineFilter::Directs => "DMs",
+        }
+    }
+
+    /// Its name in the log, which the lab reads.
+    fn word(self) -> &'static str {
+        match self {
+            TimelineFilter::Personalized => "personalized",
+            TimelineFilter::All => "all",
+            TimelineFilter::Mentions => "mentions",
+            TimelineFilter::Unread => "unread",
+            TimelineFilter::Channels => "channels",
+            TimelineFilter::Directs => "dms",
         }
     }
 }
@@ -130,23 +151,44 @@ fn by_day(rows: &[Rc<Conversation>], day_of: impl Fn(i64) -> Day) -> Vec<(Day, V
     groups
 }
 
-/// The newest line of a timeline row, led by who spoke in a channel or group; a direct row's
-/// title already names the person.
-fn activity_line(c: &Conversation) -> String {
-    if c.preview.is_empty() {
-        return String::new();
-    }
-    match super::sidebar::chat::sender(c) {
-        Some(who) => format!("{who}: {}", c.preview),
-        None => c.preview.clone(),
+/// The newest line of a row, led by who spoke in a channel or group; a direct row's title already
+/// names the person.
+pub(super) fn activity_line(c: &Conversation) -> String {
+    let words = chat::one_line(&c.preview);
+    match chat::sender(c).filter(|_| !words.is_empty()) {
+        Some(who) => format!("{who}: {words}"),
+        None => words.into_owned(),
     }
 }
 
 /// The conversations that need me: mentions first, then unread people, each once.
-fn needs_attention(rows: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
+pub(super) fn needs_attention(rows: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
     let mentioned = rows.iter().filter(|c| c.mentions > 0);
     let people = rows.iter().filter(|c| c.mentions == 0 && c.kind.is_direct() && !c.muted && !c.bot && c.unread > 0);
     mentioned.chain(people).cloned().collect()
+}
+
+/// The two lists of the page: what needs me, then the rest the filter keeps. Nothing is in both.
+/// Only the view the home opens on has the first; any other is one list of what it names.
+fn split(filter: TimelineFilter, timeline: &[Rc<Conversation>]) -> (Vec<Rc<Conversation>>, Vec<Rc<Conversation>>) {
+    let first = if filter == TimelineFilter::Personalized { needs_attention(timeline) } else { Vec::new() };
+    let above: HashSet<&Key> = first.iter().map(|c| &c.key).collect();
+    let rest = timeline.iter().filter(|c| matches(filter, c) && !above.contains(&c.key)).cloned().collect();
+    (first, rest)
+}
+
+/// "Halvard", "Halvard and Leila", "Halvard, Leila and 3 more": who is in a call, by first name
+/// once there are two. `total` counts the ones nobody named.
+pub(super) fn names_line(names: &[&str], total: usize) -> String {
+    let short = |name: &str| name.split_whitespace().next().unwrap_or(name).to_owned();
+    match names {
+        [] if total == 1 => "1 person".to_owned(),
+        [] => format!("{total} people"),
+        [only] if total <= 1 => (*only).to_owned(),
+        [one, two] if total <= 2 => format!("{} and {}", short(one), short(two)),
+        [one] => format!("{} and {} more", short(one), total - 1),
+        [one, two, ..] => format!("{}, {} and {} more", short(one), short(two), total.max(names.len()) - 2),
+    }
 }
 
 /// One thing going on now, and what pressing it does.
@@ -155,7 +197,11 @@ struct Live {
     id: String,
     icon: &'static str,
     title: String,
-    detail: String,
+    /// Where it is, or what kind of thing, after the title.
+    place: String,
+    /// Who is in it, or when it is.
+    line: String,
+    faces: Vec<(Key, String, Option<PathBuf>)>,
     action: LiveAction,
 }
 
@@ -183,24 +229,33 @@ fn happening(rows: &[Rc<Conversation>]) -> Vec<Live> {
             let (icon, noun) = if inside.stage {
                 ("icons/radio.svg", "Stage")
             } else if c.kind == ConversationKind::Voice {
-                ("icons/volume-2.svg", "Voice")
+                ("icons/volume-2.svg", "")
             } else if c.key.network == Network::Slack {
                 ("icons/headphones.svg", "Huddle")
             } else {
                 ("icons/phone.svg", "Call")
             };
-            let who = match inside.people.as_slice() {
-                [] => format!("{} in it", inside.total),
-                [one] if inside.total <= 1 => one.name.clone(),
-                [first, ..] => format!("{} and {} more", first.name, inside.total.saturating_sub(1)),
-            };
-            let place = if c.space_title.is_empty() { String::new() } else { format!(" · {}", c.space_title) };
+            let names: Vec<&str> = inside.people.iter().map(|person| person.name.as_str()).collect();
+            let place = [noun, c.space_title.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
             let action = match c.call {
                 CallSupport::Native => LiveAction::Join(c.key.clone()),
                 CallSupport::Handoff => LiveAction::Handoff(c.key.clone()),
                 _ => LiveAction::Open(c.key.clone(), c.title.clone()),
             };
-            Some(Live { id: c.key.id.clone(), icon, title: c.title.clone(), detail: format!("{noun} · {who}{place}"), action })
+            Some(Live {
+                id: c.key.id.clone(),
+                icon,
+                title: c.title.clone(),
+                place,
+                line: names_line(&names, inside.total as usize),
+                faces: inside
+                    .people
+                    .iter()
+                    .take(FACES)
+                    .map(|person| (person.person.clone(), person.name.clone(), person.avatar.as_ref().and_then(|file| file.path.as_deref()).map(PathBuf::from)))
+                    .collect(),
+                action,
+            })
         })
         .collect();
     live.sort_by(|a, b| a.title.cmp(&b.title));
@@ -226,11 +281,251 @@ fn account_trouble(account: &AccountStatus) -> Option<String> {
     }
 }
 
+// ---- Pieces the homes share ----------------------------------------------------------------
+
+/// The scrolling page of a home: one centred column of sections, with nothing drawn around it.
+pub(super) fn page(id: &'static str, column: Div) -> Div {
+    div()
+        .size_full()
+        .child(scroll_page((id, 0usize), div().id(id).size_full().overflow_y_scroll().flex().flex_col().items_center().child(column)))
+}
+
+/// The column. Its rows' fill reaches [`PAD`] past the words, so on a phone the words stand at
+/// the shared gutter.
+pub(super) fn column() -> Div {
+    let edge = if phone::active() { tokens::GUTTER - PAD } else { theme::PANE_PAD };
+    div().w_full().max_w(px(READABLE + 2. * edge)).px(px(edge)).pt(px(8.)).pb(px(32.)).flex().flex_col().gap(px(20.))
+}
+
+/// What stands level with the rows' words and has no fill of its own.
+pub(super) fn level(content: Div) -> Div {
+    content.px(px(PAD))
+}
+
+/// A named list of the column. Its rows follow as children.
+pub(super) fn section(label: impl Into<SharedString>, count: Option<usize>) -> Div {
+    div().flex().flex_col().child(level(section_label(label, count)).pb(px(4.)))
+}
+
+/// The page's one filter.
+pub(super) fn tabs(id: &'static str) -> Stateful<Div> {
+    // The line under the tabs is as wide as the words, and the first tab starts on it.
+    text_tabs(id).px(px(0.)).mx(px(PAD)).when(phone::active(), |bar| bar.h(px(tokens::TOUCH)))
+}
+
+pub(super) fn tab(id: impl Into<SharedString>, label: &'static str, on: bool) -> Stateful<Div> {
+    text_tab(id.into(), label, on).when(phone::active(), |tab| tab.h(px(tokens::TOUCH)).min_w(px(28.)).justify_center())
+}
+
+/// One plain line where a list has nothing.
+pub(super) fn nothing(words: &'static str) -> Div {
+    level(div()).py(px(8.)).type_ui().text_color(theme::text_soft()).child(words)
+}
+
+/// A row of a home: 48, its lead, one or two lines, and what stands at its end.
+pub(super) fn row(id: impl Into<SharedString>, lead: impl IntoElement, words: Div, end: Option<Div>) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .tab_index(0)
+        .w_full()
+        .min_h(px(theme::row_height(theme::ROW_TWO)))
+        .px(px(PAD))
+        .py(px(4.))
+        .rounded(px(theme::R_CONTROL))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .cursor_pointer()
+        .map(|row| if phone::active() { row } else { row.hover(|style| style.bg(theme::hover())) })
+        .active(|style| style.bg(theme::pressed()))
+        .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+        .child(lead)
+        .child(words.flex_1().min_w_0().flex().flex_col().gap(px(2.)))
+        .children(end.map(|end| end.flex_none()))
+}
+
+/// The time on the title's line and the badge on the second, as a conversation row has them.
+pub(super) fn end(time: String, badge: Option<Div>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(2.))
+        .child(div().type_micro().text_color(theme::text_faint()).child(time))
+        .children(badge.map(|badge| div().h(px(18.)).flex().items_center().child(badge)))
+}
+
+/// The lead of a row that is neither a person nor a place: the glyph alone, in the avatar's box.
+pub(super) fn glyph_lead(icon: &'static str) -> Div {
+    div().size(px(theme::row_avatar())).flex_none().flex().items_center().justify_center().child(glyph(icon, 16., theme::text_soft()))
+}
+
+/// Something to deal with that is not a conversation: what it is, and a chevron to where.
+pub(super) fn notice(id: impl Into<SharedString>, icon: &'static str, words: String) -> Stateful<Div> {
+    row(
+        id,
+        glyph_lead(icon),
+        div().type_ui().text_color(theme::text()).child(words),
+        Some(div().child(glyph("icons/chevron-right.svg", 14., theme::text_faint()))),
+    )
+}
+
+/// The faces of a call's second line, over one another, each clear of the next by 2 of the page.
+pub(super) fn faces(people: impl IntoIterator<Item = (Key, String, Option<PathBuf>)>) -> Option<Div> {
+    let people: Vec<_> = people.into_iter().take(FACES).collect();
+    (!people.is_empty()).then(|| {
+        div().flex_none().flex().items_center().children(people.into_iter().enumerate().map(|(ix, (key, name, picture))| {
+            div()
+                .rounded_full()
+                .p(px(2.))
+                .bg(theme::canvas())
+                .when(ix > 0, |face| face.ml(px(-8.)))
+                .child(Avatar::new(&key, &name, FACE).image_at(picture).build())
+        }))
+    })
+}
+
+/// A call that is up. The green speaker is the whole of what says live; under the name, who is
+/// in it, so the name has the row to itself however large the text.
+pub(super) fn live(id: impl Into<SharedString>, icon: &'static str, title: String, place: String, faces: Option<Div>, line: String, action: impl IntoElement) -> Stateful<Div> {
+    let lead = div()
+        .size(px(theme::row_avatar()))
+        .flex_none()
+        .rounded(px((theme::row_avatar() * 0.25).round()))
+        .bg(theme::raised())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph(icon, 16., theme::positive()));
+    let words = div().child(named(title, true, place)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .children(faces.map(|faces| faces.ml(px(-2.))))
+            .child(div().min_w_0().truncate().type_small().text_color(theme::text_soft()).child(line)),
+    );
+    row(id, lead, words, Some(div().child(action)))
+}
+
+/// A title and, after it, where it is. The title keeps the room it needs; the place gives way.
+pub(super) fn named(title: String, strong: bool, place: String) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(div().min_w_0().truncate().type_ui().font_weight(if strong { theme::SEMIBOLD } else { theme::REGULAR }).text_color(theme::text()).child(title))
+        .when(!place.is_empty(), |line| line.child(div().flex_1().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(place)))
+}
+
+/// Join, or Open where there is nothing to join. On a phone a 34 face in a thumb's 44.
+pub(super) fn live_button(id: impl Into<SharedString>, label: &'static str, of: &str) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let said = format!("{label} {of}");
+    if !phone::active() {
+        return button(id, ButtonKind::Secondary, label).aria_label(said).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(said)
+        .flex_none()
+        .h(px(tokens::TOUCH))
+        .flex()
+        .items_center()
+        .group("home-join")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .id("face")
+                .min_w(px(tokens::TOUCH))
+                .h(px(34.))
+                .px(px(14.))
+                .rounded(px(theme::R_CONTROL))
+                .bg(theme::quiet_fill())
+                .group_active("home-join", |style| style.bg(theme::pressed()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .type_small()
+                .font_weight(theme::MEDIUM)
+                .text_color(theme::text())
+                .child(label),
+        )
+}
+
+/// How a home draws one conversation.
+pub(super) struct Shown {
+    /// The list mixes networks: its mark leads the title.
+    pub mark: bool,
+    /// Every row is of one server or workspace, so a channel is its hash and not that place's icon.
+    pub one_place: bool,
+    /// Where it is, after the title.
+    pub place: String,
+    pub time: String,
+}
+
+/// The time of a row under its day: the clock where the day is already said, else which day.
+fn time_under(day: Day, now: i64, at: i64) -> String {
+    match day {
+        Day::Today | Day::Yesterday => time::clock(at),
+        _ => row_time(now, at),
+    }
+}
+
 // ---- The window ----------------------------------------------------------------------------
 
 impl Shell {
-    /// The unified home for the network (or Space) on show: header, what is happening now, what
-    /// needs me, and the timeline. The caller mounts it when no conversation is open.
+    /// The strip of a home: its mark, its name and the numbers after it, then what the caller adds.
+    pub(super) fn home_strip(&self, lead: Option<AnyElement>, title: impl Into<SharedString>, facts: String, actions: Vec<AnyElement>, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let end_pad = chrome::end_pad(End::Conversation, 12.);
+        drags_window(div())
+            .h(px(TOP_BAR))
+            .flex_none()
+            .pl(px(theme::PANE_PAD))
+            .pr(px(end_pad))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(self.strip_controls(window, cx))
+            .children(lead)
+            .child(div().flex_shrink_1().min_w_0().truncate().type_title().text_color(theme::text()).child(title.into()))
+            .child(div().flex_1().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(facts))
+            .children(actions)
+            .when(end_pad > 12., |bar| bar.child(div().flex_none().w(px(1.)).h(px(16.)).bg(theme::hairline())))
+    }
+
+    /// One conversation of a home, in the Inbox's own look: face, name and where it is, the
+    /// newest line, when, and what is unread. One press opens it.
+    pub(super) fn home_conversation(&self, prefix: &'static str, c: &Rc<Conversation>, shown: Shown, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Shown { mark, one_place, place, time } = shown;
+        // Rows of one server would all wear its icon.
+        let lead = if one_place && !c.kind.is_direct() {
+            Avatar::channel(super::sidebar::kind_glyph(c.kind, c.private, c.call), theme::row_avatar()).build()
+        } else {
+            self.conversation_avatar(c, theme::row_avatar(), theme::canvas(), cx)
+        };
+        let tone = row_tone(c, false, false);
+        let title = named(super::catch_up::shown_title(c), badge_look(c) != BadgeLook::None, place);
+        let title = if mark { div().flex().items_center().gap(px(6.)).child(chat::mark(c.key.network, 14., theme::text_soft())).child(title.flex_1().min_w_0()) } else { title };
+        let line = self.catch_up_preview(c);
+        let picked = c.clone();
+        row(
+            format!("{prefix}-{}-{}", c.key.account, c.key.id),
+            lead,
+            div().child(title).when(!line.is_empty(), |words| words.child(div().min_w_0().truncate().type_small().text_color(tone.preview).child(line))),
+            Some(end(time, row_badge(c))),
+        )
+        .aria_label(c.title.clone())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| this.pick_row(&picked, cx)))
+    }
+
+    /// The unified home for the network (or Space) on show: what is happening now, what needs me,
+    /// and what else happened. The caller mounts it when no conversation is open.
     pub(super) fn network_home(&self, snapshot: &Snapshot, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mode = self.sidebar_state.mode.clone();
         let Some(network) = mode.network() else {
@@ -263,364 +558,227 @@ impl Shell {
             .iter()
             .filter(|account| account.key.network == network && space.as_ref().is_none_or(|space| account.key.account == space.account))
             .collect();
-        let mut facts = vec![format!("{} {}", accounts.len(), if accounts.len() == 1 { "account" } else { "accounts" })];
-        facts.push(format!("{unread} unread"));
-        facts.push(format!("{mentions} {}", if mentions == 1 { "mention" } else { "mentions" }));
-        if network == Network::Discord && home.online > 0 {
-            facts.push(format!("{} online", home.online));
+        let online = if network == Network::Discord && space.is_none() { home.online } else { 0 };
+        let facts = [(accounts.len(), 2, "account", "accounts"), (unread as usize, 1, "unread", "unread"), (mentions as usize, 1, "mention", "mentions"), (online, 1, "online", "online")]
+            .into_iter()
+            .filter(|(count, least, ..)| count >= least)
+            .map(|(count, _, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let mut actions = Vec::new();
+        if unread > 0 || mentions > 0 {
+            let space = space.clone();
+            actions.push(
+                button("nh-mark-read", ButtonKind::Ghost, "Mark all read")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| this.network_home_mark_read(network, space.clone(), cx)))
+                    .into_any_element(),
+            );
         }
-
-        // The strip: where the window's buttons are, then the network.
-        let end_pad = chrome::end_pad(End::Conversation, 12.);
-        let window_buttons = end_pad > 12.;
-        let bar = drags_window(div())
-            .h(px(TOP_BAR))
-            .flex_none()
-            .pl(px(theme::PANE_PAD))
-            .pr(px(end_pad))
-            .border_b_1()
-            .border_color(theme::hairline())
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(self.strip_controls(window, cx))
-            .child(div().flex_none().ml(px(12.)).child(network_icon(network, 16.)))
-            .child(div().flex_1().min_w_0().truncate().type_title().text_color(theme::text()).child(title.clone()))
-            .when(window_buttons, |bar| bar.child(div().flex_none().w(px(1.)).h(px(16.)).bg(theme::hairline())));
-
-        // Header: the numbers, the accounts that need a word, the two quick actions.
-        let mut header = div().flex().flex_col().gap(px(10.)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(div().min_w_0().truncate().type_headline().text_color(theme::text()).child(title))
-                        .child(div().type_small().text_color(theme::text_faint()).child(facts.join(" · "))),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .gap(px(8.))
-                        .child(
-                            button_with_icon("nh-new-message", ButtonKind::Primary, "icons/square-pen.svg", "New message")
-                                .on_click(cx.listener(|this, _, window, cx| this.open_switcher("", window, cx))),
-                        )
-                        .when(unread > 0 || mentions > 0, |actions| {
-                            let space = space.clone();
-                            actions.child(
-                                button_with_icon("nh-mark-read", ButtonKind::Secondary, "icons/check-check.svg", "Mark all read")
-                                    .on_click(cx.listener(move |this, _, _, cx| this.network_home_mark_read(network, space.clone(), cx))),
-                            )
-                        }),
-                ),
+        actions.push(
+            icon_button("nh-new-message", "icons/square-pen.svg", false)
+                .aria_label("New message")
+                .tooltip(tip("New message", None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| this.open_switcher("", window, cx)))
+                .into_any_element(),
         );
-        for account in &accounts {
-            if let Some(words) = account_trouble(account) {
-                let key = account.key.clone();
-                let id = SharedString::from(format!("nh-trouble-{}", key.account));
-                let action = match account.link {
-                    _ if !account.required.is_empty() => None,
-                    Link::Offline => Some(button(id, ButtonKind::Secondary, "Retry now").on_click(cx.listener(move |this, _, _, cx| this.retry_account(key.clone(), cx)))),
-                    Link::Expired => Some(button(id, ButtonKind::Secondary, "Sign in again").on_click(cx.listener(move |this, _, _, cx| this.sign_in_account(key.clone(), cx)))),
-                    _ => None,
-                };
-                header = header.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(theme::R_CONTROL))
-                        .bg(theme::warning_soft())
-                        .child(glyph("icons/triangle-alert.svg", 14., theme::warning()))
-                        .child(div().flex_1().min_w_0().whitespace_normal().type_small().text_color(theme::text()).child(words))
-                        .children(action),
-                );
-            }
-        }
+        let lead = network_icon(network, 16.).into_any_element();
+        let bar = self.home_strip(Some(lead), title, facts, actions, window, cx);
 
-        let mut column = div().w_full().max_w(px(READABLE)).px(px(32.)).pt(px(24.)).pb(px(40.)).flex().flex_col().gap(px(24.)).child(header);
-
-        // Happening now. Voice rooms the home read, calls in the tree, today's meetings and
-        // Discord events that have started.
-        let mut now_items = happening(&rows);
-        for event in home.upcoming.iter().filter(|event| network == Network::Teams && super::time::same_day(event.start, now)) {
-            // Neither a join link nor a chat: nothing to press.
-            if !event.join_url.starts_with("https://") && event.conversation.is_empty() {
-                continue;
-            }
-            let link = event.join_url.starts_with("https://").then(|| event.join_url.clone());
-            now_items.push(Live {
-                id: event.id.clone(),
-                icon: "icons/calendar.svg",
-                title: event.title.clone(),
-                detail: super::time::meeting_display(event, now),
-                action: link.map_or_else(|| LiveAction::Open(Key { network, account: home.upcoming_account.clone(), id: event.conversation.clone() }, event.title.clone()), LiveAction::Link),
-            });
-        }
-        for event in self
-            .sidebar_state
-            .space_events
-            .iter()
-            .filter(|(key, _)| space.as_ref().is_none_or(|space| *key == space))
-            .flat_map(|(_, events)| events)
-            .filter(|event| event.status == EventStatus::Active && event.key.network == network)
-        {
-            now_items.push(Live {
-                id: event.key.id.clone(),
-                icon: "icons/calendar.svg",
-                title: event.name.clone(),
-                detail: if event.place.is_empty() { "Event · live now".to_owned() } else { format!("Event · {}", event.place) },
-                action: event.conversation.clone().map_or_else(|| LiveAction::Space(event.space.clone()), |key| LiveAction::Open(key, event.name.clone())),
-            });
-        }
-        if !now_items.is_empty() {
-            let mut section = div().flex().flex_col().gap(px(8.)).child(section_label("Happening now", Some(now_items.len())));
-            for item in now_items {
-                section = section.child(self.network_home_live(item, cx));
-            }
-            column = column.child(section);
-        }
-
-        // Needs attention.
-        let attention = needs_attention(&timeline);
-        let requests = home.requests + home.friend_requests;
-        if !attention.is_empty() || requests > 0 {
-            let total = attention.len();
-            let mut section = div().flex().flex_col().gap(px(8.)).child(section_label("Needs attention", Some(total)));
-            for c in attention.iter().take(ATTENTION_SHOWN) {
-                section = section.child(self.network_home_row("nh-attn", c, now, cx));
-            }
-            if total > ATTENTION_SHOWN {
-                section = section.child(
-                    div()
-                        .id("nh-attn-all")
-                        .px(px(8.))
-                        .py(px(6.))
-                        .type_small()
-                        .text_color(theme::accent_text())
-                        .cursor_pointer()
-                        .hover(|style| style.underline())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.network_home_state.filter = TimelineFilter::Unread;
-                            cx.notify();
-                        }))
-                        .child(format!("Show all {total}")),
-                );
-            }
-            if requests > 0 {
-                let words = match (home.requests, home.friend_requests) {
-                    (m, 0) => format!("{m} message {}", if m == 1 { "request" } else { "requests" }),
-                    (0, f) => format!("{f} friend {}", if f == 1 { "request" } else { "requests" }),
-                    (m, f) => format!("{m} message requests · {f} friend requests"),
-                };
-                section = section.child(div().px(px(8.)).type_small().text_color(theme::text_soft()).child(words));
-            }
-            column = column.child(section);
-        }
-
-        // The timeline.
         let has_channels = timeline.iter().any(|c| !c.kind.is_direct());
         // A Channels filter carried over from a network that had channels reads as All here.
         let filter = match self.network_home_state.filter {
             TimelineFilter::Channels if !has_channels => TimelineFilter::All,
             other => other,
         };
-        let mut chips = div().flex().flex_wrap().gap(px(6.));
+        let mut choices = tabs("nh-filters");
         for candidate in [TimelineFilter::Personalized, TimelineFilter::All, TimelineFilter::Mentions, TimelineFilter::Unread, TimelineFilter::Channels, TimelineFilter::Directs] {
             if candidate == TimelineFilter::Channels && !has_channels {
                 continue;
             }
-            let lit = candidate == filter;
-            chips = chips.child(
-                div()
-                    .id(SharedString::from(format!("nh-filter-{}", candidate.label())))
-                    .h(px(24.))
-                    .px(px(10.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .type_small()
-                    .cursor_pointer()
-                    .border_1()
-                    .when(lit, |chip| chip.bg(theme::accent_soft()).border_color(gpui::transparent_black()).text_color(theme::accent_text()))
-                    .when(!lit, |chip| chip.bg(theme::raised()).border_color(theme::hairline()).text_color(theme::text_soft()).hover(|style| style.border_color(theme::border())))
+            choices = choices.child(
+                tab(format!("nh-filter-{}", candidate.word()), candidate.label(), candidate == filter)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.network_home_state.filter = candidate;
                         cx.notify();
-                    }))
-                    .child(candidate.label()),
+                    })),
             );
         }
-        let shown: Vec<Rc<Conversation>> = timeline.iter().filter(|c| matches(filter, c)).cloned().collect();
-        let seen = Some((network, !timeline.is_empty()));
-        if self.network_home_state.logged.replace(seen) != seen {
-            tracing::info!("tinyclient: network home: {} with {} in its timeline", network.word(), timeline.len());
-            tracing::info!("tinyclient: network home: {} under {} shows {} of {} in its timeline", network.word(), filter.label().to_lowercase(), shown.len(), timeline.len());
-            let named = shown.iter().filter(|c| !c.preview.is_empty() && super::sidebar::chat::sender(c).is_some()).count();
-            tracing::info!("tinyclient: network home: {} under {} names who spoke on {named} of {} rows", network.word(), filter.label().to_lowercase(), shown.len());
+        let mut column = column();
+        for account in &accounts {
+            column = column.children(self.network_home_trouble(account, cx));
         }
-        let mut section = div().flex().flex_col().gap(px(8.)).child(section_label("Activity", Some(shown.len()))).child(chips);
-        if shown.is_empty() {
-            section = section.child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(theme::R_CARD))
-                    .bg(theme::raised())
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .type_ui()
-                    .text_color(theme::text_soft())
-                    .child(if !timeline.is_empty() {
-                        "Nothing matches this filter."
-                    } else if accounts.iter().any(|account| account.link != Link::Connected) {
-                        "Messages will show up here once this network is connected."
-                    } else {
-                        "Nothing here yet. New messages will show up as they arrive."
-                    }),
-            );
-        }
-        for (day, members) in by_day(&shown, |at| Day::of(days_ago(now, at))) {
-            section = section.child(section_label(day.label(), None).pt(px(8.)));
-            let mut card = div().flex().flex_col().rounded(px(theme::R_CARD)).bg(theme::raised()).border_1().border_color(theme::hairline()).overflow_hidden();
-            for c in &members {
-                card = card.child(self.network_home_row("nh-row", c, now, cx));
-            }
-            section = section.child(card);
-        }
-        column = column.child(section);
+        column = column.child(choices);
 
-        div().size_full().flex().flex_col().child(bar).child(
-            div().flex_1().min_h_0().child(scroll_page(
-                "network-home-scroll-frame",
-                div().id("network-home").size_full().overflow_y_scroll().flex().flex_col().items_center().child(column),
-            )),
+        let (attention, rest) = split(filter, &timeline);
+        self.network_home_log(network, filter, &timeline, &attention, &rest);
+        // One server's name on every row says nothing.
+        let many = rows.iter().map(|c| c.space_title.as_str()).filter(|title| !title.is_empty()).collect::<HashSet<_>>().len() > 1;
+        let look = |c: &Conversation, time: String| match space {
+            Some(_) => Shown { mark: false, one_place: true, place: c.group_title.clone(), time },
+            None => Shown { mark: false, one_place: false, place: if many { c.space_title.clone() } else { String::new() }, time },
+        };
+        let mut said = false;
+        if filter == TimelineFilter::Personalized {
+            let live = self.network_home_happening(&rows, network, space.as_ref(), now);
+            if !live.is_empty() {
+                said = true;
+                column = column.child(section("Happening now", None).children(live.into_iter().map(|item| self.network_home_live(item, cx))));
+            }
+            // Requests are the network's, not one server's.
+            let requests: Vec<(&'static str, u32)> = if matches!(mode, Mode::Network(_)) { vec![("message", home.requests), ("friend", home.friend_requests)] } else { Vec::new() };
+            let requests: Vec<_> = requests.into_iter().filter(|(_, count)| *count > 0).collect();
+            if !attention.is_empty() || !requests.is_empty() {
+                said = true;
+                column = column.child(
+                    section("Needs you", None)
+                        .children(attention.iter().map(|c| self.home_conversation("nh-attn", c, look(c, row_time(now, c.updated)), cx)))
+                        .children(requests.into_iter().map(|(kind, count)| {
+                            let icon = if kind == "friend" { "icons/user-plus.svg" } else { "icons/mail.svg" };
+                            notice(format!("nh-{kind}-requests"), icon, format!("{count} {kind} {}", if count == 1 { "request" } else { "requests" }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| this.network_home_requests(kind == "friend", window, cx)))
+                        })),
+                );
+            }
+        }
+        if rest.is_empty() && !said {
+            column = column.child(nothing(if !timeline.is_empty() {
+                "Nothing here right now."
+            } else if accounts.iter().any(|account| account.link != Link::Connected) {
+                "Messages will show up here once this network is connected."
+            } else {
+                "Nothing here yet. New messages will show up as they arrive."
+            }));
+        }
+        for (day, members) in by_day(&rest, |at| Day::of(days_ago(now, at))) {
+            column = column.child(section(day.label(), None).children(members.iter().map(|c| self.home_conversation("nh-row", c, look(c, time_under(day, now, c.updated)), cx))));
+        }
+        div().size_full().flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(page("network-home", column)))
+    }
+
+    /// Says once per visit, and again when the timeline fills, what the home lists: for the lab
+    /// and for a bug report.
+    fn network_home_log(&self, network: Network, filter: TimelineFilter, timeline: &[Rc<Conversation>], attention: &[Rc<Conversation>], rest: &[Rc<Conversation>]) {
+        let seen = Some((network, !timeline.is_empty()));
+        if self.network_home_state.logged.replace(seen) == seen {
+            return;
+        }
+        let shown = attention.iter().chain(rest);
+        let listed = attention.len() + rest.len();
+        let twice = listed - shown.clone().map(|c| &c.key).collect::<HashSet<_>>().len();
+        let named = shown.filter(|c| !c.preview.is_empty() && chat::sender(c).is_some()).count();
+        let (network, filter) = (network.word(), filter.word());
+        tracing::info!("tinyclient: network home: {network} with {} in its timeline", timeline.len());
+        tracing::info!("tinyclient: network home: {network} under {filter} shows {listed} of {} in its timeline", timeline.len());
+        tracing::info!("tinyclient: network home: {network} under {filter} names who spoke on {named} of {listed} rows");
+        tracing::info!("tinyclient: network home: {network} lists {} that need me and {} more, {twice} of them twice", attention.len(), rest.len());
+    }
+
+    /// An account that is not connected: why, and the one thing to do about it.
+    fn network_home_trouble(&self, account: &AccountStatus, cx: &mut Context<Self>) -> Option<Div> {
+        let words = account_trouble(account)?;
+        let key = account.key.clone();
+        let id = SharedString::from(format!("nh-trouble-{}", key.account));
+        let action = match account.link {
+            _ if !account.required.is_empty() => None,
+            Link::Offline => Some(button(id, ButtonKind::Secondary, "Retry now").on_click(cx.listener(move |this, _, _, cx| this.retry_account(key.clone(), cx)))),
+            Link::Expired => Some(button(id, ButtonKind::Secondary, "Sign in again").on_click(cx.listener(move |this, _, _, cx| this.sign_in_account(key.clone(), cx)))),
+            _ => None,
+        };
+        Some(
+            level(div())
+                .pt(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(glyph("icons/triangle-alert.svg", 16., theme::warning()))
+                .child(div().flex_1().min_w_0().whitespace_normal().type_ui().text_color(theme::text()).child(words))
+                .children(action),
         )
     }
 
-    /// One conversation of the timeline or the attention list: face, name and where it is, the
-    /// newest line, how long ago, and what is unread. One press opens it.
-    fn network_home_row(&self, prefix: &'static str, c: &Rc<Conversation>, now: i64, cx: &mut Context<Self>) -> AnyElement {
-        let row = c.clone();
-        let place = match (c.space_title.is_empty(), c.group_title.is_empty()) {
-            (true, _) => String::new(),
-            (false, true) => c.space_title.clone(),
-            (false, false) => format!("{} › {}", c.space_title, c.group_title),
-        };
-        let badge = if c.mentions > 0 {
-            Some((c.mentions.to_string(), true))
-        } else if c.unread > 0 && !c.muted {
-            Some((if c.unread > 99 { "99+".to_owned() } else { c.unread.to_string() }, false))
-        } else {
-            None
-        };
-        div()
-            .id(SharedString::from(format!("{prefix}-{}-{}", c.key.account, c.key.id)))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(12.))
-            .py(px(8.))
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::hover()))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| this.pick_row(&row, cx)))
-            .child(self.conversation_avatar(c, 32., theme::raised(), cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .type_ui()
-                                    .font_weight(if badge.is_some() { theme::SEMIBOLD } else { gpui::FontWeight::NORMAL })
-                                    .text_color(theme::text())
-                                    .child(c.title.clone()),
-                            )
-                            .child(div().flex_1().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(place)),
-                    )
-                    .when(!c.preview.is_empty(), |col| col.child(div().min_w_0().truncate().type_small().text_color(theme::text_soft()).child(activity_line(c)))),
-            )
-            .child(div().flex_none().type_small().text_color(theme::text_faint()).child(crate::view::age(now, c.updated)))
-            .children(badge.map(|(count, mention)| {
-                div()
-                    .flex_none()
-                    .min_w(px(18.))
-                    .h(px(18.))
-                    .px(px(5.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .type_micro()
-                    .font_weight(theme::SEMIBOLD)
-                    .when(mention, |pill| pill.bg(theme::danger_fill()).text_color(theme::on_accent()))
-                    .when(!mention, |pill| pill.bg(theme::accent_soft()).text_color(theme::accent_text()))
-                    .child(count)
-            }))
-            .into_any_element()
+    /// Voice rooms the home read, calls in the tree, today's meetings, and Discord events that
+    /// have started.
+    fn network_home_happening(&self, rows: &[Rc<Conversation>], network: Network, space: Option<&Key>, now: i64) -> Vec<Live> {
+        let home = &self.sidebar_state.home;
+        let mut live = happening(rows);
+        for event in home.upcoming.iter().filter(|event| network == Network::Teams && time::same_day(event.start, now)) {
+            // Neither a join link nor a chat: nothing to press.
+            if !event.join_url.starts_with("https://") && event.conversation.is_empty() {
+                continue;
+            }
+            let link = event.join_url.starts_with("https://").then(|| event.join_url.clone());
+            live.push(Live {
+                id: event.id.clone(),
+                icon: "icons/calendar.svg",
+                title: event.title.clone(),
+                place: String::new(),
+                line: time::meeting_display(event, now),
+                faces: Vec::new(),
+                action: link.map_or_else(|| LiveAction::Open(Key { network, account: home.upcoming_account.clone(), id: event.conversation.clone() }, event.title.clone()), LiveAction::Link),
+            });
+        }
+        let events = self.sidebar_state.space_events.iter().filter(|(key, _)| space.is_none_or(|space| *key == space)).flat_map(|(_, events)| events);
+        for event in events.filter(|event| event.status == EventStatus::Active && event.key.network == network) {
+            live.push(Live {
+                id: event.key.id.clone(),
+                icon: "icons/calendar.svg",
+                title: event.name.clone(),
+                place: "Event".to_owned(),
+                line: if event.place.is_empty() { "Live now".to_owned() } else { event.place.clone() },
+                faces: Vec::new(),
+                action: event.conversation.clone().map_or_else(|| LiveAction::Space(event.space.clone()), |key| LiveAction::Open(key, event.name.clone())),
+            });
+        }
+        live
     }
 
-    /// A "Happening now" card with its one-press Join or Open.
-    fn network_home_live(&self, item: Live, cx: &mut Context<Self>) -> Div {
-        let (label, kind) = match &item.action {
-            LiveAction::Join(_) | LiveAction::Handoff(_) | LiveAction::Link(_) => ("Join", ButtonKind::Secondary),
-            LiveAction::Open(..) | LiveAction::Space(_) => ("Open", ButtonKind::Ghost),
+    /// Something on now: the button does its one thing, the row opens it where it has a page.
+    fn network_home_live(&self, item: Live, cx: &mut Context<Self>) -> Stateful<Div> {
+        let label = match &item.action {
+            LiveAction::Join(_) | LiveAction::Handoff(_) | LiveAction::Link(_) => "Join",
+            LiveAction::Open(..) | LiveAction::Space(_) => "Open",
         };
         let action = item.action.clone();
-        let id = SharedString::from(format!("nh-live-{}", item.id));
-        div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(12.))
-            .py(px(10.))
-            .rounded(px(theme::R_CARD))
-            .bg(theme::raised())
-            .border_1()
-            .border_color(theme::hairline())
-            .child(glyph(item.icon, 16., theme::positive()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(item.title))
-                    .child(div().min_w_0().truncate().type_small().text_color(theme::text_soft()).child(item.detail)),
-            )
-            .child(
-                crate::gui::components::button(id, kind, label)
-                    .tooltip(tip(label, None))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| match action.clone() {
-                        LiveAction::Join(key) => this.call_start(key, cx),
-                        LiveAction::Handoff(key) => this.call_handoff(key, cx),
-                        LiveAction::Open(key, title) => this.select(key, &title, cx),
-                        LiveAction::Space(key) => this.go(Mode::Space(key), cx),
-                        LiveAction::Link(url) => cx.open_url(&url),
-                    })),
-            )
+        let press = live_button(format!("nh-live-{}", item.id), label, &item.title).on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.network_home_act(action.clone(), cx);
+        }));
+        let (title, opens) = (item.title.clone(), match item.action {
+            LiveAction::Join(key) | LiveAction::Handoff(key) => LiveAction::Open(key, item.title.clone()),
+            other => other,
+        });
+        live(format!("nh-live-row-{}", item.id), item.icon, item.title, item.place, faces(item.faces), item.line, press)
+            .aria_label(title)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| this.network_home_act(opens.clone(), cx)))
+    }
+
+    fn network_home_act(&mut self, action: LiveAction, cx: &mut Context<Self>) {
+        match action {
+            LiveAction::Join(key) => self.call_start(key, cx),
+            LiveAction::Handoff(key) => self.call_handoff(key, cx),
+            LiveAction::Open(key, title) => self.select(key, &title, cx),
+            LiveAction::Space(key) => self.go(Mode::Space(key), cx),
+            LiveAction::Link(url) => cx.open_url(&url),
+        }
+    }
+
+    /// Message requests are a list of the sidebar, which is brought back if it was put away;
+    /// friend requests are Discord's part of People.
+    fn network_home_requests(&mut self, friends: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if friends {
+            self.go(Mode::People, cx);
+            self.people_pending(cx);
+        } else {
+            self.drill(Drill::Requests, cx);
+        }
+        if !self.sidebar_docked(window) && !self.layout_state.floating {
+            self.toggle_sidebar(window, cx);
+        }
     }
 
     /// Everything with a badge in this network (or Space) is read.
@@ -761,6 +919,32 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_that_needs_me_is_not_listed_again_with_the_rest() {
+        let person = with(&row("p", ConversationKind::Direct, 9), |c| c.unread = 3);
+        let quiet = row("q", ConversationKind::Channel, 8);
+        let mention = with(&row("m", ConversationKind::Channel, 7), |c| c.mentions = 1);
+        let muted = with(&row("x", ConversationKind::Channel, 6), |c| (c.unread, c.muted) = (3, true));
+        let all = [person, quiet, mention, muted];
+        let (first, rest) = split(TimelineFilter::Personalized, &all);
+        assert_eq!((ids(&first), ids(&rest)), (vec!["m", "p"], vec!["q"]));
+        // Any other filter is one list, newest first, of everything it names.
+        let (first, rest) = split(TimelineFilter::All, &all);
+        assert_eq!((ids(&first), ids(&rest)), (vec![], vec!["p", "q", "m", "x"]));
+        assert_eq!(ids(&split(TimelineFilter::Mentions, &all).1), ["m"]);
+    }
+
+    #[test]
+    fn who_is_in_a_call_reads_as_a_sentence() {
+        assert_eq!(names_line(&["Halvard Eide"], 1), "Halvard Eide");
+        assert_eq!(names_line(&["Halvard Eide", "Leila Haddad"], 2), "Halvard and Leila");
+        assert_eq!(names_line(&["Halvard Eide", "Leila Haddad", "Wren"], 3), "Halvard, Leila and 1 more");
+        // The network names only some of them.
+        assert_eq!(names_line(&["Yusuf Demirci"], 2), "Yusuf and 1 more");
+        assert_eq!(names_line(&["Halvard Eide", "Leila Haddad"], 9), "Halvard, Leila and 7 more");
+        assert_eq!((names_line(&[], 1), names_line(&[], 4)), ("1 person".to_owned(), "4 people".to_owned()));
+    }
+
+    #[test]
     fn a_running_huddle_is_happening_now_with_its_hand_off() {
         let huddle = with(&row("h", ConversationKind::Channel, 1), |c| {
             c.call = CallSupport::Handoff;
@@ -770,7 +954,7 @@ mod tests {
         let live = happening(&[huddle.clone(), quiet]);
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].action, LiveAction::Handoff(huddle.key.clone()));
-        assert_eq!(live[0].detail, "Huddle · 2 in it");
+        assert_eq!((live[0].place.as_str(), live[0].line.as_str()), ("Huddle", "2 people"));
     }
 
     #[test]

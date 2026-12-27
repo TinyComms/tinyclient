@@ -93,13 +93,15 @@ or move; Kick removes, Roles is Owner / Admin / Member.
   56, `Tiny server` 20/600, and one line, "Getting this server's channels, people and rooms.",
   with the mark breathing while it waits. In a window too narrow for the sidebar the column's
   shapes sit above it, as the list sits above the home or the channel once it loads.
-- **Home,** a column at most 720 wide, 32 in: icon 72 squared, name 20/600, description, then
-  `11 members · 8 online · 3 in voice` 12 `text_faint`. Invite people (primary, if allowed)
-  and Join <default channel>. The welcome in a card (`raised`, hairline, radius 8, 16 in) with
-  a message glyph in `accent_text`. **In voice now:** a card per occupied channel: name and
-  occupancy, up to eight ringed faces 28, `Mara, Robin and 2 others`, and Join (or `You're
-  here`, or `Full`). **Online, not in voice:** chips of 36 with the avatar, the name in its
-  role colour and `You`; right-click is the person menu.
+- **Home,** the network home's column, tabs and rows (`02-layout-navigation.md`). Above them: icon
+  48 squared, name, `Owner · 9 members · 6 online · 3 in voice`, Join <default channel>, Invite and
+  settings, all quiet; then the description, and the welcome behind a 2 px rule. Tabs `All ·
+  Channels · People · Moderation · Admin`, those my role can see. **All** has **Happening now** (a
+  row per occupied voice channel and group call: name, `1 / 4` where there is a limit, faces and
+  names, then Join, `Full` or `You're here`), **Needs you** (mentions, unread direct messages and
+  what a moderator has to act on), then the timeline by day. A conversation under Needs you is not
+  in the timeline. The other tabs are the timeline alone. On a phone the facts wrap, Invite and
+  settings are 44 icons, and the tabs scroll sideways.
 - **Channel:** the room stage carries the call's video (`07-calls.md` §6): one received H.264 picture (a watched share, or the active speaker's camera) plus local self-view. Direct calls on a Tiny server draw their picture in the conversation's call view (and a compact preview above the dock while away). The stage holds a tile per person, 196 × 148, radius 12, `raised`, centred and
   wrapping: avatar 64, name 13/600 in the role colour, `You` chip, then the most serious state
   as a chip (`Server muted` and `Can't speak here` in `danger`, `Priority speaker` in

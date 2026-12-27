@@ -116,14 +116,14 @@ Inbox chip and People search are kept per window session, along with each mode's
 | `NEW_PILL` | 24 high, radius 12 | the held-order pill |
 | `SWITCHER_TOP` | 72 | sheet position |
 | `SEARCH_IDLE` | 300 ms, ≥ 2 chars | People and switcher network lookups |
-| assets `networks/<name>-mono.svg` | not in the tree | do not load them. Mixed-list marks tint the color SVG; Telegram uses `icons/send-horizontal.svg`. |
+| assets `networks/<name>-mark.svg` | one color, drawn as a mask | the marks of a mixed list; Discord and Slack use their icon |
 
 The parallel system file may rename these. The values stand.
 
 ## GPUI notes
 - The Inbox and People mix 48 rows with 28 headers and children, so they use **`list()` with `ListState`**, not `uniform_list`. The 30-day cut and the 500-row ceiling keep the item count small. Measure once per kind (`ListState::splice` on change), never per frame.
 - Held order: keep the drawn `Vec<Key>` as view state; incoming data updates the row structs by key. The order is rebuilt in `on_hover(false)` + 1 s timer or on the pill click, with `ListState::scroll_to` the remembered anchor key.
-- Mixed-list marks call `sidebar/chat.rs` `mark`: tint the color network SVG, except Telegram, which draws `icons/send-horizontal.svg`. Do not load `networks/slack-mono.svg`. Those silhouettes are not in the tree.
+- Mixed-list marks call `sidebar/chat.rs` `mark`: the network's silhouette as a mask (`assets.rs` `network_mark_asset`).
 - Space truncation: lay out the name with `flex_none().max_w(180)`; give the Space `flex_shrink` and `min_w_0`. Measure the Space once per row change (cached `ShapedLine` width) to decide drop vs ellipsis. Do not run `shape_line` 3× per frame (audit `sidebar.rs:757`).
 - Unfilled count: a `div` with `border_1().border_color(count_ring)` and the row's surface fill.
 - Lookups: one `Task` per network held by the view and replaced on each keystroke (dropping cancels); the 300 ms delay is `cx.background_executor().timer`.

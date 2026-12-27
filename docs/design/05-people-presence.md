@@ -63,6 +63,9 @@ glyph centered in it.
 - In the conversation header: `[network icon 13] Network · Word · emoji text` on one line.
 
 ## People view (sidebar, 316 px)
+With nothing open, the pane lists **Where you left off**: the last eight people I talked to in a direct message, newest first,
+in the network home's rows. Nobody yet: "Pick someone to message", with the palette's shortcut.
+
 Top to bottom: title strip (52 px head), search field (36 px, margin 8 16 0), scope chips (28 px high, radius 8, margin-top 10),
 list.
 

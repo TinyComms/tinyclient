@@ -2,7 +2,7 @@
 //! a count is drawn only when the network gave a total; "Search all" asks the network once,
 //! on a click, never by itself.
 
-use crate::gui::components::{button_with_icon, glyph, Avatar, ButtonKind};
+use crate::gui::components::{button_with_icon, glyph, text_tab, text_tabs, Avatar, ButtonKind};
 use crate::gui::people::Hub;
 use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, App, Div, Entity};
@@ -330,18 +330,7 @@ pub struct Hooks {
 pub fn draw(shared: &Shared, network: Network, has_pins: bool, hub: &Hub, width: f32, hooks: Hooks, cx: &mut App) -> Div {
     let Hooks { pick, search, open_in } = hooks;
     let pick = std::rc::Rc::new(pick);
-    let bar = div()
-        .id("shared-tabs")
-        .h(px(32.))
-        .min_w_0()
-        .overflow_x_scroll()
-        .px(px(theme::PANE_PAD))
-        .flex()
-        .items_end()
-        .gap(px(16.))
-        .border_b_1()
-        .border_color(theme::hairline())
-        .children(
+    let bar = text_tabs("shared-tabs").children(
         tabs_for(network, has_pins).into_iter().enumerate().map(|(ix, tab)| {
             let on = shared.tab == tab;
             let words = match tab {
@@ -357,19 +346,7 @@ pub fn draw(shared: &Shared, network: Network, has_pins: bool, hub: &Hub, width:
             };
             let count = shared.total_of(tab);
             let pick = pick.clone();
-            div()
-                .id(("shared-tab", ix))
-                .flex_none()
-                .h(px(32.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .cursor_pointer()
-                .type_ui()
-                .text_color(if on { theme::text() } else { theme::text_soft() })
-                .when(on, |tab| tab.border_b_2().border_color(theme::text()))
-                .hover(|tab| tab.text_color(theme::text()))
-                .child(words)
+            text_tab(("shared-tab", ix), words, on)
                 .children(count.map(|count| div().type_micro().text_color(theme::text_faint()).child(super::facts::thousands(count))))
                 .on_click(move |_, window, cx| pick(tab, window, cx))
         }),

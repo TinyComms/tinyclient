@@ -21,6 +21,11 @@ assets!(
     "networks/tiny.svg",
     "networks/tiny-mark.svg",
     "networks/mattermost.svg",
+    "networks/telegram-mark.svg",
+    "networks/microsoft-teams-mark.svg",
+    "networks/signal-mark.svg",
+    "networks/messages-mark.svg",
+    "networks/mattermost-mark.svg",
     // The phone's call screen (`gui/call/phone`).
     "icons/audio-lines.svg",
     "icons/bluetooth.svg",
@@ -195,7 +200,21 @@ fn points_key(points: f32) -> u32 {
 /// declare 512 units, which made a 2048 pixel texture per icon that was then shrunk to a blur. The
 /// size in the path makes [`Assets`] declare the drawn size instead.
 pub fn network_asset(network: Network, points: f32) -> SharedString {
-    let name = match network {
+    format!("networks/{}.svg@{}", network_file(network), points_key(points.ceil())).into()
+}
+
+/// The network's mark in one color, to be drawn `points` across as a mask. A mask keeps only the
+/// outline, so an icon that is a filled plate would be a blank shape: those networks have a
+/// `-mark.svg` of their own. Discord's and Slack's icons are their outlines already.
+pub fn network_mark_asset(network: Network, points: f32) -> SharedString {
+    match network {
+        Network::Discord | Network::Slack => network_asset(network, points),
+        network => format!("networks/{}-mark.svg@{}", network_file(network), points_key(points.ceil())).into(),
+    }
+}
+
+fn network_file(network: Network) -> &'static str {
+    match network {
         Network::Telegram => "telegram",
         Network::Discord => "discord",
         Network::Slack => "slack",
@@ -204,17 +223,6 @@ pub fn network_asset(network: Network, points: f32) -> SharedString {
         Network::Messages => "messages",
         Network::Tiny => "tiny",
         Network::Mattermost => "mattermost",
-    };
-    format!("networks/{name}.svg@{}", points_key(points.ceil())).into()
-}
-
-/// The network's mark in one color, to be drawn `points` across as a mask. The same file as
-/// [`network_asset`] except for Tiny, whose full mark is a filled plate: as a mask that is a
-/// plain square, so its mark is the bubble with the ts cut out.
-pub fn network_mark_asset(network: Network, points: f32) -> SharedString {
-    match network {
-        Network::Tiny => format!("networks/tiny-mark.svg@{}", points_key(points.ceil())).into(),
-        network => network_asset(network, points),
     }
 }
 
@@ -327,11 +335,12 @@ mod tests {
     /// ask for must all resolve, fractional phone sizes included.
     #[test]
     fn every_sized_path_the_views_ask_for_resolves_in_the_registry() {
-        use super::{brand_asset, glyph_asset, network_asset, Assets};
+        use super::{brand_asset, glyph_asset, network_asset, network_mark_asset, Assets};
         let registry = gpui::AssetRegistry::from(Assets);
         let mut paths = vec![brand_asset(56.), brand_asset(96.)];
-        for network in [protocol::Network::Discord, protocol::Network::Slack, protocol::Network::Tiny] {
+        for network in protocol::Network::ALL {
             paths.push(network_asset(network, 32.));
+            paths.push(network_mark_asset(network, 14.));
             paths.push(network_asset(network, 14.5));
         }
         for points in [12., 14., 15., 15.5, 22., 33., 48.] {

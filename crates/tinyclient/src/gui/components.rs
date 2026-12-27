@@ -672,6 +672,48 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, selecte
         .child(crate::gui::shortcuts::label(&label))
 }
 
+/// A row of [`text_tab`]s on a hairline: more choices than a segmented switch holds. It scrolls
+/// sideways where they do not fit.
+pub fn text_tabs(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .flex_none()
+        .min_w_0()
+        .overflow_x_scroll()
+        .px(px(theme::PANE_PAD))
+        .flex()
+        .items_end()
+        .gap(px(16.))
+        .border_b_1()
+        .border_color(theme::hairline())
+}
+
+/// One word of [`text_tabs`]; the chosen one is `text` over a 2 pt bar.
+pub fn text_tab(id: impl Into<ElementId>, label: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Tab)
+        .aria_label(label)
+        .aria_selected(on)
+        .tab_index(0)
+        .flex_none()
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .cursor_pointer()
+        .type_ui()
+        .font_weight(theme::MEDIUM)
+        .text_color(if on { theme::text() } else { theme::text_soft() })
+        // The bar's room is always there, so choosing a tab moves no word.
+        .border_b_2()
+        .border_color(if on { theme::text() } else { gpui::rgba(0) })
+        .hover(|tab| tab.text_color(theme::text()))
+        .focus_visible(|tab| tab.shadow(theme::focus_ring_inset()))
+        .child(label)
+}
+
 /// Full-width compact segmented track for sidebar filter bars (fits 2–4 tabs cleanly at 260px).
 pub fn segmented_compact() -> Div {
     div()

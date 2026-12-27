@@ -6,7 +6,10 @@
 mod draw;
 mod stack;
 
+pub(super) use draw::shown_title;
+
 use super::composer::Composer;
+use super::conversation::images::{Images, Loaded};
 use super::conversation::RemindIn;
 use super::components::menu_step;
 use super::sidebar::Mode;
@@ -17,7 +20,7 @@ use crate::view::now;
 use gpui::{Context, Entity, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window};
 use protocol::{Conversation, Key, Page, Request, Response};
 use stack::{unread_of, Heard, How, Item, Stack};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 /// Conversations asked for at once, the most chatd answers.
@@ -64,6 +67,9 @@ pub(super) struct State {
     notice: Option<(u64, SharedString, bool)>,
     notices: u64,
     scroll: ScrollHandle,
+    /// The custom emoji in the messages on show, decoded `emoji_edge` pixels across.
+    emoji: RefCell<Images>,
+    emoji_edge: Cell<u32>,
 }
 
 impl Shell {
@@ -335,6 +341,19 @@ impl Shell {
         self.catch_up_moved(cx);
     }
 
+    fn catch_up_can_remind(&self) -> bool {
+        self.catch_up_state.stack.focused().is_some_and(|item| !item.messages.is_empty())
+    }
+
+    /// A custom emoji was decoded.
+    fn catch_up_decoded(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
+        let images = self.catch_up_state.emoji.get_mut();
+        if images.store(loaded) {
+            cx.notify();
+        }
+        images.pump(cx, Self::catch_up_decoded);
+    }
+
     fn catch_up_can_mute(&self, c: &Conversation) -> bool {
         self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&c.key.account())).is_some_and(|account| account.can.timed_mute)
     }
@@ -379,6 +398,8 @@ impl Shell {
         match act {
             Act::Reply => self.catch_up_reply(&c, window, cx),
             Act::Done => self.catch_up_done(false, cx),
+            // A reminder is on a message, so there is none to set before the messages are here.
+            Act::Later if !self.catch_up_can_remind() => {}
             Act::Later => {
                 self.catch_up_state.later = if self.catch_up_state.later.is_some() { None } else { Some(0) };
                 cx.notify();

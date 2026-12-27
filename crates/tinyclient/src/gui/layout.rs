@@ -432,6 +432,9 @@ impl Shell {
         if let Some(pane) = self.catch_up(window, cx) {
             return pane;
         }
+        if let Some(pane) = self.people_home(window, cx) {
+            return pane;
+        }
         div()
             .size_full()
             .flex()

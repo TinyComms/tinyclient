@@ -8,8 +8,10 @@ use crate::gui::chrome::{self, End};
 use crate::gui::components::{banner_action, button, fade_in, glyph, icon_button, keycap, menu, menu_item, row_badge, scroll_frame, skeleton, spoken, tip, toast, ButtonKind, Layer};
 use crate::gui::conversation::rich::{self, Block, Inline};
 use crate::gui::conversation::text::{Look, Rich, TextEvent};
+use crate::gui::conversation::images::Picture;
 use crate::gui::conversation::{links, media, tokens, RemindIn};
 use crate::gui::layout::{drags_window, TOP_BAR};
+use crate::gui::network_home::activity_line;
 use crate::gui::sidebar::{chat, switcher};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
@@ -17,7 +19,7 @@ use crate::gui::time;
 use crate::view::now;
 use palette::IntoColor;
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, ElementId, MouseButton, SharedString, Stateful, Window};
-use protocol::{Attachment, Conversation, ConversationKind, Key, Link, Message, MessageKind, Network};
+use protocol::{Attachment, Conversation, ConversationKind, Key, Link, MediaFile, Message, MessageKind, Network};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -55,6 +57,8 @@ impl Shell {
             let focus = self.focus.clone();
             window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }
+        state.emoji.borrow_mut().begin_frame();
+        state.emoji_edge.set(media::square_size(18., window.scale_factor()));
         let waiting = state.stack.items().len();
         let body = if waiting > 0 {
             self.catch_up_pile(cx).into_any_element()
@@ -72,12 +76,15 @@ impl Shell {
         } else {
             self.catch_up_finished(cx).into_any_element()
         };
+        let shell = cx.weak_entity();
+        let sweep = move |_: gpui::Bounds<gpui::Pixels>, (), window: &mut Window, cx: &mut gpui::App| drop(shell.update(cx, |this, cx| this.catch_up_state.emoji.get_mut().sweep(window, cx)));
         Some(
             div()
                 .relative()
                 .size_full()
                 .flex()
                 .flex_col()
+                .child(gpui::canvas(|_, _, _| (), sweep).absolute().size_0())
                 .child(self.catch_up_strip(waiting, window, cx))
                 .child(div().flex_1().min_h_0().child(body))
                 .children(state.notice.clone().map(|(id, words, undo)| {
@@ -234,18 +241,15 @@ impl Shell {
             .child(self.catch_up_head(c, theme::canvas(), place, self.catch_up_preview(c), theme::text_soft(), cx))
     }
 
-    fn catch_up_preview(&self, c: &Conversation) -> String {
+    /// The one line under a conversation here and on the homes.
+    pub(in crate::gui) fn catch_up_preview(&self, c: &Conversation) -> String {
         if self.age_gated(c) {
             return chat::AGE_GATE_LINE.to_owned();
         }
         if !prefs::choices().previews {
             return switcher::context(c);
         }
-        let words = chat::one_line(&c.preview);
-        match chat::sender(c) {
-            Some(who) => format!("{who}: {words}"),
-            None => words.into_owned(),
-        }
+        activity_line(c)
     }
 
     /// The focused conversation, on the pane's one raised card. The reply field, a card of its
@@ -343,12 +347,16 @@ impl Shell {
             let said = message.attachments.is_empty().then(|| self.catch_up_preview(c));
             return said.map(|words| div().type_body().text_color(theme::text_soft()).child(words).into_any_element()).into_iter().collect();
         }
-        // shortcut: custom emoji are drawn as their names, share the pane's decoded images when
-        // a second view outside the conversation needs them.
         let mut spans = message.spans.clone();
         for span in &mut spans {
             if let protocol::Style::Emoji { file } = &mut span.style {
-                file.path = None;
+                // Its name stands in until the file is here, as in the conversation.
+                file.path = self.media_path(&c.key, Some(file)).map(|path| path.to_string_lossy().into_owned());
+                if prefs::choices().images && self.media_missing(&c.key, file) {
+                    let wanted = (c.key.clone(), file.id.clone());
+                    let shell = cx.weak_entity();
+                    cx.defer(move |cx| drop(shell.update(cx, |this, cx| this.want_media(vec![wanted], cx))));
+                }
             }
         }
         let text = |block: usize, inline: &Inline, color: gpui::Rgba, cx: &mut Context<Self>| self.catch_up_rich(c, message, block, inline, color, cx);
@@ -388,19 +396,24 @@ impl Shell {
     /// (ask about a link, open a spoiler, show a person) is the open conversation's to do.
     fn catch_up_rich(&self, c: &Conversation, message: &Message, block: usize, inline: &Inline, color: gpui::Rgba, cx: &mut Context<Self>) -> Rich {
         let me = self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&c.key.account())).map(|account| account.me.clone()).unwrap_or_default();
+        let hot: Vec<Option<String>> = inline.runs.iter().map(|run| run.link.clone()).collect();
+        let this = cx.weak_entity();
+        let (images, edge) = (&self.catch_up_state.emoji, self.catch_up_state.emoji_edge.get());
+        let mut emoji = |file: &MediaFile| match images.borrow_mut().get(file.path.as_deref()?, edge, None, cx, Self::catch_up_decoded) {
+            Picture::Ready(image) => Some(image),
+            _ => None,
+        };
         let look = Look {
             color: color.into_color(),
             hovered: None,
             revealed: &|_| false,
             me: &me,
             mentions_me: message.mentions_me,
-            emoji: &mut |_| None,
+            emoji: &mut emoji,
             selection: None,
             dragging: false,
             history: false,
         };
-        let hot: Vec<Option<String>> = inline.runs.iter().map(|run| run.link.clone()).collect();
-        let this = cx.weak_entity();
         let id = ElementId::Name(SharedString::from(format!("catch-up-{}-{block}", message.id)));
         Rich::new(id, inline, look, move |event, window, cx| {
             let TextEvent::Click(run, _) = event else {
@@ -470,9 +483,15 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, window, cx| this.catch_up_act(act, window, cx)))
         };
         let lit = self.catch_up_state.later;
+        let can_remind = self.catch_up_can_remind();
         let later = div()
             .relative()
-            .child(action("catch-up-later", "Later", "H", Act::Later, cx).when(lit.is_some(), |button| button.bg(theme::selected())))
+            .child(
+                action("catch-up-later", "Later", "H", Act::Later, cx)
+                    .when(lit.is_some(), |button| button.bg(theme::selected()))
+                    // Its messages are on their way, and a reminder needs one to be on.
+                    .when(!can_remind, |button| button.aria_disabled(true).opacity(0.4)),
+            )
             .children(lit.map(|lit| self.catch_up_later_menu(lit, cx)));
         div()
             .flex()
@@ -559,7 +578,7 @@ fn message(title: &'static str, line: String) -> Div {
         .child(div().pt(px(4.)).type_ui().text_center().text_color(theme::text_soft()).child(line))
 }
 
-fn shown_title(c: &Conversation) -> String {
+pub(in crate::gui) fn shown_title(c: &Conversation) -> String {
     match c.kind {
         ConversationKind::Channel | ConversationKind::Announcement | ConversationKind::Voice | ConversationKind::Forum
             if !matches!(c.key.network, Network::Telegram | Network::Teams) =>
