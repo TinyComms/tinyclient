@@ -3216,19 +3216,19 @@ mod tests {
 
     #[test]
     fn a_compact_chat_folds_both_lists_and_keeps_room_for_the_window_controls() {
-        for width in [600., 640., 700., 723.] {
+        for width in [600., 640., 700., 715.] {
             let rail = docked_rail(width, true, false, false);
             let layout = plan_with_rail(width, SIDEBAR_RANGE.0, false, None, rail);
             assert_eq!(layout.sidebar, None);
-            assert_eq!(center_width(width, &layout, rail), width);
+            assert_eq!(center_width(width, &layout, rail), width - 2. * theme::SHEET_GAP);
             assert_eq!(docked_rail(width, false, false, false), RAIL_WIDTH);
             assert_eq!(docked_rail(width, true, false, true), RAIL_WIDTH);
         }
-        assert_eq!(docked_rail(724., true, false, false), RAIL_WIDTH);
+        assert_eq!(docked_rail(716., true, false, false), RAIL_WIDTH);
         assert_eq!(docked_rail(1440., true, true, false), 0.);
         let layout = plan_with_rail(700., SIDEBAR_WIDTH, true, Some(300.), 0.);
         assert_eq!(layout.right, Some((300., false)));
-        assert_eq!(center_width(700., &layout, 0.), 400.);
+        assert_eq!(center_width(700., &layout, 0.), 400. - 2. * theme::SHEET_GAP);
     }
 
     #[test]
@@ -3257,7 +3257,7 @@ mod tests {
         let overview = discord_overview_width(window, SIDEBAR_WIDTH, false, Some(RIGHT_WIDTH), true);
         let planned = plan(window - overview, SIDEBAR_WIDTH, false, Some(RIGHT_WIDTH));
         assert_eq!(planned.right, Some((RIGHT_WIDTH, false)));
-        assert_eq!(conversation_width(window - overview, &planned), OVERVIEW_CHAT);
+        assert_eq!(conversation_width(window - overview, &planned), OVERVIEW_CHAT - theme::SHEET_GAP);
     }
 
     #[test]
@@ -3265,16 +3265,16 @@ mod tests {
         // Room for everything.
         assert_eq!(plan(1240., 316., false, Some(340.)), Plan { sidebar: Some(316.), right: Some((340., false)) });
         // Give up a little sidebar space before moving the list into a drawer.
-        assert_eq!(plan(1120., 316., false, Some(340.)).right, Some((340., false)));
-        assert_eq!(plan(1119., 316., false, Some(340.)).sidebar, Some(315.));
+        assert_eq!(plan(1112., 316., false, Some(340.)).right, Some((340., false)));
+        assert_eq!(plan(1111., 316., false, Some(340.)).sidebar, Some(315.));
         assert_eq!(plan(1000., 316., false, Some(340.)), Plan { sidebar: None, right: Some((340., false)) });
-        assert_eq!(plan(804., 316., false, Some(340.)), Plan { sidebar: None, right: Some((340., false)) });
-        assert_eq!(plan(803., 316., false, Some(340.)), Plan { sidebar: None, right: Some((731., true)) });
+        assert_eq!(plan(796., 316., false, Some(340.)), Plan { sidebar: None, right: Some((340., false)) });
+        assert_eq!(plan(795., 316., false, Some(340.)), Plan { sidebar: None, right: Some((731., true)) });
         // The members list is narrower, so it holds on longer.
         assert_eq!(plan(1020., 316., false, Some(240.)).right, Some((240., false)));
-        // 780 keeps the sidebar; one point less and it leaves the row.
-        assert_eq!(plan(780., 316., false, None).sidebar, Some(316.));
-        assert_eq!(plan(779., 316., false, None).sidebar, None);
+        // 772 keeps the sidebar; one point less and it leaves the row.
+        assert_eq!(plan(772., 316., false, None).sidebar, Some(316.));
+        assert_eq!(plan(771., 316., false, None).sidebar, None);
         // Below the phone boundary the right pane takes the whole window: there is no rail
         // beside it to keep.
         assert_eq!(plan(540., 316., false, Some(340.)), Plan { sidebar: None, right: Some((540., true)) });
@@ -3314,7 +3314,7 @@ mod tests {
         assert_eq!(plan(390., 316., true, None).sidebar, None);
         // The first width that is not a phone is unchanged by the phone rule.
         assert_eq!(plan(600., 316., false, None).sidebar, None);
-        assert_eq!(plan(780., 316., false, None).sidebar, Some(316.));
+        assert_eq!(plan(772., 316., false, None).sidebar, Some(316.));
     }
 
     #[test]
@@ -3336,7 +3336,7 @@ mod tests {
         assert_eq!(drawn(640., true), (None, "conversation alone"));
         assert_eq!(drawn(640., false), (None, "pane replaces"));
         assert_eq!(conversation_width(640., &plan(640., 316., false, None)), 568.);
-        // 1080 is the narrowest window that holds it beside.
-        assert!(narrow(1079., RAIL_WIDTH, 316., false, 300.) && !narrow(1080., RAIL_WIDTH, 316., false, 300.));
+        // 1072 is the narrowest window that holds it beside.
+        assert!(narrow(1071., RAIL_WIDTH, 316., false, 300.) && !narrow(1072., RAIL_WIDTH, 316., false, 300.));
     }
 }

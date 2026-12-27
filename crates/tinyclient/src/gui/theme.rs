@@ -644,7 +644,7 @@ const BASE_STD: [ThemeBase; 8] = [
         canvas: 0x161a21,
         raised: 0x222831,
         overlay: 0x262c36,
-        tooltip: 0x323a46,
+        tooltip: 0x2b323d,
         scrim: 0x00000080,
         hairline: 0xffffff14,
         border: 0xffffff24,
@@ -759,7 +759,7 @@ const BASE_STD: [ThemeBase; 8] = [
         scrim: 0x0f121899,
         hairline: 0xe5e9f017,
         border: 0xe5e9f029,
-        border_strong: 0xe5e9f069,
+        border_strong: 0xe5e9f06f,
         overlay_edge: 0xe5e9f024,
         hover: 0xe5e9f010,
         selected: 0xe5e9f01f,
@@ -768,7 +768,7 @@ const BASE_STD: [ThemeBase; 8] = [
         segment: 0xe5e9f026,
         count_fill: 0xe5e9f02b,
         quiet_fill: 0xe5e9f01f,
-        switch_off: 0xe5e9f069,
+        switch_off: 0xe5e9f06f,
         switch_knob: 0xf4f6f9,
         code_inline: 0xe5e9f01a,
         float_hover: 0x434d60,
@@ -781,7 +781,7 @@ const BASE_STD: [ThemeBase; 8] = [
         scrollbar_hover: 0xe5e9f061,
         positive: 0x8fc48a,
         warning: 0xe8c77b,
-        danger: 0xeb848e,
+        danger: 0xf0949d,
         danger_fill: 0xbf4b57,
         slider_knob: 0xeceff4,
     },
@@ -796,7 +796,7 @@ const BASE_STD: [ThemeBase; 8] = [
         scrim: 0x0d0d1699,
         hairline: 0xcdd6f417,
         border: 0xcdd6f426,
-        border_strong: 0xcdd6f46b,
+        border_strong: 0xcdd6f471,
         overlay_edge: 0xcdd6f421,
         hover: 0xcdd6f410,
         selected: 0xcdd6f41f,
@@ -805,7 +805,7 @@ const BASE_STD: [ThemeBase; 8] = [
         segment: 0xcdd6f426,
         count_fill: 0xcdd6f42b,
         quiet_fill: 0xcdd6f41f,
-        switch_off: 0xcdd6f46b,
+        switch_off: 0xcdd6f471,
         switch_knob: 0xf5f7ff,
         code_inline: 0xcdd6f41a,
         float_hover: 0x3c3e58,
@@ -907,7 +907,7 @@ const BASE_STD: [ThemeBase; 8] = [
         scrim: 0x070b0999,
         hairline: 0xe2efe717,
         border: 0xe2efe726,
-        border_strong: 0xe2efe75e,
+        border_strong: 0xe2efe764,
         overlay_edge: 0xe2efe721,
         hover: 0xe2efe710,
         selected: 0xe2efe71f,
@@ -916,7 +916,7 @@ const BASE_STD: [ThemeBase; 8] = [
         segment: 0xe2efe726,
         count_fill: 0xe2efe72b,
         quiet_fill: 0xe2efe71f,
-        switch_off: 0xe2efe75e,
+        switch_off: 0xe2efe764,
         switch_knob: 0xf2f7f4,
         code_inline: 0xe2efe71a,
         float_hover: 0x2f3e36,
@@ -2212,7 +2212,7 @@ mod tests {
 
         assert!(set_override(Some("nord")));
         assert!(set_accent_override(Some("auto")));
-        assert_eq!(active_accent(), Accent::Teal);
+        assert_eq!(active_accent(), Accent::Blue);
         assert!(set_accent_override(Some("rose")));
         assert_eq!(active_accent(), Accent::Rose);
         assert!(!set_accent_override(Some("neon")));

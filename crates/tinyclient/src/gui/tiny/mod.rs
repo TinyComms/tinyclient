@@ -2594,8 +2594,8 @@ mod tests {
         assert!(!drawer_context(&tiny, Some(&discord_dm)));
         assert!(!drawer_context(&Mode::People, None));
         assert!(!drawer_context(&Mode::Inbox, Some(&tiny_dm)));
-        assert!(drawer_fits(248. + DRAWER_MAIN_MIN));
-        assert!(!drawer_fits(248. + DRAWER_MAIN_MIN - 1.));
+        assert!(drawer_fits(members::MEMBERS_WIDTH + DRAWER_MAIN_MIN));
+        assert!(!drawer_fits(members::MEMBERS_WIDTH + DRAWER_MAIN_MIN - 1.));
     }
 
     #[test]
