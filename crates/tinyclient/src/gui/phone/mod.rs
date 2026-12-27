@@ -366,7 +366,8 @@ impl Shell {
                 .min_w_0()
                 .h_full()
                 .pt(px(tokens::safe_top()))
-                .pb(px(tokens::safe_bottom()))
+                // The server's lists scroll behind the system's bar; a room's controls stand over it.
+                .when(self.tiny_state.channel.is_some(), |page| page.pb(px(tokens::safe_bottom())))
                 .bg(theme::sidebar())
                 .child(self.tiny_page(false, window, cx))
                 .into_any_element()
@@ -406,15 +407,16 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(theme::canvas())
-            .child(div().flex_none().w_full().h(px(tokens::safe_top())).bg(theme::canvas()))
+            .child(div().flex_none().w_full().h(px(tokens::safe_top())))
             .child(div().flex_1().min_h_0().child(page))
     }
 
     /// A Tiny server's People as a page of its own: the drawer at the full width, with its way back.
     fn phone_tiny_drawer_page(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let drawer = self.tiny_members_drawer(width, true, window, cx).unwrap_or_else(|| div().into_any_element());
-        // As the right pane's page: the edge swipes back, and the home indicator keeps its room.
+        // As the right pane's page: the edge swipes back.
         self.phone_page(drawer)
+            .bg(theme::pane())
             .relative()
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
@@ -422,7 +424,6 @@ impl Shell {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.phone_release_edge()))
-            .child(div().flex_none().h(px(tokens::safe_bottom())))
             .child(self.phone_edge(cx))
     }
 

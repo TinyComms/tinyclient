@@ -5,8 +5,9 @@
 //! them, and channels and categories are dragged into a new order.
 
 use super::model::{self, Line};
-use super::{Dragged, Float, Page};
-use crate::gui::components::{badge_for, badge_look, glyph, list_row, network_icon, tip, Avatar, Shape as AvatarShape};
+use super::{look, said, Dragged, Float, Page};
+use crate::gui::components::{badge_look, glyph, list_row, network_icon, tip, Avatar};
+use crate::gui::network_home as parts;
 use crate::gui::phone::{self, tokens};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
@@ -15,8 +16,8 @@ use protocol::{Conversation, ConversationKind, Key, Network, TinyLayoutItem, Tin
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-/// A phone's Join, inside a thumb's 44.
-const JOIN_HEIGHT: f32 = 34.;
+/// The server's block at the top of its column.
+pub(in crate::gui) const HEADER: f32 = 56.;
 
 /// Text channels and direct (or group) conversations of the server. The column lists the channels;
 /// the People drawer lists the direct ones.
@@ -33,22 +34,43 @@ fn channels_in_server(chats: &[Rc<Conversation>]) -> Vec<Rc<Conversation>> {
     chats.iter().filter(|chat| chat.kind == ConversationKind::Channel).cloned().collect()
 }
 
-fn category_height(first: bool, phone: bool) -> f32 {
-    if phone { tokens::TOUCH } else if first { theme::SECTION_FIRST } else { theme::SECTION + 6. }
+/// A category's row: its label stands clear of the rows above it.
+pub(super) fn category_height(phone: bool) -> f32 {
+    if phone { tokens::TOUCH } else { f32::from(theme::line(15.)) + 21. }
 }
 
-fn directory_row_height() -> f32 {
-    let height = theme::row_height(theme::ROW_ONE);
+pub(super) fn directory_row_height() -> f32 {
     // The list-row face has a point of padding above and below its controls.
-    if phone::active() { height.max(tokens::TOUCH + 2.) } else { height }
+    theme::row_height(theme::ROW_ONE) + 2.
+}
+
+/// A seat's row: closer together than the channels, as they are of the room over them.
+pub(super) fn seat_height() -> f32 {
+    theme::row_height(theme::ROW_ONE) - if phone::active() { 4. } else { 0. }
+}
+
+fn seat_face() -> f32 {
+    if phone::active() { 28. } else { 24. }
+}
+
+/// On a desktop the list's scrollbar already keeps the rows off the column's end.
+fn in_column(row: Stateful<Div>) -> Stateful<Div> {
+    if phone::active() { row.flex_none() } else { row.pr(px(0.)) }
+}
+
+/// Room for the system's bar under a phone's list, which scrolls behind it.
+pub(super) fn list_end() -> f32 {
+    12. + if phone::active() { tokens::safe_bottom() } else { 0. }
 }
 
 /// A text channel row. Picking it opens the conversation pane in place; right-clicking opens its
 /// menu. With `draggable`, it is a drag source and a drop target for mixed channel/room layout.
 pub(super) fn text_row(shell: &Shell, chat: &Rc<Conversation>, draggable: bool, cx: &mut Context<Shell>) -> Stateful<Div> {
     let selected = shell.open.as_ref() == Some(&chat.key);
-    let badge = badge_for(badge_look(chat));
+    let badge = look::badge(badge_look(chat));
     let unread = !chat.muted && (chat.unread > 0 || badge.is_some());
+    // A phone has no room beside the list to say what is new: the row does.
+    let news = (unread && phone::active()).then(|| shell.tiny_newest(chat)).flatten();
     let icon = if chat.kind == ConversationKind::Direct { "icons/user.svg" } else { "icons/hash.svg" };
     let tone = if selected || unread {
         theme::text()
@@ -57,29 +79,34 @@ pub(super) fn text_row(shell: &Shell, chat: &Rc<Conversation>, draggable: bool, 
     } else {
         theme::text_soft()
     };
+    let height = if news.is_some() { theme::row_height(theme::ROW_TWO) } else { directory_row_height() };
     let content = div()
         .w_full()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .child(glyph(icon, 16., tone))
+        .gap(px(look::GAP))
+        .child(glyph(icon, look::kind_size(), if selected { tone } else { theme::text_faint() }).relative().top(px(1.)))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .type_ui()
-                .when(unread, |el| el.font_weight(theme::SEMIBOLD))
-                .text_color(tone)
-                .child(chat.title.clone()),
+                .flex()
+                .flex_col()
+                .child(
+                    look::name(div().min_w_0().truncate())
+                        .when(!unread, |el| el.font_weight(theme::REGULAR))
+                        .text_color(tone)
+                        .child(chat.title.clone()),
+                )
+                .children(news),
         )
         .children(badge);
     let key = chat.key.clone();
     let title = chat.title.clone();
-    let row = list_row(SharedString::from(format!("tiny-chat-{}", key.id)), directory_row_height(), selected, false, content);
+    let row = in_column(list_row(SharedString::from(format!("tiny-chat-{}", key.id)), height, selected, false, content));
     if phone::active() {
         let token = phone::token(&["tiny-text", &key.account, &key.id]);
-        return shell.tap(row.flex_none(), token, Some(chat.clone()), move |this, _, cx| this.select(key.clone(), &title, cx), cx);
+        return shell.tap(row, token, Some(chat.clone()), move |this, _, cx| this.select(key.clone(), &title, cx), cx);
     }
     let menu_id = key.id.clone();
     let mut row = row
@@ -165,6 +192,14 @@ pub(super) fn seat_glyphs(seat: &TinySeat) -> Vec<(&'static str, gpui::Rgba, &'s
 }
 
 impl Shell {
+    /// A conversation's newest words, whoever said them first and in their own ink. A direct
+    /// message is all one person's, so it is only the words.
+    pub(super) fn tiny_newest(&self, chat: &Conversation) -> Option<AnyElement> {
+        let page = self.tiny_page_facts()?;
+        let (said, tone) = self.tiny_newest_said(&page, chat)?;
+        Some(div().min_w_0().truncate().type_ui().text_color(tone).child(said::styled(&page, &said, theme::pane()).0).into_any_element())
+    }
+
     pub(super) fn tiny_cached_name(&self) -> String {
         self.tiny_state.account.as_ref()
             .and_then(|key| self.snapshot.as_ref()?.account(key))
@@ -194,7 +229,7 @@ impl Shell {
         let mut channels = channels_in_server(&self.tiny_chats());
         if channels.is_empty() && self.tiny_state.error.is_none() { return None; }
         let mut list = div().id(if recent { "tiny-recent" } else { "tiny-local" })
-            .size_full().overflow_y_scroll().pt(px(4.)).pb(px(12.)).flex().flex_col();
+            .size_full().overflow_y_scroll().pt(px(4.)).pb(px(list_end())).flex().flex_col();
         if recent {
             channels.sort_by_key(|row| std::cmp::Reverse(row.updated));
             channels.truncate(8);
@@ -212,20 +247,21 @@ impl Shell {
         Some(crate::gui::components::scroll::scroll_page(id, list).into_any_element())
     }
 
-    /// The sidebar's title strip on a Tiny server: the server's icon and name, which open its
-    /// menu.
+    /// The head of a Tiny server's column: its picture and name on a raised block, which opens its
+    /// menu. A phone has it bare at the top of the page, between the other buttons there.
     pub(in crate::gui) fn tiny_header(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let page = self.tiny_page_facts();
         let name = page.as_ref().map(|page| page.name.clone()).unwrap_or_else(|| self.tiny_cached_name());
         let phone = phone::active();
-        let size = if phone { 30. } else { 24. };
+        let size = if phone { 32. } else { f32::from(theme::sized(31.)) };
         // Before the server answers there is no icon to show: the network's mark stands in, as
         // the pane's splash wears it.
         let avatar = match page.as_ref() {
-            Some(page) => Avatar::named(&name, size).shape(AvatarShape::Place).image_at(page.icon()).build().into_any_element(),
+            Some(page) => Avatar::named(&name, size).image_at(page.icon()).build().into_any_element(),
             None => div().size(px(size)).flex_none().child(network_icon(Network::Tiny, size)).into_any_element(),
         };
         let open = self.tiny_state.float == Some(Float::Header);
+        let rest = if phone { gpui::rgba(0) } else { theme::raised() };
         div()
             .id("tiny-header")
             .role(gpui::Role::Button)
@@ -233,16 +269,16 @@ impl Shell {
             .relative()
             .flex_1()
             .min_w_0()
-            .h(px(if phone { tokens::TOUCH } else { 36. }))
             .ml(px(-8.))
             .px(px(8.))
-            .rounded(px(theme::R_CONTROL))
+            .map(|header| if phone { header.h(px(tokens::TOUCH)) } else { header.h(px(HEADER)).pl(px(10.)).mr(px(2.)) })
+            .rounded(px(theme::R_MODAL))
+            .bg(if open { theme::over(theme::selected(), theme::sidebar()) } else { rest })
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(10.))
             .cursor_pointer()
-            .when(open, |header| header.bg(theme::selected()))
-            .when(!open, |header| header.hover(|style| style.bg(theme::hover())))
+            .when(!open && !phone, |header| header.hover(|style| style.bg(theme::over(theme::hover(), theme::raised()))))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.tiny_state.float == Some(Float::Header) {
@@ -252,8 +288,8 @@ impl Shell {
                 }
             }))
             .child(avatar)
-            .child(div().flex_1().min_w_0().truncate().type_title().text_color(theme::text()).child(name))
-            .child(glyph(if open { "icons/x.svg" } else { "icons/chevron-down.svg" }, 14., theme::text_soft()))
+            .child(look::name(div().min_w_0().truncate()).when(!phone, |name| name.flex_1()).text_size(theme::sized(18.)).line_height(theme::sized(23.)).text_color(theme::text()).child(name))
+            .child(glyph(if open { "icons/x.svg" } else { "icons/chevron-down.svg" }, 16., theme::text_soft()))
             .child(
                 canvas(|bounds, _, _| super::layer::note_header_bounds(bounds), |_, _, _, _| {})
                     .absolute()
@@ -280,11 +316,11 @@ impl Shell {
             page.community,
             &self.tiny_state.folded,
             &self.tiny_state.expanded_rooms,
-            page.mine,
+            Some(page.me),
             &unread_ids,
             phone::active(),
         );
-        let mut list = div().id("tiny-channels").size_full().overflow_y_scroll().pt(px(4.)).pb(px(12.)).flex().flex_col();
+        let mut list = div().id("tiny-channels").size_full().overflow_y_scroll().pt(px(4.)).pb(px(list_end())).flex().flex_col();
         list = list.children(self.tiny_retry_row(cx));
         let channel_drag = page.may.layout && page.community.has(TINY_FEATURE_CHANNEL_LAYOUT);
         // Fallback for servers whose `TinyCommunity.channels` is empty while the store still has
@@ -317,9 +353,9 @@ impl Shell {
         let names: HashMap<_, _> = page.community.channels.iter()
             .filter(|channel| !by_id.contains_key(channel.id.as_str()))
             .map(|channel| (channel.id.as_str(), channel.name.as_str())).collect();
-        for (ix, line) in lines.iter().enumerate() {
+        for line in &lines {
             let row = match line {
-                Line::Category { id, name, folded, key, channels } => self.category_row(&page, id.as_deref(), name, *folded, key, *channels, ix == 0, cx),
+                Line::Category { id, name, folded, key, channels } => self.category_row(&page, id.as_deref(), name, *folded, key, *channels, cx),
                 Line::Channel { id } => {
                     let chat = by_id.get(id.as_str()).copied().cloned().unwrap_or_else(|| {
                         let title = names.get(id.as_str()).copied().unwrap_or(id.as_str());
@@ -342,11 +378,9 @@ impl Shell {
                     let toggle_id = room.clone();
                     let label = if *expanded { "Show fewer".to_owned() } else { format!("+{hidden} more") };
                     let content = div()
-                        .pl(px(24.))
-                        .gap(px(8.))
-                        .child(div().type_small().text_color(theme::text_faint()).child(label));
-                    list_row(SharedString::from(format!("tiny-more-seats-{room}")), directory_row_height(), false, false, content)
-                        .when(phone::active(), |row| row.flex_none())
+                        .pl(px(look::kind_size() + look::GAP))
+                        .child(div().type_ui().text_color(theme::text_faint()).child(label));
+                    in_column(list_row(SharedString::from(format!("tiny-more-seats-{room}")), seat_height(), false, false, content))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.tiny_state.expanded_rooms.remove(&toggle_id) {
@@ -374,28 +408,38 @@ impl Shell {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn category_row(&self, page: &Page, id: Option<&str>, name: &str, folded: bool, key: &str, rooms: usize, first: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn category_row(&self, page: &Page, id: Option<&str>, name: &str, folded: bool, key: &str, rooms: usize, cx: &mut Context<Self>) -> AnyElement {
         let fold_key = key.to_owned();
         let menu_key = key.to_owned();
         let phone = phone::active();
-        let label = div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .type_micro()
-            .child(name.to_owned());
+        // The name alone at rest; folded, the chevron stays to say there is more under it.
+        let chevron = div()
+            .flex_none()
+            .child(glyph(if folded { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" }, 12., theme::text_faint()))
+            .when(!folded, |chevron| chevron.invisible().group_hover("tiny-cat", |style| style.visible()));
+        let label = look::aside(div().flex_1().min_w_0())
+            .font_weight(theme::SEMIBOLD)
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(div().min_w_0().truncate().child(name.to_owned()))
+            .child(chevron);
         let mut row = div()
             .id(SharedString::from(format!("tiny-cat-{key}")))
             .group("tiny-cat")
+            .role(gpui::Role::Button)
+            .aria_label(name.to_owned())
+            .aria_expanded(!folded)
             .flex_none()
             .w_full()
-            .h(px(category_height(first, phone)))
-            .pl(px(theme::INSET + 2.))
-            .pr(px(theme::INSET + 4.))
-            .pb(px(4.))
+            .h(px(category_height(phone)))
+            .pl(px(theme::PANE_PAD))
+            .pr(px(8.))
+            .pb(px(5.))
             .flex()
             .items_end()
-            .when(phone, |row| row.items_center().pb(px(0.)).pr(px(4.)))
+            // The plus is centred in a thumb's 44: its end is on the rows' end.
+            .when(phone, |row| row.items_center().pb(px(0.)).pr(px(3.)))
             .gap(px(4.))
             .cursor_pointer()
             .text_color(theme::text_faint())
@@ -405,9 +449,8 @@ impl Shell {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Category { key: menu_key.clone(), at: event.position }, cx)),
             )
-            .child(div().pb(px(1.)).child(glyph(if folded { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" }, 12., theme::text_faint())))
             .child(label)
-            .when(folded && rooms > 0, |row| row.child(div().type_micro().text_color(theme::text_faint()).child(rooms.to_string())));
+            .when(folded && rooms > 0, |row| row.child(look::aside(div().flex_none()).text_color(theme::text_faint()).child(rooms.to_string())));
         if page.may.make_room {
             let category = id.map(str::to_owned);
             let voice = id.is_none() && key == model::PHONE_VOICE;
@@ -461,60 +504,24 @@ impl Shell {
         // A text channel or DM open in the pane holds the highlight, not the voice room last picked.
         let selected = self.open.is_none() && self.tiny_state.channel.as_deref() == Some(room.id.as_str());
         let mine = page.mine == Some(room.id.as_str());
-        let empty = room.participants.is_empty();
-        let tone = if mine || selected { theme::text() } else if empty { theme::text_soft() } else { theme::text() };
-        let icon_tone = if mine { theme::positive() } else { theme::text_faint() };
-        let phone = crate::gui::phone::active();
-        // On a phone the people inside are listed right under the row: only a limit needs a number.
-        let count = (room.user_limit > 0 || !empty && !phone).then(|| {
-            div()
-                .flex_none()
-                .px(px(5.))
-                .h(px(16.))
-                .rounded(px(theme::R_CHIP))
-                .when(model::full(room), |chip| chip.bg(theme::warning_soft()))
-                .flex()
-                .items_center()
-                .type_micro()
-                .text_color(if model::full(room) { theme::warning() } else { theme::text_faint() })
-                .child(model::occupancy(room))
+        let phone = phone::active();
+        // On a phone a room with someone in it stands at the top, and out.
+        let live = phone && !room.participants.is_empty();
+        let tone = if mine || selected || live { theme::text() } else { theme::text_soft() };
+        let icon_tone = if mine || live { theme::positive() } else { theme::text_faint() };
+        // The people inside are listed right under the row: only a limit needs a number there.
+        let count = (room.user_limit > 0 && (live || !phone) || !room.participants.is_empty() && !phone).then(|| {
+            look::aside(div().flex_none()).text_color(if model::full(room) { theme::warning() } else { theme::text_faint() }).child(model::occupancy(room))
         });
-        let joinable = page.mine != Some(room.id.as_str()) && page.community.allowed("community.calls.join") && !(phone && model::full(room));
+        let joinable = page.mine != Some(room.id.as_str()) && page.community.allowed("community.calls.join") && !(phone && (!live || model::full(room)));
         let join_btn = joinable.then(|| {
             let join_id = room.id.clone();
             if phone {
                 // A quiet button in a thumb's reach: the row's own tap opens the room.
-                let join = div()
-                    .id(SharedString::from(format!("tiny-room-join-{}", room.id)))
-                    .role(gpui::Role::Button)
-                    .aria_label(format!("Join {}", room.name))
-                    .flex_none()
-                    .h(px(tokens::TOUCH))
-                    .flex()
-                    .items_center()
-                    .group("tiny-room-join")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.tiny_join(join_id.clone(), cx);
-                    }))
-                    .child(
-                        div()
-                            .id("tiny-room-join-face")
-                            .min_w(px(tokens::TOUCH))
-                            .h(px(JOIN_HEIGHT))
-                            .px(px(14.))
-                            .rounded(px(theme::R_CONTROL))
-                            .bg(theme::quiet_fill())
-                            .group_active("tiny-room-join", |style| style.bg(theme::pressed()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .type_small()
-                            .font_weight(theme::MEDIUM)
-                            .text_color(theme::text())
-                            .child("Join"),
-                    );
+                let join = parts::live_button(format!("tiny-room-join-{}", room.id), "Join", &room.name).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.tiny_join(join_id.clone(), cx);
+                }));
                 return div().flex_none().child(join);
             }
             let pill = div()
@@ -566,14 +573,14 @@ impl Shell {
         });
         let content = div()
             .relative()
-            .gap(px(8.))
-            .child(glyph("icons/volume-2.svg", 16., icon_tone))
-            .child(div().flex_1().min_w_0().truncate().type_ui().when(mine, |name| name.font_weight(theme::MEDIUM)).text_color(tone).child(room.name.clone()))
-            .when(phone && mine, |row| row.child(div().flex_none().type_small().text_color(theme::positive()).child("You're here")))
+            .gap(px(look::GAP))
+            .child(glyph("icons/volume-2.svg", look::kind_size(), icon_tone).relative().top(px(1.)))
+            .child(look::name(div().flex_1().min_w_0().truncate()).when(!mine && !live, |name| name.font_weight(theme::REGULAR)).text_color(tone).child(room.name.clone()))
+            .when(phone && mine, |row| row.child(look::aside(div().flex_none()).text_color(theme::positive()).child("You're here")))
             .children(trailing)
             .children(join_btn);
         let (pick, join, menu) = (room.id.clone(), room.id.clone(), room.id.clone());
-        let row = list_row(SharedString::from(format!("tiny-room-{}", room.id)), directory_row_height(), selected, false, content);
+        let row = in_column(list_row(SharedString::from(format!("tiny-room-{}", room.id)), directory_row_height(), selected, false, content));
         if phone {
             let token = phone::token(&["tiny-room", &page.account.account, &room.id]);
             let held = room.id.clone();
@@ -581,7 +588,7 @@ impl Shell {
                 this.phone_state.press_cancel();
                 this.tiny_open_float(Float::Channel { room_id: held.clone(), at: event.start_position }, cx);
             })));
-            return self.tap(row.flex_none(), token, None, move |this, _, cx| this.tiny_pick_channel(Some(pick.clone()), cx), cx).into_any_element();
+            return self.tap(row, token, None, move |this, _, cx| this.tiny_pick_channel(Some(pick.clone()), cx), cx).into_any_element();
         }
         let mut row = row
             .on_mouse_down(
@@ -613,22 +620,26 @@ impl Shell {
         // My mute and my ring as my call has them, before the server echoes them back.
         let call = self.tiny_call().filter(|call| call.conversation.id == room_id);
         let seat = &super::channel::as_heard(seat, me, call.as_ref());
-        let avatar = super::super::call::ringed(Avatar::new(&page.key(&seat.user_id), &name, 20.).image_at(page.picture(&seat.user_id)).build(), 20., seat.speaking && !seat.server_muted);
+        let size = seat_face();
+        let talking = seat.speaking && !seat.server_muted;
+        let avatar = super::super::call::ringed(Avatar::new(&page.key(&seat.user_id), &name, size).image_at(page.picture(&seat.user_id)).build(), size, talking);
+        let tone = look::ink(page, &seat.user_id, theme::sidebar()).unwrap_or(if talking { theme::text() } else { theme::text_soft() });
         let glyphs = seat_glyphs(seat);
         let content = div()
-            .pl(px(24.))
-            .gap(px(8.))
+            // Under the room's name, not under its glyph.
+            .pl(px(look::kind_size() + look::GAP))
+            .gap(px(look::GAP))
             .child(avatar)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .type_ui()
-                    .text_color(if seat.speaking { theme::text() } else { theme::text_soft() })
-                    .child(name.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().min_w_0().truncate().type_ui().text_color(tone).child(name.clone()))
+                    .when(me, |line| line.child(look::aside(div().flex_none()).text_color(theme::text_faint()).child("you"))),
             )
-            .when(me, |row| row.child(div().flex_none().type_micro().text_color(theme::text_faint()).child("You")))
             .child(div().flex_none().flex().items_center().gap(px(4.)).children(glyphs.into_iter().map(|(icon, color, words)| {
                 let id = SharedString::from(format!("tiny-seat-glyph-{}-{icon}", seat.user_id));
                 if icon == "icons/monitor-up.svg" && !me {
@@ -665,8 +676,7 @@ impl Shell {
         let menu_id = seat.user_id.clone();
         let open_id = seat.user_id.clone();
         let hover_id = seat.user_id.clone();
-        let mut row = list_row(SharedString::from(format!("tiny-seat-{room_id}-{}", seat.user_id)), directory_row_height(), false, false, content)
-            .when(phone::active(), |row| row.flex_none())
+        let mut row = in_column(list_row(SharedString::from(format!("tiny-seat-{room_id}-{}", seat.user_id)), seat_height(), false, false, content))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| this.tiny_open_person(open_id.clone(), window, cx)))
             .when(!phone::active(), |row| {
@@ -776,12 +786,9 @@ mod tests {
     use protocol::Network;
 
     #[test]
-    fn phone_category_and_create_targets_fit_even_in_the_first_section() {
-        for first in [true, false] {
-            assert!(category_height(first, true) >= tokens::TOUCH);
-        }
-        assert_eq!(category_height(true, false), theme::SECTION_FIRST);
-        assert_eq!(category_height(false, false), theme::SECTION + 6.);
+    fn a_phones_category_and_its_plus_fit_a_thumb() {
+        assert!(category_height(true) >= tokens::TOUCH);
+        assert!(category_height(false) < tokens::TOUCH);
     }
 
     #[test]

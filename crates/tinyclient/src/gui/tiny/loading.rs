@@ -41,7 +41,7 @@ impl Shell {
             .size_full()
             .overflow_y_scroll()
             .pt(px(4.))
-            .pb(px(12.))
+            .pb(px(super::column::list_end()))
             .flex()
             .flex_col()
             .child(rows())
@@ -52,13 +52,13 @@ impl Shell {
 /// The rows the loaded column will hold: text channels, then two categories of rooms, one of them
 /// with a seat. Nothing here is a control, so nothing lights under the pointer.
 fn rows() -> Div {
-    let one = theme::row_height(theme::ROW_ONE);
+    let one = super::column::directory_row_height();
     let mut list = div().w_full().flex().flex_col().child(label(44.));
     for (at, width) in [0.44, 0.30, 0.52, 0.36].into_iter().enumerate() {
         list = list.child(row(("tiny-loading-text", at), one, 16., width, false));
     }
     for (group, (rooms, seated)) in [(&[0.46, 0.32, 0.40][..], true), (&[0.38, 0.50][..], false)].into_iter().enumerate() {
-        list = list.child(header(group, group == 0));
+        list = list.child(header(group));
         for (at, width) in rooms.iter().copied().enumerate() {
             // The second room in a category carries its occupancy, as a room with people does.
             list = list.child(row(("tiny-loading-room", group * 8 + at), one, 16., width, at == 1));
@@ -75,20 +75,16 @@ fn label(width: f32) -> Div {
     div().flex_none().w_full().px(px(theme::INSET + 2.)).pt(px(10.)).pb(px(2.)).flex().items_center().child(skeleton(width, 10.))
 }
 
-/// A category's shape: the 12 chevron, then the name in capitals.
-fn header(ix: usize, first: bool) -> Div {
-    let height = if first { theme::SECTION_FIRST } else { theme::SECTION + 6. };
+/// A category's shape: its name, where the label stands.
+fn header(ix: usize) -> Div {
     div()
         .flex_none()
         .w_full()
-        .h(px(height))
-        .pl(px(theme::INSET + 2.))
-        .pr(px(theme::INSET + 4.))
-        .pb(px(4.))
+        .h(px(super::column::category_height(crate::gui::phone::active())))
+        .px(px(theme::PANE_PAD))
+        .pb(px(5.))
         .flex()
         .items_end()
-        .gap(px(4.))
-        .child(skeleton(12., 12.))
         .child(skeleton(if ix == 0 { 76. } else { 60. }, 10.))
 }
 
@@ -108,7 +104,7 @@ fn row(id: (&'static str, usize), height: f32, lead: f32, width: f32, count: boo
     plain(id, height, content)
 }
 
-/// Someone seated in a room: indented 24, an avatar 20, their name.
+/// Someone seated in a room: under its name, their face and their name.
 fn seat_row(ix: usize) -> Stateful<Div> {
     let name = div().w(gpui::relative(0.30)).h(px(10.)).rounded(px(theme::R_CHIP)).bg(theme::raised());
     let content = div()
@@ -117,11 +113,11 @@ fn seat_row(ix: usize) -> Stateful<Div> {
         .rounded(px(theme::R_CONTROL))
         .flex()
         .items_center()
-        .gap(px(8.))
-        .child(div().flex_none().pl(px(24.)))
-        .child(skeleton(20., 20.))
+        .gap(px(super::look::GAP))
+        .child(div().flex_none().pl(px(16.)))
+        .child(skeleton(24., 24.))
         .child(div().flex_1().min_w_0().child(name));
-    plain(("tiny-loading-seat", ix), theme::row_height(theme::ROW_ONE), content)
+    plain(("tiny-loading-seat", ix), super::column::seat_height(), content)
 }
 
 /// A row at a list row's own geometry, without the hover fill a row that can be clicked has.

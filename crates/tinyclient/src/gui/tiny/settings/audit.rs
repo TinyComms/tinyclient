@@ -14,6 +14,7 @@ use crate::gui::components::place::{anchor, placed, Layer, Place};
 use crate::gui::components::{button, button_disabled, menu, menu_item_check, ButtonKind};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
+use crate::gui::time;
 use crate::gui::tiny::{model, said};
 use crate::gui::tiny::Page as Facts;
 use gpui::{canvas, div, prelude::*, px, AnyElement, Bounds, Context, Pixels, SharedString, Window};
@@ -87,8 +88,12 @@ fn actor(community: &TinyCommunity, row: &TinyAudit) -> String {
 }
 
 /// To whom: the name the server sent, else theirs on the page, else from the detail.
+fn subject_id<'a>(row: &'a TinyAudit, detail: &'a Value) -> &'a str {
+    row.subject_user_id.as_deref().or_else(|| detail.get("user_id").and_then(Value::as_str)).unwrap_or_default()
+}
+
 fn subject(community: &TinyCommunity, row: &TinyAudit, detail: &Value) -> Option<String> {
-    let id = row.subject_user_id.as_deref().or_else(|| detail.get("user_id").and_then(Value::as_str)).unwrap_or_default();
+    let id = subject_id(row, detail);
     if !row.subject_name.trim().is_empty() {
         return Some(said::person(id, row.subject_name.trim()));
     }
@@ -112,8 +117,12 @@ fn list(names: &[String]) -> String {
     }
 }
 
-/// " for 10 minutes": how long after the row was written `until` is. Nothing without both times.
-fn lasting(row: &TinyAudit, until: Option<&str>) -> String {
+/// " until 11:42 AM" while it is still `on`, else " for 10 minutes": how long after the row was
+/// written `until` is. Nothing without both times.
+fn lasting(row: &TinyAudit, until: Option<&str>, on: bool, now: i64) -> String {
+    if let Some(ends) = until.filter(|_| on).and_then(protocol::tiny_unix).filter(|ends| *ends > now) {
+        return format!(" until {}", if time::same_day(now, ends) { time::clock(ends) } else { time::date(ends) });
+    }
     let Some(minutes) = until.and_then(protocol::tiny_unix).zip(protocol::tiny_unix(&row.created_at)).map(|(until, from)| (until - from + 30) / 60).filter(|minutes| *minutes > 0) else {
         return String::new();
     };
@@ -136,6 +145,8 @@ pub(in crate::gui::tiny) fn marked(community: &TinyCommunity, row: &TinyAudit, c
     let detail: Value = serde_json::from_str(&row.detail).unwrap_or(Value::Null);
     let text = |key: &str| detail.get(key).and_then(Value::as_str).map(said::clean).filter(|text| !text.is_empty());
     let flag = |key: &str| detail.get(key).and_then(Value::as_bool);
+    let now = kit::now();
+    let target = subject_id(row, &detail);
     let who = actor(community, row);
     let about = subject(community, row, &detail);
     let whom = about.clone().unwrap_or_else(|| "someone".to_owned());
@@ -212,9 +223,9 @@ pub(in crate::gui::tiny) fn marked(community: &TinyCommunity, row: &TinyAudit, c
         },
         "member.timeout" => match detail.get("until") {
             Some(Value::Null) => format!("{who} ended {whom}'s timeout."),
-            until => format!("{who} timed out {whom}{}.", lasting(row, until.and_then(Value::as_str))),
+            until => format!("{who} timed out {whom}{}.", lasting(row, until.and_then(Value::as_str), community.member(target).is_some_and(|member| member.timeout_until.is_some()), now)),
         },
-        "member.ban" => format!("{who} banned {whom}{}.", lasting(row, text("expires_at").as_deref())),
+        "member.ban" => format!("{who} banned {whom}{}.", lasting(row, text("expires_at").as_deref(), community.bans.iter().any(|ban| ban.user_id == target), now)),
         "member.unban" => format!("{who} unbanned {whom}."),
         "member.remove" | "member.kick" => format!("{who} kicked {whom}."),
         "invite.create" => match text("label") {
@@ -751,6 +762,12 @@ mod tests {
         assert_eq!(says("call.share_end", r#"{"room_id":"v1","user_id":"l"}"#), "Mara stopped Leila's screen share in Lounge.");
         assert_eq!(says("member.timeout", r#"{"user_id":"l","until":"2026-12-01T13:00:00Z"}"#), "Mara timed out Leila for 1 hour.");
         assert_eq!(says("member.ban", r#"{"user_id":"l","expires_at":"2026-12-08T12:00:00Z"}"#), "Mara banned Leila for 7 days.");
+        // While it runs, when it ends is what matters; ended early, it is how long it was for.
+        let row = TinyAudit { created_at: "2026-12-01T12:00:00Z".into(), ..TinyAudit::default() };
+        let (now, ends) = (protocol::tiny_unix("2026-12-01T12:10:00Z").unwrap(), "2026-12-01T12:20:00Z");
+        assert_eq!(lasting(&row, Some(ends), true, now), format!(" until {}", time::clock(protocol::tiny_unix(ends).unwrap())));
+        assert_eq!(lasting(&row, Some(ends), false, now), " for 20 minutes");
+        assert_eq!(lasting(&row, Some(ends), true, now + 3_600), " for 20 minutes");
         assert_eq!(says("member.ban", r#"{"user_id":"l","expires_at":null}"#), "Mara banned Leila.");
         assert_eq!(says("role.update", r#"{"id":"r1","name":"Moderator","color":null,"permissions":5,"hoist":true,"mentionable":false,"was":{"name":"Moderator","color":null,"permissions":4,"hoist":true,"mentionable":false}}"#), "Mara changed what Moderator can do.");
         assert_eq!(says("role.update", r#"{"id":"r1","name":"Moderator","was":{"name":"Mod"}}"#), "Mara renamed the role Mod to Moderator.");
