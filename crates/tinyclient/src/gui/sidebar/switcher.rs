@@ -7,7 +7,7 @@ use palette::IntoColor;
 use super::rank;
 use super::Mode;
 use crate::client::ask;
-use crate::gui::components::{fade_in, glyph, keycap, place::switcher_frame, row_badge, rollup_badge, Avatar, Shape};
+use crate::gui::components::{arrows_keycap, fade_in, glyph, keycap, place::switcher_frame, row_badge, rollup_badge, Avatar, Shape};
 use crate::gui::input::{InputEvent, InputKey, TextInput};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
@@ -1560,7 +1560,8 @@ impl Shell {
         } else {
             switcher_frame((wide, tall), ROW)
         };
-        let hint = |keys: &'static str, words: &'static str| div().flex().items_center().gap(px(6.)).child(keycap(keys)).child(words);
+        let hint_of = |keys: Div, words: &'static str| div().flex().items_center().gap(px(6.)).child(keys).child(words);
+        let hint = |keys: &'static str, words: &'static str| hint_of(keycap(keys), words);
         let nothing = switcher.hits.iter().all(|hit| matches!(hit.target, Target::Search(_) | Target::Asking(_)));
         let commands = query.starts_with('>');
         let said = if switcher.adding.is_some() {
@@ -1773,7 +1774,7 @@ impl Shell {
                     .border_color(theme::hairline())
                     .type_small()
                     .text_color(theme::text_soft())
-                    .child(hint("↑↓", "Move"))
+                    .child(hint_of(arrows_keycap(), "Move"))
                     .when_some(switcher.adding.as_ref(), |hints, adding| hints.child(hint("↵", "Pick")).child(hint("⌘↵", add_people_confirm(adding.group, adding.for_call))))
                     .when(switcher.adding.is_none(), |hints| hints.child(hint("↵", "Open")).child(hint("#", "Channels")).child(hint("@", "People")).child(hint(">", "Commands"))),
             ));

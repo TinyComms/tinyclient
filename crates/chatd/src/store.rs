@@ -3778,6 +3778,20 @@ impl Store {
         Ok(Some((marker, mentions)))
     }
 
+    /// Takes a read back: the marker returns to `last_read` and the badge to what it was, plus
+    /// what came since. The messages in between may not be stored, so they are not counted here.
+    /// Answers as [`Self::mark_unread`] does.
+    pub fn restore_unread(&mut self, conversation: &Key, last_read: &str, unread: u32, mentions: u32) -> rusqlite::Result<Option<(String, u32)>> {
+        self.db
+            .query_row(
+                "UPDATE conversation SET unread = unread + ?4, mentions = mentions + ?5, last_read = ?6
+                  WHERE network = ?1 AND account = ?2 AND id = ?3 RETURNING mentions",
+                params![word(&conversation.network), conversation.account, conversation.id, unread, mentions, last_read],
+                |row| Ok((last_read.to_owned(), row.get(0)?)),
+            )
+            .optional()
+    }
+
     /// The user marked the conversation unread on another device via a dialog-level flag.
     /// The badge becomes at least one and the read marker stays, so a later read can still say
     /// how far it had been seen. True when the badge changed.
@@ -7084,6 +7098,26 @@ mod tests {
     /// middle of three messages counts it and the newer one, and puts the marker on the oldest:
     /// the order the window lists them in. By text the middle one has the smallest id, which
     /// left nothing before it and put all three after it.
+    #[test]
+    fn a_read_taken_back_restores_the_marker_and_the_count_when_little_is_stored() {
+        let (mut store, key) = store();
+        // Nine wait after "40", and only the newest two are stored.
+        for id in ["48", "49"] {
+            store.ingest(&key, &said(id, "said", 10), false).unwrap();
+        }
+        store.set_counts(&key, 9, 1, Some("40"), 10).unwrap();
+        let before = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((before.unread, before.mentions, before.last_read.as_deref()), (9, 1, Some("40")));
+        assert!(store.mark_read(&key, "").unwrap());
+        // One more comes between the two.
+        store.ingest(&key, &said("50", "late", 20), true).unwrap();
+
+        let told = store.restore_unread(&key, "40", 9, 1).unwrap();
+        assert_eq!(told, Some(("40".to_owned(), 1)));
+        let row = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((row.unread, row.mentions, row.last_read.as_deref()), (10, 1, Some("40")));
+    }
+
     #[test]
     fn unread_messages_without_a_cached_marker_are_the_newest_unread_and_nothing_older() {
         let (mut store, key) = store();

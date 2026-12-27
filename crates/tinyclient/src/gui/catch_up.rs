@@ -18,9 +18,11 @@ use super::{theme, time};
 use crate::client::ask;
 use crate::view::now;
 use gpui::{Context, Entity, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window};
-use protocol::{Conversation, Key, Page, Request, Response};
+use protocol::{Conversation, Key, Notify, Page, Request, Response};
 use stack::{unread_of, Heard, How, Item, Stack};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Conversations asked for at once, the most chatd answers.
@@ -49,6 +51,8 @@ pub(super) struct State {
     /// Drawn since the last frame began, and whether the pane is up.
     drawn: Cell<bool>,
     on_show: Cell<bool>,
+    /// It was asked for, so a window with room for one pane shows it in place of the list.
+    called: bool,
     /// A whole answer has come. When the last one was asked for, and whether it is still out.
     loaded: bool,
     asked: Option<Instant>,
@@ -59,6 +63,8 @@ pub(super) struct State {
     more: bool,
     failed: Option<String>,
     reply: Option<(Key, Entity<Composer>)>,
+    /// The notifications each muted conversation had, for Undo.
+    levels: HashMap<Key, Notify>,
     /// The keys go back to the shell at the next frame: a composer's hook has no window.
     refocus: Cell<bool>,
     /// The lit row of the reminder menu, while it is up.
@@ -72,6 +78,28 @@ pub(super) struct State {
     emoji_edge: Cell<u32>,
 }
 
+impl State {
+    /// The pane is up again with these rows in the Inbox. They go in one at a time, so an empty
+    /// pile is put in order first.
+    fn came(&mut self, rows: &[Rc<Conversation>], now: i64) {
+        if self.stack.items().is_empty() {
+            self.stack.fill(rows.iter().map(|row| Item::of_row(row)).collect(), None, now);
+        }
+        for row in rows {
+            self.stack.returned(row, now);
+        }
+    }
+
+    /// The Inbox's rows changed before the first whole answer, which waits for Slack's history:
+    /// they are the pile until it comes. An empty pile is put in order; after that nothing moves.
+    fn rows_came(&mut self, rows: Vec<Item>, now: i64) {
+        if self.on_show.get() && !self.loaded && !self.stack.touched() {
+            let keep = self.stack.focused().map(|item| item.conversation.key.clone());
+            self.stack.fill(rows, keep.as_ref(), now);
+        }
+    }
+}
+
 impl Shell {
     // Coming and going.
 
@@ -82,6 +110,21 @@ impl Shell {
             && self.call_state.view.is_none()
             && !super::phone::active()
             && self.snapshot.as_ref().is_some_and(|snapshot| !snapshot.signed_in().is_empty())
+    }
+
+    /// It has the one pane of a window too narrow for the list beside it.
+    pub(super) fn catch_up_fills(&self) -> bool {
+        self.catch_up_state.called && self.catch_up_place()
+    }
+
+    /// Escape with nothing left to close gives a narrow window its list back.
+    pub(super) fn catch_up_leave(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.catch_up_fills() || self.sidebar_docked(window) {
+            return false;
+        }
+        self.catch_up_state.called = false;
+        cx.notify();
+        true
     }
 
     /// Once a frame, before the panes are built: notices that the pane has gone.
@@ -98,18 +141,15 @@ impl Shell {
     fn catch_up_left(&mut self, cx: &mut Context<Self>) {
         self.catch_up_state.later = None;
         self.catch_up_state.notice = None;
+        // A conversation opened from here comes back here; another place does not.
+        self.catch_up_state.called &= self.sidebar_state.mode == Mode::Inbox;
         self.catch_up_close_reply(cx);
     }
 
     /// The pane is up. The Inbox's rows are there at once and say what was read since; the whole
     /// answer follows when the last one is old.
     fn catch_up_came(&mut self, cx: &mut Context<Self>) {
-        let now = now();
-        let rows = self.sidebar_state.inbox.all().to_vec();
-        for row in &rows {
-            self.catch_up_state.stack.returned(row, now);
-        }
-        self.catch_up_rows();
+        self.catch_up_state.came(self.sidebar_state.inbox.all(), now());
         // A filtered Inbox no longer lists the one that was opened and read.
         if let Some(key) = self.catch_up_state.stack.focused().map(|item| item.conversation.key.clone()) {
             let request = Request::Conversation { conversation: key };
@@ -136,21 +176,16 @@ impl Shell {
             self.go(Mode::Inbox, cx);
         }
         self.layout_state.floating = false;
+        self.catch_up_state.called = true;
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     // What waits.
 
-    /// Before the first whole answer, which waits for Slack's history, the Inbox's own rows are
-    /// the pile. They are put in order while it is empty; after that nothing moves.
     pub(super) fn catch_up_rows(&mut self) {
-        let state = &mut self.catch_up_state;
-        if state.on_show.get() && !state.loaded && !state.stack.touched() {
-            let rows = self.sidebar_state.inbox.all().iter().map(|row| Item::of_row(row)).collect();
-            state.stack = Stack::default();
-            state.stack.fill(rows, None, now());
-        }
+        let rows = self.sidebar_state.inbox.all().iter().map(|row| Item::of_row(row)).collect();
+        self.catch_up_state.rows_came(rows, now());
     }
 
     fn catch_up_refresh(&mut self, cx: &mut Context<Self>) {
@@ -304,14 +339,44 @@ impl Shell {
         });
     }
 
-    /// `sent`: a reply went, which Undo could not take back, so its toast does not offer to.
-    fn catch_up_done(&mut self, sent: bool, cx: &mut Context<Self>) {
+    fn catch_up_done(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.catch_up_state.stack.put_away(How::Read, None) else {
             return;
         };
         self.catch_up_ask(vec![read_request(&item)], cx);
-        let title = &item.conversation.title;
-        self.catch_up_say(if sent { format!("Sent to {title}") } else { format!("{title} marked as read") }, !sent, cx);
+        self.catch_up_say(format!("{} marked as read", item.conversation.title), true, cx);
+        self.catch_up_moved(cx);
+    }
+
+    /// A reply went. Undo could not take it back, so the toast does not offer to.
+    fn catch_up_answered(&mut self, key: &Key, cx: &mut Context<Self>) {
+        let Some(item) = self.catch_up_state.stack.answered(key) else {
+            return;
+        };
+        self.catch_up_ask(vec![read_request(&item)], cx);
+        self.catch_up_say(format!("Sent to {}", item.conversation.title), false, cx);
+        self.catch_up_moved(cx);
+    }
+
+    /// Mutes for a while. What it is set to now is read first: Undo puts that back, and a mute
+    /// alone would leave nothing to say it was "Only @mentions".
+    fn catch_up_mute(&mut self, c: Conversation, cx: &mut Context<Self>) {
+        self.catch_up_state.stack.put_away(How::Muted, None);
+        self.catch_up_state.levels.remove(&c.key);
+        let request = Request::ConversationInfo { conversation: c.key.clone() };
+        self.off_thread(cx, move || ask(&request), move |this, answer, cx| {
+            // Undone before it was muted.
+            if !this.catch_up_state.stack.is_muted(&c.key) {
+                return;
+            }
+            let level = match answer {
+                Ok(Response::ConversationInfo { info }) => info.notify,
+                _ => Notify::All,
+            };
+            this.catch_up_state.levels.entry(c.key.clone()).or_insert(level);
+            this.set_row_mute_until(c.key, true, Some(now() + MUTE), cx);
+        });
+        self.catch_up_say(format!("{} muted for 8 hours", c.title), true, cx);
         self.catch_up_moved(cx);
     }
 
@@ -368,17 +433,24 @@ impl Shell {
         for (_, item) in step.taken {
             let conversation = item.conversation.key;
             match step.how {
-                // An empty id is the newest message, which is right when none was read here.
-                How::Read => requests.push(Request::MarkUnread {
+                // By where reading had got to, since only its newest messages are held here.
+                How::Read => requests.push(Request::RestoreUnread {
                     conversation,
-                    message_id: item.messages.first().map(|message| message.id.clone()).unwrap_or_default(),
+                    last_read: item.conversation.last_read.unwrap_or_default(),
+                    unread: item.total,
+                    mentions: item.conversation.mentions,
                 }),
                 How::Later => {
                     if let Some(message) = item.messages.last() {
                         requests.push(Request::Remind { conversation, message_id: message.id.clone(), remind_at: None });
                     }
                 }
-                How::Muted => self.set_row_mute(conversation, false, cx),
+                // With no level yet the mute has not been asked for, and now will not be.
+                How::Muted => {
+                    if let Some(level) = self.catch_up_state.levels.remove(&conversation) {
+                        self.set_row_notify(conversation, level, None, cx);
+                    }
+                }
             }
         }
         if !requests.is_empty() {
@@ -397,7 +469,7 @@ impl Shell {
         }
         match act {
             Act::Reply => self.catch_up_reply(&c, window, cx),
-            Act::Done => self.catch_up_done(false, cx),
+            Act::Done => self.catch_up_done(cx),
             // A reminder is on a message, so there is none to set before the messages are here.
             Act::Later if !self.catch_up_can_remind() => {}
             Act::Later => {
@@ -406,10 +478,7 @@ impl Shell {
             }
             Act::Mute => {
                 if self.catch_up_can_mute(&c) {
-                    self.catch_up_state.stack.put_away(How::Muted, None);
-                    self.set_row_mute_until(c.key, true, Some(now() + MUTE), cx);
-                    self.catch_up_say(format!("{} muted for 8 hours", c.title), true, cx);
-                    self.catch_up_moved(cx);
+                    self.catch_up_mute(c, cx);
                 }
             }
             Act::Open => {
@@ -470,12 +539,13 @@ impl Shell {
         if self.catch_up_state.reply.as_ref().is_none_or(|(key, _)| key != conversation) {
             return;
         }
-        let shell = cx.weak_entity();
+        let (shell, key) = (cx.weak_entity(), conversation.clone());
         cx.defer(move |cx| {
             let _ = shell.update(cx, |this, cx| {
-                if this.catch_up_close_reply(cx) {
-                    this.catch_up_done(true, cx);
+                if this.catch_up_state.reply.as_ref().is_some_and(|(open, _)| *open == key) {
+                    this.catch_up_close_reply(cx);
                 }
+                this.catch_up_answered(&key, cx);
             });
         });
     }
@@ -541,6 +611,7 @@ impl Shell {
     /// Puts the pane in a state for `--shot`: `N` conversations down, then `reply` or `later`.
     #[cfg(feature = "gui-shot")]
     pub(super) fn catch_up_shot(&mut self, state: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.catch_up_state.called = true;
         for word in state.split(',') {
             match word {
                 "reply" => self.catch_up_act(Act::Reply, window, cx),
@@ -566,4 +637,28 @@ impl Shell {
 
 fn read_request(item: &Item) -> Request {
     Request::MarkRead { conversation: item.conversation.key.clone(), message_id: String::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::{ConversationKind, Network};
+
+    #[test]
+    fn rows_that_come_before_the_first_answer_do_not_take_the_focus() {
+        let row = |id: &str, kind, updated| {
+            let mut row = Conversation::new(Key { network: Network::Discord, account: "1".into(), id: id.into() }, kind, id);
+            (row.updated, row.unread) = (updated, 1);
+            Rc::new(row)
+        };
+        let listed = |state: &State| state.stack.items().iter().map(|item| item.conversation.key.id.clone()).collect::<Vec<_>>();
+        let (busy, friend) = (row("busy", ConversationKind::Channel, 50), row("friend", ConversationKind::Direct, 20));
+        let mut state = State::default();
+        state.on_show.set(true);
+        state.came(&[busy.clone(), friend], 100);
+        assert_eq!(listed(&state), ["friend", "busy"], "people come first, whatever the Inbox's order");
+        // The first one is being answered when a newer message comes, and it is read elsewhere.
+        state.rows_came(vec![Item::of_row(&row("new", ConversationKind::Direct, 90)), Item::of_row(&busy)], 100);
+        assert_eq!((listed(&state), state.stack.focus()), (vec!["friend".into(), "busy".into(), "new".into()], 0));
+    }
 }

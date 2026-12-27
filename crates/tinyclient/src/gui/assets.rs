@@ -37,6 +37,7 @@ assets!(
     "icons/arrow-down.svg",
     "icons/arrow-left.svg",
     "icons/arrow-right.svg",
+    "icons/arrow-up.svg",
     "icons/arrow-up-right.svg",
     "icons/at-sign.svg",
     "icons/badge-check.svg",

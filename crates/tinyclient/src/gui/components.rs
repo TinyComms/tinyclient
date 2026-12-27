@@ -615,6 +615,16 @@ pub fn keycap(keys: impl Into<SharedString>) -> Div {
     if crate::gui::phone::active() {
         return div();
     }
+    cap().child(crate::gui::shortcuts::label(&keys))
+}
+
+/// Up and Down on one keycap.
+pub fn arrows_keycap() -> Div {
+    let arrow = |name| glyph(name, 11., theme::text_faint());
+    cap().child(arrow("icons/arrow-up.svg")).child(arrow("icons/arrow-down.svg"))
+}
+
+fn cap() -> Div {
     div()
         .flex_none()
         .h(px(18.))
@@ -628,7 +638,6 @@ pub fn keycap(keys: impl Into<SharedString>) -> Div {
         .line_height(px(14.))
         .font_weight(theme::MEDIUM)
         .text_color(theme::text_faint())
-        .child(crate::gui::shortcuts::label(&keys))
 }
 
 /// The search field's box, with its glyph. The caller adds the input, then a keycap or a clear.

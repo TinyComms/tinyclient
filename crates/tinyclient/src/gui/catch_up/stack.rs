@@ -117,6 +117,11 @@ impl Stack {
         !self.done.is_empty()
     }
 
+    /// A mute put it away and has not been taken back.
+    pub fn is_muted(&self, key: &Key) -> bool {
+        self.done.iter().any(|step| step.how == How::Muted && step.taken.iter().any(|(_, item)| item.conversation.key == *key))
+    }
+
     fn at(&self, key: &Key) -> Option<usize> {
         self.items.iter().position(|item| &item.conversation.key == key)
     }
@@ -237,6 +242,19 @@ impl Stack {
         self.focus = at.min(self.items.len().saturating_sub(1));
         self.hold(&item, until);
         self.done.push(Step { how, taken: vec![(at, item.clone())] });
+        Some(item)
+    }
+
+    /// A reply went to this one, wherever the focus is by now. It leaves as read and is not a
+    /// step: Undo could not take the message back.
+    pub fn answered(&mut self, key: &Key) -> Option<Item> {
+        let at = self.at(key)?;
+        let item = self.items.remove(at);
+        if at < self.focus {
+            self.focus -= 1;
+        }
+        self.focus = self.focus.min(self.items.len().saturating_sub(1));
+        self.hold(&item, None);
         Some(item)
     }
 
@@ -373,6 +391,23 @@ mod tests {
         assert!(stack.focused().is_none() && stack.put_away(How::Read, None).is_none());
         stack.undo();
         assert_eq!((ids(&stack), focused(&stack)), (vec!["a", "b", "c"], "a"));
+    }
+
+    #[test]
+    fn a_reply_puts_away_the_one_it_answered_and_is_no_step_to_undo() {
+        let mut stack = filled(&three());
+        stack.put_away(How::Read, None);
+        stack.step(true);
+        assert_eq!((ids(&stack), focused(&stack)), (vec!["b", "c"], "c"));
+        // The reply to b is taken after the focus has gone on to c.
+        let b = stack.items()[0].conversation.key.clone();
+        assert_eq!(stack.answered(&b).unwrap().conversation.key, b);
+        assert_eq!((ids(&stack), focused(&stack)), (vec!["c"], "c"));
+        assert_eq!(stack.heard(&row("b", ConversationKind::Direct, 20), 100), Heard::Nothing, "a late row does not bring it back");
+        // Undo takes back the Done before it, not the reply.
+        assert_eq!(stack.undo().unwrap().taken[0].1.conversation.key.id, "a");
+        assert_eq!(ids(&stack), ["a", "c"]);
+        assert!(stack.undo().is_none() && stack.answered(&b).is_none());
     }
 
     #[test]

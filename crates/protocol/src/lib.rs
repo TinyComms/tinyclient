@@ -2999,6 +2999,16 @@ pub enum Request {
         conversation: Key,
         message_id: String,
     },
+    /// Takes a `MarkRead` back: the marker returns to `last_read` (empty: nothing was read) and
+    /// what was `unread` then counts again, with what has come since. For Undo, which knows where
+    /// reading had got to when the messages there are not stored. Told to the network as
+    /// `MarkUnread` is.
+    RestoreUnread {
+        conversation: Key,
+        last_read: String,
+        unread: u32,
+        mentions: u32,
+    },
     /// Every conversation with a badge is read, here and on the network. `network` limits it to
     /// one; `space` to one Space's conversations; `folder` to one folder's conversations/Spaces;
     /// all `None` is the whole Inbox. Message requests are read here only.

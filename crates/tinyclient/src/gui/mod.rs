@@ -1008,7 +1008,7 @@ impl Shell {
             .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.search_everywhere(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTop, window, cx| {
                 // With no layer to close, Escape belongs to the conversation.
-                if !this.catch_up_escape(cx) && !this.close_top(window, cx) {
+                if !this.catch_up_escape(cx) && !this.close_top(window, cx) && !this.catch_up_leave(window, cx) {
                     cx.propagate();
                 }
             }))

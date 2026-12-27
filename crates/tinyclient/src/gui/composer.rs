@@ -701,11 +701,14 @@ struct Handoff {
     edit: Option<(Editing, Draft)>,
     pending_file: Option<String>,
     scans: Vec<Outgoing>,
+    unanswered: Option<String>,
+    note: Option<Rec>,
+    held_voice: Option<(Key, String, Rec, Staged)>,
 }
 
 impl Handoff {
     fn take(key: &Key, draft: Draft, parked: &mut HashMap<Key, (Editing, Draft)>) -> Self {
-        Self { draft, edit: parked.remove(key), pending_file: None, scans: Vec::new() }
+        Self { draft, edit: parked.remove(key), pending_file: None, scans: Vec::new(), unanswered: None, note: None, held_voice: None }
     }
 
     fn install(self, key: &Key, parked: &mut HashMap<Key, (Editing, Draft)>) -> Draft {
@@ -1036,6 +1039,9 @@ pub struct Composer {
     /// A Tiny file client id whose verdict may arrive before the send ack. Cleared once that
     /// ack opens the hold (the id is in flight from then) or the send does not hold.
     pending_files: HashMap<Key, String>,
+    /// The send of each conversation that chatd has not answered yet, by client id. It goes with
+    /// the draft, so the answer finds the composer that holds the text.
+    unanswered: HashMap<Key, String>,
     /// Inline poll creation form when the user clicks "Create poll".
     poll_composer: Option<PollComposer>,
     /// Inline location / live-location sharing panel on Telegram (#452).
@@ -1284,6 +1290,7 @@ impl Composer {
             held_voice: None,
             held_files: crate::tiny_attach::Holds::default(),
             pending_files: HashMap::new(),
+            unanswered: HashMap::new(),
             poll_composer: None,
             location_composer: None,
             thread_composer: None,
@@ -1434,7 +1441,7 @@ impl Composer {
             self.offered = stored.to_owned();
             self.touched = false;
             let (draft, edit) = Handoff::take(&target.key, draft, &mut self.parked_edits).resume();
-            self.sending = edit.as_ref().is_some_and(|edit| edit.pending.is_some());
+            self.sending = edit.as_ref().is_some_and(|edit| edit.pending.is_some()) || self.unanswered.contains_key(&target.key);
             self.editing = edit;
             self.set_field(&draft, cx);
             self.tray = draft.files;
@@ -2015,6 +2022,18 @@ impl Composer {
         for out in handoff.scans.drain(..) {
             self.held_files.insert(out.client_id.clone(), out);
         }
+        let unanswered = handoff.unanswered.take();
+        let sending = unanswered.is_some();
+        if let Some(id) = unanswered {
+            self.unanswered.insert(key.clone(), id);
+        }
+        // One recording exists at a time, so what this one had is an older note's.
+        if let Some(note) = handoff.note.take() {
+            self.note = Some(note);
+        }
+        if let Some(held) = handoff.held_voice.take() {
+            self.held_voice = Some(held);
+        }
         let showing = self.editing.is_none() && self.aimed_at(&key);
         if !showing {
             let draft = handoff.install(&key, &mut self.parked_edits);
@@ -2027,7 +2046,7 @@ impl Composer {
         self.saved = draft_text(&handoff.draft.text);
         self.offered = self.saved.clone();
         let (draft, edit) = handoff.resume();
-        self.sending = edit.as_ref().is_some_and(|edit| edit.pending.is_some());
+        self.sending = sending || edit.as_ref().is_some_and(|edit| edit.pending.is_some());
         self.editing = edit;
         self.set_field(&draft, cx);
         self.tray = draft.files;
@@ -2054,6 +2073,14 @@ impl Composer {
         }
         let draft = self.held_draft(key, cx)?;
         let mut handoff = Handoff::take(key, draft, &mut self.parked_edits);
+        handoff.unanswered = self.unanswered.remove(key);
+        if handoff.unanswered.is_some() && self.aimed_at(key) {
+            self.sending = false;
+        }
+        if handoff.draft.files.iter().any(|chip| rec::holds_the_note(&self.note, chip)) {
+            handoff.note = self.note.take();
+        }
+        handoff.held_voice = self.held_voice.take_if(|(held, ..)| held == key);
         handoff.pending_file = self.pending_files.remove(key);
         for id in self.held_scan_ids(key) {
             if let Some(out) = self.held_files.remove(&id) {
@@ -2466,20 +2493,16 @@ impl Composer {
             with,
         };
         self.sending = true;
+        self.unanswered.insert(out.key.clone(), out.client_id.clone());
         self.told_typing = None;
         cx.notify();
-        let this = cx.weak_entity();
         let shell = self.shell.clone();
         ask_later(cx, request, move |answer, cx| {
-            let owner = if scan {
-                shell.upgrade().and_then(|shell| {
-                    shell.read(cx).composers().into_iter().find(|composer| {
-                        composer.read(cx).pending_files.get(&out.key) == Some(&out.client_id)
-                    })
+            let owner = shell.upgrade().and_then(|shell| {
+                shell.read(cx).composers().into_iter().find(|composer| {
+                    composer.read(cx).unanswered.get(&out.key) == Some(&out.client_id)
                 })
-            } else {
-                this.upgrade()
-            };
+            });
             if let Some(owner) = owner {
                 owner.update(cx, |this, cx| this.sent(out, kept, files, scan, answer, cx));
             }
@@ -2644,6 +2667,7 @@ impl Composer {
         if self.target.as_ref().is_some_and(|now| now.key == out.key) {
         self.sending = false;
         }
+        self.unanswered.remove(&out.key);
         if scan {
             self.pending_files.remove(&out.key);
         }
@@ -8878,8 +8902,8 @@ impl Shell {
                 _ => None,
             };
             if let Some(outcome) = voice_outcome {
-                for composer in [self.composer_state.main.get(), self.composer_state.thread.get()].into_iter().flatten() {
-                    let (composer, key, id, outcome) = (composer.clone(), key.clone(), id.clone(), outcome.clone());
+                for composer in self.composers() {
+                    let (key, id, outcome) = (key.clone(), id.clone(), outcome.clone());
                     cx.defer(move |cx| composer.update(cx, |composer, cx| composer.voice_settled(&key, &id, outcome, cx)));
                 }
             }
@@ -9368,6 +9392,54 @@ mod tests {
         assert_eq!(edit.stash.text, "normal draft");
         assert!(edit.reply.is_some());
         assert!(!edit.awaiting(&save));
+    }
+
+    /// Return in a window's field, then the field closes before chatd answers.
+    #[cfg(feature = "gui-shot")]
+    #[gpui::test]
+    fn a_send_still_unanswered_goes_with_the_draft_to_the_composer_that_takes_it(cx: &mut gpui::TestAppContext) {
+        let here = target(Link::Connected, ConversationKind::Direct, false);
+        let key = here.key.clone();
+        let sent = || Outgoing {
+            key: key.clone(),
+            field: "On my way".into(),
+            shown: "On my way".into(),
+            wire: "On my way".into(),
+            client_id: "c1".into(),
+            reply_to: None,
+            tokens: Vec::new(),
+            reply: None,
+            chips: Vec::new(),
+            made: Vec::new(),
+            note: false,
+            voice_chip: None,
+        };
+        for refused in [false, true] {
+            let made = |cx: &mut gpui::TestAppContext| cx.new(|cx| Composer::new(WeakEntity::new_invalid(), Hub::default(), false, cx));
+            let (window, main) = (made(cx), made(cx));
+            let handoff = window.update(cx, |window, cx| {
+                window.aim(here.clone(), "", cx);
+                window.set_field(&Draft { text: "On my way".into(), ..Draft::default() }, cx);
+                window.unanswered.insert(key.clone(), "c1".into());
+                window.sending = true;
+                window.release_draft(&key, cx).unwrap()
+            });
+            main.update(cx, |main, cx| {
+                main.accept_draft(key.clone(), handoff, cx);
+                assert_eq!(main.unanswered.get(&key).map(String::as_str), Some("c1"), "the answer finds this one");
+                main.aim(here.clone(), "", cx);
+                assert!(main.sending, "the text is on its way, so Return does not send it again");
+                let answer = if refused {
+                    Response::Error { code: ErrorCode::Refused, detail: "No.".into() }
+                } else {
+                    Response::Sent { message: Message::plain("c1", "me", "On my way", 1, true) }
+                };
+                main.sent(sent(), protocol::Outgoing::default(), false, false, Ok(answer), cx);
+                assert!(!main.sending && main.unanswered.is_empty());
+                assert_eq!(main.input.read(cx).text(), if refused { "On my way" } else { "" });
+                assert_eq!(main.caption.is_some(), refused);
+            });
+        }
     }
 
     #[test]

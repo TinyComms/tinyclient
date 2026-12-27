@@ -1486,11 +1486,11 @@ impl Chat {
         }
     }
 
-    /// The user moved their own marker back. `message_id` is the first unread message, or empty
-    /// for the newest one stored. The network is told even when receipts are off: this syncs the
-    /// user's marker to their other devices, and it is not a receipt the other person sees.
-    fn mark_unread(&self, conversation: Key, message_id: String) -> Response {
-        match self.hub.store().mark_unread(&conversation, &message_id) {
+    /// The user moved their own marker back, and the store has `marked` it. The network is told
+    /// even when receipts are off: this syncs the user's marker to their other devices, and it is
+    /// not a receipt the other person sees.
+    fn marked_unread(&self, conversation: Key, marked: rusqlite::Result<Option<(String, u32)>>) -> Response {
+        match marked {
             Ok(Some((marker, mentions))) => {
                 let account = conversation.account();
                 self.command(
@@ -6467,7 +6467,14 @@ impl Chat {
             Request::Source { conversation, message_id } => self.source(conversation, message_id),
             Request::Resolve { url } => self.resolve_link(&url),
             Request::MarkRead { conversation, message_id } => self.mark_read(conversation, message_id),
-            Request::MarkUnread { conversation, message_id } => self.mark_unread(conversation, message_id),
+            Request::MarkUnread { conversation, message_id } => {
+                let marked = self.hub.store().mark_unread(&conversation, &message_id);
+                self.marked_unread(conversation, marked)
+            }
+            Request::RestoreUnread { conversation, last_read, unread, mentions } => {
+                let marked = self.hub.store().restore_unread(&conversation, &last_read, unread, mentions);
+                self.marked_unread(conversation, marked)
+            }
             Request::MarkAllRead { network, space, folder } => self.mark_all_read(network, space, folder),
             Request::Forget { conversation } => self.forget_conversation(conversation),
             Request::Send { conversation, client_id, text, reply_to, with } => {

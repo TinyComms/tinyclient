@@ -21,6 +21,9 @@ and colour is a token of `01-system.md`.
 - `⌘J`, the list icon in the Inbox title strip, View › Catch up and the palette's `Catch up` open
   it from anywhere: they go to the Inbox and close the open conversation. `⌘[` from a conversation
   opened here comes back to it.
+- **A window with room for one pane** shows the Inbox's list, and Catch up in its place once it is
+  asked for. The sidebar button brings the list over it; `esc`, with nothing left to close, gives
+  the list its place back.
 
 ## 2. The pile
 
@@ -63,16 +66,20 @@ and colour is a token of `01-system.md`.
 | --- | --- |
 | `J` / `K`, `↓` / `↑` | Next, previous |
 | `E` | Done: marks it read, the next one opens |
-| `R` | Reply here. `↵` sends, marks read and moves on; `esc` leaves, and what was typed stays as the draft |
+| `R` | Reply here. `↵` sends, marks the one it answered read and moves on; `esc` leaves, and what was typed stays as the draft |
 | `H` | Later: 20 minutes, 1 hour, 3 hours, tomorrow at 9:00 (`1`–`4`). A reminder on the last unread message, and it leaves the pile until then, still unread. Disabled until a message has loaded |
 | `M` | Mutes for 8 hours and moves on |
 | `↵` | Opens the conversation |
-| `Z` | Brings back the last one put away, where it was: unread again, reminder removed, mute lifted |
+| `Z` | Brings back the last one put away, where it was: unread from where reading had stopped, reminder removed, notifications as they were before the mute |
 
 Letters act only while the pane has the focus: never in a text field, under the palette or a menu.
 Holding a key moves but never puts away a second conversation. A toast at the bottom right says
 what was done, with `Undo Z`, for 8 s; `Z` works after it has gone. After a reply the toast offers
-no Undo, because the message is sent. `Mark all read` is one action, and one Undo.
+no Undo, because the message is sent, and `Z` takes back the action before it. `Mark all read` is
+one action, and one Undo.
+
+Leaving a reply that chatd has not taken yet does not lose it or send it twice: its text goes
+with the draft, clears when it is sent, and stays with the reason when it is not.
 
 ## 5. Other states
 

@@ -2634,7 +2634,10 @@ impl Shell {
 
     /// Mute or unmute a conversation, optionally until `until` (Unix seconds; `None` is endless).
     pub(in crate::gui) fn set_row_mute_until(&mut self, conversation: Key, mute: bool, until: Option<i64>, cx: &mut Context<Self>) {
-        let notify = if mute { Notify::Nothing } else { Notify::All };
+        self.set_row_notify(conversation, if mute { Notify::Nothing } else { Notify::All }, until, cx);
+    }
+
+    pub(in crate::gui) fn set_row_notify(&mut self, conversation: Key, notify: Notify, until: Option<i64>, cx: &mut Context<Self>) {
         if conversation.network == Network::Tiny {
             profile::details::set_local_notify(&conversation, notify, cx);
             cx.notify();

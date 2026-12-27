@@ -2578,7 +2578,7 @@ impl Render for Shell {
         } else if phone(width) {
             snapshot.open.is_none()
         } else {
-            snapshot.open.is_none() && plan.sidebar.is_none() && !state.sidebar_hidden && !floating && !replaced
+            snapshot.open.is_none() && plan.sidebar.is_none() && !state.sidebar_hidden && !floating && !replaced && !self.catch_up_fills()
         };
         // Where the window's own buttons sit, on Windows and a Linux that leaves them to us.
         let end = match () {
