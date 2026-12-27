@@ -3384,33 +3384,60 @@ impl Context {
     /// page go (`Store::close_gap`), so the cache never shows two stretches as one. Where the
     /// last page ended is kept in the store, so this holds across a restart.
     pub fn newest_page(&self, conversation_id: &str, page: &[Message], more: bool) -> Stores {
-        let sent = page.iter().map(|message| message.sent);
-        let (Some(oldest), Some(newest)) = (sent.clone().min(), sent.max()) else {
+        let Some(oldest) = page.iter().map(|message| message.sent).min() else {
             return Ok(());
         };
-        let note = format!("history-top:{conversation_id}");
         if more {
-            let covered_to = self.note(&note).and_then(|at| at.parse().ok());
+            let covered_to = self.note(&format!("history-top:{conversation_id}")).and_then(|at| at.parse().ok());
             let conversation = self.key(conversation_id);
             if self.hub.store().close_gap(&conversation, covered_to, oldest)? > 0 {
                 self.hub.changed(Change::Messages { conversation });
             }
+            self.history_goes_on(conversation_id);
         }
-        self.set_note(&note, &newest.to_string());
-        self.contiguous
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(conversation_id.to_owned());
+        self.newest_page_ends(conversation_id, page);
         if !more {
             self.history_starts(conversation_id, page, None);
         }
         Ok(())
     }
 
+    /// Keeps where a newest page ended, for the next one to be measured against.
+    pub fn newest_page_ends(&self, conversation_id: &str, page: &[Message]) {
+        let Some(newest) = page.iter().map(|message| message.sent).max() else {
+            return;
+        };
+        self.set_note(&format!("history-top:{conversation_id}"), &newest.to_string());
+        self.contiguous
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(conversation_id.to_owned());
+    }
+
+    /// The network holds more than the newest page it gave. Said before that page is stored, so
+    /// the shell's first read of it knows there is more to scroll to.
+    pub fn history_goes_on(&self, conversation_id: &str) {
+        let note = format!("{}{conversation_id}", crate::store::HISTORY_MORE);
+        if self.note(&note).is_none_or(|more| more.is_empty()) {
+            self.set_note(&note, "1");
+            // A page the cache already holds changes nothing, and nothing else would ask again.
+            self.hub.changed(Change::Messages { conversation: self.key(conversation_id) });
+        }
+    }
+
+    /// The network holds older messages and will not give them (a free Slack workspace): there
+    /// is nothing to scroll to, and the oldest message it gave is not the first there was.
+    pub fn history_withheld(&self, conversation_id: &str) {
+        let note = format!("{}{conversation_id}", crate::store::HISTORY_MORE);
+        if self.note(&note).is_some_and(|more| !more.is_empty()) {
+            self.set_note(&note, "");
+        }
+    }
+
     /// The network holds nothing older than `page`: the conversation starts with its oldest
     /// message, or with `before`, the message an empty page was asked to end at.
     pub fn history_starts(&self, conversation_id: &str, page: &[Message], before: Option<&str>) {
-        let Some(first) = page.iter().min_by_key(|message| message.sent).map(|message| message.id.as_str()).or(before) else {
+        let Some(first) = page.iter().min_by_key(|message| message.rank()).map(|message| message.id.as_str()).or(before) else {
             return;
         };
         let note = format!("{}{conversation_id}", crate::store::HISTORY_START);
@@ -4761,13 +4788,23 @@ pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>, follows: Follows
         Network::Mattermost => mattermost::start(ctx.clone(), session, inbox),
     };
     if let Err(why) = started {
-        // Stay Offline with the reason. SignedOut made shows() false, so messages() answered
-        // an empty page and the open pane cleared even though the cache was still on disk.
-        ctx.hub.set_link(&ctx.account, Link::Offline, &why);
+        // Never SignedOut: that made shows() false, so messages() answered an empty page and the
+        // open pane cleared even though the cache was still on disk.
+        let (link, said) = if why == tiny::PLAIN_HTTP_REFUSED {
+            (Link::Expired, tiny::PLAIN_HTTP_REFUSED)
+        } else {
+            let usable = accounts(ctx.account.network, session).is_ok_and(|found| found.iter().any(|signed| signed.account == ctx.account.account));
+            if usable { (Link::Offline, why.as_str()) } else { (Link::Expired, UNUSABLE) }
+        };
+        ctx.hub.set_link(&ctx.account, link, said);
         return Err(why);
     }
     Ok(Adapter { commands, stop })
 }
+
+/// Said for a stored session that cannot be read, or is not this account's: waiting never brings
+/// it back, so the link is `Expired`, which offers the sign-in, and not `Offline`.
+pub const UNUSABLE: &str = "The saved sign-in can't be used. Sign in again.";
 
 /// `TINYCLIENT_PROVE=accounts-wave13`. Two Discord accounts stay apart, and a personal Teams
 /// account uses the consumer host.
@@ -4870,8 +4907,9 @@ pub fn prove_share_links() -> Result<(), String> {
     teams::prove_share_links()
 }
 
-/// The lab's failed-start-offline driver. A start that fails leaves the account offline,
-/// so messages() still answers from the cache instead of an empty signed-out page.
+/// The lab's failed-start-offline driver. A start that fails on an unreadable session keeps the
+/// account, so messages() still answers from the cache instead of an empty signed-out page, and
+/// asks for a new sign-in.
 pub fn prove_failed_start_offline() -> Result<(), String> {
     let hub = Arc::new(crate::hub::Hub::new(
         crate::store::Store::open(std::path::Path::new(":memory:")).map_err(|err| err.to_string())?,
@@ -4884,8 +4922,8 @@ pub fn prove_failed_start_offline() -> Result<(), String> {
         return Err("a broken session started".to_owned());
     }
     match hub.link(&account) {
-        Link::Offline => Ok(()),
-        other => Err(format!("link was {other:?}, not Offline")),
+        Link::Expired => Ok(()),
+        other => Err(format!("link was {other:?}, not Expired")),
     }
 }
 
@@ -5242,7 +5280,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_start_keeps_the_account_offline_so_cached_messages_still_show() {
+    fn a_start_with_an_unreadable_session_keeps_the_account_and_asks_for_a_sign_in() {
         let hub = hub();
         let account = AccountKey {
             network: Network::Tiny,
@@ -5251,8 +5289,11 @@ mod tests {
         let err = super::start(account.clone(), "not-json", hub.clone(), Follows::Stored);
         assert!(err.is_err(), "a broken session must not start");
         let (link, detail) = linked(&hub, &account);
-        assert_eq!(link, Link::Offline, "SignedOut would hide the cache and clear the pane");
-        assert!(!detail.is_empty(), "the start error is kept on the account");
+        assert_eq!(link, Link::Expired, "Offline offers no sign-in, and SignedOut would hide the cache");
+        assert_eq!(detail, super::UNUSABLE);
+        let open = r#"{"base_url":"http://chat.example","token":"t","user_id":"11111111-1111-1111-1111-111111111111","display_name":"Ada","role":"member"}"#;
+        assert!(super::start(account.clone(), open, hub.clone(), Follows::Stored).is_err());
+        assert_eq!(linked(&hub, &account), (Link::Expired, super::tiny::PLAIN_HTTP_REFUSED.to_owned()));
         assert_eq!(super::prove_failed_start_offline(), Ok(()));
     }
 

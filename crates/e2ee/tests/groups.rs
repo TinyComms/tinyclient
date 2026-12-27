@@ -179,7 +179,7 @@ fn replay_tamper_and_wrong_sender_are_refused() {
     world.open(b, &ciphertext, a).unwrap();
     assert!(matches!(
         world.open(b, &ciphertext, a),
-        Err(Error::Undecryptable)
+        Err(Error::KeySpent)
     ));
 
     // Tamper: flipping any byte fails (in parsing or in the AEAD, before any key is spent), and
@@ -1770,7 +1770,7 @@ fn a_forged_signature_does_not_spend_the_real_message_key() {
         assert_eq!(opened.envelope.text, "genuine");
         assert!(matches!(
             world.open(at, &genuine, a),
-            Err(Error::Undecryptable)
+            Err(Error::KeySpent)
         ));
     }
     // And the forgery is refused even now that its generation has been used, and in a restarted

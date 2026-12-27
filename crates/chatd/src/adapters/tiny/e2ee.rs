@@ -1249,6 +1249,10 @@ pub(crate) struct Device {
     /// Conversations with a row that did not open because this device was not in the group, or
     /// not at its epoch, yet. Read again when the group's handshake next comes.
     unopened: BTreeSet<String>,
+    /// Rows whose key this device already used and deleted ([`Error::KeySpent`]), by id, with a
+    /// digest of the ciphertext that was refused. Those exact bytes never open here, so they are
+    /// not tried again on each read of the page. A sibling's copy still fills the row.
+    spent: HashMap<String, [u8; 32]>,
     /// The server relays device links (`e2ee_device_link`).
     linking: bool,
     /// The adapter's inbox, once the account started.
@@ -2037,6 +2041,7 @@ impl Device {
             joining: BTreeSet::new(),
             membership_nudge: false,
             unopened: BTreeSet::new(),
+            spent: HashMap::new(),
             linking: false,
             commands: None,
             link_max: linking::ARCHIVE_MAX,
@@ -3147,6 +3152,10 @@ impl Device {
             return fallback();
         };
         let (Ok(kind), Ok(author), Ok(device)) = (Kind::parse(row.kind), UserId::parse(row.author_id), DeviceId::parse(row.device_id)) else { return fallback(); };
+        let digest: [u8; 32] = Sha256::digest(&ciphertext).into();
+        if self.spent.get(row.id) == Some(&digest) {
+            return fallback();
+        }
         let claimed = Claimed { author: Some(author), device: Some(device), kind, target_id: row.target_id };
         let Some(mut engine) = self.engine.take() else {
             return fallback();
@@ -3232,6 +3241,11 @@ impl Device {
                 } else {
                     Read::Opened(opened)
                 }
+            }
+            Err(Error::KeySpent) => {
+                self.spent.insert(row.id.to_owned(), digest);
+                tracing::warn!("chatd: Tiny e2ee: message {} can't be opened on this device any more: its key was already used. It is not tried again.", row.id);
+                fallback()
             }
             Err(err) => {
                 tracing::debug!("chatd: Tiny e2ee: a message did not open: {err}");

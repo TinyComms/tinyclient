@@ -21,6 +21,7 @@ use crate::envelope::{Envelope, Kind};
 use crate::error::{Error, Result};
 use crate::ids::{ConversationId, DeviceId, DeviceRef, UserId};
 use crate::wire::guard;
+use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
 use openmls::prelude as mls;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls_traits::storage::{traits, Entity, StorageProvider as _, CURRENT_VERSION};
@@ -268,8 +269,9 @@ impl Engine {
     ///
     /// Refused: anything that is not a `PrivateMessage` application message for this group; a
     /// message for an epoch this device has not reached ([`Error::FutureEpoch`]: take the
-    /// handshake feed first) or one it no longer holds the keys for; a replay; any altered byte
-    /// ([`Error::Undecryptable`] for all of these: they are not told apart on purpose); a sender
+    /// handshake feed first) or one it no longer holds the keys for; any altered byte
+    /// ([`Error::Undecryptable`] for both: they are not told apart on purpose); a replay
+    /// ([`Error::KeySpent`]: its key is deleted, so it never opens later); a sender
     /// that is not the claimed author or device ([`Error::SenderMismatch`]); a kind or target other
     /// than what the sender signed ([`Error::AadMismatch`]); an envelope that does not parse.
     ///
@@ -386,6 +388,11 @@ impl Engine {
         let opened = (|| -> Result<(DeviceRef, Envelope)> {
             let processed = match guard(|| group.process_message(&*provider, protocol)) {
                 Ok(Ok(processed)) => processed,
+                Ok(Err(mls::ProcessMessageError::ValidationError(
+                    mls::ValidationError::UnableToDecrypt(
+                        MessageDecryptionError::SecretTreeError(SecretTreeError::SecretReuseError),
+                    ),
+                ))) => return Err(Error::KeySpent),
                 Ok(Err(_)) | Err(_) => return Err(Error::Undecryptable),
             };
             let mls::Sender::Member(leaf) = *processed.sender() else {

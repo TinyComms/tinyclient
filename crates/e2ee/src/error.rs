@@ -90,9 +90,13 @@ pub enum Error {
     #[error("the message's kind or target does not match what the sender signed")]
     AadMismatch,
     /// The message cannot be opened with this device's state (a past epoch it no longer holds,
-    /// a replay, a message from a group it never joined, a ciphertext that was altered).
+    /// a message from a group it never joined, a ciphertext that was altered).
     #[error("cannot be decrypted on this device")]
     Undecryptable,
+    /// The key for the message's place in its sender's sequence was used and deleted (a replay).
+    /// A deleted key does not come back: this ciphertext never opens on this device.
+    #[error("its key was already used and deleted on this device")]
+    KeySpent,
 
     // Storage and I/O.
     #[error("i/o: {0}")]

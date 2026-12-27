@@ -2251,6 +2251,9 @@ fn fetch_page(ctx: &Context, saved: &Saved, conversation_id: &str, before: Optio
             for message in &mut messages {
                 quote(ctx, conversation_id, message, &page);
             }
+            if before.is_none() && wires.len() as u32 >= limit {
+                ctx.history_goes_on(conversation_id);
+            }
             if !messages.is_empty() {
                 ctx.history(conversation_id, &messages).map_err(|err| err.to_string())?;
             }

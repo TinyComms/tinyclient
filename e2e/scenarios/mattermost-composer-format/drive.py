@@ -146,8 +146,20 @@ def window_origin_and_scale(pid):
     return float(vals["X"]), float(vals["Y"]), 1.0
 
 
+def owner_at(x, y):
+    """The process whose window is on top at this point (Windows)."""
+    user32 = ctypes.WinDLL("user32")
+    user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
+    owner = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(wintypes.HWND(user32.WindowFromPoint(wintypes.POINT(x, y))), ctypes.byref(owner))
+    return owner.value
+
+
 def click_at(pid, x, y):
     ix, iy = round(x), round(y)
+    # Whatever covers the app would take the click, and it may be a system prompt.
+    if WINDOWS and (owner := owner_at(ix, iy)) != pid:
+        raise RuntimeError(f"process {owner} covers the app at {ix},{iy}: not clicking")
     if MACOS:
         helper("click", "--pid", str(pid), "--x", str(ix), "--y", str(iy))
     else:

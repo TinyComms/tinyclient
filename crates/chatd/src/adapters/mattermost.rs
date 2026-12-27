@@ -650,9 +650,13 @@ impl Mattermost {
             self.thread_faces(conversation, &posts, &mut messages);
             Vec::new()
         };
+        let full = PAGE.parse().is_ok_and(|asked: usize| page.order.len() >= asked);
+        if query.is_empty() && full {
+            self.ctx.history_goes_on(conversation);
+        }
         self.ctx.history(conversation, &messages).map_err(|err| Fault::Failed(err.to_string()))?;
         let before = query.iter().find(|(name, _)| *name == "before").map(|(_, id)| *id);
-        if (query.is_empty() || before.is_some()) && PAGE.parse().is_ok_and(|asked: usize| page.order.len() < asked) {
+        if (query.is_empty() || before.is_some()) && !full {
             self.ctx.history_starts(conversation, &messages, before);
         }
         if !to_probe.is_empty() {

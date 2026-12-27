@@ -6,7 +6,10 @@ holds doubles its pause from 1 second up to 15 minutes, plus jitter of up to a
 quarter of that pause. A connection that held for more than 60 seconds retries
 in about a second; repeated drops close together double that pause, and the
 drop count decays. `Failure::SignedOut` stops retrying, marks the account
-`Expired`, and leaves the cache and the keychain item in place.
+`Expired`, and leaves the cache and the keychain item in place. A stored
+session that cannot be read, or is not allowed to be used as it is, is
+`Expired` from the start; one account that does not start leaves the network's
+others to start.
 
 Tiny does not use that loop. The live socket (`adapters/tiny/live.rs`) follows
 the server's ladder: 0.5 seconds, then double, capped at 10 seconds. A socket

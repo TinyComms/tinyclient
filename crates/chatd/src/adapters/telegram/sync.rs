@@ -2123,6 +2123,9 @@ fn read_page(account: &Account, away: Option<&Arc<Account>>, conversation: &str,
     // What came inside the messages is on disk, in one write, before the page is told to the
     // shell: its first read of the page already has a path for every stripped preview.
     account.files.keep_inline(&mut wants);
+    if !start && matches!(around, Around::Newest) {
+        account.ctx.history_goes_on(conversation);
+    }
     let _ = account.ctx.history(conversation, &messages);
     if start {
         account.ctx.history_starts(conversation, &messages, if let Around::Before(id) = &around { Some(id) } else { None });

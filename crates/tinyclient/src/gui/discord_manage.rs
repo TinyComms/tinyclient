@@ -55,9 +55,25 @@ pub struct Modal {
     pub renaming_sticker: Option<(String, Entity<TextInput>)>,
 }
 
+impl Modal {
+    /// Puts away an open rename. False when there is none.
+    fn cancel_rename(&mut self) -> bool {
+        [&mut self.renaming_webhook, &mut self.renaming_sound, &mut self.renaming_emoji, &mut self.renaming_sticker]
+            .into_iter()
+            .any(|rename| rename.take().is_some())
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub modal: Option<Modal>,
+}
+
+impl State {
+    /// One step of Escape: an open rename first, then the dialog. False when neither is there.
+    pub fn close(&mut self) -> bool {
+        self.modal.as_mut().is_some_and(Modal::cancel_rename) || self.modal.take().is_some()
+    }
 }
 
 impl Shell {
@@ -85,6 +101,10 @@ impl Shell {
         let sticker_tags = cx.new(|cx| TextInput::new("Related emoji (e.g. wave)", cx));
         let sticker_desc = cx.new(|cx| TextInput::new("Description (optional)", cx));
         let sound_name = cx.new(|cx| TextInput::new("Sound name", cx));
+        self.form_keys(&[&webhook_name], Self::create_discord_webhook, cx);
+        self.form_keys(&[&emoji_name], Self::pick_and_upload_emoji, cx);
+        self.form_keys(&[&sticker_name, &sticker_tags, &sticker_desc], Self::pick_and_upload_sticker, cx);
+        self.form_keys(&[&sound_name], Self::pick_and_upload_sound, cx);
         self.discord_admin.modal = Some(Modal {
             space: space.clone(),
             space_name: name,
@@ -209,24 +229,32 @@ impl Shell {
             self.toast(None, "Pick a channel for the webhook.", cx);
             return;
         };
+        // Emptied now, so a second Return while this one is out makes no second webhook.
+        let field = modal.webhook_name.clone();
+        field.update(cx, |input, cx| input.clear(cx));
+        let typed = name.clone();
         let conversation = Key::new(&space.account(), channel_id);
         let req = Request::CreateWebhook { conversation, name };
         cx.spawn(async move |shell, cx| {
             let answer = cx.background_executor().spawn(async move { ask(&req) }).await;
-            let _ = shell.update(cx, |this, cx| match answer {
-                Ok(Response::SpaceWebhook { webhook }) => {
-                    if let Some(modal) = this.discord_admin.modal.as_mut().filter(|m| m.space == space) {
-                        modal.webhook_name.update(cx, |input, cx| input.clear(cx));
-                        if let Some(page) = modal.integrations.as_mut() {
-                            page.webhooks.push(*webhook);
-                        }
-                    }
-                    this.toast(Some(("icons/check.svg", theme::text_soft())), "Webhook created", cx);
-                    cx.notify();
+            let _ = shell.update(cx, |this, cx| {
+                if !matches!(answer, Ok(Response::SpaceWebhook { .. })) && field.read(cx).text().is_empty() {
+                    field.update(cx, |input, cx| input.set_text(&typed, cx));
                 }
-                Ok(Response::Error { detail, .. }) => this.toast(None, detail, cx),
-                Ok(_) => this.toast(None, "Could not create webhook.", cx),
-                Err(err) => this.toast(None, err.to_string(), cx),
+                match answer {
+                    Ok(Response::SpaceWebhook { webhook }) => {
+                        if let Some(modal) = this.discord_admin.modal.as_mut().filter(|m| m.space == space) {
+                            if let Some(page) = modal.integrations.as_mut() {
+                                page.webhooks.push(*webhook);
+                            }
+                        }
+                        this.toast(Some(("icons/check.svg", theme::text_soft())), "Webhook created", cx);
+                        cx.notify();
+                    }
+                    Ok(Response::Error { detail, .. }) => this.toast(None, detail, cx),
+                    Ok(_) => this.toast(None, "Could not create webhook.", cx),
+                    Err(err) => this.toast(None, err.to_string(), cx),
+                }
             });
         })
         .detach();
@@ -574,6 +602,17 @@ impl Shell {
 
     /// Sends one change to the server's sounds, then reads the list again: the answer to a
     /// change does not carry the sound.
+    fn save_sound_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.discord_admin.modal.as_mut() else { return };
+        let space = modal.space.clone();
+        let Some((sound_id, input)) = modal.renaming_sound.take() else { return };
+        let name = input.read(cx).text().trim().to_owned();
+        cx.notify();
+        if !name.is_empty() {
+            self.change_discord_sound(space, protocol::SoundChange::Rename { sound_id, name }, "Sound renamed", cx);
+        }
+    }
+
     fn change_discord_sound(&mut self, space: Key, change: protocol::SoundChange, done: &'static str, cx: &mut Context<Self>) {
         let req = Request::ChangeSound { space: space.clone(), change };
         cx.spawn(async move |shell, cx| {
@@ -626,8 +665,8 @@ impl Shell {
     fn sound_row(&self, space: &Key, sound: &protocol::SoundboardSound, renaming: Option<&(String, Entity<TextInput>)>, window: &Window, cx: &mut Context<Self>) -> Div {
         let id = sound.id.clone();
         let is_renaming = renaming.is_some_and(|(rid, _)| rid == &sound.id);
-        let (save_space, del_space) = (space.clone(), space.clone());
-        let (save_id, edit_id, del_id) = (id.clone(), id.clone(), id.clone());
+        let del_space = space.clone();
+        let (edit_id, del_id) = (id.clone(), id.clone());
         let edit_name = sound.name.clone();
         let label = if sound.emoji.is_empty() { sound.name.clone() } else { format!("{} {}", sound.emoji, sound.name) };
         div()
@@ -647,17 +686,7 @@ impl Shell {
             }))
             .when(is_renaming, |row| {
                 row.child(button(ElementId::Name(SharedString::from(format!("snd-save-{id}"))), ButtonKind::Primary, "Save").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        let Some((_, input)) = this.discord_admin.modal.as_mut().and_then(|modal| modal.renaming_sound.take()) else {
-                            return;
-                        };
-                        let name = input.read(cx).text().trim().to_owned();
-                        cx.notify();
-                        if !name.is_empty() {
-                            let change = protocol::SoundChange::Rename { sound_id: save_id.clone(), name };
-                            this.change_discord_sound(save_space.clone(), change, "Sound renamed", cx);
-                        }
-                    },
+                    |this, _, _, cx| this.save_sound_rename(cx),
                 )))
             })
             .when(!is_renaming, |row| {
@@ -669,6 +698,7 @@ impl Shell {
                                 field.insert(&edit_name, cx);
                                 field
                             });
+                            this.form(&[&input], Self::save_sound_rename, cx);
                             if let Some(modal) = this.discord_admin.modal.as_mut() {
                                 modal.renaming_sound = Some((edit_id.clone(), input));
                                 cx.notify();
@@ -784,6 +814,7 @@ impl Shell {
                                 field.insert(&edit_name, cx);
                                 field
                             });
+                            this.form(&[&input], Self::save_webhook_rename, cx);
                             if let Some(modal) = this.discord_admin.modal.as_mut() {
                                 modal.renaming_webhook = Some((edit_id.clone(), input));
                                 cx.notify();
@@ -909,6 +940,7 @@ impl Shell {
                                 field.insert(&edit_name, cx);
                                 field
                             });
+                            this.form(&[&input], Self::save_emoji_rename, cx);
                             if let Some(modal) = this.discord_admin.modal.as_mut() {
                                 modal.renaming_emoji = Some((edit_id.clone(), input));
                                 cx.notify();
@@ -984,6 +1016,7 @@ impl Shell {
                                 field.insert(&edit_name, cx);
                                 field
                             });
+                            this.form(&[&input], Self::save_sticker_rename, cx);
                             if let Some(modal) = this.discord_admin.modal.as_mut() {
                                 modal.renaming_sticker = Some((edit_id.clone(), input));
                                 cx.notify();
@@ -1120,7 +1153,7 @@ impl Shell {
                         this.discord_admin.modal = None;
                         cx.notify();
                     }))
-                    .child(card),
+                    .child(super::components::focus_scope(card)),
             )
             .priority(Layer::Modal as usize)
             .into_any_element(),

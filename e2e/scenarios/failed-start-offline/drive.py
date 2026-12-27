@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""A failed adapter start leaves the account offline.
+"""A start on an unreadable session keeps the account and asks for a sign-in.
 
 Starts this build's chatd with TINYCLIENT_PROVE=failed-start-offline. That build exits 0 only
-when a failed start leaves the account offline instead of signed out.
+when such a start leaves the account asking for a sign-in, its cached chats still shown.
 A build from before the fix ignores the variable and keeps serving, so this driver fails there.
 
 Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR.
@@ -76,7 +76,7 @@ def main():
             proc.kill()
             proc.wait(timeout=5)
             code = None
-    step("a failed start leaves the account offline", code == 0)
+    step("a start on an unreadable session keeps the account and asks for a sign-in", code == 0)
     return 1 if FAILED else 0
 
 

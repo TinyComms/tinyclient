@@ -551,7 +551,7 @@ impl Chat {
                                 // accounts() or start can fail before an adapter is inserted.
                                 // Without a link, status drops the account as SignedOut, shows()
                                 // is false, and the open pane clears even though the cache stays.
-                                chat.keep_cached_offline(network, &err);
+                                mark_network_down(&chat.hub, network, &session, &err);
                             }
                         }
                         chat.hub.read_now(network, false, false);
@@ -600,12 +600,6 @@ impl Chat {
         }
     }
 
-    /// Marks every stored account of `network` Offline with `why`. Used when a session was found
-    /// but connect failed, so cached chats still show instead of a signed-out empty page.
-    fn keep_cached_offline(&self, network: Network, why: &str) {
-        mark_network_offline(&self.hub, network, why);
-    }
-
     /// Starts an adapter for every account in a network's session.
     fn connect(&self, network: Network, session: &str, follows: adapters::Follows) -> Result<(), String> {
         self.start_accounts(network, session, None, follows)
@@ -613,8 +607,10 @@ impl Chat {
 
     /// Starts adapters from a session. `only` starts that account and leaves every other
     /// adapter of the network running. `follows` says whether the person has just signed in.
+    /// An account that does not start leaves the others to start; the first error is answered.
     fn start_accounts(&self, network: Network, session: &str, only: Option<&str>, follows: adapters::Follows) -> Result<(), String> {
         let mut started = false;
+        let mut failed = Ok(());
         for signed in adapters::accounts(network, session)? {
             if only.is_some_and(|id| signed.account != id) {
                 continue;
@@ -626,7 +622,13 @@ impl Chat {
             };
             let named = self.hub.store().set_account(&account, &signed.name, "");
             named.map_err(|err| err.to_string())?;
-            let adapter = adapters::start(account.clone(), &signed.session, self.hub.clone(), follows)?;
+            let adapter = match adapters::start(account.clone(), &signed.session, self.hub.clone(), follows) {
+                Ok(adapter) => adapter,
+                Err(why) => {
+                    failed = failed.and(Err(why));
+                    continue;
+                }
+            };
             // Insert and take the catch-ups under one hold, so an ask that arrives in
             // between is either queued here or delivered to the adapter, not dropped.
             let ready = {
@@ -641,7 +643,7 @@ impl Chat {
         if only.is_some() && !started {
             return Err("that workspace is not in the session".to_owned());
         }
-        Ok(())
+        failed
     }
 
     /// History catch-ups queued for `account` before its adapter existed.
@@ -1430,16 +1432,22 @@ impl Chat {
                     }
                     _ => {}
                 }
+                let noted = |note: &str| self.hub.store().name(&account, &format!("{note}{}", conversation.id)).ok().flatten();
                 let start = !found.older
-                    && found.messages.first().is_some_and(|first| {
-                        let note = format!("{}{}", crate::store::HISTORY_START, conversation.id);
-                        self.hub.store().name(&account, &note).ok().flatten().is_some_and(|id| id == first.id)
-                    });
+                    && found.messages.first().is_some_and(|first| noted(crate::store::HISTORY_START).is_some_and(|id| id == first.id));
+                // The end of a short cache is not the end of the conversation: without this the
+                // shell never asks past a network page smaller than its own. An answer to
+                // `Before` says only what is stored: what the network adds arrives as a change.
+                let older = found.older
+                    || (matches!(page, Page::Newest | Page::Around { .. })
+                        && !found.messages.is_empty()
+                        && !start
+                        && noted(crate::store::HISTORY_MORE).is_some_and(|more| !more.is_empty()));
                 Response::Messages {
                     conversation,
                     messages: found.messages,
                     last_read: found.last_read,
-                    older: found.older,
+                    older,
                     newer: found.newer,
                     start,
                 }
@@ -8891,17 +8899,24 @@ pub fn prove_kept_backfill() -> Result<(), &'static str> {
     }
 }
 
-/// Marks every stored account of `network` Offline with `why`.
-fn mark_network_offline(hub: &crate::hub::Hub, network: Network, why: &str) {
+/// After a network's stored session did not start every account: gives a link to each stored
+/// account that has none, so its cached chats still show. `Expired` when the session itself can't
+/// be read, which only a new sign-in mends; else `Offline` with `why`.
+fn mark_network_down(hub: &crate::hub::Hub, network: Network, session: &str, why: &str) {
     let Ok(rows) = hub.store().accounts() else {
         return;
     };
-    for row in rows.into_iter().filter(|row| row.key.network == network) {
-        hub.set_link(&row.key, Link::Offline, why);
+    let (link, said) = match adapters::accounts(network, session) {
+        Ok(_) => (Link::Offline, why),
+        Err(_) => (Link::Expired, adapters::UNUSABLE),
+    };
+    for row in rows.into_iter().filter(|row| row.key.network == network && hub.link(&row.key) == Link::SignedOut) {
+        hub.set_link(&row.key, link, said);
     }
 }
 
-/// The lab's connect-keeps-offline driver. A connect failure marks cached accounts Offline.
+/// The lab's connect-keeps-offline driver. A session that can't be read keeps the cached accounts
+/// and asks for a new sign-in.
 pub fn prove_connect_keeps_offline() -> Result<(), String> {
     let hub = std::sync::Arc::new(crate::hub::Hub::new(
         crate::store::Store::open(std::path::Path::new(":memory:")).map_err(|err| err.to_string())?,
@@ -8913,10 +8928,10 @@ pub fn prove_connect_keeps_offline() -> Result<(), String> {
     hub.store()
         .set_account(&account, "Ada", "")
         .map_err(|err| err.to_string())?;
-    mark_network_offline(&hub, Network::Tiny, "connect failed");
+    mark_network_down(&hub, Network::Tiny, "not-json", "connect failed");
     match hub.link(&account) {
-        Link::Offline => Ok(()),
-        other => Err(format!("link was {other:?}, not Offline")),
+        Link::Expired => Ok(()),
+        other => Err(format!("link was {other:?}, not Expired")),
     }
 }
 
@@ -9793,8 +9808,13 @@ mod tests {
             account: "11111111-1111-1111-1111-111111111111".into(),
         };
         hub.store().set_account(&account, "Ada", "").unwrap();
-        super::mark_network_offline(&hub, Network::Tiny, "connect failed");
+        let good = r#"{"base_url":"https://chat.example","token":"t","user_id":"11111111-1111-1111-1111-111111111111","display_name":"Ada","role":"member"}"#;
+        super::mark_network_down(&hub, Network::Tiny, good, "connect failed");
         assert_eq!(hub.link(&account), Link::Offline);
+        // One that started keeps its own link when another of the network did not.
+        hub.set_link(&account, Link::Connected, "");
+        super::mark_network_down(&hub, Network::Tiny, "not-json", "connect failed");
+        assert_eq!(hub.link(&account), Link::Connected);
         assert_eq!(super::prove_connect_keeps_offline(), Ok(()));
     }
 
@@ -10762,8 +10782,57 @@ mod tests {
             other => panic!("expected messages, got {other:?}"),
         };
         assert!(!start(20), "the network has more than this page");
+        let older = |page| match chat.handle(Request::Messages { conversation: Key::new(&account, "c1"), page, limit: 20 }) {
+            Response::Messages { older, .. } => older,
+            other => panic!("expected messages, got {other:?}"),
+        };
+        assert!(older(Page::Newest), "all that is stored fits the page, and the network has more: the shell must be able to ask");
+        assert!(!older(Page::Before { id: "1".into() }), "nothing older is stored");
         ctx.history_starts("c1", &[], Some("1"));
+        assert!(!older(Page::Newest), "the first message there ever was");
         assert!(start(20), "nothing is older than the first message");
         assert!(!start(2), "a page that does not reach the first message");
+    }
+
+    #[test]
+    fn the_first_of_messages_sent_in_one_second_is_the_start_of_the_history() {
+        use crate::adapters;
+        use crate::server::Chat;
+        use crate::store::{ConversationRow, Store};
+        use protocol::{AccountKey, ConversationKind, Message, Network};
+
+        let chat = Chat::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let account = AccountKey { network: Network::Discord, account: "second-acct".into() };
+        let (_adapter, ctx, _inbox) = adapters::local(account, chat.hub.clone());
+        ctx.conversation(&ConversationRow::new("c1", ConversationKind::Direct, "Ada")).unwrap();
+        // Newest first, as most networks send a page.
+        let page: Vec<Message> = (1..=3).rev().map(|n| Message::plain(&n.to_string(), "ada", "hello", 100, false)).collect();
+        ctx.newest_page("c1", &page, false).unwrap();
+        assert_eq!(ctx.note(&format!("{}c1", crate::store::HISTORY_START)).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_page_the_cache_already_holds_still_says_there_is_more() {
+        use crate::adapters;
+        use crate::server::Chat;
+        use crate::store::{ConversationRow, Store};
+        use protocol::{AccountKey, Change, ConversationKind, Message, Network};
+        use std::time::Duration;
+
+        let chat = Chat::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let account = AccountKey { network: Network::Discord, account: "same-acct".into() };
+        let (_adapter, ctx, _inbox) = adapters::local(account, chat.hub.clone());
+        ctx.conversation(&ConversationRow::new("c1", ConversationKind::Direct, "Ada")).unwrap();
+        let page: Vec<Message> = (1..=3).map(|n| Message::plain(&n.to_string(), "ada", "hello", 100 + n, false)).collect();
+        ctx.history("c1", &page).unwrap();
+        let told = || {
+            let since = chat.hub.seq();
+            ctx.newest_page("c1", &page, true).unwrap();
+            ctx.history("c1", &page).unwrap();
+            let (_, _, changes) = chat.hub.wait(since, Duration::ZERO);
+            changes.iter().any(|change| matches!(change, Change::Messages { .. }))
+        };
+        assert!(told(), "the open conversation is read again, now with more above it");
+        assert!(!told(), "the same page twice says nothing new");
     }
 }

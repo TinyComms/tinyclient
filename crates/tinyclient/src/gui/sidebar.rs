@@ -1337,6 +1337,7 @@ impl Shell {
             }
             input
         });
+        self.form(&[&name], Self::submit_folder_rename, cx);
         self.sidebar_state.folder_edit = Some(FolderEdit { key: folder, name });
         cx.notify();
     }
@@ -3655,6 +3656,7 @@ impl Shell {
                     .collect()
             })
             .unwrap_or_default();
+        self.form(&[&filter], |_, _| {}, cx);
         self.sidebar_state.browse_channels = Some(BrowseChannelsModal {
             space: space.clone(),
             space_name,
@@ -4443,6 +4445,7 @@ impl Shell {
             }
             field
         });
+        self.form(&[&input], Self::submit_join_server, cx);
         self.sidebar_state.join_server = Some(JoinServerModal {
             account,
             input,
@@ -4888,6 +4891,7 @@ impl Shell {
 
     pub(super) fn open_create_server(&mut self, account: AccountKey, cx: &mut Context<Self>) {
         let name = cx.new(|cx| crate::gui::input::TextInput::new("Server name", cx));
+        self.form(&[&name], Self::submit_create_server, cx);
         self.sidebar_state.create_server = Some(CreateServerModal {
             account,
             name,
@@ -5538,6 +5542,7 @@ impl Shell {
                     .collect::<Vec<_>>(),
             )
         };
+        self.form_keys(&texts.iter().flatten().flatten().collect::<Vec<_>>(), |_, _| {}, cx);
         let Some(modal) = self.sidebar_state.server_gate.as_mut() else {
             return;
         };
@@ -5818,6 +5823,7 @@ impl Shell {
         let name = cx.new(|cx| crate::gui::input::TextInput::new(placeholder, cx));
         let description = cx.new(|cx| crate::gui::input::TextInput::new("Description (optional)", cx));
         let username = cx.new(|cx| crate::gui::input::TextInput::new("@public_link (optional)", cx));
+        self.form(&[&name, &description, &username], Self::submit_create_channel, cx);
         self.sidebar_state.create_channel = Some(CreateChannelModal {
             space,
             group,
@@ -5907,6 +5913,7 @@ impl Shell {
     fn show_forum_post(&mut self, info: protocol::ForumInfo, cx: &mut Context<Self>) {
         let title = cx.new(|cx| crate::gui::input::TextInput::new("Title", cx));
         let text = cx.new(|cx| crate::gui::input::TextInput::multiline("Message", cx));
+        self.form(&[&title, &text], Self::submit_forum_post, cx);
         self.sidebar_state.forum_post = Some(ForumPostModal {
             forum: info.forum,
             title,
@@ -6086,6 +6093,10 @@ impl Shell {
                         row.child(
                             div()
                                 .id("create-chan-kind")
+                                .role(gpui::Role::Button)
+                                .aria_label(kind_label)
+                                .tab_index(0)
+                                .focus_visible(|style| style.shadow(theme::focus_ring()))
                                 .type_small()
                                 .text_color(theme::accent_text())
                                 .cursor_pointer()
@@ -6113,6 +6124,11 @@ impl Shell {
                     .child(
                         div()
                             .id("create-chan-private")
+                            .role(gpui::Role::CheckBox)
+                            .aria_label("Private channel")
+                            .aria_toggled(if is_private { gpui::Toggled::True } else { gpui::Toggled::False })
+                            .tab_index(0)
+                            .focus_visible(|style| style.shadow(theme::focus_ring()))
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -6184,6 +6200,7 @@ impl Shell {
 
     pub(super) fn open_create_category(&mut self, space: Key, cx: &mut Context<Self>) {
         let name = cx.new(|cx| crate::gui::input::TextInput::new("Category name", cx));
+        self.form(&[&name], Self::submit_create_category, cx);
         self.sidebar_state.create_category = Some(CreateCategoryModal {
             space,
             name,
@@ -6305,6 +6322,7 @@ impl Shell {
             input.set_text(&row.topic, cx);
             input
         });
+        self.form(&[&input], Self::save_voice_status, cx);
         self.sidebar_state.voice_status = Some(VoiceStatusModal { target: row.key.clone(), input, saving: false, error: None });
         cx.notify();
     }
@@ -6574,6 +6592,7 @@ impl Shell {
             input.set_text(&initial_limit, cx);
             input
         });
+        self.form(&[&name, &topic, &slow_mode, &user_limit], Self::submit_edit_channel, cx);
         self.sidebar_state.edit_channel = Some(EditChannelModal {
             target: conversation.key.clone(),
             space,
@@ -6603,6 +6622,7 @@ impl Shell {
         let topic = cx.new(|cx| crate::gui::input::TextInput::new("", cx));
         let slow_mode = cx.new(|cx| crate::gui::input::TextInput::new("", cx));
         let user_limit = cx.new(|cx| crate::gui::input::TextInput::new("", cx));
+        self.form(&[&name, &topic, &slow_mode, &user_limit], Self::submit_edit_channel, cx);
         self.sidebar_state.edit_channel = Some(EditChannelModal {
             target,
             space,
@@ -7140,6 +7160,7 @@ impl Shell {
         let clean = name.trim_start_matches('#').to_owned();
         let placeholder = format!("Type \"{clean}\" to confirm");
         let confirm = cx.new(|cx| crate::gui::input::TextInput::new(placeholder, cx));
+        self.form(&[&confirm], Self::submit_delete_channel, cx);
         self.sidebar_state.delete_channel = Some(DeleteChannelModal {
             target,
             name: clean,

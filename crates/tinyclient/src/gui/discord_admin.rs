@@ -146,6 +146,7 @@ impl Shell {
         self.discord_admin_state.audit = None;
         self.discord_admin_state.safety = None;
         let add_member = cx.new(|cx| TextInput::new("Member user ID…", cx));
+        self.form_keys(&[&add_member], Self::add_permission_member, cx);
         self.discord_admin_state.perms = Some(PermsModal {
             conversation: conversation.clone(),
             info: None,
@@ -160,6 +161,19 @@ impl Shell {
         });
         cx.notify();
         self.reload_channel_permissions(conversation, cx);
+    }
+
+    fn add_permission_member(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.discord_admin_state.perms.as_mut() else { return };
+        let uid = m.add_member.read(cx).text().trim().to_owned();
+        if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+            m.add_member.update(cx, |i, cx| i.clear(cx));
+            m.select_target(uid, OverwriteTargetKind::Member);
+            m.dirty = true;
+        } else {
+            m.error = Some("Enter a numeric Discord user ID.".to_owned());
+        }
+        cx.notify();
     }
 
     fn reload_channel_permissions(&mut self, conversation: Key, cx: &mut Context<Self>) {
@@ -427,6 +441,7 @@ impl Shell {
         self.discord_admin_state.perms = None;
         self.discord_admin_state.safety = None;
         let person = cx.new(|cx| TextInput::new("Filter by user ID", cx));
+        self.form(&[&person], |this, cx| this.reload_audit_log(false, cx), cx);
         self.discord_admin_state.audit = Some(AuditModal {
             space,
             name,
@@ -689,7 +704,7 @@ impl Shell {
                         this.discord_admin_state.audit = None;
                         cx.notify();
                     }))
-                    .child(card),
+                    .child(super::components::focus_scope(card)),
             )
             .priority(Layer::Modal as usize)
             .into_any_element(),
@@ -1046,19 +1061,7 @@ impl Shell {
                                         )
                                         .child(
                                             button("perm-add-member", ButtonKind::Secondary, "Add member").on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    if let Some(m) = this.discord_admin_state.perms.as_mut() {
-                                                        let uid = m.add_member.read(cx).text().trim().to_owned();
-                                                        if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
-                                                            m.add_member.update(cx, |i, cx| i.clear(cx));
-                                                            m.select_target(uid, OverwriteTargetKind::Member);
-                                                            m.dirty = true;
-                                                        } else {
-                                                            m.error = Some("Enter a numeric Discord user ID.".to_owned());
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                }),
+                                                cx.listener(|this, _, _, cx| this.add_permission_member(cx)),
                                             ),
                                         ),
                                 ),
@@ -1152,7 +1155,7 @@ impl Shell {
                         this.discord_admin_state.perms = None;
                         cx.notify();
                     }))
-                    .child(card),
+                    .child(super::components::focus_scope(card)),
             )
             .priority(Layer::Modal as usize)
             .into_any_element(),
@@ -1173,6 +1176,11 @@ impl Shell {
         let exempt_roles = cx.new(|cx| TextInput::new("Exempt role IDs", cx));
         let exempt_channels = cx.new(|cx| TextInput::new("Exempt channel IDs", cx));
         let mention_limit = cx.new(|cx| TextInput::new("Mention limit", cx));
+        self.form_keys(
+            &[&name_input, &words, &patterns, &allow, &block_message, &alert_channel, &timeout_seconds, &exempt_roles, &exempt_channels, &mention_limit],
+            Self::save_selected_rule,
+            cx,
+        );
         self.discord_admin_state.safety = Some(SafetyModal {
             space: space.clone(),
             name,
@@ -1772,7 +1780,7 @@ impl Shell {
                         this.discord_admin_state.safety = None;
                         cx.notify();
                     }))
-                    .child(card),
+                    .child(super::components::focus_scope(card)),
             )
             .priority(Layer::Modal as usize)
             .into_any_element(),

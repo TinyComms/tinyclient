@@ -269,11 +269,11 @@ fn decrypt_committed_keeps_plaintext_when_state_save_lags() {
     assert!(bob.flush().is_err(), "the failed state save must remain visible");
     store.fail.store(false, Ordering::SeqCst);
     // An accepted receive must stay consumed in memory even while its state save lags.
-    assert!(matches!(bob.decrypt(conv, &sent, &claimed), Err(Error::Undecryptable)),
+    assert!(matches!(bob.decrypt(conv, &sent, &claimed), Err(Error::KeySpent)),
         "state-save failure must not rewind an accepted receive");
     bob.flush().unwrap();
     let mut reopened = Engine::open(Box::new(store.clone()), key, "s").unwrap().unwrap();
-    assert!(matches!(reopened.decrypt(conv, &sent, &claimed), Err(Error::Undecryptable)));
+    assert!(matches!(reopened.decrypt(conv, &sent, &claimed), Err(Error::KeySpent)));
 }
 
 #[test]
