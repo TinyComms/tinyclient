@@ -41,9 +41,8 @@ A network click opens its home in the sidebar; a pin opens its Space; clicking t
 
 ## 3. Sidebar
 
-Three parts, the same in every mode, 96 px above the list:
-- **Title strip (52):** where you are on the left, that mode's one control on the right.
-- **Jump strip (44):** a 32 px button drawn as a field, `Jump to…  ⌘K`, and a 32 px compose button (the switcher with `@`). It opens the switcher and does not filter: the switcher already filters everything, and one field should mean one thing. In People it is a real `Find people` field.
+Two parts, the same in every mode:
+- **Title strip (52):** where you are on the left; on the right that mode's one control, Search (the switcher, `⌘K`) and New message (the switcher with `@`). The Inbox has its filter tabs in a second line under it. Search opens the switcher and does not filter: the switcher already filters everything, and one button should do one thing.
 - **List:** one `uniform_list`. Rows are **48 px** where a preview earns the space (40 when Density is Compact), **28 px** (`ROW_ONE`) in trees.
 
 | Mode | Title strip | List |
