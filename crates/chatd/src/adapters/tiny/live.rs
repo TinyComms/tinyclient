@@ -774,7 +774,7 @@ pub(super) fn keep_live(ctx: &Context, saved: &Saved, live: &Live, timing: &Timi
                     "chatd: {}: replaced by another device; waiting for the user",
                     ctx.account.network.label()
                 );
-                ctx.hub.set_offline(&ctx.account, false);
+                ctx.hub.set_offline(&ctx.account, false, "");
                 ctx.attention(REPLACED);
                 call_gone(ctx, &mut seat, CallFailure::Refused, REPLACED);
                 if hold(ctx, live) {
@@ -810,7 +810,7 @@ pub(super) fn keep_live(ctx: &Context, saved: &Saved, live: &Live, timing: &Timi
             pause = (pause * 2).min(timing.cap);
         }
         if !absent_here || ctx.hub.link(&ctx.account) != Link::Connected {
-            ctx.hub.set_offline(&ctx.account, wait <= RECONNECTING);
+            ctx.hub.set_offline(&ctx.account, wait <= RECONNECTING, "");
         }
         live.note(Did::Paused(wait));
         match ctx.reconnect_pause(wait, generation) {

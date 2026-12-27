@@ -460,7 +460,8 @@ pub fn modal_layer(
     on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let tall = f32::from(window.viewport_size().height);
-    let max_h = (tall - 32.).max(200.);
+    let keyboard = if crate::gui::phone::active() { crate::gui::phone::tokens::keyboard() } else { 0. };
+    let max_h = (tall - keyboard - 32.).max(200.);
     deferred(
         div()
             .id(id)

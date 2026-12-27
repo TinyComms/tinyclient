@@ -336,7 +336,7 @@ impl Sheet {
                     .min_w_0()
                     .phone_preview()
                     .text_color(theme::text_soft())
-                    .child(format!("You sign in on {owner}'s own page. tinyclient keeps only the session it gets back, on this phone.")),
+                    .child(format!("You sign in on {owner}'s own page. tinyclient keeps only the session it gets back, on {}.", crate::host::here())),
             );
         div()
             .flex()

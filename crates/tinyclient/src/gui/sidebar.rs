@@ -2653,6 +2653,10 @@ impl Shell {
                         else { cx.open_url(network_app(network)); }
                     })),
                 ).id("account-banner"),
+                Tone::Warning => banner(tone, words.clone())
+                    .id("account-banner")
+                    .tooltip(tip(words, None))
+                    .child(banner_action("retry-now", "Retry now").on_click(cx.listener(move |this, _, _, cx| this.retry_account(account.clone(), cx)))),
                 tone => banner(tone, words).id("account-banner"),
             }})
             .collect()
@@ -3232,6 +3236,14 @@ impl Shell {
     }
 
     /// Closes any open sidebar modal (in top-down order). Used by `Shell::close_top` on `Esc`.
+    /// Tries an offline account now rather than after its backoff, and says so: the banner itself
+    /// may not change. An older chatd does not know the ask, and keeps its own time.
+    pub(super) fn retry_account(&mut self, account: AccountKey, cx: &mut Context<Self>) {
+        self.toast(None, format!("Trying {} again…", account.network.label()), cx);
+        let request = Request::Reconnect { account };
+        self.off_thread(cx, move || ask(&request), |_, _, _| {});
+    }
+
     pub(super) fn close_sidebar_modal(&mut self, cx: &mut Context<Self>) -> bool {
         let state = &mut self.sidebar_state;
         if state.create_invite.take().is_some()
@@ -7684,6 +7696,8 @@ fn banner_words(network: Network, several: bool, status: &protocol::AccountStatu
         Link::Expired if status.ended_soon_after_sign_in => Some((Tone::Danger, ended_soon_words(name, "this session"))),
         Link::Expired if several => Some((Tone::Danger, format!("{name} signed you out of {account}"))),
         Link::Expired => Some((Tone::Danger, format!("{name} signed you out"))),
+        // chatd's plain words for a connection that keeps failing, in place of "Reconnecting…" for hours.
+        Link::Offline if long() && !status.detail.is_empty() => Some((Tone::Warning, status.detail.clone())),
         Link::Offline if long() => Some(match (status.reconnecting, several || mixed) {
             (true, false) => (Tone::Warning, "Reconnecting…".to_owned()),
             (true, true) => (Tone::Warning, format!("{name} is reconnecting")),
@@ -7925,6 +7939,9 @@ pub(crate) mod tests {
         assert_eq!(say(&status(Link::Offline, true, ""), false, false, false), None);
         assert_eq!(say(&status(Link::Offline, true, ""), false, false, true).as_deref(), Some("Reconnecting…"));
         assert_eq!(say(&status(Link::Offline, false, ""), false, false, true).as_deref(), Some("Can't reach Slack"));
+        // A connection that keeps failing says chatd's reason instead.
+        let failing = AccountStatus { detail: "Slack isn't answering.".into(), ..status(Link::Offline, true, "") };
+        assert_eq!(say(&failing, false, false, true).as_deref(), Some("Slack isn't answering."));
         // The Inbox mixes networks, so it names the one that is late.
         assert_eq!(say(&status(Link::Offline, true, ""), false, true, true).as_deref(), Some("Slack is reconnecting"));
         let wanted = "Discord wants you to verify your account in its app.";

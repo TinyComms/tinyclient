@@ -632,7 +632,7 @@ pub fn attach(hub: &Arc<Hub>) -> Vec<(AccountKey, Adapter)> {
     let mut adapters = Vec::new();
     for (account, link, detail) in &stage.links {
         match (link, stage.mode.reconnecting) {
-            (Link::Offline, true) => hub.set_offline(account, true),
+            (Link::Offline, true) => hub.set_offline(account, true, ""),
             _ => hub.set_link(account, *link, detail),
         }
         let me = stage.me.iter().find(|(of, _)| of == account).map(|(_, me)| me.clone());

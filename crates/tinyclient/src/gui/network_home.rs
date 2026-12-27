@@ -7,7 +7,7 @@
 //! without a window.
 
 use super::chrome::{self, End};
-use super::components::{button_with_icon, ended_soon_words, glyph, network_icon, scroll::scroll_page, tip, ButtonKind};
+use super::components::{button, button_with_icon, ended_soon_words, glyph, network_icon, scroll::scroll_page, tip, ButtonKind};
 use super::layout::{drags_window, TOP_BAR};
 use super::sidebar::inbox::{days_ago, Day};
 use super::sidebar::Mode;
@@ -214,13 +214,14 @@ fn account_trouble(account: &AccountStatus) -> Option<String> {
     }
     match account.link {
         Link::Connected => None,
+        Link::Offline if !account.detail.is_empty() => Some(account.detail.clone()),
         Link::Offline if account.reconnecting => Some(format!("Reconnecting {}…", account.name)),
         Link::Offline => Some(format!("{} is offline", account.name)),
         // Ended within a minute of the sign-in that made it: said so, and no cause (#1121).
         Link::Expired if account.ended_soon_after_sign_in => {
             Some(ended_soon_words(account.key.network.label(), &format!("{}'s session", account.name)))
         }
-        Link::Expired => Some(format!("{} was signed out by the network. Sign in again from Settings.", account.name)),
+        Link::Expired => Some(format!("{} was signed out by the network.", account.name)),
         Link::SignedOut => Some(format!("{} is signed out", account.name)),
     }
 }
@@ -323,6 +324,14 @@ impl Shell {
         );
         for account in &accounts {
             if let Some(words) = account_trouble(account) {
+                let key = account.key.clone();
+                let id = SharedString::from(format!("nh-trouble-{}", key.account));
+                let action = match account.link {
+                    _ if !account.required.is_empty() => None,
+                    Link::Offline => Some(button(id, ButtonKind::Secondary, "Retry now").on_click(cx.listener(move |this, _, _, cx| this.retry_account(key.clone(), cx)))),
+                    Link::Expired => Some(button(id, ButtonKind::Secondary, "Sign in again").on_click(cx.listener(move |this, _, _, cx| this.sign_in_account(key.clone(), cx)))),
+                    _ => None,
+                };
                 header = header.child(
                     div()
                         .flex()
@@ -333,7 +342,8 @@ impl Shell {
                         .rounded(px(theme::R_CONTROL))
                         .bg(theme::warning_soft())
                         .child(glyph("icons/triangle-alert.svg", 14., theme::warning()))
-                        .child(div().flex_1().min_w_0().whitespace_normal().type_small().text_color(theme::text()).child(words)),
+                        .child(div().flex_1().min_w_0().whitespace_normal().type_small().text_color(theme::text()).child(words))
+                        .children(action),
                 );
             }
         }
@@ -471,7 +481,13 @@ impl Shell {
                     .border_color(theme::hairline())
                     .type_ui()
                     .text_color(theme::text_soft())
-                    .child(if timeline.is_empty() { "Nothing here yet. New messages will show up as they arrive." } else { "Nothing matches this filter." }),
+                    .child(if !timeline.is_empty() {
+                        "Nothing matches this filter."
+                    } else if accounts.iter().any(|account| account.link != Link::Connected) {
+                        "Messages will show up here once this network is connected."
+                    } else {
+                        "Nothing here yet. New messages will show up as they arrive."
+                    }),
             );
         }
         for (day, members) in by_day(&shown, |at| Day::of(days_ago(now, at))) {
@@ -663,7 +679,7 @@ mod tests {
         }))
         .unwrap();
         // Expired the ordinary way: today's words, to the letter.
-        assert_eq!(account_trouble(&account).as_deref(), Some("Fernhill was signed out by the network. Sign in again from Settings."));
+        assert_eq!(account_trouble(&account).as_deref(), Some("Fernhill was signed out by the network."));
         account.ended_soon_after_sign_in = true;
         assert_eq!(
             account_trouble(&account).as_deref(),

@@ -9,7 +9,7 @@ use palette::IntoColor;
 use crate::gui::pane::{self, Layer, Showing, Stack, Step};
 use super::{Pane, PaneEvent};
 use crate::client::ask;
-use crate::gui::components::{button, empty_state, glyph, ButtonKind};
+use crate::gui::components::{button, empty_state, empty_state_with, glyph, ButtonKind};
 use crate::gui::input::{InputEvent, InputKey, TextInput};
 use crate::gui::layout::{RightKind, RightPane};
 use crate::gui::sidebar::chat;
@@ -2346,8 +2346,8 @@ fn message_hits(shell: &Shell, page: &SearchPage, cx: &mut Context<Shell>) -> An
     if page.words.trim().is_empty() && page.filters.is_empty() {
         empty_state("icons/search.svg", "Search messages", "Type a word or phrase to find messages on this device.").into_any_element()
     } else if page.failed {
-        empty_state("icons/search.svg", "Search unavailable", "Try again in a moment.")
-            .into_any_element()
+        let again = button("search-retry", ButtonKind::Secondary, "Try again").on_click(cx.listener(|this, _, _, cx| this.reask_search(cx)));
+        empty_state_with("icons/search.svg", "Search didn't work", "", again).into_any_element()
     } else if page.hits.is_none() && page.network.is_none() && page.network_asking.is_none() {
         empty_state("icons/search.svg", "Searching messages…", "").into_any_element()
     } else if listed.is_empty() {

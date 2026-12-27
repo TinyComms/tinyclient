@@ -1505,7 +1505,7 @@ impl Sheet {
             .child(bullets);
         // Recovery stays in Telegram's own app. Emailing a code would be `auth.recoverPassword`,
         // which with no new settings deletes the cloud password (#542).
-        let aside = div().type_ui().text_color(theme::text_soft()).child("Forgot it? Reset it in the Telegram app.");
+        let aside = div().min_w_0().whitespace_normal().type_ui().text_color(theme::text_soft()).child("Forgot it? Reset it in the Telegram app.");
         div()
             .flex()
             .flex_col()
