@@ -129,14 +129,15 @@ fn hash(parts: &[&str]) -> u32 {
     })
 }
 
-/// The tint of a person or place: hashed from the network and id, so it is the same everywhere.
-pub fn tint_of(key: &Key) -> usize {
-    (hash(&[key.network.label(), &key.id]) % 8) as usize
+/// The tint of a person or place: hashed from the name it goes by. A preview knows who spoke by
+/// name alone, and they have the same color there, over their messages and behind their letters.
+pub fn tint_of(name: &str) -> usize {
+    (hash(&[name.trim()]) % 8) as usize
 }
 
 /// A tint the conversation names itself (Telegram's topic color): over the hash when there.
-pub fn tint_from(key: &Key, icon: Option<i32>) -> usize {
-    icon.filter(|icon| *icon >= 0 && *icon < 8).map(|icon| icon as usize).unwrap_or_else(|| tint_of(key))
+pub fn tint_from(name: &str, icon: Option<i32>) -> usize {
+    icon.filter(|icon| *icon >= 0 && *icon < 8).map(|icon| icon as usize).unwrap_or_else(|| tint_of(name))
 }
 
 /// The color a Telegram topic packs in `icon_color` itself: the low 24 bits are the RGB its
@@ -169,7 +170,7 @@ impl Avatar {
     pub fn new(key: &Key, name: &str, size: f32) -> Avatar {
         Avatar {
             name: name.to_owned(),
-            tint: tint_of(key),
+            tint: tint_of(name),
             size,
             shape: Shape::Person,
             image: None,
@@ -186,7 +187,7 @@ impl Avatar {
     pub fn named(name: &str, size: f32) -> Avatar {
         Avatar {
             name: name.to_owned(),
-            tint: (hash(&[name]) % 8) as usize,
+            tint: tint_of(name),
             size,
             shape: Shape::Person,
             image: None,

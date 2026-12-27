@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const RAIL_WIDTH: f32 = 72.;
+pub const RAIL_WIDTH: f32 = 64.;
 pub const SIDEBAR_WIDTH: f32 = 316.;
 pub const SIDEBAR_RANGE: (f32, f32) = (260., 420.);
 /// The right pane: one width for every kind, dragged within the range (`07` R6).
@@ -41,18 +41,6 @@ pub fn phone(window: f32) -> bool {
     window < PHONE
 }
 
-/// The rail on a phone: the desktop's buttons and badges, 8 pt narrower so a 360 pt screen
-/// keeps 296 for the sidebar.
-pub const RAIL_PHONE: f32 = 64.;
-
-/// The rail's width in this window's form.
-pub fn rail_width() -> f32 {
-    if super::phone::active() {
-        RAIL_PHONE
-    } else {
-        RAIL_WIDTH
-    }
-}
 /// Height of the strip that starts every region, level with the traffic lights.
 pub const TOP_BAR: f32 = 52.;
 /// Networks in the order the rail and first launch list them.

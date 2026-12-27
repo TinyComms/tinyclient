@@ -98,15 +98,12 @@ pub fn network_mark(network: Network, size: f32, color: impl IntoColor<Hsla>) ->
 fn badge_shell(label: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
-        .h(px(16.))
-        .min_w(px(16.))
-        .px(px(5.))
-        .rounded(px(8.))
+        .h(theme::line(17.))
+        .min_w(theme::line(17.))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.))
-        .line_height(px(14.))
+        .type_small()
         .font_weight(theme::SEMIBOLD)
         .child(label.into())
 }
@@ -118,21 +115,25 @@ fn counted(count: u32) -> String {
     }
 }
 
-/// Messages to me (a DM, a group DM): an unfilled count, the numeral `text_soft` inside a 1 pt
-/// `border_strong` ring (`polish/00-rulings.md`: outlined, never filled). [`badge_count_unread`]
-/// on a row that is unread.
+/// Messages to me (a DM, a group DM): the bare numeral, `text_soft`, flush with the row's end.
+/// [`badge_count_unread`] on a row that is unread.
 pub fn badge_count(count: u32) -> Div {
-    badge_shell(counted(count)).border_1().border_color(theme::border_strong()).text_color(theme::text_soft())
+    badge_shell(counted(count)).justify_end().text_color(theme::text_soft())
 }
 
-/// The unfilled count on an unread row: `text`.
+/// The count on an unread row: `text`.
 pub fn badge_count_unread(count: u32) -> Div {
     badge_count(count).text_color(theme::text())
 }
 
 /// A mention of me: the one filled pill, accent, the numeral alone. Also on a muted row.
 pub fn badge_mention(count: u32) -> Div {
-    badge_shell(counted(count)).bg(theme::mention()).text_color(theme::on_accent())
+    badge_pill(count).bg(theme::mention()).text_color(theme::on_accent())
+}
+
+/// A count on a fill the caller gives it: a mention, or one that overhangs a face.
+pub fn badge_pill(count: u32) -> Div {
+    badge_shell(counted(count)).px(px(5.)).rounded_full()
 }
 
 /// A mention inside something muted keeps the same accent pill (C6); the name stays for callers.
@@ -140,9 +141,9 @@ pub fn badge_quiet(count: u32) -> Div {
     badge_mention(count)
 }
 
-/// A dot, centered in the 16 pt slot a badge would take so rows line up.
+/// A dot, flush with the end of the 16 pt slot a badge would take, as the counts above it are.
 pub fn badge_dot(diameter: f32, color: impl IntoColor<Hsla>) -> Div {
-    div().flex_none().size(px(16.)).flex().items_center().justify_center().child(
+    div().flex_none().size(px(16.)).flex().items_center().justify_end().child(
         div().size(px(diameter)).rounded(px(diameter / 2.)).bg(color.into_color()),
     )
 }
@@ -176,15 +177,17 @@ pub fn row_tone(conversation: &Conversation, selected: bool, one_line: bool) -> 
     // `text_faint` never sits on `selected`; it steps up there.
     let faint = if selected { theme::text_soft() } else { theme::text_faint() };
     let tone = |title, weight, preview, time| RowTone { title, weight, preview, time };
+    // A name over a message is always the stronger of the two; a tree's row has nothing under it.
+    let read = if one_line { theme::REGULAR } else { theme::SEMIBOLD };
     if conversation.muted {
-        return tone(faint, theme::REGULAR, faint, faint);
+        return tone(faint, read, faint, faint);
     }
     match conversation.badge() {
-        // Unread is the title at 600 and the preview lifted to `text`; the time stays faint (C1, C2).
-        Badge::Count(_) | Badge::Dot => tone(theme::text(), theme::SEMIBOLD, theme::text(), faint),
+        // Unread is the preview lifted to `text`, and the time with it (C1, C2).
+        Badge::Count(_) | Badge::Dot => tone(theme::text(), theme::SEMIBOLD, theme::text(), theme::text_soft()),
         Badge::None => {
             let title = if one_line && !selected { theme::text_soft() } else { theme::text() };
-            tone(title, theme::REGULAR, theme::text_soft(), faint)
+            tone(title, read, theme::text_soft(), faint)
         }
     }
 }
@@ -244,12 +247,12 @@ pub fn badge_for(look: BadgeLook) -> Option<Div> {
         BadgeLook::Mention(count) => Some(badge_mention(count)),
         BadgeLook::Count(count) => Some(badge_count_unread(count)),
         BadgeLook::Quiet(count) => Some(badge_count(count)),
-        BadgeLook::Dot => Some(badge_dot(8., theme::unread())),
+        BadgeLook::Dot => Some(badge_dot(9., theme::unread())),
     }
 }
 
 /// What sits in a conversation row's badge slot (C6): a mention of me is the accent pill, messages
-/// to me an outlined count, anything else unread a dot. Muted shows nothing but a mention.
+/// to me a bare count, anything else unread a dot. Muted shows nothing but a mention.
 pub fn row_badge(conversation: &Conversation) -> Option<Div> {
     badge_for(badge_look(conversation))
 }
@@ -319,7 +322,8 @@ fn list_row_in(
         .group("list-row")
         .map(|face| if grow { face.w_full() } else { face.size_full() })
         .px(px(8.))
-        .rounded(px(theme::R_CONTROL))
+        // A tall row is a card when it is lit; a thin one keeps a control's corner.
+        .rounded(px(if height >= theme::ROW_TWO { theme::R_MODAL } else { theme::R_CONTROL }))
         .flex()
         .items_center()
         .when(selected, |row| row.bg(theme::selected()))
@@ -328,7 +332,8 @@ fn list_row_in(
         .child(inner);
     let row = div().id(id).w_full();
     let row = if grow { row.min_h(px(height)) } else { row.h(px(height)) };
-    let row = row.px(px(theme::INSET)).py(px(1.)).cursor_pointer();
+    // The desktop's track is the room at the right; a phone has none.
+    let row = row.pl(px(theme::INSET)).pr(px((theme::INSET - scroll::gutter()).max(0.))).py(px(1.)).cursor_pointer();
     // The face must be stateful: GPUI only keeps `hover_state` and notifies on enter/leave when
     // the hovered element has an id. Hover on an anonymous child painted the fill only when
     // something else happened to redraw, so the highlight lagged and skipped rows (R18).
@@ -548,12 +553,20 @@ pub fn button_disabled(label: impl Into<SharedString>) -> Div {
 
 /// A 28 pt square holding a 16 pt glyph; `.size(px(24.))` in a toolbar. Give it a tooltip.
 pub fn icon_button(id: impl Into<ElementId>, icon: &'static str, toggled: bool) -> Stateful<Div> {
+    icon_box(id, icon, toggled, 16.).size(px(theme::CONTROL)).rounded(px(theme::R_CONTROL))
+}
+
+/// An action beside a page's name: a 20 pt glyph in 36, or a thumb's square on a phone.
+pub fn bar_button(id: impl Into<ElementId>, icon: &'static str, toggled: bool) -> Stateful<Div> {
+    let side = if super::phone::active() { super::phone::tokens::TOUCH } else { 36. };
+    icon_box(id, icon, toggled, 20.).size(px(side)).rounded(px(theme::R_FLOAT))
+}
+
+fn icon_box(id: impl Into<ElementId>, icon: &'static str, toggled: bool, size: f32) -> Stateful<Div> {
     div()
         .id(id)
         .role(gpui::Role::Button)
         .flex_none()
-        .size(px(theme::CONTROL))
-        .rounded(px(theme::R_CONTROL))
         .flex()
         .items_center()
         .justify_center()
@@ -564,7 +577,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: &'static str, toggled: bool) 
         .active(|style| style.bg(theme::pressed()))
         .focus_visible(|style| style.bg(opaque(theme::hover())).shadow(theme::focus_ring()))
         // An SVG does not take its color from the text around it, so hover cannot brighten it.
-        .child(glyph(icon, 16., if toggled { theme::text() } else { theme::text_soft() }))
+        .child(glyph(icon, size, if toggled { theme::text() } else { theme::text_soft() }))
 }
 
 // Fields.
@@ -574,8 +587,8 @@ pub fn icon_button(id: impl Into<ElementId>, icon: &'static str, toggled: bool) 
 pub fn field_on(focused: bool, surface: Rgba) -> Div {
     div()
         .h(px(theme::CONTROL))
-        .px(px(8.))
-        .rounded(px(theme::R_CONTROL))
+        .px(px(10.))
+        .rounded(px(theme::R_CARD))
         .bg(theme::field())
         .border_1()
         .flex()
@@ -587,7 +600,7 @@ pub fn field_on(focused: bool, surface: Rgba) -> Div {
                 // Opaque, or the halo would show through the field as a fill.
                 field.bg(theme::over(theme::field(), surface)).border_color(theme::focus()).shadow(theme::field_halo())
             } else {
-                field.border_color(theme::border()).hover(|style| style.border_color(theme::border_strong()))
+                field.border_color(theme::hairline()).hover(|style| style.border_color(theme::border_strong()))
             }
         })
 }
@@ -723,44 +736,40 @@ pub fn text_tab(id: impl Into<ElementId>, label: &'static str, on: bool) -> Stat
         .child(label)
 }
 
-/// Full-width compact segmented track for sidebar filter bars (fits 2–4 tabs cleanly at 260px).
-pub fn segmented_compact() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .h(px(theme::CONTROL))
-        .p(px(2.))
-        .rounded(px(theme::R_CONTROL))
-        .bg(theme::hover())
-        .flex()
-        .items_center()
-        .gap(px(2.))
+/// One of [`segmented`]'s, sharing the track's width evenly.
+pub fn segment_compact(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+    segment(id, label, selected).flex_1().min_w_0().px(px(6.)).justify_center().type_small()
 }
 
-/// One tab inside [`segmented_compact`]: shares width cleanly and never overflows narrow sidebars.
-pub fn segment_compact(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+/// The filters over a sidebar's list: words on the ground, no track. They scroll sideways where
+/// they do not fit.
+pub fn filter_bar(id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).w_full().min_w_0().overflow_x_scroll().flex().items_center().gap(px(18.))
+}
+
+/// One word of a [`filter_bar`]: the chosen one is `text`, its count a lighter number after it.
+pub fn filter_word(id: impl Into<ElementId>, label: impl Into<SharedString>, count: u32, on: bool) -> Stateful<Div> {
     let label: SharedString = label.into();
+    let height = if super::phone::active() { super::phone::tokens::TOUCH } else { theme::CONTROL };
     div()
         .id(id)
-        .flex_1()
-        .min_w_0()
-        .h(px(24.))
-        .px(px(6.))
-        .rounded(px(theme::R_CHIP))
+        .role(gpui::Role::Button)
+        .aria_label(if count > 0 { format!("{label}, {count}") } else { label.to_string() })
+        .when(on, |word| word.aria_description("Selected"))
+        .tab_index(0)
+        .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+        .flex_none()
+        .h(px(height).max(theme::line(18.)))
         .flex()
         .items_center()
-        .justify_center()
+        .gap(px(5.))
         .cursor_pointer()
-        .type_small()
-        .font_weight(theme::MEDIUM)
-        .map(|segment| {
-            if selected {
-                segment.bg(theme::segment()).text_color(theme::text())
-            } else {
-                segment.text_color(theme::text_soft()).hover(|style| style.text_color(theme::text()))
-            }
-        })
-        .child(div().min_w_0().truncate().child(crate::gui::shortcuts::label(&label)))
+        .type_ui()
+        .font_weight(theme::SEMIBOLD)
+        .text_color(if on { theme::text() } else { theme::text_faint() })
+        .when(!on, |word| word.hover(|style| style.text_color(theme::text_soft())))
+        .child(crate::gui::shortcuts::label(&label))
+        .children((count > 0).then(|| div().font_weight(theme::REGULAR).child(counted(count))))
 }
 
 /// A 1 pt line between sections.

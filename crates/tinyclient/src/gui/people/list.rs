@@ -7,7 +7,7 @@ use super::hub::Leaves;
 use super::presence::Ring;
 use super::{can_call, in_call, person_avatar, shown_presence, Hub, Scene};
 use crate::gui::components::{
-    badge_count_unread, button, empty_state, glyph, icon_button, search_field, section_label, tip, ButtonKind,
+    button, empty_state, glyph, icon_button, search_field, section_label, tip, ButtonKind,
 };
 use crate::gui::network_home;
 use crate::gui::phone;
@@ -902,7 +902,7 @@ impl PeopleList {
         let avatar = div()
             .flex_none()
             .when(blocked, |avatar| avatar.opacity(0.45))
-            .child(person_avatar(&self.hub, person, 32., &ring, in_call, cx))
+            .child(person_avatar(&self.hub, person, theme::row_avatar(), &ring, in_call, cx))
             // A ringed avatar opens the person's story viewer; otherwise opens the profile.
             .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                 cx.stop_propagation();
@@ -919,8 +919,8 @@ impl PeopleList {
             .flex()
             .items_center()
             .gap(px(6.))
-            .children(self.marks().then(|| crate::gui::sidebar::chat::mark(person.key.network, 14., if selected { theme::text_soft() } else { theme::text_faint() })))
-            .child(div().min_w_0().truncate().type_ui().text_color(if blocked { theme::text_faint() } else { theme::text() }).child(person.name.clone()));
+            .child(div().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(if blocked { theme::text_faint() } else { theme::text() }).child(person.name.clone()))
+            .children(self.marks().then(|| crate::gui::sidebar::chat::mark(person.key.network, 14., if selected { theme::text_soft() } else { theme::text_faint() })));
         // The actions sit on a patch of the row's own color, which follows the row under the pointer.
         let rest = if selected { theme::over(theme::selected(), theme::sidebar()) } else { theme::sidebar() };
         let hovered = if selected { rest } else { theme::over(theme::hover(), theme::sidebar()) };
@@ -1222,7 +1222,7 @@ impl PeopleList {
     fn scoped_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let scope = self.scope?;
         let pending = self.pending();
-        let mut switch = crate::gui::components::segmented_compact();
+        let mut switch = crate::gui::components::filter_bar("people-chips");
         for chip in chips(Some(scope), pending) {
             let label: SharedString = match chip {
                 Chip::Online => "Online".into(),
@@ -1237,8 +1237,8 @@ impl PeopleList {
                 Chip::Blocked => "chip-blocked",
             };
             let incoming = self.owned.iter().filter(|p| p.relation == Relation::Incoming).count() as u32;
-            let count = (chip == Chip::Pending && incoming > 0).then(|| div().flex_none().ml(px(4.)).child(badge_count_unread(incoming)));
-            switch = switch.child(crate::gui::components::segment_compact(id, label, self.chip == chip).children(count).on_click(cx.listener(move |this, _, _, cx| this.pick_chip(chip, cx))));
+            let count = if chip == Chip::Pending { incoming } else { 0 };
+            switch = switch.child(crate::gui::components::filter_word(id, label, count, self.chip == chip).on_click(cx.listener(move |this, _, _, cx| this.pick_chip(chip, cx))));
         }
         let word = if scope == Network::Discord { "Friends" } else { "Contacts" };
         Some(
@@ -1376,7 +1376,7 @@ impl Render for PeopleList {
         let line = |words: String, color: gpui::Rgba| div().flex_none().px(px(theme::PANE_PAD)).pb(px(4.)).type_small().text_color(color).child(words);
         let body = match self.empty() {
             Some(empty) => empty.into_any_element(),
-            None => crate::gui::components::scroll_frame("people-scroll-frame", self.list.clone(), list(self.list.clone(), cx.processor(|this: &mut PeopleList, ix: usize, window, cx| this.item(ix, window, cx))).size_full()).into_any_element(),
+            None => crate::gui::components::scroll_frame("people-scroll-frame", self.list.clone(), list(self.list.clone(), cx.processor(|this: &mut PeopleList, ix: usize, window, cx| this.item(ix, window, cx))).pb(px(crate::gui::phone::tokens::safe_bottom())).size_full()).into_any_element(),
         };
         div()
             .size_full()

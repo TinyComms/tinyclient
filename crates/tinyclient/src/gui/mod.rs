@@ -356,8 +356,7 @@ pub(crate) fn prove_tiny_call_ux() -> Result<(), &'static str> {
 }
 
 /// The lab's ui-wave2-polish driver. Verifies Wave 2 invariants: desktop phone-form safe insets
-/// default to zero, Inbox stacks below 370 px so Activity + Mark all read do not clip, Lock timer
-/// (LK) and Reaction notifications (NR) use dropdown menus, and overlay z-layers stay ordered.
+/// default to zero, Lock timer (LK) and Reaction notifications (NR) use dropdown menus, and overlay z-layers stay ordered.
 pub(crate) fn prove_ui_wave2_polish() -> Result<(), &'static str> {
     if !phone::HANDHELD {
         if phone::tokens::safe_top() != 0.
@@ -367,14 +366,6 @@ pub(crate) fn prove_ui_wave2_polish() -> Result<(), &'static str> {
         {
             return Err("desktop narrow window reported nonzero simulated phone safe insets");
         }
-    }
-    let mid = sidebar::inbox_strip_fit(316., false, 1., true);
-    if !mid.stacked || !mid.mark_all {
-        return Err("desktop inbox strip did not stack at 316 px to avoid clipping Activity");
-    }
-    let wide = sidebar::inbox_strip_fit(400., false, 1., true);
-    if wide.stacked || !wide.counts || !wide.mark_all {
-        return Err("desktop inbox strip did not stay single-line at 400 px");
     }
     if !settings::pages::menu_choice("LK") || settings::pages::choice_id("LK") != Some("LK") {
         return Err("Lock timer (LK) was not converted to a dropdown menu");

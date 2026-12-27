@@ -1815,9 +1815,10 @@ pub fn line(height: f32) -> gpui::Pixels {
     sized(height)
 }
 
-/// The avatar of a conversation row: 34, or 28 when compact, growing with the row's text.
+/// The avatar of a conversation row: 34, or 28 when compact, growing with the row's text. 42 on
+/// a phone, whose rows are taller.
 pub fn row_avatar() -> f32 {
-    let base = if compact() { 28. } else { 34. };
+    let base = if phone() { 42. } else if compact() { 28. } else { 34. };
     base + 2. * text_step().max(0) as f32
 }
 
@@ -1834,8 +1835,12 @@ pub fn sized(size: f32) -> gpui::Pixels {
 pub const PANE_PAD: f32 = 16.;
 pub const INSET: f32 = 8.;
 
-/// The six sizes, each with its line height. No fractional sizes.
+/// The seven sizes, each with its line height. No fractional sizes.
 pub trait Type: Styled + Sized {
+    /// 26 / 32, 600: the name of the place a sidebar shows.
+    fn type_page(self) -> Self {
+        self.text_size(sized(26.)).line_height(sized(32.)).font_weight(SEMIBOLD)
+    }
     /// 20 / 26, 600: first run and sign-in headline.
     fn type_headline(self) -> Self {
         self.text_size(sized(20.)).line_height(sized(26.)).font_weight(SEMIBOLD)

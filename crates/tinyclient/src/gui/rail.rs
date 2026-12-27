@@ -2,8 +2,8 @@
 //! user pinned, then add and their own avatar. A button says what waits inside it and nothing
 //! about its connection: trouble shows as a banner in the pane concerned.
 
-use super::components::{badge_dot, divider, glyph, menu_step, network_icon, tip, Avatar, Shape};
-use super::layout::{drags_window, rail_width, Menu, TOP_BAR};
+use super::components::{badge_pill, glyph, menu_step, network_icon, tip, Avatar, Shape};
+use super::layout::{drags_window, Menu, RAIL_WIDTH, TOP_BAR};
 use super::phone::tokens;
 use super::people::presence;
 use super::sidebar::Mode;
@@ -95,12 +95,12 @@ impl Shell {
             .relative()
             .size(px(44.))
             .flex_none()
-            .rounded(px(theme::R_FLOAT))
+            .rounded(px(theme::R_MODAL))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .when(lit, |button| button.bg(theme::selected()))
+            .when(lit, |button| button.bg(theme::raised()))
             .when(!lit && !phone, |button| button.hover(|style| style.bg(theme::hover())))
             .when(phone, |button| button.active(|style| style.bg(theme::pressed())))
             .tooltip(tip(label, KEYS.get(place).copied()))
@@ -407,7 +407,6 @@ impl Shell {
     pub(super) fn rail(&self, snapshot: &Snapshot, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let mode = &self.sidebar_state.mode;
         let tint = |lit: bool| if lit { theme::text() } else { theme::text_soft() };
-        let rule = || div().w(px(28.)).flex_none().child(divider());
         let mut place = 0;
         let mut next = || {
             place += 1;
@@ -416,7 +415,7 @@ impl Shell {
 
         let inbox = Place {
             mode: Mode::Inbox,
-            content: glyph("icons/inbox.svg", 20., tint(*mode == Mode::Inbox)).into_any_element(),
+            content: glyph("icons/inbox.svg", 22., tint(*mode == Mode::Inbox)).into_any_element(),
             waiting: (snapshot.attention(None), snapshot.unread(None)),
             mention: self.sidebar_state.counts.mentions > 0,
             counted: true,
@@ -427,7 +426,7 @@ impl Shell {
         let inbox = self.rail_button("rail-inbox", inbox, cx);
         let people = Place {
             mode: Mode::People,
-            content: glyph("icons/users.svg", 20., tint(*mode == Mode::People)).into_any_element(),
+            content: glyph("icons/users.svg", 22., tint(*mode == Mode::People)).into_any_element(),
             waiting: (0, self.sidebar_state.friend_requests > 0),
             mention: false,
             counted: false,
@@ -441,12 +440,12 @@ impl Shell {
         // The icons keep their full hit areas and the list can still scroll.
         let phone = super::phone::active();
         let short = phone && f32::from(window.viewport_size().height) - tokens::safe_top() - tokens::safe_bottom() < 500.;
-        let spacing = if short { 2. } else { 8. };
+        let spacing = if short { 2. } else { 6. };
         // As much room before the buttons as the scrollbar's track takes after them, so they stand
         // on the same line as Inbox and People.
         let lead = crate::gui::components::scroll::gutter();
         let mut places = div().flex().flex_col().items_center().when(!phone, |column| column.pl(px(lead)))
-            .gap(px(spacing)).child(rule());
+            .gap(px(spacing));
         for network in snapshot.signed_in() {
             let link = snapshot.link(network);
             let workspaces = snapshot.accounts_of(network);
@@ -478,7 +477,7 @@ impl Shell {
             .filter_map(|pin| self.spaces.iter().find(|space| &space.key == pin))
             .collect();
         if !pins.is_empty() {
-            places = places.child(rule());
+            places = places.child(div().flex_none().h(px(spacing)));
         }
         for (ix, space) in pins.into_iter().enumerate() {
             let icon = self.media_path(&space.key, space.icon.as_ref());
@@ -516,6 +515,7 @@ impl Shell {
             presence::Shape::of(self.own_presence()).and_then(|shape| presence::dot(shape, 32., &presence::Ring::on(theme::rail()))),
         );
         let rail_toggle = phone.then(|| self.phone_rail_button(cx));
+        let settings = self.settings_cog(cx);
         let chrome = |id: &'static str, menu: Menu, words: &'static str| {
             let lit = matches!((&self.layout_state.menu, &menu), (Some(Menu::Add), Menu::Add) | (Some(Menu::Own), Menu::Own));
             div()
@@ -541,25 +541,24 @@ impl Shell {
 
         // The macOS traffic lights overlap the top strip in a window.
         let lights = cfg!(target_os = "macos") && !phone && !window.is_fullscreen();
+        let closes = !phone && !lights && self.layout_state.floating && !self.sidebar_docked(window);
         div()
             .id("places")
             .role(gpui::Role::Navigation)
             .aria_label("Places")
             .relative()
-            .w(px(rail_width()))
+            .w(px(RAIL_WIDTH))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
             .items_center()
             .bg(theme::rail())
-            // On a desktop the rail and the sidebar are one surface, with no line between them.
-            .when(phone, |rail| rail.pr(px(1.)).child(div().absolute().right_0().top_0().bottom_0().w(px(1.)).bg(theme::hairline())))
-            // On a phone the status bar takes the strip's place, and the Inbox button sits level with
-            // the sidebar's title: 4 above a 44 button in a 52 strip.
-            .child(drags_window(div().h(px(if phone { tokens::safe_top() + 4. } else { TOP_BAR })).w_full().flex_none()
+            // The rail and the sidebar are one surface, with no line between them. Its first button is
+            // level with the sidebar's title, under a phone's status bar or a Mac's window buttons.
+            .child(drags_window(div().h(px(if phone { tokens::safe_top() + 4. } else if lights || closes { TOP_BAR } else { 12. })).w_full().flex_none()
                 .flex().items_center().justify_center()
-                .when(!phone && !lights && self.layout_state.floating && !self.sidebar_docked(window), |bar| {
+                .when(closes, |bar| {
                     bar.child(super::components::icon_button("close-navigation", "icons/x.svg", false)
                         .aria_label("Close navigation")
                         .tooltip(tip("Close navigation", Some("Esc")))
@@ -572,18 +571,19 @@ impl Shell {
                 })))
             .child(div().flex().flex_col().items_center().gap(px(spacing)).child(inbox).child(people))
             // The networks and pins scroll together; what is above and below never moves.
-            .child(div().mt(px(spacing)).flex_1().min_h_0().w_full().child(crate::gui::components::scroll::scroll_page("rail-scroll-frame", div().id("rail-places").size_full().overflow_y_scroll().child(places)).keyboard(false)))
+            .child(div().mt(px(if short { spacing } else { 14. })).flex_1().min_h_0().w_full().child(crate::gui::components::scroll::scroll_page("rail-scroll-frame", div().id("rail-places").size_full().overflow_y_scroll().child(places)).keyboard(false)))
             .child(
                 div()
                     .flex_none()
                     .pt(px(spacing))
-                    .pb(px(4.))
+                    .pb(px(if phone { 4. + tokens::safe_bottom() } else { 10. }))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(spacing))
                     .children(rail_toggle)
-                    .child(chrome("rail-add", Menu::Add, "Add an account").size(px(if phone { 44. } else { 32. })).child(glyph("icons/plus.svg", 16., theme::text_faint())))
+                    .child(chrome("rail-add", Menu::Add, "Add an account").child(glyph("icons/plus.svg", 20., theme::text_soft())))
+                    .child(settings)
                     .child({
                         let (words, waiting) = match crate::update::shown() {
                             crate::update::Shown::Ready { .. } => ("Update ready", true),
@@ -608,7 +608,6 @@ impl Shell {
                             })
                     }),
             )
-            .child(self.settings_cog(cx))
     }
 
     /// Keep settings and the account menu separate, with a full touch target for each.
@@ -621,9 +620,8 @@ impl Shell {
             .tab_index(0)
             .focus_visible(|style| style.shadow(theme::focus_ring()))
             .flex_none()
-            .size(px(if phone { 44. } else { 36. }))
-            .mb(px(8. + if phone { tokens::safe_bottom() } else { 0. }))
-            .rounded(px(theme::R_FLOAT))
+            .size(px(44.))
+            .rounded(px(theme::R_MODAL))
             .flex()
             .items_center()
             .justify_center()
@@ -641,34 +639,20 @@ impl Shell {
     }
 }
 
-/// The badge on a rail button: the Inbox's one number (accent when a mention is inside, else
-/// outlined), a dot everywhere else, ringed in the rail's color.
+/// The badge on a rail button: the Inbox's one number (accent when a mention is inside, else a
+/// light pill), a dot everywhere else, on a ring of the rail that parts it from the icon.
 fn rail_badge(attention: u32, unread: bool, mention: bool, counted: bool) -> Option<Div> {
-    let ring = |badge: Div| badge.border_2().border_color(theme::rail());
+    let on_ring = |badge: Div| div().absolute().rounded_full().bg(theme::rail()).p(px(3.)).child(badge);
     if counted && attention > 0 {
-        let words = if attention > 99 { "99+".to_owned() } else { attention.to_string() };
-        let pill = div()
-            .h(px(20.))
-            .min_w(px(20.))
-            .px(px(5.))
-            .rounded(px(10.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(11.))
-            .font_weight(theme::SEMIBOLD);
-        let pill = if mention {
-            pill.bg(theme::mention()).text_color(theme::on_accent()).border_2().border_color(theme::rail())
-        } else {
-            pill.bg(theme::rail()).text_color(theme::text()).border_1().border_color(theme::border_strong())
-        };
-        return Some(div().absolute().top(px(-4.)).right(px(-6.)).child(pill.child(words)));
+        let pill = badge_pill(attention);
+        let pill = if mention { pill.bg(theme::mention()).text_color(theme::on_accent()) } else { pill.bg(theme::text()).text_color(theme::rail()) };
+        return Some(on_ring(pill).top(px(-6.)).right(px(-6.)));
     }
     if attention == 0 && !unread {
         return None;
     }
     let color = if mention || (!counted && attention > 0) { theme::mention() } else { theme::unread() };
-    Some(div().absolute().top(px(-2.)).right(px(-2.)).rounded(px(6.)).child(ring(div().rounded(px(6.))).bg(theme::rail()).child(badge_dot(8., color).size(px(8.)))))
+    Some(on_ring(div().size(px(9.)).rounded_full().bg(color)).top(px(1.)).right(px(1.)))
 }
 #[cfg(test)]
 mod tests {

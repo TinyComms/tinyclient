@@ -1,5 +1,5 @@
 //! The mobile layout. Its home is the desktop's own rail and
-//! sidebar side by side (the rail at `layout::rail_width`), and whatever the sidebar opens is
+//! sidebar side by side (the rail at `layout::RAIL_WIDTH`), and whatever the sidebar opens is
 //! pushed over it full-screen: a conversation, then the right pane's page (Details, members, a
 //! thread, a profile). Menus open as bottom sheets, the switcher full-screen.
 
@@ -254,6 +254,18 @@ pub fn sheet(id: &'static str, tall: f32, body: impl IntoElement, close: impl Fn
         )
 }
 
+/// What the platform draws over every screen, in a picture of one: the clock, the battery and the
+/// home indicator. Without them their room reads as the app stopping short of the glass.
+fn platform_chrome() -> Div {
+    let ink = theme::text();
+    let bar = div().absolute().top_0().left_0().right_0().h(px(tokens::status_bar())).px(px(28.)).flex().items_center().justify_between()
+        .child(div().text_size(px(16.)).font_weight(theme::SEMIBOLD).text_color(ink).child("9:41"))
+        .child(div().w(px(25.)).h(px(12.)).p(px(2.)).rounded(px(4.)).border_1().border_color(ink).child(div().size_full().rounded(px(2.)).bg(ink)));
+    let home = div().absolute().bottom(px(8.)).left_0().right_0().flex().justify_center()
+        .child(div().w(px(134.)).h(px(5.)).rounded_full().bg(ink));
+    div().absolute().top_0().left_0().size_full().child(bar).child(home)
+}
+
 /// A sheet's heading: what the sheet is about, 44 tall, under the grabber.
 pub fn sheet_title(words: impl Into<gpui::SharedString>) -> Div {
     div().flex_none().h(px(44.)).px(px(8.)).flex().items_center().child(div().min_w_0().truncate().phone_title().child(words.into()))
@@ -339,6 +351,7 @@ impl Shell {
             .children(self.phone_slack_sheet(window, cx))
             .children(self.phone_more_sheet(window, cx))
             .children(self.phone_menu(snapshot, window, cx))
+            .children((cfg!(feature = "gui-shot") && !HANDHELD && !tokens::landscape() && tokens::status_bar() > 0.).then(platform_chrome))
     }
 
     pub(in crate::gui) fn phone_rail_button(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -358,7 +371,7 @@ impl Shell {
     /// The network rail shares the screen with the list, or Tiny's Channels and Home tabs.
     fn phone_home(&self, snapshot: &Snapshot, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let hidden = self.phone_state.rail_hidden;
-        let rest = if hidden { width } else { width - crate::gui::layout::rail_width() };
+        let rest = if hidden { width } else { width - crate::gui::layout::RAIL_WIDTH };
         let tiny = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) && self.tiny_open();
         let list: AnyElement = if tiny {
             div()

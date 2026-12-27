@@ -627,7 +627,9 @@ fn build() -> Fixture {
     said(&mut theo, "theo", "🎉🎉🎉");
 
     let mut showcase = in_space(row(&d, "c-showcase", ConversationKind::Channel, "showcase", on_day(6, 8, 3)), moss, "Moss & Lichen", "text", "Text channels", 1);
-    showcase.starred = true;
+    for pinned in [&mut showcase, &mut yusuf, &mut priya, &mut ana] {
+        pinned.starred = true;
+    }
     said(&mut showcase, "ines", "Frost on the moss this morning");
 
     // Rows of the trees that the Inbox does not list.
