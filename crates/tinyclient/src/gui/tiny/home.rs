@@ -470,7 +470,15 @@ impl Shell {
             );
         }
         if page.may.invite {
-            actions = actions.child(self.tiny_home_invite(cx));
+            // A narrow pane keeps the server's name whole and the button its icon.
+            actions = actions.child(if width < 480. {
+                look::icon_button("tiny-home-invite", "icons/user-plus.svg", "Invite", false)
+                    .tooltip(tip("Invite", None))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| this.tiny_open_modal(super::Modal::Invite, window, cx)))
+            } else {
+                self.tiny_home_invite(cx)
+            });
         }
         let words = if people { "Hide people" } else { "Show people" };
         actions = actions.child(self.tiny_home_settings(cx)).child(
@@ -495,7 +503,7 @@ impl Shell {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(theme::sized(28.))
+                        .text_size(theme::sized(if width < 480. { 20. } else { 28. }))
                         .line_height(theme::sized(33.))
                         .font_weight(theme::SEMIBOLD)
                         .text_color(theme::text())
