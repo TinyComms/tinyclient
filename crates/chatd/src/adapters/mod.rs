@@ -3384,43 +3384,60 @@ impl Context {
     /// page go (`Store::close_gap`), so the cache never shows two stretches as one. Where the
     /// last page ended is kept in the store, so this holds across a restart.
     pub fn newest_page(&self, conversation_id: &str, page: &[Message], more: bool) -> Stores {
-        let sent = page.iter().map(|message| message.sent);
-        let (Some(oldest), Some(newest)) = (sent.clone().min(), sent.max()) else {
+        let Some(oldest) = page.iter().map(|message| message.sent).min() else {
             return Ok(());
         };
-        let note = format!("history-top:{conversation_id}");
         if more {
-            let covered_to = self.note(&note).and_then(|at| at.parse().ok());
+            let covered_to = self.note(&format!("history-top:{conversation_id}")).and_then(|at| at.parse().ok());
             let conversation = self.key(conversation_id);
             if self.hub.store().close_gap(&conversation, covered_to, oldest)? > 0 {
                 self.hub.changed(Change::Messages { conversation });
             }
             self.history_goes_on(conversation_id);
         }
-        self.set_note(&note, &newest.to_string());
-        self.contiguous
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(conversation_id.to_owned());
+        self.newest_page_ends(conversation_id, page);
         if !more {
             self.history_starts(conversation_id, page, None);
         }
         Ok(())
     }
 
+    /// Keeps where a newest page ended, for the next one to be measured against.
+    pub fn newest_page_ends(&self, conversation_id: &str, page: &[Message]) {
+        let Some(newest) = page.iter().map(|message| message.sent).max() else {
+            return;
+        };
+        self.set_note(&format!("history-top:{conversation_id}"), &newest.to_string());
+        self.contiguous
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(conversation_id.to_owned());
+    }
+
     /// The network holds more than the newest page it gave. Said before that page is stored, so
     /// the shell's first read of it knows there is more to scroll to.
     pub fn history_goes_on(&self, conversation_id: &str) {
         let note = format!("{}{conversation_id}", crate::store::HISTORY_MORE);
-        if self.note(&note).is_none() {
+        if self.note(&note).is_none_or(|more| more.is_empty()) {
             self.set_note(&note, "1");
+            // A page the cache already holds changes nothing, and nothing else would ask again.
+            self.hub.changed(Change::Messages { conversation: self.key(conversation_id) });
+        }
+    }
+
+    /// The network holds older messages and will not give them (a free Slack workspace): there
+    /// is nothing to scroll to, and the oldest message it gave is not the first there was.
+    pub fn history_withheld(&self, conversation_id: &str) {
+        let note = format!("{}{conversation_id}", crate::store::HISTORY_MORE);
+        if self.note(&note).is_some_and(|more| !more.is_empty()) {
+            self.set_note(&note, "");
         }
     }
 
     /// The network holds nothing older than `page`: the conversation starts with its oldest
     /// message, or with `before`, the message an empty page was asked to end at.
     pub fn history_starts(&self, conversation_id: &str, page: &[Message], before: Option<&str>) {
-        let Some(first) = page.iter().min_by_key(|message| message.sent).map(|message| message.id.as_str()).or(before) else {
+        let Some(first) = page.iter().min_by_key(|message| message.rank()).map(|message| message.id.as_str()).or(before) else {
             return;
         };
         let note = format!("{}{conversation_id}", crate::store::HISTORY_START);

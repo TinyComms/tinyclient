@@ -132,6 +132,8 @@ struct Fake {
     bookmarks: Mutex<HashMap<String, Vec<Value>>>,
     /// Optional override for `drafts.list` response.
     drafts_list: Mutex<Option<Value>>,
+    /// Optional override for C0DEP's `conversations.history` response.
+    dep_history: Mutex<Option<Value>>,
     /// Scheduled messages keyed by scheduled_message_id.
     scheduled: Mutex<Vec<Value>>,
     /// Custom emoji uploaded via `emoji.add` (name -> url).
@@ -238,6 +240,7 @@ impl Fake {
                 ],
             )])),
             drafts_list: Mutex::default(),
+            dep_history: Mutex::default(),
             scheduled: Mutex::default(),
             added_emoji: Mutex::default(),
             usergroups: Mutex::default(),
@@ -1088,7 +1091,7 @@ impl Fake {
             // takes a draft's time back with seven decimals only.
             "drafts.create" | "drafts.update" if param("client_msg_id").is_empty() || param("file_ids").is_empty() => return refused("invalid_arguments"),
             "drafts.update" | "drafts.delete" if param("client_last_updated_ts").split_once('.').is_none_or(|(_, part)| part.len() != 7) => return refused("invalid_arguments"),
-            "drafts.create" if param("blocks").contains("refuse this") => return refused("invalid_arguments"),
+            "drafts.create" | "drafts.update" if param("blocks").contains("refuse this") => return refused("invalid_arguments"),
             "drafts.create" => Some(json!({
                 "ok": true,
                 "draft": {
@@ -1191,6 +1194,9 @@ impl Fake {
                 })
             }
             "conversations.history" => {
+                if let Some(history) = self.dep_history.lock().unwrap().clone().filter(|_| channel == "C0DEP") {
+                    return ok(history);
+                }
                 if channel == "C0PUB" {
                     return ok(json!({
                         "ok": true,
@@ -6599,13 +6605,81 @@ fn slack_drafts_sync_create_update_delete_and_live_events() {
         row.draft.is_empty().then_some(())
     });
 
-    // 4. A draft whose arguments Slack refuses is the last one sent, not one of many.
+    // 4. A draft whose arguments Slack refuses is not sent again as it is typed.
     let calls = world.fake.calls(ALPHA, "drafts.create").len();
     assert_eq!(world.ask(Request::SetDraft { conversation: general.clone(), text: "refuse this".into() }), Response::Ok);
     world.until("refused drafts.create called", || (world.fake.calls(ALPHA, "drafts.create").len() == calls + 1).then_some(()));
     assert_eq!(world.ask(Request::SetDraft { conversation: general.clone(), text: "refuse this too".into() }), Response::Ok);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(world.fake.calls(ALPHA, "drafts.create").len(), calls + 1, "a refused draft was sent again");
+
+    // 5. Another conversation's draft still goes. One Slack holds and refuses the edit of is
+    // deleted there, so its older text never comes back over the newer one.
+    let draft = |conversation: &Key, text: &str| {
+        assert_eq!(world.ask(Request::SetDraft { conversation: conversation.clone(), text: text.into() }), Response::Ok);
+    };
+    let deleted = |id: &str| world.fake.calls(ALPHA, "drafts.delete").iter().filter(|call| call.params["draft_id"] == id).count();
+    draft(&dep, "Edited here");
+    world.until("the other draft's update", || {
+        world.fake.calls(ALPHA, "drafts.update").iter().any(|call| call.params["blocks"].contains("Edited here")).then_some(())
+    });
+    draft(&dep, "refuse this edit");
+    world.until("the refused draft deleted on Slack", || (deleted("Dr01REMOTE") == 1).then_some(()));
+    // Slack tells every session of a deletion, this one too. The live draft after it is the
+    // proof that the event was read.
+    world.fake.push(ALPHA, json!({"type": "draft_deleted", "draft": {"id": "Dr01REMOTE", "destinations": [{"channel_id": "C0DEP"}]}}));
+    world.fake.push(ALPHA, json!({"type": "draft_saved", "draft": {
+        "id": "Dr03LIVE", "client_last_updated_ts": "1999999999.000000", "destinations": [{"channel_id": "C0GEN"}],
+        "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "After it"}]}]}]
+    }}));
+    world.until("the event after the deletion", || (world.conversation(&general)?.draft == "After it").then_some(()));
+    assert_eq!(world.conversation(&dep).unwrap().draft, "refuse this edit", "our own deletion cleared what was typed here");
+
+    // 6. Cleared, the conversation's next draft goes again.
+    draft(&general, "");
+    draft(&general, "Fine now");
+    let created = |text: &str| world.fake.calls(ALPHA, "drafts.create").iter().any(|call| call.params["blocks"].contains(text));
+    world.until("the next draft", || created("Fine now").then_some(()));
+
+    // 7. After enough refusals none is offered, and what Slack holds is still deleted.
+    let calls = world.fake.calls(ALPHA, "drafts.create").len();
+    for n in 1..=3 {
+        draft(&dep, "");
+        draft(&dep, "refuse this");
+        world.until("another refusal", || (world.fake.calls(ALPHA, "drafts.create").len() == calls + n).then_some(()));
+    }
+    draft(&dep, "");
+    draft(&dep, "Nothing wrong here");
+    let before = deleted("Dr01LOCAL");
+    draft(&general, "");
+    world.until("a cleared draft deleted after the last refusal", || (deleted("Dr01LOCAL") == before + 1).then_some(()));
+    assert!(!created("Nothing wrong here"), "a draft was offered after Slack refused enough of them");
+}
+
+/// A free workspace answers a newest page with `is_limited` and no `has_more`: what is older is
+/// hidden for good, so the copy here is the only one left.
+#[test]
+fn messages_a_free_workspace_hides_stay_in_the_cache() {
+    let page = |ts: &str, more: bool| json!({
+        "ok": true, "has_more": more, "is_limited": true,
+        "messages": [{"type": "message", "user": "U0ANA", "ts": ts, "team": "T01ALPHA", "text": "kept"}]
+    });
+    let mut world = World::start_with(|fake| *fake.dep_history.lock().unwrap() = Some(page("1760000310.000310", true)));
+    world.ready();
+    let dep = alpha("C0DEP");
+    let read = |world: &World| match world.ask(Request::Messages { conversation: dep.clone(), page: Page::Newest, limit: 50 }) {
+        Response::Messages { messages, older, start, .. } => (messages.into_iter().map(|message| message.id).collect::<Vec<_>>(), older, start),
+        other => panic!("expected messages, got {other:?}"),
+    };
+    world.until("the first page, with more above it", || (read(&world) == (vec!["1760000310.000310".into()], true, false)).then_some(()));
+
+    *world.fake.dep_history.lock().unwrap() = Some(page("1760000700.000700", false));
+    world.restart();
+    world.ready();
+    let (ids, older, start) = world.until("the limited page", || Some(read(&world)).filter(|(ids, ..)| ids.iter().any(|id| id == "1760000700.000700")));
+    assert_eq!(ids, ["1760000310.000310", "1760000700.000700"], "the older message went, and Slack never gives it again");
+    assert!(!older, "there is nothing to ask Slack for");
+    assert!(!start, "the first message Slack still shows is not the first there was");
 }
 
 #[test]

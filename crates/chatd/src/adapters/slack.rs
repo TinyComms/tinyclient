@@ -54,6 +54,8 @@ pub(super) const SEND_PATIENCE: u64 = 5;
 const SEARCH_PATIENCE: Duration = Duration::from_secs(25);
 /// A history this adapter fetched itself this recently is not fetched again when opened.
 const FRESH: Duration = Duration::from_secs(60);
+/// So many drafts refused and it is not the drafts: Slack no longer takes them as we send them.
+const DRAFT_REFUSALS: u32 = 5;
 /// The wait before each conversation warmed after connecting: more than twice the 1.2 s that
 /// tier 3 (50 a minute) allows, plus up to half as much again so the calls are not in step.
 const WARM_GAP: Duration = Duration::from_millis(3000);
@@ -359,9 +361,11 @@ struct State {
     /// Last written custom emoji note values (`name` -> stored note value), so `emoji.list`
     /// skips unchanged entries instead of issuing thousands of redundant SQLite writes.
     emoji_cache: HashMap<String, String>,
-    /// Slack refused a draft's arguments: the next draft would be refused the same way, so none
-    /// is sent again until chatd restarts. Drafts stay on this device.
-    drafts_refused: bool,
+    /// Conversations whose draft Slack refused the arguments of, or was no longer offered. That
+    /// draft stays on this device until it is sent or cleared.
+    drafts_refused: HashSet<String>,
+    /// Drafts refused since chatd started. At [`DRAFT_REFUSALS`] no more are offered.
+    draft_refusals: u32,
 }
 
 /// Remote draft metadata tracked so subsequent edits call `drafts.update` and clears call `drafts.delete`.
@@ -1963,12 +1967,22 @@ impl Slack {
         // A huddle that was running before this connection says so on the page, read anyway.
         // Before the page is stored, so the row already lists it when the shell reads it again.
         self.rooms_read(channel, entries);
+        let more = history["has_more"] == true;
+        // A free workspace never gives what is older than its plan keeps, and says it is
+        // limited. What was stored before it went out of reach stays: it cannot be fetched again.
+        let withheld = !more && history["is_limited"] == true;
+        if withheld && matches!(bounds, Bounds::Newest | Bounds::Before(_)) {
+            self.ctx.history_withheld(channel);
+        }
         if matches!(bounds, Bounds::Newest) {
-            // A free workspace hides what is older than its plan keeps, and says it is limited.
-            self.ctx.newest_page(channel, &messages, history["has_more"] == true || history["is_limited"] == true)?;
+            if withheld {
+                self.ctx.newest_page_ends(channel, &messages);
+            } else {
+                self.ctx.newest_page(channel, &messages, more)?;
+            }
         }
         self.ctx.history(channel, &messages)?;
-        if let (Bounds::Before(ts), false, false) = (&bounds, history["has_more"] == true, history["is_limited"] == true) {
+        if let (Bounds::Before(ts), false, false) = (&bounds, more, withheld) {
             self.ctx.history_starts(channel, &messages, Some(ts));
         }
 
@@ -1988,7 +2002,6 @@ impl Slack {
                 }
             }
         }
-        let more = history["has_more"] == true;
         let start = first.filter(|_| more).unwrap_or("0");
         let (oldest, newest) = match bounds {
             Bounds::Newest => (start, LIVE),
@@ -3404,18 +3417,18 @@ impl Slack {
     fn sync_draft(&self, conversation_id: &str, text: &str) -> Result<(), Failure> {
         let now = crate::hub::now();
         self.state().local_draft_at.insert(conversation_id.to_owned(), now);
-        if self.state().drafts_refused {
-            return Ok(());
-        }
-        if text.trim().is_empty() {
-            let existing = self.state().drafts.remove(conversation_id);
-            if let Some(draft) = existing {
-                let updated = draft_ts(&draft.client_last_updated_ts);
-                let _ = self.api(
-                    "drafts.delete",
-                    &[("draft_id", draft.id.as_str()), ("client_last_updated_ts", updated.as_str())],
-                );
+        let cleared = text.trim().is_empty();
+        let refused = {
+            let mut state = self.state();
+            if cleared {
+                state.drafts_refused.remove(conversation_id);
+            } else if state.draft_refusals >= DRAFT_REFUSALS {
+                state.drafts_refused.insert(conversation_id.to_owned());
             }
+            state.drafts_refused.contains(conversation_id)
+        };
+        if cleared || refused {
+            self.delete_draft(conversation_id);
             return Ok(());
         }
         let blocks = draft_blocks_json(text);
@@ -3447,7 +3460,12 @@ impl Slack {
             ),
         };
         if matches!(&response, Err(Fault::Slack(error)) if error == "invalid_arguments") {
-            self.state().drafts_refused = true;
+            {
+                let mut state = self.state();
+                state.draft_refusals += 1;
+                state.drafts_refused.insert(conversation_id.to_owned());
+            }
+            self.delete_draft(conversation_id);
         }
         let body = response?;
         let returned = &body["draft"];
@@ -3469,6 +3487,23 @@ impl Slack {
             );
         }
         Ok(())
+    }
+
+    /// Deletes Slack's copy of a draft that was cleared, or that Slack will not take the newer
+    /// text of: read back after a restart, the older text would replace what was typed here.
+    fn delete_draft(&self, conversation_id: &str) {
+        let Some(draft) = self.state().drafts.remove(conversation_id) else {
+            return;
+        };
+        let updated = draft_ts(&draft.client_last_updated_ts);
+        let deleted = self.api(
+            "drafts.delete",
+            &[("draft_id", draft.id.as_str()), ("client_last_updated_ts", updated.as_str())],
+        );
+        // Not answered: Slack still has it, so the next edit tries again.
+        if matches!(deleted, Err(Fault::Limited(_) | Fault::Net(_))) {
+            self.state().drafts.insert(conversation_id.to_owned(), draft);
+        }
     }
 
     /// Live `draft_saved` socket event: updates or clears the conversation's draft.
@@ -3495,8 +3530,21 @@ impl Slack {
                 .map(|(conv, _)| conv.clone())
         });
         if let Some(conv_id) = conv_id {
-            self.state().drafts.remove(&conv_id);
-            self.ctx.draft(&conv_id, "")?;
+            self.remote_draft_gone(&conv_id)?;
+        }
+        Ok(())
+    }
+
+    /// Slack holds no draft for the conversation any more. One it refused lives only here, and
+    /// the deletion it tells of is this adapter's own (`delete_draft`).
+    fn remote_draft_gone(&self, conversation_id: &str) -> Result<(), Failure> {
+        let kept = {
+            let mut state = self.state();
+            state.drafts.remove(conversation_id);
+            state.drafts_refused.contains(conversation_id)
+        };
+        if !kept {
+            self.ctx.draft(conversation_id, "")?;
         }
         Ok(())
     }
@@ -3518,11 +3566,7 @@ impl Slack {
         let text = extract_draft_text(draft);
         let cleared = draft["is_deleted"] == true || draft["is_sent"] == true || text.trim().is_empty();
         if cleared {
-            self.state().drafts.remove(&conv_id);
-            if !stored.draft.is_empty() {
-                self.ctx.draft(&conv_id, "")?;
-            }
-            return Ok(());
+            return self.remote_draft_gone(&conv_id);
         }
         let (ts_str, remote_updated_at) = draft_updated_ts(draft);
         let local_at = self.state().local_draft_at.get(&conv_id).copied();

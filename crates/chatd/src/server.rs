@@ -1442,7 +1442,7 @@ impl Chat {
                     || (matches!(page, Page::Newest | Page::Around { .. })
                         && !found.messages.is_empty()
                         && !start
-                        && noted(crate::store::HISTORY_MORE).is_some());
+                        && noted(crate::store::HISTORY_MORE).is_some_and(|more| !more.is_empty()));
                 Response::Messages {
                     conversation,
                     messages: found.messages,
@@ -10792,5 +10792,47 @@ mod tests {
         assert!(!older(Page::Newest), "the first message there ever was");
         assert!(start(20), "nothing is older than the first message");
         assert!(!start(2), "a page that does not reach the first message");
+    }
+
+    #[test]
+    fn the_first_of_messages_sent_in_one_second_is_the_start_of_the_history() {
+        use crate::adapters;
+        use crate::server::Chat;
+        use crate::store::{ConversationRow, Store};
+        use protocol::{AccountKey, ConversationKind, Message, Network};
+
+        let chat = Chat::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let account = AccountKey { network: Network::Discord, account: "second-acct".into() };
+        let (_adapter, ctx, _inbox) = adapters::local(account, chat.hub.clone());
+        ctx.conversation(&ConversationRow::new("c1", ConversationKind::Direct, "Ada")).unwrap();
+        // Newest first, as most networks send a page.
+        let page: Vec<Message> = (1..=3).rev().map(|n| Message::plain(&n.to_string(), "ada", "hello", 100, false)).collect();
+        ctx.newest_page("c1", &page, false).unwrap();
+        assert_eq!(ctx.note(&format!("{}c1", crate::store::HISTORY_START)).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_page_the_cache_already_holds_still_says_there_is_more() {
+        use crate::adapters;
+        use crate::server::Chat;
+        use crate::store::{ConversationRow, Store};
+        use protocol::{AccountKey, Change, ConversationKind, Message, Network};
+        use std::time::Duration;
+
+        let chat = Chat::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let account = AccountKey { network: Network::Discord, account: "same-acct".into() };
+        let (_adapter, ctx, _inbox) = adapters::local(account, chat.hub.clone());
+        ctx.conversation(&ConversationRow::new("c1", ConversationKind::Direct, "Ada")).unwrap();
+        let page: Vec<Message> = (1..=3).map(|n| Message::plain(&n.to_string(), "ada", "hello", 100 + n, false)).collect();
+        ctx.history("c1", &page).unwrap();
+        let told = || {
+            let since = chat.hub.seq();
+            ctx.newest_page("c1", &page, true).unwrap();
+            ctx.history("c1", &page).unwrap();
+            let (_, _, changes) = chat.hub.wait(since, Duration::ZERO);
+            changes.iter().any(|change| matches!(change, Change::Messages { .. }))
+        };
+        assert!(told(), "the open conversation is read again, now with more above it");
+        assert!(!told(), "the same page twice says nothing new");
     }
 }
