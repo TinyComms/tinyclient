@@ -75,14 +75,14 @@ fi
 
 # 4. Open the first conversation: option-down is the list's "next row", which opens it. Opening
 #    it reads it, so its unread badge clears in chatd.
-UNREAD_BEFORE=$(grep -E "^\S+\s+showcase\s+[0-9]" "$E2E_OUT/inbox.txt" | head -1)
+unread_titles() { awk 'substr($0, 35, 3) + 0 > 0 { print substr($0, 1, 33) }' "$1" | sort; }
 OUT=$(helper key --pid "$APP" --combo alt-down)
 OPENED=false
 if echo "$OUT" | grep -q '^ok'; then
     for _ in $(seq 1 30); do
         sleep 0.3
         text >"$E2E_OUT/inbox-after.txt"
-        if [ -n "$UNREAD_BEFORE" ] && ! grep -E "^\S+\s+showcase\s+[0-9]" "$E2E_OUT/inbox-after.txt" >/dev/null; then OPENED=true; break; fi
+        if [ -n "$(comm -23 <(unread_titles "$E2E_OUT/inbox.txt") <(unread_titles "$E2E_OUT/inbox-after.txt"))" ]; then OPENED=true; break; fi
     done
 else
     echo "key: $OUT" >> "$E2E_OUT/driver-notes.txt"
