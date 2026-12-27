@@ -357,7 +357,7 @@ impl SettingsWindow {
         let modal = self.confirm.clone().map(|confirm| self.modal(&confirm, window, cx));
         let menu = self.anchored_menu(window, cx);
         let toast = self.copied.filter(|at| at.elapsed() < std::time::Duration::from_secs(4)).map(|_| {
-            div().absolute().bottom(px(tokens::safe_bottom() + 16.)).left_0().right_0().flex().justify_center().child(
+            div().absolute().bottom(px(tokens::safe_bottom().max(tokens::keyboard()) + 16.)).left_0().right_0().flex().justify_center().child(
                 crate::gui::components::toast(Some(("icons/check.svg", theme::text_soft())), "Copied").w(px(200.)),
             )
         });

@@ -449,7 +449,7 @@ impl Shell {
     /// Back on a phone, one step: the switcher, a menu, the right pane's page, the conversation,
     /// then up out of a Space or a drilled list. False at the home's root, where the
     /// platform's own back leaves the app.
-    pub(in crate::gui) fn phone_back(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
+    pub(in crate::gui) fn phone_back(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if self.dismiss_phone_share(cx) {
             return true;
@@ -462,6 +462,10 @@ impl Shell {
         }
         // The call screen first: its sheet, its people page, then down to the bar.
         if self.call_phone_back(cx) {
+            return true;
+        }
+        // A dialog is over everything below: back closes it, not the page under it or the app.
+        if self.close_dialog(window.as_deref_mut(), cx) {
             return true;
         }
         if self.sidebar_state.switcher.is_some() {

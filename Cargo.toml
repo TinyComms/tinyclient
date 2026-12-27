@@ -130,4 +130,11 @@ gpui_ce_macos = { path = "vendor/gpui_ce_macos" }
 # follows the logical font size. Drop this when a gpui_ce_windows release makes the subpixel
 # atlas BGRA, takes the plane fonts and Segoe UI Variable, and turns on optical sizing.
 gpui_ce_windows = { path = "vendor/gpui_ce_windows" }
+# grammers-mtproto 0.10.0 with two fixes, each marked "tinyclient patch". In `correct_time_offset`:
+# when Telegram said our clock was ahead, the offset was corrected but new message IDs still counted
+# up from the last wrong one, so every retry was refused too and Telegram never connected on a
+# computer whose clock was fast (Windows after a Linux boot is hours out). In `Message::deserialize`:
+# a received message over 1,044,448 bytes was an assert, so a full 1 MB file piece that came in a
+# container panicked the connection. Drop this when a grammers-mtproto release does both.
+grammers-mtproto = { path = "vendor/grammers-mtproto" }
 curve25519-dalek = { git = "https://github.com/signalapp/curve25519-dalek", tag = "signal-curve25519-4.1.3" }

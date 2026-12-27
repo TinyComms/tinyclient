@@ -771,6 +771,12 @@ impl SettingsWindow {
                 self.read_tiny_names(cx);
                 self.tg_default_ttl_requested.clear();
                 self.tg_folders_requested.clear();
+                // One that failed said "Loading…" until Settings was closed; coming back asks again.
+                self.tg_sessions_requested.clear();
+                self.tg_notify_requested.clear();
+                self.tg_privacy_requested.clear();
+                self.tg_download_requested.clear();
+                self.discord_privacy_requested.clear();
             }
             _ => {}
         }

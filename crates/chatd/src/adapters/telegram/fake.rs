@@ -269,6 +269,12 @@ fn crowd() -> i64 {
     std::env::var("TINYCLIENT_TELEGRAM_MANY").ok().and_then(|many| many.parse().ok()).unwrap_or(0)
 }
 
+/// While `telegram.unanswered` is in the data directory, no request is answered, in the words the
+/// real wire uses. The lab's way to keep an account reconnecting.
+fn unanswered() -> bool {
+    protocol::support_dir().join("telegram.unanswered").exists()
+}
+
 /// The tests say which asks may be held at the wire until they steer them through.
 fn held_at_wire(name: &str) -> bool {
     std::env::var(name).is_ok_and(|held| held == "1")
@@ -9856,6 +9862,9 @@ fn held_media(media: &tl::enums::InputMedia, id: i32) -> (String, tl::enums::Mes
 
 impl Wire for Fake {
     fn invoke(&self, _dc: Option<i32>, body: Vec<u8>) -> Result<Vec<u8>, Fault> {
+        if unanswered() {
+            return Err(Fault::Net("Telegram request timed out".to_owned()));
+        }
         let answer = self.world.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).handle(&body, &self.events);
         // An answer the test holds sleeps here, with the world's lock left open so the test
         // can steer and read the calls meanwhile.

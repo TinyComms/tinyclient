@@ -2665,12 +2665,15 @@ impl Context {
     }
 
     fn reconnect_pause(&self, time: Duration, generation: u64) -> ReconnectWait {
+        let (wall, mono) = (std::time::SystemTime::now(), Instant::now());
         let waiting = lock(&self.stop.waiting);
         drop(self.stop.wake.wait_timeout_while(waiting, time, |_| {
             !self.stopped() && self.stop.recovery.load(Ordering::Relaxed) == generation
         }));
         if self.stopped() { ReconnectWait::Stopped }
         else if self.stop.recovery.load(Ordering::Relaxed) != generation { ReconnectWait::Recovered }
+        // The wall clock was set meanwhile (time sync fixed a wrong clock): what it refused may work now.
+        else if clock_jumped(wall.elapsed().ok(), mono.elapsed()) { ReconnectWait::Recovered }
         else { ReconnectWait::Elapsed }
     }
 
@@ -4255,6 +4258,11 @@ impl Adapter {
         let _ = self.commands.send(command);
     }
 
+    /// The user asked to try now: a reconnect wait ends as a network change ends it.
+    pub fn retry_now(&self) {
+        recovery::hint(&self.stop);
+    }
+
     /// The adapter's inbox, for a thread that asks on its own (the media cache).
     pub fn sender(&self) -> Sender<Command> {
         self.commands.clone()
@@ -4341,6 +4349,8 @@ fn keep_connected(ctx: &Context, connect: impl FnMut() -> Failure) {
 fn keep_connected_with_backoff(ctx: &Context, mut connect: impl FnMut() -> Failure, mut pause: Duration) {
     let mut drops = Drops::default();
     let mut attempt = 0u64;
+    let mut unheld = 0u32;
+    let mut reason = String::new();
     while !ctx.stopped() {
         let generation = ctx.stop.recovery.load(Ordering::Relaxed);
         let began = Instant::now();
@@ -4374,6 +4384,14 @@ fn keep_connected_with_backoff(ctx: &Context, mut connect: impl FnMut() -> Failu
             }
             Failure::Dropped(why) => {
                 tracing::warn!("chatd: {}: {}", ctx.account.network.label(), net::redact(&why));
+                let held = began.elapsed() > Duration::from_secs(60);
+                unheld = if held { 0 } else { unheld.saturating_add(1) };
+                // A few tries that never held: say why, rather than "reconnecting" for hours.
+                if unheld >= STILL_FAILING {
+                    reason = still_failing(ctx.account.network.label(), &why);
+                } else {
+                    reason.clear();
+                }
             }
         }
         // A connection that held for a while earns a quick retry, unless it has been dropping
@@ -4388,7 +4406,7 @@ fn keep_connected_with_backoff(ctx: &Context, mut connect: impl FnMut() -> Failu
             "reconnect scheduled"
         );
         ctx.hub.forget_live(&ctx.account);
-        ctx.hub.set_offline(&ctx.account, pause <= RECONNECTING);
+        ctx.hub.set_offline(&ctx.account, pause <= RECONNECTING, &reason);
         // Not on the second: many clients retrying in step is what a network watches for.
         let jitter = pause.mul_f64(0.25 * f64::from(now().unsigned_abs() as u32 % 1000) / 1000.);
         match ctx.reconnect_pause(pause + jitter, generation) {
@@ -4399,7 +4417,7 @@ fn keep_connected_with_backoff(ctx: &Context, mut connect: impl FnMut() -> Failu
                 // the remote service is reachable. Failures still back off.
                 drops = Drops::default();
                 pause = Duration::from_secs(1);
-                ctx.hub.set_offline(&ctx.account, true);
+                ctx.hub.set_offline(&ctx.account, true, &reason);
                 tracing::warn!("chatd: {}: network changed or system resumed; retrying connection", ctx.account.network.label());
                 // Consume bursts on the next iteration and never attempt more
                 // often than once per second, even if hints keep arriving.
@@ -4411,6 +4429,24 @@ fn keep_connected_with_backoff(ctx: &Context, mut connect: impl FnMut() -> Failu
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReconnectWait { Elapsed, Recovered, Stopped }
+
+/// The wall clock moved more than a minute against the monotonic one, or went backwards.
+fn clock_jumped(wall: Option<Duration>, mono: Duration) -> bool {
+    wall.is_none_or(|wall| wall.abs_diff(mono) > Duration::from_secs(60))
+}
+
+/// Attempts in a row that never held before the window is told why.
+const STILL_FAILING: u32 = 4;
+
+/// Plain words for a connection that keeps failing. A request that times out is most often a
+/// wrong clock (a dual-boot PC hours off): Telegram drops requests stamped too far from its time.
+fn still_failing(network: &str, why: &str) -> String {
+    if why.to_ascii_lowercase().contains("timed out") {
+        format!("{network} isn't answering. Check this computer's date and time, and its connection.")
+    } else {
+        format!("Can't reach {network}: {}", net::redact(why))
+    }
+}
 
 /// A retry this close is "reconnecting"; one further off is plain offline.
 const RECONNECTING: Duration = Duration::from_secs(30);
@@ -5094,6 +5130,22 @@ pub(crate) fn local(account: AccountKey, hub: Arc<Hub>) -> (Adapter, Context, Re
 mod tests {
     use super::*;
     use crate::store::Store;
+
+    #[test]
+    fn a_clock_set_hours_back_counts_as_a_reason_to_retry_and_a_steady_one_does_not() {
+        let ten = Duration::from_secs(10);
+        assert!(!clock_jumped(Some(ten), ten));
+        assert!(!clock_jumped(Some(Duration::from_secs(40)), ten), "drift and sleep slop are not a jump");
+        assert!(clock_jumped(None, ten), "the wall clock went backwards (5 h fast, then fixed)");
+        assert!(clock_jumped(Some(Duration::from_secs(5 * 3600)), ten), "set forward");
+    }
+
+    #[test]
+    fn a_connection_that_keeps_timing_out_points_at_the_clock_and_others_say_what_failed() {
+        let timeout = still_failing("Telegram", "Telegram request timed out");
+        assert!(timeout.starts_with("Telegram isn't answering") && timeout.contains("date and time"), "{timeout}");
+        assert!(still_failing("Slack", "connection refused").starts_with("Can't reach Slack: connection refused"));
+    }
 
     #[test]
     fn recovery_interrupts_a_fifteen_minute_reconnect_wait_without_rapid_attempts() {

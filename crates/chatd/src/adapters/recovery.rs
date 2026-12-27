@@ -5,12 +5,9 @@
 //! machine resumes. macOS has no watcher yet and keeps the timed reconnect.
 
 use super::Halt;
-#[cfg(any(target_os = "linux", windows, test))]
 use crate::hub::lock;
-#[cfg(any(target_os = "linux", windows, test))]
 use std::sync::atomic::Ordering;
 
-#[cfg(any(target_os = "linux", windows, test))]
 pub(super) fn hint(stop: &Halt) {
     // Share the waiter's mutex so a notification cannot fall between checking
     // the generation and entering the condvar wait.

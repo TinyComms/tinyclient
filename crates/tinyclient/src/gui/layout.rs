@@ -529,18 +529,13 @@ impl Shell {
         }
     }
 
-    /// Closes the top layer: top-level modals, switcher, menu, floating sidebar, right pane.
-    /// False when there was none, so the key can mean something else.
-    pub(super) fn close_top(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // On a phone Escape is back: one pushed page, sheet or switcher at a time.
-        if super::phone::active() {
-            return self.phone_back(Some(window), cx);
-        }
+    /// Closes the dialog over the whole window, on a desktop or a phone. False when there is none.
+    pub(super) fn close_dialog(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
         if self.story_state.viewer.is_some() {
             self.close_story_viewer(cx);
             return true;
         }
-        if self.meeting_form.is_some() {
+        if let Some(window) = window.filter(|_| self.meeting_form.is_some()) {
             self.close_meeting(window, cx);
             return true;
         }
@@ -548,15 +543,21 @@ impl Shell {
             self.close_discord_settings(cx);
             return true;
         }
-        if self.discord_admin.modal.take().is_some() {
+        if self.discord_admin.modal.take().is_some() || self.layout_state.link_ask.take().is_some() {
             cx.notify();
             return true;
         }
-        if self.layout_state.link_ask.take().is_some() {
-            cx.notify();
-            return true;
+        self.close_sidebar_modal(cx)
+    }
+
+    /// Closes the top layer: top-level modals, switcher, menu, floating sidebar, right pane.
+    /// False when there was none, so the key can mean something else.
+    pub(super) fn close_top(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // On a phone Escape is back: one pushed page, sheet or switcher at a time.
+        if super::phone::active() {
+            return self.phone_back(Some(window), cx);
         }
-        if self.close_sidebar_modal(cx) {
+        if self.close_dialog(Some(window), cx) {
             return true;
         }
         if self.sidebar_state.switcher.is_some() {
@@ -2501,7 +2502,10 @@ impl Render for Shell {
             let root = root.child(screen);
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let root = root.children(self.phone_share_layer(window, cx));
-            let root = self.mount_shared_modals(root, window, cx);
+            // The keyboard's padding on the root does not move absolute layers: a dialog is centred
+            // in what the keyboard leaves, or its field and button are under it.
+            let above_keyboard = div().absolute().top_0().left_0().right_0().bottom(px(keyboard));
+            let root = root.child(self.mount_shared_modals(above_keyboard, window, cx));
             return root
                 .children(self.telegram_call_modal(window, cx))
                 .children(self.meeting_layer(window, cx))
@@ -3152,8 +3156,8 @@ impl Shell {
         if crash.is_none() && toast.is_none() && update.is_none() {
             return None;
         }
-        // On a phone the toast clears the home indicator.
-        let bottom = 16. + if super::phone::active() { super::phone::tokens::safe_bottom() } else { 0. };
+        // On a phone the toast clears the home indicator, or the keyboard while it is up.
+        let bottom = 16. + if super::phone::active() { super::phone::tokens::safe_bottom().max(super::phone::tokens::keyboard()) } else { 0. };
         let stack = div()
             .absolute()
             .right(px(16.))

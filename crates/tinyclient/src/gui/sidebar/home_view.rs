@@ -1522,6 +1522,12 @@ impl Shell {
             }
             (_, Some(Drill::Discover)) => ("icons/search.svg", "No public servers".into(), "Search finds servers Discord lists as public.".into()),
             (Some(Network::Discord), None) if state.home_unread => ("icons/check.svg", "Nothing unread".into(), String::new()),
+            // Not "no chats": the account is down, and this list has not been read from it.
+            (Some(network), None) if state.home.folder.is_none()
+                && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.accounts.iter().any(|account| account.key.network == *network && account.link == protocol::Link::Offline)) =>
+            {
+                ("icons/message-circle.svg", format!("Connecting to {}…", network.label()), "Your chats show up here once it's connected.".into())
+            }
             (Some(Network::Discord), None) => ("icons/hash.svg", "No servers yet".into(), "Servers you join in Discord show up here.".into()),
             (Some(Network::Telegram), None) => match state.home.folder.as_ref().and_then(|id| state.home.folders.iter().find(|f| &f.key.id == id)) {
                 Some(folder) => ("icons/list.svg", format!("Nothing in {}", folder.name), "Chats you add to this folder in Telegram show up here.".into()),

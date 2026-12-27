@@ -4532,6 +4532,12 @@ impl Chat {
         }
         match request {
             Request::Ping => Response::Pong,
+            Request::Reconnect { account } => {
+                if let Some(adapter) = lock(&self.adapters).get(&account) {
+                    adapter.retry_now();
+                }
+                Response::Ok
+            }
             Request::Status => self.status(),
             Request::Wait { since } => {
                 let (seq, reset, changes) = self.hub.wait(since, WAIT);

@@ -70,12 +70,15 @@ fn launch_invite(args: &[String]) -> Option<String> {
 
 /// The shell without a window: the same states, as lines.
 fn print_status() -> io::Result<()> {
-    let (networks, media, call) = match ask(&Request::Status)? {
-        Response::Status { networks, media, call, .. } => (networks, media, call),
+    let (networks, accounts, media, call) = match ask(&Request::Status)? {
+        Response::Status { networks, accounts, media, call, .. } => (networks, accounts, media, call),
         other => return Err(unexpected(other)),
     };
     for net in networks {
         println!("{:?} {:?}", net.network, net.link);
+    }
+    for account in accounts.iter().filter(|account| !account.detail.is_empty()) {
+        println!("{:?} {}: {}", account.key.network, account.name, account.detail);
     }
     println!("media {media:?}");
     if let Some(call) = call {

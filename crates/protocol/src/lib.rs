@@ -1678,6 +1678,10 @@ pub struct TranslatedMessage {
 pub enum Request {
     Ping,
     Status,
+    /// Ends an offline account's wait before its next connect attempt. Ok when no adapter runs.
+    Reconnect {
+        account: AccountKey,
+    },
     /// Answers with `Changes` once anything has changed since `since`, or after a while with none.
     /// This is how the shell hears about everything without polling. Start from `Status.seq`.
     Wait {

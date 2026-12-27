@@ -446,9 +446,10 @@ impl Hub {
     }
 
     /// The connection dropped. `retrying` says the next attempt is seconds away, which the shell
-    /// words differently from an account that is simply down.
-    pub fn set_offline(&self, account: &AccountKey, retrying: bool) {
-        self.set_linked(account, Link::Offline, "", retrying, false);
+    /// words differently from an account that is simply down. `why` is empty, or plain words for
+    /// a connection that keeps failing.
+    pub fn set_offline(&self, account: &AccountKey, retrying: bool, why: &str) {
+        self.set_linked(account, Link::Offline, why, retrying, false);
     }
 
     /// Told once when an account becomes connected, after [`Self::changed`]. The links lock is

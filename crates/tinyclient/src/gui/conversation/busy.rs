@@ -32,6 +32,8 @@ pub enum Surface {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Loading,
+    /// Still waiting after [`GIVE_UP`]: not known to be empty.
+    Slow,
     Empty,
     Background,
 }
@@ -58,6 +60,8 @@ pub fn mark(status: Status) -> Stateful<Div> {
     }
     let (words, symbol) = if status == Status::Empty {
         ("No messages to show", glyph("icons/message-square.svg", 16., theme::text_faint()).into_any_element())
+    } else if status == Status::Slow {
+        ("Messages are taking a while to load", glyph("icons/message-square.svg", 16., theme::text_faint()).into_any_element())
     } else {
         let arc = icon(Icon::Loader, 16., theme::text_soft());
         let arc = if still {
@@ -113,7 +117,7 @@ impl Busy {
             let elapsed = now.saturating_duration_since(self.since.unwrap_or(now));
             let limit = if waiting { GIVE_UP } else { BACKFILL };
             if elapsed >= limit {
-                return Presentation { status: Some(Status::Empty), wake: None };
+                return Presentation { status: Some(if waiting { Status::Slow } else { Status::Empty }), wake: None };
             }
             return Presentation {
                 status: verdict.visible.then_some(Status::Loading),
@@ -193,6 +197,9 @@ mod tests {
 
         busy.present(Surface::Blank, true, at(start, 5000));
         assert_eq!(busy.present(Surface::Blank, true, at(start, 5500)).status, Some(Status::Loading));
+        let mut slow = Busy::default();
+        slow.present(Surface::Blank, true, start);
+        assert_eq!(slow.present(Surface::Blank, true, at(start, 15_000)).status, Some(Status::Slow), "a request still out does not say the chat is empty");
         assert_eq!(busy.present(Surface::History, true, at(start, 5510)).status, None);
         assert_eq!(busy.present(Surface::History, true, at(start, 6010)).status, Some(Status::Background));
         assert_eq!(busy.present(Surface::Hidden, false, at(start, 6020)).status, None);
