@@ -1,7 +1,7 @@
 //! Community custom emoji and stickers (`GET/POST/PATCH/DELETE /v1/emoji`), shown under Server
 //! Settings to members with `manage_server` on a server that lists `custom_emoji` or `stickers`.
 
-use super::kit::{self, cell, table_head, table_row};
+use super::kit::{self, cell, columns, table_head, table_row};
 use super::page_head;
 use crate::client::ask;
 use crate::gui::components::{button, button_with_icon, segment, segmented, ButtonKind};
@@ -282,11 +282,11 @@ pub(in crate::gui::tiny) fn emoji(shell: &Shell, facts: &Facts, window: &mut Win
             let id_delete = item.id.clone();
             let shown_name = if item.kind == "sticker" { item.name.clone() } else { format!(":{}:", item.name) };
             list = list.child(
-                table_row(("tiny-emoji-row", ix), false)
-                    .when(ix + 1 == draft.items.len(), |row| row.border_b_0())
-                    .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(shown_name))
-                    .child(cell(90., item.kind.clone(), theme::text_soft()))
-                    .child(
+                columns(
+                    table_row(("tiny-emoji-row", ix), false).when(ix + 1 == draft.items.len(), |row| row.border_b_0()),
+                    div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(shown_name),
+                    vec![cell(90., item.kind.clone(), theme::text_soft())],
+                    Some(
                         div()
                             .flex_none()
                             .w(px(160.))
@@ -303,6 +303,7 @@ pub(in crate::gui::tiny) fn emoji(shell: &Shell, facts: &Facts, window: &mut Win
                             })))
                             .child(button(("tiny-emoji-del", ix), ButtonKind::Danger, "Delete").on_click(cx.listener(move |this, _, _, cx| this.tiny_emoji_delete(id_delete.clone(), cx)))),
                     ),
+                ),
             );
         }
     }
@@ -313,7 +314,7 @@ pub(in crate::gui::tiny) fn emoji(shell: &Shell, facts: &Facts, window: &mut Win
         .flex()
         .flex_col()
         .gap(px(20.))
-        .child(page_head("Emoji & stickers", "Custom emoji and stickers available to every member of this server."))
+        .child(page_head("Custom emoji and stickers available to every member of this server."))
         .child(form)
         .child(list)
         .into_any_element()

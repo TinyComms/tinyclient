@@ -222,7 +222,7 @@ def run(data):
             step("Desktop minimum applies to the requested 400 by 800 frame",
                  0.68 < listed.width / listed.height < 0.82, "00-list.bmp")
             # The seeded server home has one unread mention in #general.
-            click(pid, listed, (235, 512))
+            click(pid, listed, (235, 473))
             channel = settled("01-channel")
             step("Open a Tiny channel in the narrow desktop layout", bool(channel)
                  and channel.changed(listed) > 0.05, "01-channel.bmp")

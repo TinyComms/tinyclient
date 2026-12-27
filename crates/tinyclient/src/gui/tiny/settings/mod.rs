@@ -44,7 +44,7 @@ use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, Entity, SharedString, Window};
 
 pub(in crate::gui) use bans::banned_name;
-pub(in crate::gui::tiny) use audit::{collapse as audit_collapse, icon as audit_icon, sentence as audit_sentence};
+pub(in crate::gui::tiny) use audit::{collapse as audit_collapse, icon as audit_icon, marked as audit_marked};
 #[cfg(feature = "gui-shot")]
 pub(in crate::gui) use channels::Sel;
 pub(in crate::gui) use danger::confirmed;
@@ -324,13 +324,8 @@ impl Fields {
 }
 
 /// A page's title and the sentence under it.
-pub(in crate::gui::tiny) fn page_head(title: &'static str, about: &'static str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(div().type_headline().text_color(theme::text()).child(title))
-        .when(!about.is_empty(), |head| head.child(div().whitespace_normal().type_ui().text_color(theme::text_soft()).child(about)))
+pub(in crate::gui::tiny) fn page_head(about: &'static str) -> Div {
+    div().whitespace_normal().type_ui().text_color(theme::text_soft()).child(about)
 }
 
 /// A labelled section of a page.
@@ -516,8 +511,13 @@ impl Shell {
         let Some(page) = self.tiny_state.settings.as_ref().map(|overlay| overlay.page) else {
             return;
         };
+        let early = self.tiny_state.kept;
         if let Some(overlay) = self.tiny_state.settings.as_mut() {
-            overlay.error = None;
+            overlay.error = early.then(|| "Still reading this server. Try again in a moment.".to_owned());
+        }
+        if early {
+            cx.notify();
+            return;
         }
         match page {
             Page::Overview => self.tiny_overview_save(cx),
@@ -817,7 +817,7 @@ impl Shell {
                     .into_any_element()
             };
             return div().flex().flex_col().items_start().gap(px(12.))
-                .child(page_head(shown.label(), "This list couldn't be refreshed."))
+                .child(page_head("This list couldn't be refreshed."))
                 .child(retry)
                 .into_any_element();
         }
@@ -957,7 +957,7 @@ mod tests {
 
     fn shown(community: &TinyCommunity) -> Vec<&'static str> {
         let account = AccountKey { network: Network::Tiny, account: "me".into() };
-        let facts = Facts { community, account: &account, may: model::may(community), live: true, me: "me", mine: None, audio: false, name: String::new() };
+        let facts = Facts { community, account: &account, may: model::may(community), live: true, me: "me", mine: None, audio: false, name: String::new(), space_icon: None };
         Page::permitted(&facts).map(Page::label).collect()
     }
 

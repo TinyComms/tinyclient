@@ -23,6 +23,7 @@ pub(super) mod feed;
 mod home;
 mod layer;
 mod loading;
+mod look;
 pub(in crate::gui) mod members;
 mod menus;
 mod messages;
@@ -30,6 +31,7 @@ mod modals;
 pub(super) mod model;
 pub(in crate::gui) mod pane;
 pub(super) mod panel;
+mod said;
 pub(super) mod settings;
 mod setup;
 mod share;
@@ -46,6 +48,9 @@ use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// How long the pointer rests on someone before their card shows.
+const CARD_REST: Duration = Duration::from_millis(280);
 
 /// Shown when the server's token cannot be wrapped with this server's address.
 const UNMADE: &str = "The invite could not be made into a code.";
@@ -233,6 +238,9 @@ pub struct State {
     reads: PageReads,
     retry_count: u8,
     pub(crate) community: Option<TinyCommunity>,
+    /// `community` is chatd's kept copy: the server has not answered yet. What changes the server
+    /// waits, as a role list built on an old page would undo what others did since.
+    kept: bool,
     error: Option<String>,
     busy: bool,
     /// The action whose buttons stay quiet until a read started after it returns. Any such read
@@ -294,8 +302,12 @@ pub struct State {
     sub_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     modal: Option<Modal>,
     modal_error: Option<String>,
-    /// The member list's hover card: whose, and how far down the window the row is.
-    pub(in crate::gui) card: Option<(String, f32)>,
+    /// The hover card: whose, and what the pointer rests on.
+    pub(in crate::gui) card: Option<(String, layer::Near)>,
+    /// The card about to show, and when the last one went: the first waits for the pointer to
+    /// rest, the next person's is there at once.
+    card_wait: Option<(String, Task<()>)>,
+    card_left: Option<Instant>,
     invite: InviteDraft,
     ban_days: Option<u32>,
     copied: bool,
@@ -332,7 +344,7 @@ pub struct State {
     e2ee_status: Option<(AccountKey, protocol::E2eeStatus)>,
 
     /// Server Settings, while open.
-    settings: Option<settings::Overlay>,
+    pub(in crate::gui) settings: Option<settings::Overlay>,
     settings_fields: settings::Fields,
     /// First-run setup, for owners, and the form Server Settings › Privacy shares with it.
     setup: setup::State,
@@ -347,7 +359,7 @@ impl State {
         let topic_input = cx.new(|cx| TextInput::new("Topic (optional)", cx));
         let label_input = cx.new(|cx| TextInput::new("Who it's for (optional)", cx));
         let reason_input = cx.new(|cx| TextInput::new("Reason (optional, goes in the audit log)", cx));
-        let search_input = cx.new(|cx| TextInput::new("Search DMs & members", cx));
+        let search_input = cx.new(|cx| TextInput::new("Find someone", cx));
         let find_input = cx.new(|cx| TextInput::new("Find", cx));
         let new_direct_input = cx.new(|cx| TextInput::new("Search members", cx));
         for input in [&name_input, &topic_input] {
@@ -391,6 +403,7 @@ impl State {
             reads: PageReads::default(),
             retry_count: 0,
             community: None,
+            kept: false,
             error: None,
             busy: false,
             clears_busy: None,
@@ -428,6 +441,8 @@ impl State {
             modal: None,
             modal_error: None,
             card: None,
+            card_wait: None,
+            card_left: None,
             invite: InviteDraft::default(),
             ban_days: Some(7),
             copied: false,
@@ -462,6 +477,7 @@ impl State {
         self.reads = PageReads::default();
         self.retry_count = 0;
         self.community = None;
+        self.kept = false;
         self.error = None;
         self.channel = None;
         self.phone_tab = pane::PhoneTab::default();
@@ -475,9 +491,15 @@ impl State {
         self.modal = None;
         self.modal_error = None;
         self.card = None;
+        self.card_wait = None;
         self.settings = None;
         self.setup = setup::State::default();
         self.passkeys = settings::Passkeys::default();
+    }
+
+    /// Nothing that changes the server can be sent now.
+    pub(super) fn quiet(&self) -> bool {
+        self.busy || self.kept
     }
 
     pub(super) fn members_open(&self) -> bool {
@@ -507,6 +529,12 @@ fn preferred_tiny(accounts: &[(AccountKey, Link)], current: Option<&AccountKey>)
         .find(|(key, link)| key.network == Network::Tiny && *link == Link::Connected)
         .or_else(|| accounts.iter().find(|(key, link)| signed_in(key, *link)))
         .map(|(key, _)| key.clone())
+}
+
+/// chatd's kept copy of `asked`'s page is drawn only while that server is still the one on show
+/// and has no page: a page already there is as new, or the server's own.
+fn kept_page_fits(shown: Option<&AccountKey>, asked: &AccountKey, has_page: bool) -> bool {
+    shown == Some(asked) && !has_page
 }
 
 /// An explicit server selection preserves a conversation only on the chosen server.
@@ -563,6 +591,8 @@ pub(in crate::gui) struct Page<'a> {
     /// The server's audio is up: a join is a call with sound.
     pub audio: bool,
     pub name: String,
+    /// The server's picture as its network's list has it, for a server that sends none here.
+    pub space_icon: Option<std::path::PathBuf>,
 }
 
 impl Page<'_> {
@@ -575,7 +605,7 @@ impl Page<'_> {
     }
 
     pub fn icon(&self) -> Option<std::path::PathBuf> {
-        self.community.server.as_ref().map(|server| server.icon_path.clone()).filter(|path| !path.is_empty()).map(std::path::PathBuf::from)
+        self.community.server.as_ref().map(|server| server.icon_path.clone()).filter(|path| !path.is_empty()).map(std::path::PathBuf::from).or_else(|| self.space_icon.clone())
     }
 
     /// Their picture on disk, once chatd has fetched it.
@@ -625,7 +655,7 @@ impl Shell {
         }
         let account = open.key.account();
         if self.tiny_state.account.as_ref() == Some(&account)
-            && (self.tiny_state.community.is_some() || self.tiny_state.reads.active || self.tiny_state.error.is_some()) {
+            && ((self.tiny_state.community.is_some() && !self.tiny_state.kept) || self.tiny_state.reads.active || self.tiny_state.error.is_some()) {
             return;
         }
         self.fetch(account, None, cx);
@@ -684,7 +714,7 @@ impl Shell {
 
     /// Remembers which server the page shows. When the page is up, it loads that server now.
     pub(in crate::gui) fn prefer_tiny(&mut self, account: AccountKey, cx: &mut Context<Self>) {
-        if self.tiny_state.account.as_ref() == Some(&account) && (self.tiny_state.community.is_some() || self.tiny_state.reads.active) {
+        if self.tiny_state.account.as_ref() == Some(&account) && ((self.tiny_state.community.is_some() && !self.tiny_state.kept) || self.tiny_state.reads.active) {
             return;
         }
         let showing = matches!(self.sidebar_state.mode, Mode::Network(Network::Tiny)) && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.open.is_none());
@@ -783,6 +813,7 @@ impl Shell {
             mine,
             audio: community.media == "up",
             name: model::server_name(community, &account_name),
+            space_icon: self.spaces.iter().find(|space| space.key.id == "server" && space.key.account() == *account).and_then(|space| self.media_path(&space.key, space.icon.as_ref())),
         })
     }
 
@@ -809,7 +840,18 @@ impl Shell {
         }
         self.tiny_state.load_epoch += 1;
         let epoch = self.tiny_state.load_epoch;
-        self.off_thread(cx, move || ask(&Request::TinyCommunity { account }), move |this, answer, cx| {
+        if self.tiny_state.community.is_none() {
+            let asked = account.clone();
+            let request = Request::TinyCommunity { account: account.clone(), cached: true };
+            self.off_thread(cx, move || ask(&request), move |this, answer, cx| {
+                if let Ok(Response::TinyCommunity { community }) = answer {
+                    if kept_page_fits(this.tiny_state.account.as_ref(), &asked, this.tiny_state.community.is_some()) {
+                        this.tiny_kept_loaded(community, cx);
+                    }
+                }
+            });
+        }
+        self.off_thread(cx, move || ask(&Request::TinyCommunity { account, cached: false }), move |this, answer, cx| {
             if this.tiny_state.load_epoch != epoch {
                 return;
             }
@@ -850,6 +892,25 @@ impl Shell {
             }
             cx.notify();
         });
+    }
+
+    /// chatd's kept copy, drawn until the server answers. It only draws: what a first page starts
+    /// (setup, settings, a room link, a call warmed) waits for the server's own.
+    fn tiny_kept_loaded(&mut self, community: TinyCommunity, cx: &mut Context<Self>) {
+        if let Some(account) = self.tiny_state.account.as_ref() {
+            self.people_state.hub().learn_tiny_pictures(account, &community.members);
+        }
+        self.tiny_state.community = Some(community);
+        self.tiny_state.kept = true;
+        self.tiny_clear_find(cx);
+        self.tiny_find_named(cx);
+        cx.notify();
+    }
+
+    fn tiny_find_named(&mut self, cx: &mut Context<Self>) {
+        if let Some(name) = self.tiny_page_facts().map(|page| page.name) {
+            self.tiny_state.find_input.update(cx, |input, _| input.set_placeholder(format!("Find in {name}")));
+        }
     }
 
     /// A fresh read of the page. What it no longer has goes from the panes and menus with it.
@@ -903,7 +964,8 @@ impl Shell {
         if state.card.as_ref().is_some_and(|(id, _)| person_gone(id)) {
             state.card = None;
         }
-        let first = state.community.is_none();
+        let appeared = state.community.is_none();
+        let first = appeared || std::mem::take(&mut state.kept);
         let callable = community.allowed("community.calls.join") && !community.rooms.is_empty();
         let passkeys_active = community
             .server
@@ -917,13 +979,13 @@ impl Shell {
         if callable {
             self.tiny_warm(cx);
         }
-        if first {
+        if appeared {
             self.tiny_clear_find(cx);
+        }
+        if first {
             self.tiny_settings_loaded(cx);
         }
-        if let Some(name) = self.tiny_page_facts().map(|page| page.name) {
-            self.tiny_state.find_input.update(cx, |input, _| input.set_placeholder(format!("Find in {name}")));
-        }
+        self.tiny_find_named(cx);
         if check_passkeys {
             self.tiny_passkeys_read(cx);
         }
@@ -942,7 +1004,7 @@ impl Shell {
 
     /// Sends one request whose answer is `Ok` or a code, then reads the page again.
     fn act(&mut self, request: Request, cx: &mut Context<Self>) {
-        if self.tiny_state.busy {
+        if self.tiny_state.quiet() {
             return;
         }
         let Some(account) = self.tiny_state.account.clone() else {
@@ -1035,7 +1097,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.tiny_state.busy {
+        if self.tiny_state.quiet() {
             return;
         }
         let Some(account) = self.tiny_state.account.clone() else {
@@ -1436,7 +1498,7 @@ impl Shell {
             self.toast(None, "You're not signed in to that server.", cx);
             return;
         };
-        let loaded = self.tiny_state.account.as_ref() == Some(&account) && self.tiny_state.community.is_some();
+        let loaded = self.tiny_state.account.as_ref() == Some(&account) && self.tiny_state.community.is_some() && !self.tiny_state.kept;
         let room_here = loaded && self.tiny_state.community.as_ref().is_some_and(|c| c.rooms.iter().any(|r| r.id == room_id));
         // Already on this server: picking records the open chat, then closes it. `go` closes
         // that chat first, so Back would never see it.
@@ -1639,7 +1701,7 @@ impl Shell {
         self.tiny_state.menu_popup = Default::default();
         self.tiny_state.float = Some(float);
         self.tiny_state.sub = None;
-        self.tiny_state.card = None;
+        self.tiny_drop_card();
         self.call_state.sliding = None;
         cx.notify();
     }
@@ -1652,18 +1714,62 @@ impl Shell {
         cx.notify();
     }
 
-    /// The pointer came onto a member's row, or left it. Leaving one row for the next may be
-    /// told after arriving, so only the card of the row left is put away.
-    pub(super) fn tiny_hover_card(&mut self, user_id: &str, over: bool, y: f32, cx: &mut Context<Self>) {
-        let card = &mut self.tiny_state.card;
-        if over && self.tiny_state.float.is_none() {
-            *card = Some((user_id.to_owned(), y));
-        } else if !over && card.as_ref().is_some_and(|(shown, _)| shown == user_id) {
-            *card = None;
-        } else {
+    /// The pointer came onto someone (their row, their seat, their name), or left them. Leaving
+    /// one for the next may be told after arriving, so only the card of the one left is put away.
+    pub(super) fn tiny_hover_card(&mut self, user_id: &str, over: bool, near: layer::Near, cx: &mut Context<Self>) {
+        let state = &mut self.tiny_state;
+        let shown = state.card.as_ref().is_some_and(|(shown, _)| shown == user_id);
+        let waiting = state.card_wait.as_ref().is_some_and(|(next, _)| next == user_id);
+        if !over {
+            if waiting {
+                state.card_wait = None;
+            }
+            if shown {
+                state.card = None;
+                state.card_left = Some(Instant::now());
+                cx.notify();
+            }
             return;
         }
-        cx.notify();
+        if shown || waiting || state.float.is_some() {
+            return;
+        }
+        if state.card.is_some() || state.card_left.is_some_and(|left| left.elapsed() < CARD_REST) {
+            state.card = Some((user_id.to_owned(), near));
+            state.card_wait = None;
+            cx.notify();
+            return;
+        }
+        let next = user_id.to_owned();
+        let rest = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CARD_REST).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((next, _)) = this.tiny_state.card_wait.take() {
+                    this.tiny_state.card = Some((next, near));
+                    cx.notify();
+                }
+            });
+        });
+        state.card_wait = Some((next, rest));
+    }
+
+    pub(super) fn tiny_drop_card(&mut self) {
+        self.tiny_state.card = None;
+        self.tiny_state.card_wait = None;
+    }
+
+    /// A press on someone, wherever they are named: my conversation with them, or for myself my
+    /// profile. Who they are is on the hover card, and what can be done about them in the menu.
+    pub(super) fn tiny_open_person(&mut self, user_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.tiny_drop_card();
+        if self.tiny_page_facts().is_some_and(|page| page.me == user_id) {
+            self.tiny_open_modal(Modal::Profile(user_id), window, cx);
+            return;
+        }
+        if self.tiny_state.settings.is_some() {
+            self.tiny_close_settings(cx);
+        }
+        self.tiny_message(user_id, cx);
     }
 
     /// Back on a phone: a submenu, menu or dialog of the Tiny page closes, then Server Settings.
@@ -1759,7 +1865,7 @@ impl Shell {
     // What the menus and modals send.
 
     pub(in crate::gui) fn tiny_moderate(&mut self, user_id: String, muted: Option<bool>, deafened: Option<bool>, cx: &mut Context<Self>) {
-        if self.tiny_state.busy {
+        if self.tiny_state.quiet() {
             return;
         }
         let Some(account) = self.with_account() else {
@@ -1807,7 +1913,7 @@ impl Shell {
     }
 
     pub(super) fn tiny_toggle_role(&mut self, user_id: String, role_id: String, cx: &mut Context<Self>) {
-        if self.tiny_state.busy {
+        if self.tiny_state.quiet() {
             return;
         }
         let Some(account) = self.with_account() else {
@@ -1832,6 +1938,9 @@ impl Shell {
     }
 
     pub(super) fn tiny_layout(&mut self, groups: Vec<protocol::TinyLayoutGroup>, cx: &mut Context<Self>) {
+        if self.tiny_state.kept {
+            return;
+        }
         let Some(account) = self.with_account() else {
             return;
         };
@@ -2416,7 +2525,7 @@ impl Shell {
         if let Some(ix) = flag("--tiny-card").and_then(|n| n.parse::<usize>().ok()) {
             let groups = model::groups(&community, self.tiny_live(), "");
             if let Some(user_id) = groups.iter().flat_map(|group| group.people.iter()).nth(ix).cloned() {
-                self.tiny_state.card = Some((user_id, 200.));
+                self.tiny_state.card = Some((user_id, layer::Near::Member(200.)));
             }
         }
     }
@@ -2443,6 +2552,15 @@ mod tests {
         assert!(reads.begin(None));
         assert!(!reads.begin(None));
         assert_eq!(reads.finish(), Some(None));
+    }
+
+    #[test]
+    fn a_kept_page_never_replaces_a_page_or_lands_on_another_server() {
+        let (one, two) = (tiny_key("one"), tiny_key("two"));
+        assert!(kept_page_fits(Some(&one), &one, false));
+        assert!(!kept_page_fits(Some(&one), &one, true), "the server answered first");
+        assert!(!kept_page_fits(Some(&two), &one, false), "another server was picked meanwhile");
+        assert!(!kept_page_fits(None, &one, false));
     }
 
     #[test]
@@ -2480,8 +2598,8 @@ mod tests {
         assert!(!drawer_context(&tiny, Some(&discord_dm)));
         assert!(!drawer_context(&Mode::People, None));
         assert!(!drawer_context(&Mode::Inbox, Some(&tiny_dm)));
-        assert!(drawer_fits(248. + DRAWER_MAIN_MIN));
-        assert!(!drawer_fits(248. + DRAWER_MAIN_MIN - 1.));
+        assert!(drawer_fits(members::MEMBERS_WIDTH + DRAWER_MAIN_MIN));
+        assert!(!drawer_fits(members::MEMBERS_WIDTH + DRAWER_MAIN_MIN - 1.));
     }
 
     #[test]

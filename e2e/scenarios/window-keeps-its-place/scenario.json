@@ -1,0 +1,14 @@
+{
+  "id": "window-keeps-its-place",
+  "title": "The app is closed on each monitor in turn and opens again at the size and place it was left",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The fault was in how the Windows layer picks a monitor and measures its border. macOS has its own.",
+    "linux": "The fault was in how the Windows layer picks a monitor and measures its border. Linux has its own.",
+    "android": "A phone app has no window to place.",
+    "ios": "A phone app has no window to place."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

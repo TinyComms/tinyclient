@@ -921,6 +921,7 @@ mod tests {
             mine: None,
             audio: true,
             name: "Night Shift".into(),
+            space_icon: None,
         };
         let stage = Stage::of_room(&page, &room, None);
         assert_eq!(stage.seats.len(), 2);

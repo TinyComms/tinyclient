@@ -8,7 +8,6 @@
 //! key backup is not built yet, and the page says that too.
 
 use super::kit::{self, security_card as card};
-use super::page_head;
 use crate::client::ask;
 use crate::gui::components::{button, button_with_icon, glyph, ButtonKind};
 use crate::gui::state::Shell;
@@ -500,10 +499,7 @@ pub(in crate::gui::tiny) fn encryption(
         return div().into_any_element();
     };
     let fields = &shell.tiny_state.settings_fields;
-    let mut page = div().min_w_0().max_w_full().flex().flex_col().gap(px(24.))
-        .when(!crate::gui::phone::active(), |page| page.child(page_head(
-            "Encryption", "",
-        )));
+    let mut page = div().min_w_0().max_w_full().flex().flex_col().gap(px(24.));
     if let Some(error) = &draft.error {
         page = page.child(kit::note(
             "icons/triangle-alert.svg",

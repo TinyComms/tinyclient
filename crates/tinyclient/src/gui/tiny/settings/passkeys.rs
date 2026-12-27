@@ -255,9 +255,17 @@ pub(super) fn passkeys(shell: &Shell, provider: &str, window: &mut Window, cx: &
             button("tiny-signin-codes", ButtonKind::Secondary, "New recovery codes").on_click(cx.listener(|this, _, _, cx| this.tiny_recovery_codes(cx))).into_any_element(),
         )
     };
+    let phone = crate::gui::phone::active();
     let left = if list.recovery_codes_left == 0 { theme::warning() } else { theme::text_soft() };
     section = section.child(
-        div().flex().items_center().gap(px(8.)).child(add).child(codes).child(div().flex_1().min_w_0().text_right().type_small().text_color(left).child(codes_left(list.recovery_codes_left))),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when(phone, |row| row.flex_wrap())
+            .child(add)
+            .child(codes)
+            .child(div().min_w_0().type_small().text_color(left).map(|line| if phone { line.w_full() } else { line.flex_1().text_right() }).child(codes_left(list.recovery_codes_left))),
     );
     if let Some(words) = &held.note {
         section = section.child(
@@ -315,8 +323,10 @@ fn passkey_row(held: &Held, list: &TinyPasskeys, passkey: &TinyPasskey, ix: usiz
         .flex()
         .items_center()
         .gap(px(12.))
+        // A phone gives the name the row's whole width, and the buttons the line under it.
+        .when(crate::gui::phone::active(), |row| row.flex_col().items_start().gap(px(6.)))
         .when(ix > 0, |row| row.border_t_1().border_color(theme::hairline()))
-        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(title).child(div().truncate().type_small().text_color(theme::text_faint()).child(made_and_used(passkey, now))))
+        .child(div().map(|words| if crate::gui::phone::active() { words.w_full() } else { words.flex_1() }).min_w_0().flex().flex_col().gap(px(2.)).child(title).child(div().truncate().type_small().text_color(theme::text_faint()).child(made_and_used(passkey, now))))
         .child(actions)
 }
 

@@ -47,7 +47,7 @@ pub(in crate::gui::tiny) fn security_wrap(words: &str) -> String {
         if letter.is_whitespace() {
             run = 0;
         } else {
-            if run == 8 {
+            if run == 24 {
                 shown.push('\u{200b}');
                 run = 0;
             }
@@ -81,7 +81,7 @@ mod security_tests {
         for text in ["a".repeat(400), "W".repeat(400), "设备".repeat(80), "No spaces: ".to_owned() + &"x".repeat(120)] {
             let shown = security_wrap(&text);
             assert_eq!(shown.replace('\u{200b}', ""), text);
-            assert!(shown.split(|c: char| c.is_whitespace() || c == '\u{200b}').all(|part| part.chars().count() <= 8));
+            assert!(shown.split(|c: char| c.is_whitespace() || c == '\u{200b}').all(|part| part.chars().count() <= 24));
         }
         assert_eq!(security_wrap("042 117"), "042 117");
         assert_eq!(security_wrap("edf6 5cb7 1e0b"), "edf6 5cb7 1e0b");
@@ -99,8 +99,12 @@ pub(in crate::gui::tiny) fn note(icon: &'static str, tone: Rgba, words: impl Int
         .child(div().flex_1().min_w_0().whitespace_normal().type_ui().text_color(theme::text_soft()).child(words.into()))
 }
 
-/// A table's head: labels at the widths their columns take (`None` is the flexible one).
+/// A table's head: labels at the widths their columns take (`None` is the flexible one). A phone
+/// has no columns (see [`columns`]), so there it is nothing.
 pub(in crate::gui::tiny) fn table_head(columns: &[(&'static str, Option<f32>)]) -> Div {
+    if crate::gui::phone::active() {
+        return div();
+    }
     let mut head = div().h(px(32.)).px(px(12.)).flex().items_center().gap(px(12.)).border_b_1().border_color(theme::hairline());
     for (label, width) in columns {
         let cell = crate::gui::components::section_label(*label, None);
@@ -130,7 +134,22 @@ pub(in crate::gui::tiny) fn table_row(id: impl Into<ElementId>, on: bool) -> Sta
 
 /// A cell `width` wide, one line of small text that truncates.
 pub(in crate::gui::tiny) fn cell(width: f32, words: impl Into<SharedString>, tone: Rgba) -> Div {
-    div().flex_none().w(px(width)).min_w_0().truncate().type_small().text_color(tone).child(words.into())
+    column(width).min_w_0().truncate().type_small().text_color(tone).child(words.into())
+}
+
+/// A column's box: as wide as its label says, or on a phone as wide as what it holds.
+pub(in crate::gui::tiny) fn column(width: f32) -> Div {
+    div().flex_none().when(!crate::gui::phone::active(), |cell| cell.w(px(width)))
+}
+
+/// What a row says: who or what it is, its cells, then what may be done to it. A phone has no room
+/// for columns, so there the cells take a line of their own under the name.
+pub(in crate::gui::tiny) fn columns(row: Stateful<Div>, main: Div, cells: Vec<Div>, act: Option<Div>) -> Stateful<Div> {
+    if !crate::gui::phone::active() {
+        return row.child(main).children(cells).children(act);
+    }
+    let under = div().flex().flex_wrap().items_center().gap_x(px(12.)).gap_y(px(4.)).children(cells);
+    row.child(div().flex_1().min_w_0().flex().flex_col().gap(px(6.)).child(div().flex().child(main)).child(under)).children(act)
 }
 
 /// A subtle 1 pt divider between rows inside a [`card`].

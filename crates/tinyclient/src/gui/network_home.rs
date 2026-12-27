@@ -8,7 +8,7 @@
 //! and the day groups are tested without a window.
 
 use super::chrome::{self, End};
-use super::components::{badge_look, button, ended_soon_words, glyph, icon_button, network_icon, row_badge, row_tone, scroll::scroll_page, section_label, text_tab, text_tabs, tip, Avatar, BadgeLook, ButtonKind};
+use super::components::{button, ended_soon_words, glyph, icon_button, network_icon, row_badge, row_tone, scroll::scroll_page, spoken, tip, Avatar, ButtonKind};
 use super::layout::{drags_window, TOP_BAR};
 use super::phone::{self, tokens};
 use super::sidebar::chat::{self, row_time};
@@ -17,6 +17,7 @@ use super::sidebar::inbox::{days_ago, Day};
 use super::sidebar::Mode;
 use super::state::{Shell, Snapshot};
 use super::theme::{self, Type};
+use super::components::scroll::gutter;
 use super::time;
 use crate::client::ask;
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, MouseButton, SharedString, Stateful, Window};
@@ -25,10 +26,20 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+/// Where a home's words start, from the pane's edge.
+pub(super) const WORDS: f32 = theme::PANE_PAD + PAD;
+
+/// The column with the pane's edges, as a desktop has it.
+pub(super) const fn column_width() -> f32 {
+    READABLE + 2. * theme::PANE_PAD
+}
+
 /// A home's rows are at most this wide, as Catch up's are, so lines stay readable.
 const READABLE: f32 = 720.;
 /// A row's fill reaches this far past its words, on both sides.
 const PAD: f32 = 12.;
+/// Around each word of [`tabs`] on a phone: a short one is still as wide as a thumb.
+pub(super) const TAB_PAD: f32 = 11.;
 /// Faces drawn on a call's row; the names after them say how many more.
 const FACES: usize = 4;
 const FACE: f32 = 18.;
@@ -285,15 +296,17 @@ fn account_trouble(account: &AccountStatus) -> Option<String> {
 
 /// The scrolling page of a home: one centred column of sections, with nothing drawn around it.
 pub(super) fn page(id: &'static str, column: Div) -> Div {
+    // The scrollbar's room is on both sides, so the column is centred as the pane's head is.
     div()
         .size_full()
+        .pl(px(gutter()))
         .child(scroll_page((id, 0usize), div().id(id).size_full().overflow_y_scroll().flex().flex_col().items_center().child(column)))
 }
 
 /// The column. Its rows' fill reaches [`PAD`] past the words, so on a phone the words stand at
 /// the shared gutter.
 pub(super) fn column() -> Div {
-    let edge = if phone::active() { tokens::GUTTER - PAD } else { theme::PANE_PAD };
+    let edge = if phone::active() { tokens::GUTTER - PAD } else { theme::PANE_PAD - gutter() };
     div().w_full().max_w(px(READABLE + 2. * edge)).px(px(edge)).pt(px(8.)).pb(px(32.)).flex().flex_col().gap(px(20.))
 }
 
@@ -303,18 +316,44 @@ pub(super) fn level(content: Div) -> Div {
 }
 
 /// A named list of the column. Its rows follow as children.
-pub(super) fn section(label: impl Into<SharedString>, count: Option<usize>) -> Div {
-    div().flex().flex_col().child(level(section_label(label, count)).pb(px(4.)))
+pub(super) fn section(label: impl Into<SharedString>) -> Div {
+    let label: SharedString = label.into();
+    let head = spoken(gpui::Role::Heading, label.clone()).text_size(theme::sized(18.)).line_height(theme::sized(23.)).font_weight(theme::SEMIBOLD).text_color(theme::text());
+    div().flex().flex_col().child(level(div()).pb(px(4.)).child(head.child(label)))
 }
 
-/// The page's one filter.
+/// The page's one filter: words on the page, nothing drawn around or under them. It scrolls
+/// sideways where they do not fit.
 pub(super) fn tabs(id: &'static str) -> Stateful<Div> {
-    // The line under the tabs is as wide as the words, and the first tab starts on it.
-    text_tabs(id).px(px(0.)).mx(px(PAD)).when(phone::active(), |bar| bar.h(px(tokens::TOUCH)))
+    let bar = div().id(id).flex_none().min_w_0().overflow_x_scroll().flex().items_center();
+    // On a phone the space between two words is theirs to press, and the first word still starts
+    // on the page's edge.
+    if phone::active() { bar.mx(px(PAD - TAB_PAD)) } else { bar.mx(px(PAD)).gap(px(18.)) }
 }
 
+/// One word of [`tabs`]; the chosen one is `text`.
 pub(super) fn tab(id: impl Into<SharedString>, label: &'static str, on: bool) -> Stateful<Div> {
-    text_tab(id.into(), label, on).when(phone::active(), |tab| tab.h(px(tokens::TOUCH)).min_w(px(28.)).justify_center())
+    let phone = phone::active();
+    div()
+        .id(id.into())
+        .role(gpui::Role::Tab)
+        .aria_label(label)
+        .aria_selected(on)
+        .tab_index(0)
+        .flex_none()
+        .h(px(if phone { tokens::TOUCH } else { theme::CONTROL }))
+        .when(phone, |tab| tab.px(px(TAB_PAD)))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(px(theme::R_CHIP))
+        .cursor_pointer()
+        .type_ui()
+        .font_weight(theme::SEMIBOLD)
+        .text_color(if on { theme::text() } else { theme::text_faint() })
+        .hover(|tab| tab.text_color(theme::text()))
+        .focus_visible(|tab| tab.shadow(theme::focus_ring_inset()))
+        .child(label)
 }
 
 /// One plain line where a list has nothing.
@@ -322,7 +361,7 @@ pub(super) fn nothing(words: &'static str) -> Div {
     level(div()).py(px(8.)).type_ui().text_color(theme::text_soft()).child(words)
 }
 
-/// A row of a home: 48, its lead, one or two lines, and what stands at its end.
+/// A row of a home: 48 at least, its lead, one or two lines, and what stands at its end.
 pub(super) fn row(id: impl Into<SharedString>, lead: impl IntoElement, words: Div, end: Option<Div>) -> Stateful<Div> {
     div()
         .id(id.into())
@@ -332,28 +371,29 @@ pub(super) fn row(id: impl Into<SharedString>, lead: impl IntoElement, words: Di
         .min_h(px(theme::row_height(theme::ROW_TWO)))
         .px(px(PAD))
         .py(px(4.))
-        .rounded(px(theme::R_CONTROL))
+        .rounded(px(theme::R_MODAL))
         .flex()
         .items_center()
-        .gap(px(10.))
+        .gap(px(14.))
         .cursor_pointer()
         .map(|row| if phone::active() { row } else { row.hover(|style| style.bg(theme::hover())) })
         .active(|style| style.bg(theme::pressed()))
         .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
         .child(lead)
-        .child(words.flex_1().min_w_0().flex().flex_col().gap(px(2.)))
+        .child(words.flex_1().min_w_0().flex().flex_col().gap(px(1.)))
         .children(end.map(|end| end.flex_none()))
 }
 
-/// The time on the title's line and the badge on the second, as a conversation row has them.
+/// The time on the title's line and the badge on the second, as a conversation row has them. A
+/// row of two lines with no badge passes an empty one, or its time would sit between the lines.
 pub(super) fn end(time: String, badge: Option<Div>) -> Div {
     div()
         .flex()
         .flex_col()
         .items_end()
-        .gap(px(2.))
-        .child(div().type_micro().text_color(theme::text_faint()).child(time))
-        .children(badge.map(|badge| div().h(px(18.)).flex().items_center().child(badge)))
+        .gap(px(1.))
+        .child(div().h(theme::line(19.)).flex().items_center().type_micro().font_weight(theme::REGULAR).text_color(theme::text_faint()).child(time))
+        .children(badge.map(|badge| div().h(theme::line(18.)).flex().items_center().child(badge)))
 }
 
 /// The lead of a row that is neither a person nor a place: the glyph alone, in the avatar's box.
@@ -398,7 +438,7 @@ pub(super) fn live(id: impl Into<SharedString>, icon: &'static str, title: Strin
         .items_center()
         .justify_center()
         .child(glyph(icon, 16., theme::positive()));
-    let words = div().child(named(title, true, place)).child(
+    let words = div().child(named(title, place)).child(
         div()
             .flex()
             .items_center()
@@ -410,21 +450,50 @@ pub(super) fn live(id: impl Into<SharedString>, icon: &'static str, title: Strin
 }
 
 /// A title and, after it, where it is. The title keeps the room it needs; the place gives way.
-pub(super) fn named(title: String, strong: bool, place: String) -> Div {
+pub(super) fn named(title: String, place: String) -> Div {
     div()
         .flex()
         .items_center()
         .gap(px(6.))
-        .child(div().min_w_0().truncate().type_ui().font_weight(if strong { theme::SEMIBOLD } else { theme::REGULAR }).text_color(theme::text()).child(title))
+        .child(div().min_w_0().truncate().text_size(theme::sized(14.)).line_height(theme::sized(19.)).font_weight(theme::SEMIBOLD).text_color(theme::text()).child(title))
         .when(!place.is_empty(), |line| line.child(div().flex_1().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(place)))
 }
 
-/// Join, or Open where there is nothing to join. On a phone a 34 face in a thumb's 44.
+/// A button that is only a raised fill: what a page offers without asking for it.
+pub(super) fn raised_button(id: impl Into<SharedString>, icon: Option<&'static str>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .tab_index(0)
+        .flex_none()
+        .h(theme::sized(29.))
+        .px(px(14.))
+        .rounded(px(theme::R_FLOAT))
+        .bg(theme::raised())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .type_ui()
+        .font_weight(theme::SEMIBOLD)
+        .text_color(theme::text())
+        .map(|button| if phone::active() { button } else { button.hover(|style| style.bg(theme::over(theme::selected(), theme::raised()))) })
+        .active(|style| style.bg(theme::over(theme::pressed(), theme::raised())))
+        .focus_visible(|style| style.shadow(theme::focus_ring()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .children(icon.map(|icon| glyph(icon, 16., theme::text())))
+        .child(div().min_w_0().truncate().child(label))
+}
+
+/// Join, or Open where there is nothing to join. On a phone its face stands in a thumb's 44.
 pub(super) fn live_button(id: impl Into<SharedString>, label: &'static str, of: &str) -> Stateful<Div> {
     let id: SharedString = id.into();
     let said = format!("{label} {of}");
     if !phone::active() {
-        return button(id, ButtonKind::Secondary, label).aria_label(said).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        return raised_button(id, None, label).aria_label(said);
     }
     div()
         .id(id)
@@ -438,18 +507,18 @@ pub(super) fn live_button(id: impl Into<SharedString>, label: &'static str, of: 
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .id("face")
+                .h(theme::sized(29.))
                 .min_w(px(tokens::TOUCH))
-                .h(px(34.))
                 .px(px(14.))
-                .rounded(px(theme::R_CONTROL))
-                .bg(theme::quiet_fill())
+                .rounded(px(theme::R_FLOAT))
+                .bg(theme::raised())
+                .id("pill")
                 .group_active("home-join", |style| style.bg(theme::pressed()))
                 .flex()
                 .items_center()
                 .justify_center()
-                .type_small()
-                .font_weight(theme::MEDIUM)
+                .type_ui()
+                .font_weight(theme::SEMIBOLD)
                 .text_color(theme::text())
                 .child(label),
         )
@@ -509,15 +578,15 @@ impl Shell {
             self.conversation_avatar(c, theme::row_avatar(), theme::canvas(), cx)
         };
         let tone = row_tone(c, false, false);
-        let title = named(super::catch_up::shown_title(c), badge_look(c) != BadgeLook::None, place);
-        let title = if mark { div().flex().items_center().gap(px(6.)).child(chat::mark(c.key.network, 14., theme::text_soft())).child(title.flex_1().min_w_0()) } else { title };
-        let line = self.catch_up_preview(c);
+        let title = named(super::catch_up::shown_title(c), place);
+        let title = if mark { div().flex().items_center().gap(px(6.)).child(title.min_w_0()).child(chat::mark(c.key.network, 14., theme::text_faint())) } else { title };
+        let two_lines = !self.catch_up_preview(c).is_empty();
         let picked = c.clone();
         row(
             format!("{prefix}-{}-{}", c.key.account, c.key.id),
             lead,
-            div().child(title).when(!line.is_empty(), |words| words.child(div().min_w_0().truncate().type_small().text_color(tone.preview).child(line))),
-            Some(end(time, row_badge(c))),
+            div().child(title).when(two_lines, |words| words.child(self.catch_up_line(c, tone.preview).type_ui())),
+            Some(end(time, row_badge(c).or_else(|| two_lines.then(div)))),
         )
         .aria_label(c.title.clone())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -625,7 +694,7 @@ impl Shell {
             let live = self.network_home_happening(&rows, network, space.as_ref(), now);
             if !live.is_empty() {
                 said = true;
-                column = column.child(section("Happening now", None).children(live.into_iter().map(|item| self.network_home_live(item, cx))));
+                column = column.child(section("Happening now").children(live.into_iter().map(|item| self.network_home_live(item, cx))));
             }
             // Requests are the network's, not one server's.
             let requests: Vec<(&'static str, u32)> = if matches!(mode, Mode::Network(_)) { vec![("message", home.requests), ("friend", home.friend_requests)] } else { Vec::new() };
@@ -633,7 +702,7 @@ impl Shell {
             if !attention.is_empty() || !requests.is_empty() {
                 said = true;
                 column = column.child(
-                    section("Needs you", None)
+                    section("Needs you")
                         .children(attention.iter().map(|c| self.home_conversation("nh-attn", c, look(c, row_time(now, c.updated)), cx)))
                         .children(requests.into_iter().map(|(kind, count)| {
                             let icon = if kind == "friend" { "icons/user-plus.svg" } else { "icons/mail.svg" };
@@ -654,7 +723,7 @@ impl Shell {
             }));
         }
         for (day, members) in by_day(&rest, |at| Day::of(days_ago(now, at))) {
-            column = column.child(section(day.label(), None).children(members.iter().map(|c| self.home_conversation("nh-row", c, look(c, time_under(day, now, c.updated)), cx))));
+            column = column.child(section(day.label()).children(members.iter().map(|c| self.home_conversation("nh-row", c, look(c, time_under(day, now, c.updated)), cx))));
         }
         div().size_full().flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(page("network-home", column)))
     }

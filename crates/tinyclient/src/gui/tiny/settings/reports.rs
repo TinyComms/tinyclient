@@ -150,7 +150,7 @@ pub(in crate::gui::tiny) fn reports(shell: &Shell, facts: &Facts, window: &mut W
         .flex()
         .flex_col()
         .gap(px(16.))
-        .child(page_head("Reports", "Member reports for moderators. Resolved reports are removed after the server's retention period unless held."))
+        .child(page_head("Member reports for moderators. Resolved reports are removed after the server's retention period unless held."))
         .child(controls);
 
     if let Some(detail) = &draft.error {

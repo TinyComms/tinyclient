@@ -21,10 +21,10 @@ pub mod walk;
 mod voice_settings;
 pub(super) use voice_settings::discord_voice_editor;
 
-use super::components::{
-    badge_dot, badge_mention, banner, banner_action, button, empty_state, ended_soon_words, fade_in, glyph, icon_button, keycap,
+use super::components::{bar_button, 
+    badge_dot, badge_mention, banner, banner_action, button, empty_state, ended_soon_words, fade_in, glyph, icon_button,
     list_row, modal_layer, modal_layer_fit, network_icon, pane_title, place, placed, rollup_badge, row_badge,
-    row_tone, segment, segmented, skeleton, tip, Avatar, ButtonKind, Layer, Place, Shape, Tone,
+    row_tone, segment, skeleton, tip, Avatar, ButtonKind, Layer, Place, Shape, Tone,
 };
 use super::chrome::{self, End};
 use super::layout::{drags_window, Menu};
@@ -1779,7 +1779,7 @@ impl Shell {
     fn stoppable(&self, ix: usize) -> bool {
         let state = &self.sidebar_state;
         match state.mode {
-            Mode::Inbox => state.inbox_items.get(ix).is_some_and(|item| !matches!(item, inbox::Item::Header { .. } | inbox::Item::End)),
+            Mode::Inbox => state.inbox_items.get(ix).is_some_and(|item| !matches!(item, inbox::Item::Pins(_) | inbox::Item::End)),
             _ if state.listed() => state.home_items.get(ix).is_some_and(|item| !matches!(item, home::Item::Header { .. })),
             _ => state.rows.get(ix).is_some_and(|row| !matches!(row, Row::Loading { .. } | Row::More { .. } | Row::Occupant { .. })),
         }
@@ -2661,81 +2661,27 @@ impl Shell {
             .collect()
     }
 
-    /// `All · Unread n · Mentions n`: counts in faint numerals after the label, hidden at 0
-    /// or when `show_counts` is false (narrow strip).
-    fn segments(
+    /// `All  Unread 6  Mentions 2` under a sidebar's title.
+    fn filters(
         &self,
         choices: &[(&'static str, &'static str, u32, bool)],
-        show_counts: bool,
         cx: &mut Context<Self>,
         pick: impl Fn(&mut Shell, usize, &mut Context<Shell>) + Clone + 'static,
     ) -> Div {
-        let mut out = segmented();
+        let mut bar = super::components::filter_bar("sidebar-filters");
         for (ix, (id, label, count, on)) in choices.iter().copied().enumerate() {
             let pick = pick.clone();
-            let counted = (count > 0 && show_counts).then(|| {
-                let words = if count > 99 { "99+".to_owned() } else { count.to_string() };
-                div().ml(px(5.)).text_size(px(11.)).font_weight(theme::MEDIUM).text_color(if on { theme::text() } else { theme::text_faint() }).child(words)
-            });
             let mention_tip = (label == "Mentions" && count > 0).then(|| {
                 if count == 1 { "1 conversation mentions you".to_owned() } else { format!("{count} conversations mention you") }
             });
-            out = out.child(
-                segment(id, label, on)
-                    .children(counted)
-                    .when_some(mention_tip, |segment, words| segment.tooltip(tip(words, None)))
+            bar = bar.child(
+                super::components::filter_word(id, label, count, on)
+                    .when_some(mention_tip, |word, words| word.tooltip(tip(words, None)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| pick(this, ix, cx))),
             );
         }
-        out
-    }
-
-    /// Full-width compact segmented filter bar for stacked Inbox and narrow Discord/Slack headers.
-    fn segments_compact(
-        &self,
-        choices: &[(&'static str, &'static str, u32, bool)],
-        show_counts: bool,
-        inbox_widths: Option<[f32; 4]>,
-        cx: &mut Context<Self>,
-        pick: impl Fn(&mut Shell, usize, &mut Context<Shell>) + Clone + 'static,
-    ) -> Div {
-        let phone = super::phone::active();
-        let target = if phone { super::phone::tokens::TOUCH } else { 24. };
-        let mut out = super::components::segmented_compact()
-            .h_auto()
-            .when(inbox_widths.is_some(), |bar| bar.flex_wrap());
-        for (ix, (id, label, count, on)) in choices.iter().copied().enumerate() {
-            let pick = pick.clone();
-            let counted = (count > 0 && show_counts).then(|| {
-                let words = if count > 99 { "99+".to_owned() } else { count.to_string() };
-                div()
-                    .flex_none()
-                    .ml(px(4.))
-                    .text_size(px(11.))
-                    .font_weight(theme::MEDIUM)
-                    .text_color(if on { theme::text() } else { theme::text_faint() })
-                    .child(words)
-            });
-            let mention_tip = (label == "Mentions" && count > 0).then(|| {
-                if count == 1 { "1 conversation mentions you".to_owned() } else { format!("{count} conversations mention you") }
-            });
-            out = out.child(
-                super::components::segment_compact(id, label, on)
-                    .when_some(inbox_widths, |segment, widths| segment.flex_basis(px(widths[ix])).min_w(px(widths[ix])))
-                    .h(px(target).max(theme::line(16.) + px(8.)))
-                    .role(gpui::Role::Button)
-                    .aria_label(if count > 0 { format!("{label}, {count}") } else { label.to_owned() })
-                    .when(on, |button| button.aria_description("Selected"))
-                    .tab_index(0)
-                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
-                    .children(counted)
-                    .when_some(mention_tip, |segment, words| segment.tooltip(tip(words, None)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| pick(this, ix, cx))),
-            );
-        }
-        out
+        div().flex_none().px(px(theme::PANE_PAD)).pb(px(6.)).child(bar)
     }
 
     fn title_strip(&self, mode: &Mode, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -2743,7 +2689,7 @@ impl Shell {
         let reveal = super::phone::active() && self.phone_state.rail_hidden;
         let button_width = if reveal { super::phone::tokens::TOUCH + 8. } else { 0. };
         let effective_width = (self.sidebar_state.width.get() - end_pad + 12. - button_width).max(0.);
-        let strip = drags_window(div()).h(px(theme::STRIP).max(theme::line(22.) + px(8.))).flex_none().overflow_hidden()
+        let strip = drags_window(div()).h(px(theme::STRIP).max(theme::line(32.) + px(14.))).flex_none().overflow_hidden()
             .pl(px(theme::PANE_PAD)).pr(px(end_pad)).flex().items_center().gap(px(8.))
             // The conversation's strip has its hairline here: the two titles share a baseline.
             .when(!super::phone::active(), |bar| bar.pb(px(2.)))
@@ -2805,6 +2751,7 @@ impl Shell {
                 .child(pane_title(title))
                 .children(place.map(|place| div().flex_none().max_w(px(120.)).truncate().type_small().text_color(theme::text_faint()).child(place)))
                 .children(new_post)
+                .when(field.is_none(), |strip| strip.child(self.go_buttons(cx)))
                 .when_some(field, |strip, input| {
                     let focused = input.focus_handle(cx).is_focused(window);
                     strip.child(
@@ -2829,65 +2776,30 @@ impl Shell {
                 let pick = |this: &mut Shell, ix: usize, cx: &mut Context<Shell>| {
                     this.set_filter([InboxFilter::All, InboxFilter::Unread, InboxFilter::Mentions, InboxFilter::Activity][ix], cx);
                 };
-                let has_unread = counts.unread > 0 || counts.mentions > 0;
                 let phone = super::phone::active();
-                let fit = inbox_strip_fit(
-                    effective_width,
-                    phone,
-                    if phone { super::phone::tokens::text_scale() } else { 1. },
-                    has_unread,
-                );
-                // Equal quarters waste room on "All" and cut into "Mentions". Measure the
-                // same font, count cap and padding the compact segments draw, then share extra space.
-                let measure = |words: &str, size: Pixels, weight: FontWeight| {
-                    let mut style = window.text_style();
-                    style.font_weight = weight;
-                    let run = style.to_run(words.len());
-                    f32::from(window.text_system().shape_line(words.to_owned().into(), size, &[run]).width.ceil())
-                };
-                let names = choices.map(|(_, label, _, _)| {
-                    let width = measure(label, theme::sized(12.), theme::MEDIUM) + 12.;
-                    if phone { width.max(super::phone::tokens::TOUCH) } else { width }
-                });
-                let numbers = choices.map(|(_, _, count, _)| {
-                    if !fit.counts || count == 0 {
-                        return 0.;
-                    }
-                    let words = if count > 99 { "99+".to_owned() } else { count.to_string() };
-                    measure(&words, px(11.), theme::MEDIUM) + 4.
-                });
-                // The filter track has 2 pt padding per side.
-                let inner = self.sidebar_state.width.get();
-                let inline = inner - theme::PANE_PAD - end_pad - measure("Inbox", theme::sized(16.), theme::SEMIBOLD)
-                    - 8. - if fit.mark_all { theme::CONTROL + 8. } else { 0. } - if phone { 0. } else { theme::CONTROL + 8. };
-                let stacked = fit.stacked || names.iter().sum::<f32>() + 6. + 4. > inline;
-                let track = if stacked { inner - 2. * tabs_inset() } else { inline };
-                let (widths, show_counts) = inbox_filter_widths((track - 4.).floor().max(0.), names, numbers);
-                let segments = self.segments_compact(&choices, fit.counts && show_counts, Some(widths), cx, pick);
-                // Fixed label: never use pane_title (flex_1 + truncate) for "Inbox".
-                let title = div().flex_none().type_title().text_color(theme::text()).child("Inbox");
-                let mark = fit.mark_all.then(|| {
-                    quiet(icon_button("mark-all", "icons/check-check.svg", false))
+                let triage = matches!(filter, InboxFilter::Unread | InboxFilter::Mentions) && (counts.unread > 0 || counts.mentions > 0);
+                let catch_up = (triage && !phone).then(|| quiet(self.catch_up_button(cx)));
+                let mark = triage.then(|| {
+                    quiet(bar_button("mark-all", "icons/check-check.svg", false))
+                        .aria_label("Mark all as read")
                         .tooltip(tip("Mark all as read", None))
                         .on_click(cx.listener(|this, _, _, cx| this.mark_all_read(cx)))
                 });
-                let catch_up = (!phone).then(|| quiet(self.catch_up_button(cx)));
-                if stacked {
-                    return div()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .child(strip.child(title).child(div().flex_1()).children(catch_up).children(mark))
-                        .child(div().flex_none().px(px(tabs_inset())).pb(px(8.)).flex().child(segments));
-                }
-                strip.child(title).child(div().flex_1().min_w_0().child(segments)).children(catch_up).children(mark)
+                let title = div().flex_1().min_w_0().truncate().type_page().text_color(theme::text()).child("Inbox");
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .child(strip.gap(px(0.)).child(title).children(catch_up).children(mark).child(self.go_buttons(cx)))
+                    .child(self.filters(&choices, cx, pick))
             }
-            Mode::People => strip.child(pane_title("People")),
+            Mode::People => strip.child(pane_title("People").type_page()),
             Mode::Network(Network::Slack) => self.slack_title(strip, effective_width, cx),
             Mode::Network(Network::Mattermost) => self.mattermost_title(strip, effective_width, cx),
             // A Tiny server's strip is its header: its icon and name, which open its menu.
             Mode::Network(Network::Tiny) if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.link(Network::Tiny) == Link::Connected) => {
-                let strip = strip.child(self.tiny_header(cx));
+                let phone = crate::gui::phone::active();
+                let strip = strip.when(!phone, |strip| strip.h(px(super::tiny::column::HEADER)).pt(px(0.)).pb(px(0.))).child(self.tiny_header(cx));
                 // A phone's server page is its channel list: People opens from here.
                 strip.when(crate::gui::phone::active(), |strip| {
                     strip.child(
@@ -2949,28 +2861,21 @@ impl Shell {
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_menu(Menu::Network(network), cx)))
-                                .child(div().min_w_0().truncate().type_title().text_color(theme::text()).child(network.label()))
+                                .child(div().min_w_0().truncate().type_page().text_color(theme::text()).child(network.label()))
                                 .child(glyph("icons/chevron-down.svg", 12., theme::text_faint())),
                         );
-                        if stack_network_filters(effective_width, super::phone::active(), f32::from(theme::sized(13.))) {
-                            let tabs = self.segments_compact(&choices, effective_width >= 240., None, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
-                            div()
-                                .flex_none()
-                                .flex()
-                                .flex_col()
-                                .child(top)
-                                .child(div().flex_none().px(px(tabs_inset())).pb(px(8.)).flex().child(tabs))
-                        } else {
-                            top.child(self.segments(&choices, effective_width >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
-                        }
+                        // Beside a server's channels this is the server list, and the channels have the buttons.
+                        let top = top.when(self.sidebar_state.mode == *mode, |top| top.child(self.go_buttons(cx)));
+                        let tabs = self.filters(&choices, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
+                        div().flex_none().flex().flex_col().child(top).child(tabs)
                     }
-                    _ => strip.child(pane_title(network.label())).child(
+                    _ => strip.child(pane_title(network.label()).type_page()).child(
                         quiet(icon_button("network-menu", "icons/ellipsis.svg", false))
                             .aria_label("Accounts")
                             .when(super::phone::active(), |button| button.size(px(super::phone::tokens::TOUCH)))
                             .tooltip(tip("Accounts", None))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_menu(Menu::Network(network), cx))),
-                    ),
+                    ).when(network != Network::Tiny, |strip| strip.child(self.go_buttons(cx))),
                 }
             }
             Mode::Space(key) => {
@@ -3019,6 +2924,7 @@ impl Shell {
                                 cx.notify();
                             })))
                     })
+                    .child(self.go_buttons(cx))
             }
         }
     }
@@ -3081,17 +2987,8 @@ impl Shell {
                     .inset_0(),
                 ),
         );
-        if stack_network_filters(effective_width, super::phone::active(), f32::from(theme::sized(13.))) {
-            let tabs = self.segments_compact(&choices, effective_width >= 240., None, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .child(top)
-                .child(div().flex_none().px(px(tabs_inset())).pb(px(8.)).flex().child(tabs))
-        } else {
-            top.child(self.segments(&choices, effective_width >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
-        }
+        let tabs = self.filters(&choices, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
+        div().flex_none().flex().flex_col().child(top.child(self.go_buttons(cx))).child(tabs)
     }
 
     /// The mentions of me in these workspaces, from the rows the shell holds: their trees where
@@ -3330,17 +3227,8 @@ impl Shell {
                     .inset_0(),
                 ),
         );
-        if stack_network_filters(effective_width, super::phone::active(), f32::from(theme::sized(13.))) {
-            let tabs = self.segments_compact(&choices, effective_width >= 240., None, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .child(top)
-                .child(div().flex_none().px(px(tabs_inset())).pb(px(8.)).flex().child(tabs))
-        } else {
-            top.child(self.segments(&choices, effective_width >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
-        }
+        let tabs = self.filters(&choices, cx, |this, ix, cx| this.set_home_unread(ix == 1, cx));
+        div().flex_none().flex().flex_col().child(top.child(self.go_buttons(cx))).child(tabs)
     }
 
     /// The Mattermost header's server switcher and sign-out rows.
@@ -3551,49 +3439,21 @@ impl Shell {
         self.rebuild_rows(cx);
     }
 
-    /// The jump strip: a field that opens the switcher, and the compose button. People draws
-    /// its own search here instead.
-    fn jump_strip(&self, cx: &mut Context<Self>) -> Div {
-        // A thumb's field on a phone, growing with the text run.
-        let phone = super::phone::active();
-        let field = if phone { (f32::from(theme::line(18.)) + 12.).max(super::phone::tokens::TOUCH) } else { theme::CONTROL };
+    /// Beside a list's title: search everything, and start a message.
+    fn go_buttons(&self, cx: &mut Context<Self>) -> Div {
+        let quiet = |button: Stateful<Div>| button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         div()
-            .h(px(if phone { field + 12. } else { 44. }))
             .flex_none()
-            .px(px(theme::PANE_PAD))
-            .pb(px(8.))
             .flex()
-            .items_center()
-            .gap(px(8.))
             .child(
-                div()
-                    .id("jump")
-                    .role(gpui::Role::Button)
+                quiet(bar_button("jump", "icons/search.svg", false))
                     .aria_label("Jump to conversation")
-                    .tab_index(0)
-                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(field))
-                    .px(px(8.))
-                    .rounded(px(theme::R_CONTROL))
-                    .bg(theme::field())
-                    .border_1()
-                    .border_color(theme::border())
-                    .hover(|style| style.border_color(theme::border_strong()))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| this.open_switcher("", window, cx)))
-                    .child(glyph("icons/search.svg", 14., theme::text_faint()))
-                    .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text_faint()).child("Jump to…"))
-                    .when(!super::phone::active(), |field| field.child(keycap("⌘K"))),
+                    .tooltip(tip("Search", Some("⌘K")))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_switcher("", window, cx))),
             )
             .child(
-                icon_button("compose", "icons/square-pen.svg", false)
+                quiet(bar_button("compose", "icons/square-pen.svg", false))
                     .aria_label("New message")
-                    .when(phone, |button| button.size(px(field)))
                     .tooltip(tip("New message", Some("⌘N")))
                     .on_click(cx.listener(|this, _, window, cx| this.open_switcher("@", window, cx))),
             )
@@ -3608,6 +3468,7 @@ impl Shell {
             // Channels, direct messages, rooms, and people. The pane is the invite, a person, or a room.
             Mode::Network(Network::Tiny) => match snapshot.link(Network::Tiny) {
                 Link::Connected => self.tiny_directory(cx),
+                Link::Offline if self.tiny_page_facts().is_some() => self.tiny_directory(cx),
                 Link::Offline => self.tiny_cached_rows(false, cx).unwrap_or_else(|| {
                     empty("icons/wifi-off.svg", "Tiny server is offline", "It shows up here once it connects.")
                 }),
@@ -3624,6 +3485,7 @@ impl Shell {
             Mode::Space(_) if state.rows.is_empty() => empty("icons/hash.svg", "No channels you can read", "Channels you are allowed to see show up here."),
             _ => crate::gui::components::scroll_frame("tree-scroll-frame", state.tree_scroll.clone(), uniform_list("tree", state.rows.len(), cx.processor(Self::tree_rows))
                 .track_scroll(&state.tree_scroll)
+                .pb(px(crate::gui::phone::tokens::safe_bottom()))
                 .size_full()).keyboard(false)
                 .into_any_element(),
         }
@@ -7476,7 +7338,6 @@ impl Shell {
         div().w(px(width)).h_full().flex_none().overflow_hidden().bg(theme::sidebar()).border_r_1().border_color(theme::hairline()).child(
             div().id("discord-overview").size_full().flex().flex_col()
                 .child(self.title_strip(&Mode::Network(Network::Discord), window, cx))
-                // The adjacent channel column owns the single Jump to / New message row.
                 .child(div().flex_1().min_h_0().child(self.home_list(snapshot, window, cx)))
         )
     }
@@ -7549,6 +7410,10 @@ impl Shell {
         let banners = self.banners(snapshot, cx);
         let tabs = self.folder_tabs(cx);
         let phone = super::phone::active();
+        let docks: Vec<gpui::AnyElement> = super::playing::draw(self, window, cx).map(IntoElement::into_any_element).into_iter()
+            .chain(self.slots.call_dock.and_then(|draw| draw(self, window, cx)).map(IntoElement::into_any_element))
+            .chain(tiny.then(|| self.tiny_user_panel(cx)).flatten().map(IntoElement::into_any_element))
+            .collect();
         div()
             .relative()
             .w(px(width))
@@ -7558,11 +7423,12 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(theme::sidebar())
-            // The content layer draws the edge beside it. A phone's keeps clear of the status bar
-            // and the home indicator.
-            .when(phone, |sidebar| sidebar.pt(px(super::phone::tokens::safe_top())).pb(px(super::phone::tokens::safe_bottom())))
+            // The content layer draws the edge beside it. A phone's keeps clear of the status bar. Its
+            // list runs to the bottom of the glass and ends in the home indicator's room; a dock
+            // under the list cannot scroll clear of it, so it stands above.
+            .when(phone, |sidebar| sidebar.pt(px(super::phone::tokens::safe_top())))
+            .when(phone && !docks.is_empty(), |sidebar| sidebar.pb(px(super::phone::tokens::safe_bottom())))
             .child(self.title_strip(&self.sidebar_state.mode, window, cx))
-            .when(!people && !tiny, |sidebar| sidebar.child(self.jump_strip(cx)))
             .children(tabs)
             .when(!banners.is_empty(), |sidebar| sidebar.child(div().flex_none().px(px(theme::INSET)).pb(px(8.)).flex().flex_col().gap(px(4.)).children(banners)))
             .children(self.space_events_strip(cx))
@@ -7585,9 +7451,7 @@ impl Shell {
                     })
                     .child(body),
             )
-            .children(super::playing::draw(self, window, cx))
-            .children(self.slots.call_dock.and_then(|draw| draw(self, window, cx)))
-            .children(tiny.then(|| self.tiny_user_panel(cx)).flatten())
+            .children(docks)
             .when(!phone, |sidebar| sidebar.children(self.slack_menu(window, cx)).children(self.mattermost_menu(window, cx)))
     }
 }
@@ -7746,54 +7610,6 @@ fn row_menu_anchor(bounds: Bounds<Pixels>) -> gpui::Point<Pixels> {
 fn sidebar_menu_height() -> Pixels {
     let target = if super::phone::active() { super::phone::tokens::TOUCH } else { theme::CONTROL };
     px(target).max(theme::line(22.))
-}
-
-fn stack_network_filters(width: f32, phone: bool, ui_size: f32) -> bool {
-    phone || width < 320. * (ui_size / 13.).max(1.)
-}
-
-/// How the Inbox title strip fits at this sidebar width
-/// (`docs/superpowers/specs/2026-11-02-inbox-strip-fit-design.md`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct InboxStripFit {
-    pub stacked: bool,
-    pub counts: bool,
-    pub mark_all: bool,
-}
-
-/// The phone needs a full row for four touch targets beside the rail. Desktop can share
-/// the title row when wide enough. Actual labels and counts are measured before rendering.
-pub(super) fn inbox_strip_fit(width: f32, phone: bool, text_scale: f32, has_unread: bool) -> InboxStripFit {
-    let stacked = phone || width < 370.;
-    let counts = if phone {
-        text_scale <= 1.25 && width >= 310.
-    } else if stacked {
-        width >= 270.
-    } else {
-        width >= 390.
-    };
-    let mark_all = has_unread && !phone;
-    InboxStripFit { stacked, counts, mark_all }
-}
-
-/// The filter track's room at each side: the desktop's stands over the Jump to field, edge to edge.
-fn tabs_inset() -> f32 {
-    if super::phone::active() { theme::INSET } else { theme::PANE_PAD }
-}
-
-/// Minimum widths for All, Unread, Mentions and Activity within the padded track.
-/// Use the same 2 pt gap as segmented_compact. Larger type gets two rows, then four.
-fn inbox_filter_widths(available: f32, names: [f32; 4], counts: [f32; 4]) -> ([f32; 4], bool) {
-    let with_counts: [f32; 4] = std::array::from_fn(|i| names[i] + counts[i]);
-    if with_counts.iter().sum::<f32>() + 6. <= available {
-        return (with_counts, true);
-    }
-    if names.iter().sum::<f32>() + 6. <= available {
-        return (names, false);
-    }
-    let half = ((available - 2.) / 2.).floor();
-    let cell = if names.iter().all(|&w| w <= half) { half } else { available };
-    ([cell; 4], false)
 }
 
 #[cfg(test)]
@@ -8184,45 +8000,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn network_filters_get_a_touch_row_and_scaled_desktop_titles_keep_space() {
-        assert!(stack_network_filters(326., true, 13.));
-        assert!(stack_network_filters(316., false, 13.));
-        assert!(stack_network_filters(340., false, 15.));
-        assert!(!stack_network_filters(390., false, 13.));
-    }
-
-    #[test]
     fn keyboard_menu_follows_the_visible_row_in_the_second_sidebar() {
         let bounds = Bounds::from_corners(gpui::point(px(352.), px(180.)), gpui::point(px(667.), px(208.)));
         assert_eq!(row_menu_anchor(bounds), gpui::point(px(655.), px(194.)));
-    }
-
-    #[test]
-    fn inbox_strip_fit_squeezes_by_width_without_truncating_the_title() {
-        let full = inbox_strip_fit(400., false, 1., true);
-        assert_eq!(full, InboxStripFit { stacked: false, counts: true, mark_all: true });
-
-        // Wide one-line below 390: counts drop so Inbox + 4 segments + mark-all fit on one line.
-        let one_line_no_counts = inbox_strip_fit(380., false, 1., true);
-        assert_eq!(one_line_no_counts, InboxStripFit { stacked: false, counts: false, mark_all: true });
-
-        // Default 316: stacks so Activity and mark-all never clip; counts stay on the second row.
-        let mid = inbox_strip_fit(316., false, 1., true);
-        assert_eq!(mid, InboxStripFit { stacked: true, counts: true, mark_all: true });
-
-        // Minimum sidebar: stack; mark-all on the title row; counts when the second row has room.
-        let narrow = inbox_strip_fit(260., false, 1., true);
-        assert_eq!(narrow, InboxStripFit { stacked: true, counts: false, mark_all: true });
-        let stacked_roomy = inbox_strip_fit(270., false, 1., true);
-        assert_eq!(stacked_roomy, InboxStripFit { stacked: true, counts: true, mark_all: true });
-
-        assert!(!inbox_strip_fit(400., false, 1., false).mark_all);
-
-        // The phone rail leaves 326 pt of a 390 pt window, or 296 pt of a 360 pt window.
-        // Filters get their own row in both cases, even at the default text scale.
-        assert_eq!(inbox_strip_fit(326., true, 1.3, true), InboxStripFit { stacked: true, counts: false, mark_all: false });
-        assert_eq!(inbox_strip_fit(326., true, 1., true), InboxStripFit { stacked: true, counts: true, mark_all: false });
-        assert_eq!(inbox_strip_fit(296., true, 1., true), InboxStripFit { stacked: true, counts: false, mark_all: false });
     }
 
     #[test]
@@ -8255,23 +8035,6 @@ pub(crate) mod tests {
             Ok(Response::Mentions { items: vec![], more: false, cursor: None })
         });
         assert!(recovered.retry.is_empty());
-    }
-
-    #[test]
-    fn inbox_filter_widths_preserve_names_before_counts_and_wrap_large_type() {
-        let names = [44., 61., 75., 58.];
-        let counts = [0., 14., 14., 0.];
-        let (widths, shown) = inbox_filter_widths(306., names, counts);
-        assert!(shown);
-        assert_eq!(widths, [44., 75., 89., 58.]);
-        let (widths, shown) = inbox_filter_widths(276., names, [0., 28., 28., 28.]);
-        assert!(!shown);
-        assert_eq!(widths, names);
-        let (widths, shown) = inbox_filter_widths(306., [44., 100., 131., 108.], counts);
-        assert!(!shown);
-        assert_eq!(widths, [152.; 4], "a two-column grid leaves a 2 pt gap");
-        let (widths, _) = inbox_filter_widths(276., [54., 138., 178., 143.], counts);
-        assert_eq!(widths, [276.; 4], "give larger text a full line");
     }
 
     #[test]

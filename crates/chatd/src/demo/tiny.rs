@@ -1033,7 +1033,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 &minutes_ago(5 * 60 + 20),
                 "",
             ),
-            r#"{"room_id":"room-raid"}"#,
+            r#"{"room_id":"room-lounge","to_room_id":"room-raid"}"#,
         ),
         detailed(
             audit(
@@ -1066,7 +1066,7 @@ fn audit_rows() -> Vec<TinyAudit> {
                 &days_ago(3),
                 "",
             ),
-            r#"{"name":"Music room"}"#,
+            r#"{"id":"room-music","role_id":"role-raid","allow":8,"deny":0}"#,
         ),
         detailed(
             audit(
@@ -1078,9 +1078,9 @@ fn audit_rows() -> Vec<TinyAudit> {
                 &minutes_ago(3 * 1440 + 2),
                 "",
             ),
-            r#"{"name":"Music room"}"#,
+            r#"{"id":"room-music","name":"Music room","changes":{"user_limit":8}}"#,
         ),
-        audit(
+        detailed(audit(
             23,
             OWNER,
             "Mara Okafor",
@@ -1088,7 +1088,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             Some((LEILA, "Leila Haddad")),
             &days_ago(5),
             "",
-        ),
+        ), r#"{"added":["role-raid"],"removed":[]}"#),
         audit(
             22,
             OWNER,
@@ -1167,7 +1167,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             ),
             r#"{"name":"Moderator"}"#,
         ),
-        audit(
+        detailed(audit(
             14,
             OWNER,
             "Mara Okafor",
@@ -1175,7 +1175,7 @@ fn audit_rows() -> Vec<TinyAudit> {
             Some((DEV, "Dev Patel")),
             &days_ago(90),
             "",
-        ),
+        ), r#"{"added":["role-moderator"],"removed":[]}"#),
         audit(
             13,
             OWNER,
@@ -1335,7 +1335,7 @@ pub fn answer(hub: &Hub, request: &Request) -> Option<Response> {
         Some(Response::Ok)
     };
     match request {
-        Request::TinyCommunity { account } if ours(account) => Some(Response::TinyCommunity {
+        Request::TinyCommunity { account, cached: false } if ours(account) => Some(Response::TinyCommunity {
             community: community.clone(),
         }),
         Request::TinyInvite { account, role } if ours(account) => Some(code(role)),

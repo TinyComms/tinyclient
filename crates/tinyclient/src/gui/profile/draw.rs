@@ -94,7 +94,7 @@ pub fn connection_row(id: impl Into<ElementId>, conn: &protocol::ProfileConnecti
     let clickable = !conn.url.is_empty();
     div()
         .id(id)
-        .h(px(theme::ROW_ONE))
+        .h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .rounded(px(theme::R_CONTROL))
@@ -236,21 +236,16 @@ pub fn presence_row(line: &PresenceLine, surface: Rgba, lines: usize) -> Option<
     )
 }
 
-/// A section's label, 28 high with the words at its foot (24 when first).
-pub fn label(words: &'static str, first: bool) -> Div {
-    div()
-        .h(px(if first { theme::SECTION_FIRST } else { theme::SECTION }))
-        .pb(px(6.))
-        .flex()
-        .items_end()
-        .child(crate::gui::components::section_label(words, None))
+/// A section's heading: a quiet word in the page's own size, with its room above.
+pub fn label(words: &'static str) -> Div {
+    div().pt(px(20.)).pb(px(8.)).type_body().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(words)
 }
 
 /// A quiet row at the pane's foot: glyph 16, words, hover fill, as "Open in Slack" is drawn.
 pub fn foot_action(id: impl Into<ElementId>, icon: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(theme::ROW_ONE))
+        .h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .rounded(px(theme::R_CONTROL))
@@ -270,7 +265,7 @@ pub fn fact(id: impl Into<ElementId>, icon: &'static str, words: impl Into<Share
     let soft: SharedString = soft.into();
     div()
         .id(id)
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .py(px(5.))
@@ -297,7 +292,7 @@ pub fn fact_inline(id: impl Into<ElementId>, icon: &'static str, words: String, 
     )]);
     div()
         .id(id)
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .py(px(5.))
@@ -318,7 +313,7 @@ pub fn fact_inline_art(id: impl Into<ElementId>, path: String, words: String, so
     )]);
     div()
         .id(id)
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .py(px(5.))
@@ -341,7 +336,7 @@ pub fn fact_inline_art(id: impl Into<ElementId>, path: String, words: String, so
 pub fn place_row(id: impl Into<ElementId>, space: &protocol::Key, name: &str, icon: Option<&protocol::MediaFile>) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(theme::ROW_ONE))
+        .h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .rounded(px(theme::R_CONTROL))
@@ -474,7 +469,7 @@ pub fn notifications_row(control: impl IntoElement) -> Div {
 /// A setting's name left and its control right, wrapping cleanly when narrow.
 pub fn setting_row(words: &'static str, control: impl IntoElement) -> Div {
     div()
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .flex()
         .flex_wrap()
         .items_center()
@@ -499,11 +494,6 @@ pub fn skeleton() -> Div {
         .child(div().mt(px(8.)).h(px(88.)).flex().gap(px(2.)).children((0..3).map(|_| div().flex_1().bg(theme::hover()))))
 }
 
-/// The hairline between groups of the pane.
-pub fn rule() -> Div {
-    div().h(px(1.)).bg(theme::hairline())
-}
-
 /// "Open in Discord" (or a custom label like "Manage in Teams") with the network's icon and an arrow out.
 pub fn open_in(id: impl Into<ElementId>, network: Network) -> Stateful<Div> {
     open_in_labeled(id, network, format!("Open in {}", network.label()))
@@ -512,7 +502,7 @@ pub fn open_in(id: impl Into<ElementId>, network: Network) -> Stateful<Div> {
 pub fn open_in_labeled(id: impl Into<ElementId>, network: Network, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(theme::ROW_ONE))
+        .h(px(theme::row_one()))
         .mx(px(-8.))
         .px(px(8.))
         .rounded(px(theme::R_CONTROL))

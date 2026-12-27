@@ -2365,7 +2365,7 @@ fn message_hits(shell: &Shell, page: &SearchPage, cx: &mut Context<Shell>) -> An
         };
         empty_state("icons/search.svg", "No matching messages", why).into_any_element()
     } else {
-        let mut rows = div().id("search-hits").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().p(px(4.));
+        let mut rows = div().id("search-hits").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().p(px(4.)).pb(px(4. + crate::gui::phone::tokens::safe_bottom()));
         for (ix, (hit, cached)) in listed.iter().enumerate() {
             let clicked = (*hit).clone();
             let picked = page
@@ -2588,7 +2588,7 @@ fn search_results(shell: &Shell, page: &SearchPage, cx: &mut Context<Shell>) -> 
                 if items.is_empty() {
                     empty_state("icons/file.svg", "No matching files.", "Try another query.").into_any_element()
                 } else {
-                    let mut rows = div().id("search-files").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().p(px(4.));
+                    let mut rows = div().id("search-files").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().p(px(4.)).pb(px(4. + crate::gui::phone::tokens::safe_bottom()));
                     for (ix, item) in items.iter().enumerate() {
                         let url = item.url.clone();
                         rows = rows.child(
@@ -2636,7 +2636,7 @@ fn search_results(shell: &Shell, page: &SearchPage, cx: &mut Context<Shell>) -> 
                 if items.is_empty() {
                     empty_state("icons/hash.svg", "No matching channels.", "").into_any_element()
                 } else {
-                    let mut rows = div().id("search-channels").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().p(px(4.));
+                    let mut rows = div().id("search-channels").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().p(px(4.)).pb(px(4. + crate::gui::phone::tokens::safe_bottom()));
                     for (ix, ch) in items.iter().enumerate() {
                         let key = ch.key.clone();
                         let name = ch.name.clone();
@@ -2689,7 +2689,7 @@ fn search_results(shell: &Shell, page: &SearchPage, cx: &mut Context<Shell>) -> 
                 if items.is_empty() {
                     empty_state("icons/users.svg", "No matching people.", "").into_any_element()
                 } else {
-                    let mut rows = div().id("search-people").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().p(px(4.));
+                    let mut rows = div().id("search-people").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().p(px(4.)).pb(px(4. + crate::gui::phone::tokens::safe_bottom()));
                     for (ix, person) in items.iter().enumerate() {
                         let key = person.key.clone();
                         rows = rows.child(
@@ -2822,7 +2822,7 @@ fn draw_pins(shell: &Shell, conversation: &Key, cx: &mut Context<Shell>) -> AnyE
     });
     crate::gui::components::scroll::scroll_page(
         "pins-scroll-frame",
-        div().id("pins").size_full().overflow_y_scroll().py(px(4.)).children(unpin_all).children(rows),
+        div().id("pins").size_full().overflow_y_scroll().pt(px(4.)).pb(px(4. + crate::gui::phone::tokens::safe_bottom())).children(unpin_all).children(rows),
     )
     .into_any_element()
 }
@@ -2984,7 +2984,8 @@ fn draw_channel_threads(shell: &Shell, conversation: &Key, cx: &mut Context<Shel
                     .id("channel-threads-list")
                     .size_full()
                     .overflow_y_scroll()
-                    .py(px(4.))
+                    .pt(px(4.))
+                    .pb(px(4. + crate::gui::phone::tokens::safe_bottom()))
                     .children(rows)
                     .children(load_more),
             )

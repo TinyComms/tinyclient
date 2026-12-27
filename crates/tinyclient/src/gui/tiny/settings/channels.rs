@@ -419,7 +419,7 @@ pub(in crate::gui::tiny) fn channels(shell: &Shell, facts: &Facts, window: &mut 
         .flex()
         .flex_col()
         .gap(px(24.))
-        .child(page_head("Channels", if facts.may.layout { "Channels and the categories that hold them. Drag to change the order." } else { "The server's channels." }));
+        .child(page_head(if facts.may.layout { "Channels and the categories that hold them. Drag to change the order." } else { "The server's channels." }));
     let mut tools = div().flex().items_center().gap(px(8.));
     if facts.may.make_room {
         let category = match &draft.sel {
@@ -783,7 +783,7 @@ fn room_editor(shell: &Shell, facts: &Facts, room: &TinyRoom, window: &mut Windo
                 .items_center()
                 .gap(px(12.))
                 .child(div().flex_1().min_w_0().whitespace_normal().type_small().text_color(theme::text_soft()).child("Deleting a channel takes everyone in its call out of it."))
-                .child(if shell.tiny_state.busy {
+                .child(if shell.tiny_state.quiet() {
                     button_disabled("Delete channel").into_any_element()
                 } else {
                     button("tiny-channels-delete-room", ButtonKind::Danger, "Delete channel")
@@ -846,7 +846,7 @@ fn channel_editor(shell: &Shell, facts: &Facts, channel: &TinyChannel, window: &
                 .items_center()
                 .gap(px(12.))
                 .child(div().flex_1().min_w_0().whitespace_normal().type_small().text_color(theme::text_soft()).child("Deleting a channel removes its messages and files for everyone."))
-                .child(if shell.tiny_state.busy {
+                .child(if shell.tiny_state.quiet() {
                     button_disabled("Delete channel").into_any_element()
                 } else {
                     button("tiny-channels-delete-text", ButtonKind::Danger, "Delete channel")

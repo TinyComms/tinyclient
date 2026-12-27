@@ -83,7 +83,7 @@ fn photo(name: &str) -> String {
         "avatar-robin-vale.jpg", "avatar-tomasz-brandt.jpg", "avatar-yusuf-demirci.jpg", "group-design-crit.webp",
         "avatar-leila-haddad.jpg", "avatar-jonas-feldt.jpg", "avatar-sofia-lindgren.jpg", "avatar-ben-okoro.jpg",
         "group-foray-carpool.webp", "icon-moss-lichen.webp", "icon-night-shift.webp", "logo-harbor-labs.png",
-        "moss-frost.webp", "preview-creek.webp", "weir-dawn.webp",
+        "moss-frost.webp", "preview-creek.webp", "weir-dawn.webp", "weir-1.webp", "weir-2.webp", "fence-1.webp",
         "gif-horse.gif", "gif-jump.webp", "gif-greyhound.webp", "gif-lion.webp", "pigeons.webp",
         "emoji-tailwag.gif", "sticker-heartbeat.png", "camera2-clip.mp4", "video-thumb.webp",
     );
@@ -388,7 +388,7 @@ fn said(row: &mut Conversation, from: &str, preview: &str) {
     if from == ME {
         row.preview_mine = true;
     } else if !row.kind.is_direct() || row.kind == ConversationKind::Group {
-        row.preview_from = who(from).map_or(from, |who| who.name).split(' ').next().unwrap_or(from).into();
+        row.preview_from = who(from).map_or(from, |who| who.name).into();
     }
 }
 
@@ -495,12 +495,45 @@ fn carpool(key: &Key) -> Vec<Message> {
         )
     }];
     let i = at(&mut all, "m19");
-    all[i].reactions = vec![reaction("😬", 1, false), reaction("🚗", 2, true)];
+    all[i].reactions = vec![
+        Reaction { who: vec!["ines".into()], ..reaction("😬", 1, false) },
+        Reaction { who: vec![ME.into(), "yusuf".into()], ..reaction("🚗", 2, true) },
+    ];
     let i = at(&mut all, "m20");
     let text = all[i].text.clone();
     all[i].spans = vec![span(&text, "@Robin", Style::Mention { kind: MentionKind::User, id: ME.into() })];
     all[i].mentions_me = true;
     all
+}
+
+/// What was shared in a conversation: its messages' own files, newest first, and for the carpool
+/// a few from before the page.
+fn shared(conversation: &Key, kind: protocol::SharedKind) -> Vec<protocol::SharedItem> {
+    let item = |message: &str, sent: i64, sender: &str, attachment: Attachment| protocol::SharedItem {
+        message_id: message.into(),
+        sent,
+        sender: sender.into(),
+        attachment: Some(attachment),
+        url: String::new(),
+        title: String::new(),
+    };
+    let mut items: Vec<_> = messages_of(conversation)
+        .iter()
+        .rev()
+        .flat_map(|m| m.attachments.iter().map(move |file| (m, file)))
+        .filter(|(_, file)| match kind {
+            protocol::SharedKind::Media => matches!(file.file.kind, MediaKind::Image | MediaKind::Video),
+            protocol::SharedKind::Files => file.file.kind == MediaKind::File,
+            _ => false,
+        })
+        .map(|(m, file)| item(&m.id, m.sent, &m.sender.name, file.clone()))
+        .collect();
+    if conversation.id == "g-carpool" && kind == protocol::SharedKind::Media {
+        for (ix, name) in ["preview-creek.webp", "weir-2.webp", "moss-frost.webp", "fence-1.webp", "weir-1.webp"].into_iter().enumerate() {
+            items.push(item("m00", on_day(3 + ix as i64, 9, 12), "Ines Marchetti", Attachment::new(name, picture(name, MediaKind::Image, name, 640, 480))));
+        }
+    }
+    items
 }
 
 fn media_messages(end: i64) -> Vec<Message> {
@@ -548,10 +581,11 @@ fn build() -> Fixture {
     let premier = "server";
 
     let mut carpool_row = row(&d, "g-carpool", ConversationKind::Group, "Foray carpool 🍄", ago(4));
-    carpool_row.avatar = Some(picture("group-carpool", MediaKind::Avatar, "group-foray-carpool.webp", 192, 192));
+    carpool_row.avatar = Some(picture("group-carpool", MediaKind::Avatar, "group-foray-carpool.webp", 384, 384));
     carpool_row.unread = 4;
     carpool_row.last_read = Some("m21".into());
     carpool_row.call = protocol::CallSupport::Handoff;
+    carpool_row.rights.add_members = true;
     said(&mut carpool_row, "ines", "Oh and bring a basket, not a plastic bag!");
 
     let mut yusuf = direct(&d, "dm-yusuf", "yusuf", ago(22));
@@ -627,7 +661,9 @@ fn build() -> Fixture {
     said(&mut theo, "theo", "🎉🎉🎉");
 
     let mut showcase = in_space(row(&d, "c-showcase", ConversationKind::Channel, "showcase", on_day(6, 8, 3)), moss, "Moss & Lichen", "text", "Text channels", 1);
-    showcase.starred = true;
+    for pinned in [&mut showcase, &mut yusuf, &mut priya, &mut ana] {
+        pinned.starred = true;
+    }
     said(&mut showcase, "ines", "Frost on the moss this morning");
 
     // Rows of the trees that the Inbox does not list.
@@ -1093,6 +1129,13 @@ fn premier() -> protocol::TinyCommunity {
         display_name: name.into(),
         role: role.into(),
         created_at: stamp(on_day(days, 12, 0)),
+        roles: match user_id {
+            "halvard" => vec!["role-captain".into()],
+            "ana" | "leila" | "sofia" => vec!["role-regular".into()],
+            _ => Vec::new(),
+        },
+        // The timeout in the audit log still runs.
+        timeout_until: (user_id == "jonas").then(|| stamp(now() + 45 * 60)),
         avatar_path: if user_id == ME { photo("avatar-robin-vale.jpg") } else { who(user_id).and_then(|who| who.photo).map(photo).unwrap_or_default() },
         ..Default::default()
     };
@@ -1134,13 +1177,21 @@ fn premier() -> protocol::TinyCommunity {
                 created_at: stamp(now() - minutes * 60),
                 ..Default::default()
             };
-            let (halvard, ana) = (("halvard", "Halvard Eide"), ("ana", "Ana Ruiz"));
+            let (halvard, ana, jonas) = (("halvard", "Halvard Eide"), ("ana", "Ana Ruiz"), ("jonas", "Jonas Feldt"));
             vec![
                 row(6, Some(halvard), "passkey.add", halvard, 20),
                 row(5, Some(halvard), "passkey.add", halvard, 21),
                 row(4, Some(ana), "passkey.claim", ana, 45),
                 row(3, None, "passkey.claim_link", ana, 50),
-                protocol::TinyAudit { reason: "Shouting over the music".into(), ..row(2, Some((ME, ME_NAME)), "member.timeout", ana, 90) },
+                protocol::TinyAudit { detail: r#"{"added":["role-regular"],"removed":["role-rookie"]}"#.into(), ..row(11, Some(halvard), "member.roles", ana, 55) },
+                protocol::TinyAudit {
+                    reason: "Shouting over the music".into(),
+                    detail: format!(r#"{{"until":"{}"}}"#, stamp(now() + 45 * 60)),
+                    ..row(2, Some((ME, ME_NAME)), "member.timeout", jonas, 90)
+                },
+                protocol::TinyAudit { detail: r#"{"id":"c-news","role_id":"role-regular","allow":2,"deny":0}"#.into(), ..row(10, Some(halvard), "channel.override", halvard, 130) },
+                protocol::TinyAudit { detail: r#"{"id":"c-news","name":"server-news"}"#.into(), ..row(9, Some(halvard), "channel.create", halvard, 135) },
+                protocol::TinyAudit { detail: r#"{"room_id":"r-games","to_room_id":"r-focus"}"#.into(), ..row(8, Some(("leila", "Leila Haddad")), "call.move", ("wren", "Wren Halloran"), 170) },
             ]
         },
         origin: "https://premier.example".into(),
@@ -1176,7 +1227,9 @@ fn premier() -> protocol::TinyCommunity {
             welcome: "Say hi in the lobby and pick up a role. Voice is open all evening.".into(),
             ..Default::default()
         }),
-        roles: Vec::new(),
+        roles: [("role-captain", "Captain", "#f0a25a", 3), ("role-regular", "Regular", "#6fc6a8", 2), ("role-rookie", "Rookie", "#a9b4f5", 1)]
+            .map(|(id, name, color, position)| protocol::TinyRole { id: id.into(), name: name.into(), color: Some(color.into()), position, hoist: true, ..Default::default() })
+            .to_vec(),
         categories: vec![category("cat-hangout", "Hangout", 0), category("cat-league", "Thursday league", 1)],
         bans: Vec::new(),
         provider: String::new(),
@@ -1484,7 +1537,10 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
             conversation: conversation.clone(),
             messages: messages_of(conversation).iter().filter(|m| m.id == "m07").cloned().collect(),
         },
-        Request::Shared { conversation, .. } => Response::Shared { conversation: conversation.clone(), items: Vec::new(), more: false, complete: true, total: Some(0) },
+        Request::Shared { conversation, kind, .. } => {
+            let items = shared(conversation, *kind);
+            Response::Shared { conversation: conversation.clone(), more: false, complete: true, total: Some(items.len() as u32), items }
+        }
         Request::Reactions { conversation } => Response::Reactions {
             conversation: conversation.clone(),
             rules: serde_json::from_value(serde_json::json!({})).expect("the default rules"),
@@ -1667,6 +1723,7 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
             let names: Vec<&str> = people.iter().filter_map(|key| who(&key.id)).map(|who| who.name.split(' ').next().unwrap_or(who.name)).collect();
             Response::Conversation { conversation: row(account, "g-new", ConversationKind::Group, &names.join(", "), now()) }
         }
+        Request::TinyCommunity { cached: true, .. } => Response::Error { code: protocol::ErrorCode::NotFound, detail: String::new() },
         Request::TinyCommunity { .. } => Response::TinyCommunity { community: premier() },
         Request::TinyPasskeysRead { .. } => Response::TinyPasskeys { passkeys: my_passkeys() },
         Request::TinyE2ee { ask: protocol::E2eeAsk::Status, .. } => Response::TinyE2ee { status: e2ee_status() },

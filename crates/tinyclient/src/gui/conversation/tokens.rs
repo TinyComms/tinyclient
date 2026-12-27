@@ -7,8 +7,9 @@ use gpui::{rgb, rgba, Rgba};
 /// Links, mentions and "N replies": the accent adjusted for body-text contrast.
 pub fn link() -> Rgba { theme::accent_text() }
 pub fn row_hover() -> Rgba { theme::hover() }
-/// A mention of me inside the text.
-pub fn mention_me() -> Rgba { theme::mention_me() }
+/// Behind a message that mentions me, edge to edge of its row. Stronger than `accent_wash`: with
+/// no bar at its side, the wash alone says it.
+pub fn mention_row() -> Rgba { Rgba { alpha: 0.15, ..theme::accent() } }
 pub fn border_strong() -> Rgba { theme::border_strong() }
 pub fn code_inline() -> Rgba { theme::code_inline() }
 /// Opaque, so a picture's box hides the row tint behind it.
@@ -62,6 +63,9 @@ pub const MONO: &str = crate::gui::theme::MONO;
 /// The widest a line of text, a code block or a card may be.
 pub const MEASURE: f32 = 620.;
 
+/// The corner of a message's own fill, and of the pictures in it.
+pub const R_ROW: f32 = 12.;
+
 /// The sizes that differ between the conversation and the thread pane.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Metrics {
@@ -73,11 +77,16 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub const FULL: Metrics = Metrics { inset: 20., avatar: 36., gap: 12., media: 400. };
+    pub const FULL: Metrics = Metrics { inset: 24., avatar: 40., gap: 12., media: 400. };
     pub const DENSE: Metrics = Metrics { inset: 16., avatar: 28., gap: 10., media: 310. };
     /// A phone conversation: 16 from the edge, the desktop's 36 pt avatar 10 from the words, and
     /// a picture as wide as the column (the column, not this, is what limits it).
     pub const PHONE: Metrics = Metrics { inset: 16., avatar: 36., gap: 10., media: 400. };
+
+    /// How far a row's own fill (hover, a mention of me) stands in from the pane's edge.
+    pub fn fill_inset(self) -> f32 {
+        self.inset / 2.
+    }
 
     /// Where the body starts, from the row's left edge.
     pub fn gutter(self) -> f32 {

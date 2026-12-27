@@ -171,6 +171,7 @@ use protocol::{
     Presence, Response, TinyAudit, TinyCode, TinyCommunity, TinyInvite, TinyMember, TinyRoom,
     TinySeat,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1105,38 +1106,9 @@ pub(crate) fn community(hub: &Hub, account: AccountKey) -> Response {
             hub.calls.set_video_allowed(hub, &call.conversation, room.video_enabled);
         }
     }
-    // Who sits where is the hub's, as the live socket put it; what the server says of each seat
-    // beyond mute and deafen is kept beside it.
-    for room in &mut rooms {
-        if let Some(inside) = hub.occupants(&Key::new(&account, &room.id)) {
-            let flagged = known.seats.get(&room.id);
-            room.participants = inside
-                .people
-                .into_iter()
-                .map(|occupant| {
-                    let flags = flagged.and_then(|seats| seats.iter().find(|seat| seat.user_id == occupant.person.id)).cloned().unwrap_or_default();
-                    TinySeat {
-                        user_id: occupant.person.id,
-                        muted: occupant.muted,
-                        deafened: occupant.deafened,
-                        speaking: occupant.speaking,
-                        server_muted: flags.server_muted,
-                        server_deafened: flags.server_deafened,
-                        suppressed: flags.suppressed,
-                        priority: flags.priority,
-                        camera: flags.camera,
-                        sharing: flags.sharing,
-                    }
-                })
-                .collect();
-        }
-    }
+    seat_rooms(hub, &account, &known.seats, &mut rooms);
     let extras = if known.capabilities.features.is_empty() { None } else { Some(manage::extras(&saved, &account, &known)) };
-    let online = members
-        .iter()
-        .filter(|member| hub.presence(&Key::new(&account, &member.user_id)) == Presence::Online)
-        .map(|member| member.user_id.clone())
-        .collect();
+    let online = online_of(hub, &account, &members);
     let media = media_of(&saved.base_url);
     // The provider's name is asked once per server and kept: it changes only with the server's
     // own setup.
@@ -1161,29 +1133,106 @@ pub(crate) fn community(hub: &Hub, account: AccountKey) -> Response {
     };
     // "New device added", from what this device knows: no request.
     let new_devices = e2ee::added(&saved);
-    Response::TinyCommunity {
-        community: TinyCommunity {
-            role: saved.role,
-            members,
-            invites,
-            audit,
-            origin: saved.base_url,
-            rooms,
-            channels,
-            online,
-            media,
-            capabilities: known.capabilities,
-            access: known.access,
-            me: saved.user_id,
-            server,
-            roles,
-            categories,
-            bans,
-            provider,
-            new_devices,
-            unavailable,
-        },
+    let community = TinyCommunity {
+        role: saved.role,
+        members,
+        invites,
+        audit,
+        origin: saved.base_url,
+        rooms,
+        channels,
+        online,
+        media,
+        capabilities: known.capabilities,
+        access: known.access,
+        me: saved.user_id,
+        server,
+        roles,
+        categories,
+        bans,
+        provider,
+        new_devices,
+        unavailable,
+    };
+    keep_page(hub, &account, &community);
+    Response::TinyCommunity { community }
+}
+
+/// Who sits where is the hub's, as the live socket put it; what the server says of each seat
+/// beyond mute and deafen is kept beside it, in `known`.
+fn seat_rooms(hub: &Hub, account: &AccountKey, known: &HashMap<String, Vec<TinySeat>>, rooms: &mut [TinyRoom]) {
+    for room in rooms {
+        if let Some(inside) = hub.occupants(&Key::new(account, &room.id)) {
+            let flagged = known.get(&room.id);
+            room.participants = inside
+                .people
+                .into_iter()
+                .map(|occupant| {
+                    let flags = flagged.and_then(|seats| seats.iter().find(|seat| seat.user_id == occupant.person.id)).cloned().unwrap_or_default();
+                    TinySeat {
+                        user_id: occupant.person.id,
+                        muted: occupant.muted,
+                        deafened: occupant.deafened,
+                        speaking: occupant.speaking,
+                        server_muted: flags.server_muted,
+                        server_deafened: flags.server_deafened,
+                        suppressed: flags.suppressed,
+                        priority: flags.priority,
+                        camera: flags.camera,
+                        sharing: flags.sharing,
+                    }
+                })
+                .collect();
+        }
     }
+}
+
+fn online_of(hub: &Hub, account: &AccountKey, members: &[TinyMember]) -> Vec<String> {
+    members
+        .iter()
+        // Away and do not disturb are here too: only those known to be gone are not.
+        .filter(|member| hub.presence(&Key::new(account, &member.user_id)).is_around())
+        .map(|member| member.user_id.clone())
+        .collect()
+}
+
+/// Stores the page for [`cached_community`], without what is private to those who run the
+/// server and what goes stale by the minute. A page missing its channels is not worth keeping.
+fn keep_page(hub: &Hub, account: &AccountKey, community: &TinyCommunity) {
+    if community.unavailable.iter().any(|list| list == "channels") {
+        return;
+    }
+    let mut page = TinyCommunity {
+        invites: Vec::new(),
+        audit: Vec::new(),
+        bans: Vec::new(),
+        new_devices: Vec::new(),
+        online: Vec::new(),
+        unavailable: Vec::new(),
+        ..community.clone()
+    };
+    for member in &mut page.members {
+        member.email.clear();
+        member.last_seen_at = None;
+    }
+    for room in &mut page.rooms {
+        room.participants.clear();
+    }
+    let kept = serde_json::to_string(&page).map_err(|err| err.to_string()).and_then(|page| hub.store().keep_tiny_page(account, &page).map_err(|err| err.to_string()));
+    if let Err(why) = kept {
+        tracing::warn!("chatd: Tiny server: the page could not be kept: {why}");
+    }
+}
+
+/// The page as last read, with the seats and presence the hub has now. Asks the server nothing.
+pub(crate) fn cached_community(hub: &Hub, account: &AccountKey) -> Response {
+    let page = hub.store().tiny_page(account).ok().flatten();
+    let Some(mut community) = page.and_then(|page| serde_json::from_str::<TinyCommunity>(&page).ok()) else {
+        return error(ErrorCode::NotFound, "no page is kept");
+    };
+    seat_rooms(hub, account, &HashMap::new(), &mut community.rooms);
+    community.online = online_of(hub, account, &community.members);
+    Response::TinyCommunity { community }
 }
 
 /// What `/health` says of the server's audio: `off`, `up` or `down`. Empty when it did not say,
@@ -2063,6 +2112,68 @@ pub(crate) mod tests {
         assert!(lines
             .iter()
             .all(|line| !line.contains("/v1/invites") && !line.contains("/v1/audit")));
+    }
+
+    /// The server answers one read and then hangs: the page it gave still opens, at once.
+    #[test]
+    fn a_kept_page_answers_while_the_server_does_not_and_holds_nothing_private() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (stalled, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (stall, count) = (stalled.clone(), asked.clone());
+        let members = format!(
+            r#"[{{"user_id":"11111111-1111-1111-1111-111111111111","email":"ada@example.com","display_name":"Ada","role":"owner","last_seen_at":"seen-at"}},{{"user_id":"{BEA}","email":"bea@example.com","display_name":"Bea","role":"member"}}]"#
+        );
+        let rooms = format!(r#"[{{"id":"{LOBBY}","name":"Lobby","category_id":"cat"}}]"#);
+        let base = serve(move |request| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if stall.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            let path = request.split(' ').nth(1).unwrap_or("");
+            let body = match path {
+                "/v1/members" => members.as_str(),
+                "/v1/rooms" => rooms.as_str(),
+                "/v1/capabilities" => r#"{"features":["categories","bans"]}"#,
+                "/v1/me" => r#"{"owner":true,"permissions":0}"#,
+                "/v1/channels" => r#"[{"id":"general","name":"general"}]"#,
+                "/v1/categories" => r#"[{"id":"cat","name":"Rooms","position":0}]"#,
+                "/v1/invites" => r#"[{"id":"secret-invite","role":"member"}]"#,
+                "/v1/audit?limit=50" => r#"[{"id":1,"action":"secret-audit"}]"#,
+                "/v1/bans" => r#"[{"user_id":"secret-ban"}]"#,
+                _ => "{}",
+            };
+            http(200, "OK", body)
+        });
+        let hub = test_hub();
+        with_session(&base, "owner", |account| {
+            assert!(matches!(cached_community(&hub, &account), Response::Error { code: ErrorCode::NotFound, .. }));
+            hub.store().set_account(&account, "one", &account.account).unwrap();
+            let seat = protocol::Occupant { person: Key::new(&account, BEA), name: "Bea".into(), avatar: None, muted: true, deafened: false, server_muted: false, server_deafened: false, suppressed: false, speaking: false, streaming: false, camera: false, hand_raised: false, is_channel: false };
+            hub.set_occupants(Key::new(&account, LOBBY), protocol::Occupants { people: vec![seat], total: 1, ..protocol::Occupants::default() });
+            hub.set_presence(Key::new(&account, BEA), Presence::Dnd, "", true);
+            let Response::TinyCommunity { community: live } = community(&hub, account.clone()) else { panic!("the live read failed") };
+            assert_eq!((live.invites.len(), live.audit.len(), live.bans.len()), (1, 1, 1), "the server did send what must not be kept");
+
+            stalled.store(true, Ordering::SeqCst);
+            let before = asked.load(Ordering::SeqCst);
+            let Response::TinyCommunity { community } = cached_community(&hub, &account) else { panic!("no page was kept") };
+            assert_eq!(asked.load(Ordering::SeqCst), before, "the kept page asks the server nothing");
+            assert_eq!(community.members.iter().map(|member| member.display_name.as_str()).collect::<Vec<_>>(), ["Ada", "Bea"]);
+            assert_eq!((community.rooms.len(), &community.channels, &community.categories, &community.access), (1, &live.channels, &live.categories, &live.access));
+            assert_eq!(community.channels.len(), 1);
+            assert_eq!(community.categories.len(), 1);
+
+            let kept = hub.store().tiny_page(&account).unwrap().unwrap();
+            for private in ["@example.com", "seen-at", "secret-", "participants", "online"] {
+                assert!(!kept.contains(private), "{private} was stored");
+            }
+            // The seats and presence are the hub's own, as they are now.
+            assert_eq!((community.rooms[0].participants.len(), community.online.clone()), (1, vec![BEA.to_owned()]));
+            hub.set_occupants(Key::new(&account, LOBBY), protocol::Occupants::default());
+            hub.set_presence(Key::new(&account, BEA), Presence::Offline, "", true);
+            let Response::TinyCommunity { community } = cached_community(&hub, &account) else { panic!("no page was kept") };
+            assert!(community.rooms[0].participants.is_empty() && community.online.is_empty());
+        });
     }
 
     #[test]

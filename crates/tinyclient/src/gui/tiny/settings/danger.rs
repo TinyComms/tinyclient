@@ -103,7 +103,7 @@ pub(in crate::gui::tiny) fn danger(shell: &Shell, facts: &Facts, window: &mut Wi
         return div().into_any_element();
     };
     let draft = &overlay.danger;
-    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head("Danger zone", "Changes that are hard to take back. Each asks you to type the server's name first."));
+    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head("Changes that are hard to take back. Each asks you to type the server's name first."));
 
     // Transfer ownership.
     let heir_name = draft.heir.as_ref().map(|id| model::name_by_id(community, id));
@@ -191,7 +191,7 @@ pub(in crate::gui::tiny) fn danger(shell: &Shell, facts: &Facts, window: &mut Wi
         if open == 0 {
             crate::gui::components::button_disabled("No invites open").into_any_element()
         } else {
-            button("tiny-danger-revoke", ButtonKind::Danger, format!("Revoke all {open}…"))
+            button("tiny-danger-revoke", ButtonKind::Danger, "Revoke all…")
                 .on_click(cx.listener(|this, _, window, cx| this.tiny_open_modal(Modal::RevokeInvites { typed: true }, window, cx)))
                 .into_any_element()
         },
