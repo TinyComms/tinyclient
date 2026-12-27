@@ -801,7 +801,7 @@ pub fn person_menu(community: &TinyCommunity, user_id: &str) -> PersonMenu {
     }
     if above {
         menu.timeout = community.has(TINY_FEATURE_TIMEOUTS) && can("community.members.timeout");
-        menu.timed_out = target.timeout_until.is_some();
+        menu.timed_out = target.timeout_until.as_deref().and_then(protocol::tiny_unix).is_some_and(|until| until > crate::view::now());
         menu.kick = can("community.members.remove");
         menu.ban = community.has(TINY_FEATURE_BANS) && can("community.members.ban");
         if community.has(TINY_FEATURE_ROLES) && can("community.members.role") {

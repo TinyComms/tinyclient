@@ -355,11 +355,19 @@ impl Shell {
                 .child(glyph("icons/phone-missed.svg", 12., tone))
                 .child(div().min_w_0().truncate().text_color(tone).child("Missed call"));
         }
+        self.said_line(line, c, color)
+    }
+
+    /// The newest message on `line`: who spoke, in the color they have everywhere, then the words,
+    /// with a mention of me lit. My own shows its ticks where the network has them.
+    pub(in crate::gui) fn said_line(&self, line: Div, c: &Conversation, color: Rgba) -> Div {
+        let quiet = |lit: Rgba| if c.muted { color } else { lit };
+        let preview = c.preview.as_str();
         let ticks = c.receipt().filter(|_| matches!(c.kind, ConversationKind::Direct | ConversationKind::Group) && c.special == Special::None).map(|receipt| {
             let (icon, size, color) = tick(receipt);
             glyph(icon, size, quiet(color))
         });
-        // Who spoke, in the color they have everywhere. My own ticks already say it was me.
+        // My own ticks already say it was me.
         let who = sender(c).filter(|_| ticks.is_none()).map(|name| {
             let ink = if c.preview_mine { color } else { quiet(theme::person_ink(tint_of(&c.preview_from))) };
             div().flex_none().font_weight(if c.preview_mine { theme::REGULAR } else { theme::SEMIBOLD }).text_color(ink).child(if c.preview_mine { format!("{name}:") } else { name })

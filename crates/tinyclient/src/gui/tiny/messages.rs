@@ -251,7 +251,7 @@ impl Shell {
             .child(Self::tiny_face(page, member, theme::sidebar()))
             .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(model::name_of(member)));
         let (id, held) = (member.user_id.clone(), member.user_id.clone());
-        let row = list_row(SharedString::from(format!("tiny-person-{id}")), theme::row_height(theme::ROW_MID), false, false, content)
+        let row = list_row(SharedString::from(format!("tiny-person-{id}")), theme::row_height(theme::ROW_TWO), false, false, content)
             .flex_none()
             .role(gpui::Role::ListItem)
             .aria_label(format!("Message {}", model::name_of(member)))
@@ -311,7 +311,7 @@ impl Shell {
                             .child(super::settings::check_box(SharedString::from(format!("tiny-new-message-box-{id}")), Some(picked), true).aria_label(format!("Add {name}"))),
                     )
                 });
-            let row = list_row(SharedString::from(format!("tiny-new-message-{id}")), theme::row_height(theme::ROW_MID), false, false, content).flex_none();
+            let row = list_row(SharedString::from(format!("tiny-new-message-{id}")), theme::row_height(theme::ROW_TWO), false, false, content).flex_none();
             let token = phone::token(&["tiny-new-message", &page.account.account, &id]);
             list = list.child(self.tap(
                 row,

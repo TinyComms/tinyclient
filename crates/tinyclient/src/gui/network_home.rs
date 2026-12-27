@@ -579,14 +579,13 @@ impl Shell {
         };
         let tone = row_tone(c, false, false);
         let title = named(super::catch_up::shown_title(c), place);
-        let title = if mark { div().flex().items_center().gap(px(6.)).child(chat::mark(c.key.network, 14., theme::text_soft())).child(title.flex_1().min_w_0()) } else { title };
-        let line = self.catch_up_preview(c);
-        let two_lines = !line.is_empty();
+        let title = if mark { div().flex().items_center().gap(px(6.)).child(title.min_w_0()).child(chat::mark(c.key.network, 14., theme::text_faint())) } else { title };
+        let two_lines = !self.catch_up_preview(c).is_empty();
         let picked = c.clone();
         row(
             format!("{prefix}-{}-{}", c.key.account, c.key.id),
             lead,
-            div().child(title).when(!line.is_empty(), |words| words.child(div().min_w_0().truncate().type_ui().text_color(tone.preview).child(line))),
+            div().child(title).when(two_lines, |words| words.child(self.catch_up_line(c, tone.preview).type_ui())),
             Some(end(time, row_badge(c).or_else(|| two_lines.then(div)))),
         )
         .aria_label(c.title.clone())

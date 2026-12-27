@@ -745,11 +745,6 @@ pub fn text_tab(id: impl Into<ElementId>, label: &'static str, on: bool) -> Stat
         .child(label)
 }
 
-/// One of [`segmented`]'s, sharing the track's width evenly.
-pub fn segment_compact(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
-    segment(id, label, selected).flex_1().min_w_0().px(px(6.)).justify_center().type_small()
-}
-
 /// The filters over a sidebar's list: words on the ground, no track. They scroll sideways where
 /// they do not fit.
 pub fn filter_bar(id: impl Into<ElementId>) -> Stateful<Div> {
