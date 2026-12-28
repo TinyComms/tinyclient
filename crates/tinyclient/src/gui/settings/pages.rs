@@ -463,7 +463,7 @@ impl SettingsWindow {
                 vec![
                     self.group(&["M2", "M8"], Some("Reading"), window, cx),
                     self.group(&writing, Some("Writing"), window, cx),
-                    self.group(&["M5", "M7"], Some("Media and links"), window, cx),
+                    self.group(&["M5", "M7", "M11"], Some("Media and links"), window, cx),
                 ]
             }
             Section::Privacy => {
@@ -868,6 +868,10 @@ impl SettingsWindow {
             "M7" => {
                 let second = "Tiny fetches the page from this device before sending.".to_owned();
                 self.switch_row(id, choices.send_link_previews, true, Some(second), |this, on, cx| this.choose(|c| c.send_link_previews = on, cx), cx)
+            }
+            "M11" => {
+                let second = "Images whose longest side is over 1600 pixels are scaled down to 1600 before upload. Smaller images and animations stay as they are.".to_owned();
+                self.switch_row(id, choices.downsize_images, false, Some(second), |this, on, cx| this.choose(|c| c.downsize_images = on, cx), cx)
             }
             "M8" => {
                 let at = TRANSLATE_TO_CHOICES.iter().position(|w| *w == values.word(GLOBAL, TRANSLATE_TO)).unwrap_or(0);

@@ -106,6 +106,9 @@ fn tags(chip: &Staged) -> Vec<&'static str> {
     if chip.sends_jpeg() {
         tags.push("JPEG");
     }
+    if chip.downsized() {
+        tags.push("Downsized");
+    }
     if !chip.alt.trim().is_empty() {
         tags.push("ALT");
     }
@@ -469,7 +472,7 @@ impl Composer {
         } else if let Some(why) = &chip.refused {
             why.clone()
         } else if chip.converting {
-            "Preparing JPEG…".to_owned()
+            if Kind::is_heic(&chip.name) { "Preparing JPEG…".to_owned() } else { "Resizing…".to_owned() }
         } else {
             let kind = if chip.sends_jpeg() { "JPEG".to_owned() } else { Kind::word(&chip.name) };
             // The staged byte count refers to the HEIC, not its converted JPEG.

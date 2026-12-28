@@ -45,7 +45,17 @@ impl Kind {
         let lower = name.to_ascii_lowercase();
         lower.ends_with(".heic") || lower.ends_with(".heif")
     }
+
+    /// A still image the shell can shrink with the image crate. Animated GIFs, HEIC (which is
+    /// turned into a JPEG first) and formats it cannot encode are left as they are.
+    pub fn downsizeable(name: &str) -> bool {
+        let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+        matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp")
+    }
 }
+
+/// The longest side of an image sent with "Downsize large images to 1600 px" on.
+pub const MAX_IMAGE_EDGE: u32 = 1600;
 
 /// What the disk says about a path when it is staged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +133,12 @@ impl Staged {
 
     /// The JPEG stands in for a HEIC until "Send original" is checked.
     pub fn sends_jpeg(&self) -> bool {
-        self.converted.is_some() && !self.original
+        self.converted.is_some() && !self.original && Kind::is_heic(&self.name)
+    }
+
+    /// A copy shrunk to fit the largest side before sending, instead of the original file.
+    pub fn downsized(&self) -> bool {
+        self.converted.is_some() && !self.original && !Kind::is_heic(&self.name)
     }
 
     /// What goes on the wire. `None` while it cannot go.
@@ -132,10 +147,11 @@ impl Staged {
             return None;
         }
         let (path, name) = match (&self.converted, self.original) {
-            (Some(jpeg), false) => {
+            (Some(converted), false) if Kind::is_heic(&self.name) => {
                 let stem = self.name.rsplit_once('.').map_or(self.name.as_str(), |(stem, _)| stem);
-                (jpeg.clone(), format!("{stem}.jpg"))
+                (converted.clone(), format!("{stem}.jpg"))
             }
+            (Some(converted), false) => (converted.clone(), self.name.clone()),
             _ => (self.path.clone(), self.name.clone()),
         };
         Some(OutgoingFile {
@@ -229,7 +245,8 @@ pub fn blocking_chip(tray: &[Staged]) -> Option<&Staged> {
 pub fn blocker(tray: &[Staged]) -> Option<String> {
     let chip = blocking_chip(tray)?;
     Some(match (chip.refused.is_some(), chip.bytes) {
-        (false, _) => format!("{} is still being made into a JPEG.", chip.name),
+        (false, _) if Kind::is_heic(&chip.name) => format!("{} is still being made into a JPEG.", chip.name),
+        (false, _) => format!("{} is still being resized.", chip.name),
         (true, 0) => format!("Remove {} to send.", chip.name),
         (true, bytes) => format!("Remove {} to send. It is {}.", chip.name, size(bytes)),
     })
@@ -282,7 +299,7 @@ pub fn options(chip: &Staged, can: &Capabilities, network: Network) -> Options {
         // Telegram blurs photos and videos only; Discord any file.
         spoiler: can.spoiler && (network != Network::Telegram || media),
         as_file: can.as_file && media,
-        original: chip.converted.is_some(),
+        original: chip.converted.is_some() && Kind::is_heic(&chip.name),
         alt_text: can.alt_text && chip.pictured(),
     }
 }
@@ -336,14 +353,32 @@ pub fn bmp_as_png(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(png.into_inner())
 }
 
+/// A shell-made copy to send instead of the original: a HEIC as JPEG, or an image shrunk to
+/// `MAX_IMAGE_EDGE` on its longest side when `downsize` is on. Called off the main thread.
+/// `None` when nothing needs changing or no copy could be made, and the original goes as it is.
+pub fn prepare(dir: &Path, path: &Path, downsize: bool) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    if Kind::is_heic(&name) {
+        return heic_to_jpeg(dir, path, downsize.then_some(MAX_IMAGE_EDGE));
+    }
+    if downsize {
+        return downsize_image(dir, path, MAX_IMAGE_EDGE);
+    }
+    None
+}
+
 /// Turns a HEIC into a JPEG beside the outbox, with the system's own converter (ImageIO, via
-/// `sips`). Called off the main thread. `None` when the system could not read it.
-pub fn heic_to_jpeg(dir: &Path, heic: &Path) -> Option<PathBuf> {
+/// `sips`), optionally scaling it down to fit `max_edge`. `None` when the system could not read it.
+pub fn heic_to_jpeg(dir: &Path, heic: &Path, max_edge: Option<u32>) -> Option<PathBuf> {
     std::fs::create_dir_all(dir).ok()?;
     let stem = heic.file_stem()?.to_string_lossy().into_owned();
     let out = free_path(dir, &format!("{stem}.jpg"));
-    let done = std::process::Command::new("/usr/bin/sips")
-        .args(["-s", "format", "jpeg"])
+    let mut command = std::process::Command::new("/usr/bin/sips");
+    command.args(["-s", "format", "jpeg"]);
+    if let Some(max) = max_edge {
+        command.args(["-Z", &max.to_string()]);
+    }
+    let done = command
         .arg(heic)
         .arg("--out")
         .arg(&out)
@@ -352,6 +387,46 @@ pub fn heic_to_jpeg(dir: &Path, heic: &Path) -> Option<PathBuf> {
         .status()
         .ok()?;
     (done.success() && out.exists()).then_some(out)
+}
+
+/// Shrinks an image whose longest side is over `max_edge` to that side, keeping its aspect ratio
+/// and format, and writing the copy into `dir`. `None` when it already fits or cannot be written.
+/// Called off the main thread.
+pub fn downsize_image(dir: &Path, path: &Path, max_edge: u32) -> Option<PathBuf> {
+    let (width, height) = image::image_dimensions(path).ok()?;
+    if width <= max_edge && height <= max_edge {
+        return None;
+    }
+    let extension = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    let format = match extension.as_str() {
+        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        "png" => image::ImageFormat::Png,
+        "webp" => image::ImageFormat::WebP,
+        "bmp" => image::ImageFormat::Bmp,
+        _ => return None,
+    };
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::open(path).ok()?.into_decoder().ok()?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    picture.apply_orientation(orientation);
+    let resized = picture.resize(max_edge, max_edge, image::imageops::FilterType::Lanczos3);
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    let done = match format {
+        image::ImageFormat::Jpeg => {
+            let rgb = image::DynamicImage::ImageRgb8(resized.to_rgb8());
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 88).encode_image(&rgb).is_ok()
+        }
+        _ => resized.write_to(&mut encoded, format).is_ok(),
+    };
+    if !done {
+        return None;
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let out = free_path(dir, &format!("{stem}.{extension}"));
+    std::fs::write(&out, encoded.into_inner()).ok()?;
+    Some(out)
 }
 
 /// Deletes files the shell made. Only ever inside the outbox: a user's own file is never
@@ -500,6 +575,34 @@ mod tests {
         let sent = heic.outgoing().expect("sendable");
         assert_eq!((sent.path.as_str(), sent.original), ("/Users/me/IMG_0042.HEIC", true));
         assert_eq!(heic.made(), [PathBuf::from("/out/IMG_0042.jpg")]);
+    }
+
+    #[test]
+    fn large_still_images_are_scaled_down_to_1600_on_their_longest_side() {
+        let dir = std::env::temp_dir().join(format!("tc-downsize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("wide.png");
+        image::RgbaImage::from_pixel(2400, 1200, image::Rgba([10, 20, 30, 255])).save(&source).expect("png");
+        let small_source = dir.join("small.png");
+        image::RgbaImage::from_pixel(800, 600, image::Rgba([10, 20, 30, 255])).save(&small_source).expect("png");
+
+        let resized = downsize_image(&out, &source, MAX_IMAGE_EDGE).expect("downsized copy");
+        assert_eq!(resized.parent(), Some(out.as_path()));
+        assert_eq!(image::image_dimensions(&resized).unwrap(), (1600, 800));
+        assert_eq!(downsize_image(&out, &small_source, MAX_IMAGE_EDGE), None, "small images stay untouched");
+        assert!(Kind::downsizeable("photo.JPG") && Kind::downsizeable("clip.webp"));
+        assert!(!Kind::downsizeable("anim.gif") && !Kind::downsizeable("IMG_1.HEIC") && !Kind::downsizeable("notes.pdf"));
+
+        let mut photo = chip(1, "wide.png", Found::File(3_000_000), &discord(), Network::Discord);
+        photo.converting = false;
+        photo.converted = Some(resized.clone());
+        assert!(photo.downsized() && !photo.sends_jpeg());
+        let sent = photo.outgoing().expect("sendable");
+        assert_eq!((sent.path.as_str(), sent.name.as_str(), sent.original), (resized.to_string_lossy().as_ref(), "wide.png", false));
+        assert!(!options(&photo, &discord(), Network::Discord).original, "a downsized PNG is not a HEIC original");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
