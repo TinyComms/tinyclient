@@ -241,7 +241,15 @@ impl Shell {
                         .left_0()
                         .size_full(),
                 );
-        Some(div().w(px(width)).h_full().flex_none().child(if phone { page } else { crate::gui::layout::sheet(page) }).into_any_element())
+        Some(
+            div()
+                .relative()
+                .h_full()
+                .map(|drawer| if replaces && !phone { drawer.flex_1().min_w_0() } else { drawer.w(px(width)).flex_none() })
+                .child(page)
+                .when(!replaces, |drawer| drawer.child(crate::gui::layout::side_line()))
+                .into_any_element(),
+        )
     }
 
     /// Direct messages of this server, newest first: the header with its New button, the rows, and
