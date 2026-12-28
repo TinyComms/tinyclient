@@ -411,6 +411,8 @@ impl Mattermost {
                 .collect()
         };
         self.ctx.tree(SPACE, &groups, &rows)?;
+        // Threads already stored (from before they were placed in the tree) join it too.
+        self.ctx.attach_threads(SPACE)?;
         for chan in &channels {
             if let Some(member) = members.get(&chan.id) {
                 self.counts(chan, member)?;
@@ -430,7 +432,7 @@ impl Mattermost {
     }
 
     fn counts(&self, chan: &Chan, member: &Member) -> Result<(), Failure> {
-        let unread = chan.total_msg_count.saturating_sub(member.msg_count).clamp(0, i64::from(u32::MAX)) as u32;
+        let unread = chan.unread(member).clamp(0, i64::from(u32::MAX)) as u32;
         let mentions = member.mention_count.clamp(0, i64::from(u32::MAX)) as u32;
         let last_post = chan.last_post_at.div_euclid(1000).max(0);
         self.ctx.counts(&chan.id, unread, mentions, None, last_post)?;
@@ -850,6 +852,7 @@ impl Mattermost {
             None => "Thread".to_owned(),
         };
         let mut row = crate::store::ConversationRow::new(id, protocol::ConversationKind::Thread, title);
+        row.space = Some(SPACE.to_owned());
         row.parent = Some(channel.to_owned());
         row.root = Some(root.to_owned());
         if let Some(parent) = parent {

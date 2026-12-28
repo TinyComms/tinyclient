@@ -1753,7 +1753,10 @@ impl Store {
                       WHERE c.network = a.network AND c.account = a.id),
                     EXISTS (SELECT 1 FROM conversation c
                       WHERE c.network = a.network AND c.account = a.id
-                        AND c.unread > 0 AND NOT c.muted AND {ATTENTION} = 0),
+                        AND c.unread > 0 AND NOT c.muted AND {ATTENTION} = 0
+                        -- Threads not followed have no list of their own; Mattermost's cached
+                        -- thread rows would otherwise keep the network's rail dot lit forever.
+                        AND (c.kind != 'thread' OR c.followed)),
                     m.id, m.kind, m.width, m.height, m.bytes, m.path, m.failed
              FROM account a
              LEFT JOIN person p ON p.network = a.network AND p.account = a.id AND p.id = a.me
@@ -1774,6 +1777,19 @@ impl Store {
             }))
         })?;
         rows.filter_map(Result::transpose).collect()
+    }
+
+    /// Places a Space's child thread rows in that Space, so its tree can list unread threads
+    /// under their channels. Answers how many rows moved.
+    pub fn attach_threads(&mut self, space: &Key) -> rusqlite::Result<usize> {
+        self.db.execute(
+            "UPDATE conversation SET space = ?3
+              WHERE network = ?1 AND account = ?2 AND kind = 'thread' AND parent != ''
+                AND space != ?3
+                AND parent IN (SELECT id FROM conversation
+                                WHERE network = ?1 AND account = ?2 AND space = ?3)",
+            params![word(&space.network), space.account, space.id],
+        )
     }
 
     /// Forgets everything stored for an account, for sign-out. The files themselves are the media
@@ -6860,6 +6876,56 @@ mod tests {
 
         let missing = Key { id: "nowhere".into(), ..key.clone() };
         assert!(store.messages(&missing, &Page::Newest, 2, NOW).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unfollowed_thread_does_not_leave_a_rail_dot() {
+        let (mut store, _) = store();
+        let account = AccountKey { network: Network::Mattermost, account: "mm".into() };
+        store.set_account(&account, "Mattermost", "me").unwrap();
+        let thread = Key::new(&account, "general:root");
+        let mut row = ConversationRow::new("general:root", ConversationKind::Thread, "Thread in #general");
+        row.parent = Some("general".into());
+        row.root = Some("root".into());
+        store.upsert_conversation(&account, &row).unwrap();
+        store.ingest(&thread, &said("reply", "hello", NOW), true).unwrap();
+        let rail = &store.accounts().unwrap()[0];
+        assert_eq!((rail.attention, rail.unread), (0, false), "an unfollowed thread raises no dot");
+
+        // A followed thread, and a plain unread channel, still do.
+        store.set_filing(&thread, &Filing { followed: true, ..Filing::default() }).unwrap();
+        let rail = &store.accounts().unwrap()[0];
+        assert_eq!((rail.attention, rail.unread), (0, true), "a followed thread does");
+        store.set_filing(&thread, &Filing::default()).unwrap();
+        let channel = Key::new(&account, "general");
+        let mut row = ConversationRow::new("general", ConversationKind::Channel, "#general");
+        row.listed = true;
+        store.upsert_conversation(&account, &row).unwrap();
+        store.ingest(&channel, &said("chan", "hello", NOW), true).unwrap();
+        let rail = &store.accounts().unwrap()[0];
+        assert_eq!((rail.attention, rail.unread), (0, true), "a plain unread channel does");
+        store.mark_read(&channel, "chan").unwrap();
+        let rail = &store.accounts().unwrap()[0];
+        assert_eq!((rail.attention, rail.unread), (0, false), "reading it clears the dot");
+    }
+
+    #[test]
+    fn attaching_a_space_places_its_child_threads_in_its_tree() {
+        let (mut store, _) = store();
+        let account = AccountKey { network: Network::Mattermost, account: "mm".into() };
+        store.replace_spaces(&account, &[SpaceRow { id: "server".into(), name: "Mattermost".into(), icon: None, position: 0 }]).unwrap();
+        let mut channel = ConversationRow::new("general", ConversationKind::Channel, "General");
+        channel.space = Some("server".into());
+        store.upsert_conversation(&account, &channel).unwrap();
+        let mut thread = ConversationRow::new("general:root", ConversationKind::Thread, "Thread in General");
+        thread.parent = Some("general".into());
+        thread.root = Some("root".into());
+        store.upsert_conversation(&account, &thread).unwrap();
+        let space = Key::new(&account, "server");
+        assert_eq!(store.attach_threads(&space).unwrap(), 1);
+        let tree = store.tree(&space, 0, 20).unwrap().unwrap();
+        assert!(tree.conversations.iter().any(|row| row.key.id == "general:root"), "the thread is in the tree");
+        assert_eq!(store.attach_threads(&space).unwrap(), 0, "a second pass changes nothing");
     }
 
     #[test]

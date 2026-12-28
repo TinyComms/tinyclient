@@ -127,18 +127,22 @@ fn occupied(c: &Conversation) -> bool {
 /// occupants under it.
 pub fn flatten(space: &Key, groups: &[Group], conversations: &[Rc<Conversation>], open: Option<&Key>, depth: u8, rules: &Rules) -> Vec<Row> {
     let slack = rules.slack();
+    let mattermost = rules.network == Some(Network::Mattermost);
     let mut rows = Vec::with_capacity(conversations.len() + groups.len());
     let known = |id: &Option<String>| id.as_ref().is_some_and(|id| groups.iter().any(|g| &g.id == id));
     let in_tree = |parent: &String| conversations.iter().any(|other| &other.key.id == parent);
     let is_thread = |c: &Conversation| c.kind == ConversationKind::Thread;
     // Followed threads with news, or the open one, under their channel. Slack keeps its
-    // threads in the Threads view.
+    // threads in the Threads view. Mattermost lists every unread thread, so the unread marker
+    // has a row to open and clear.
     let mut threads: HashMap<&str, Vec<&Rc<Conversation>>> = HashMap::new();
     let mut quiet_threads: HashMap<&str, usize> = HashMap::new();
     for thread in conversations.iter().filter(|c| is_thread(c) && c.parent.as_ref().is_some_and(in_tree)) {
         let parent = thread.parent.as_deref().unwrap_or_default();
         let expanded = rules.threads_shown.is_some_and(|shown| shown.contains(&Key { id: parent.into(), ..space.clone() }));
-        let shown = open == Some(&thread.key) || (!slack && thread.followed && (expanded || thread.badge() != Badge::None));
+        let shown = open == Some(&thread.key)
+            || (!slack && thread.followed && (expanded || thread.badge() != Badge::None))
+            || (mattermost && thread.badge() != Badge::None);
         if shown {
             threads.entry(parent).or_default().push(thread);
         } else if !slack && thread.followed {
@@ -445,6 +449,20 @@ mod tests {
         // t0–t3 have news, t4 is followed and read, t5 was never joined.
         assert_eq!(rows(&[], all.clone(), None), ["general", ".t0", ".t1", ".t2", "2 more threads"]);
         assert_eq!(rows(&[], all, Some("t5")), ["general", ".t0", ".t1", ".t2", ".t5", "2 more threads"]);
+    }
+
+    #[test]
+    fn mattermost_unread_threads_sit_under_their_channel_until_read() {
+        use ConversationKind::{Channel, Thread};
+        let mut unread = channel("unread", None, Thread);
+        unread.parent = Some("general".into());
+        unread.unread = 1;
+        let mut read = channel("read", None, Thread);
+        read.parent = Some("general".into());
+        let all = vec![channel("general", None, Channel), unread, read];
+        let rules = Rules { network: Some(Network::Mattermost), ..Rules::default() };
+        assert_eq!(rows_with(&[], all.clone(), None, &rules), ["general", ".unread"]);
+        assert_eq!(rows_with(&[], all, Some("read"), &rules), ["general", ".unread", ".read"]);
     }
 
     #[test]

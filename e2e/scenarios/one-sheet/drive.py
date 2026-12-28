@@ -104,6 +104,13 @@ def main():
             top, below = panel.left_edges()
             print(f"left edge: {top} at the top, {below} below; ground {panel.ground}, panel {panel.fill}", flush=True)
             step("its left edge is straight against the channel list", abs(top - below) <= panel.px(1))
+            # The sheet floats over the whole navigation surface, including the dock at the
+            # sidebar's foot: its background darkens where the sheet's shadow reaches it.
+            y = panel.h - panel.px(4)
+            near = panel.img.getpixel((top - panel.px(3), y))
+            far = panel.img.getpixel((panel.px(64 + 40), y))
+            shade = sum(far) - sum(near)
+            step(f"the sidebar dock sits under the sheet's shadow ({shade} darker)", shade >= 8)
             right = panel.w - panel.px(GAP) - 1
             step("its right corners are round", not panel.on_panel(right - 1, panel.top + 1) and not panel.on_panel(right - 1, panel.foot - 1))
             gap = panel.widest_gap(panel.top + panel.px(4))

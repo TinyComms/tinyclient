@@ -49,6 +49,9 @@ pub(super) struct Chan {
     pub delete_at: i64,
     #[serde(default)]
     pub total_msg_count: i64,
+    /// Posts that are roots, without thread replies (Collapsed Reply Threads servers).
+    #[serde(default)]
+    pub total_msg_count_root: Option<i64>,
     #[serde(default)]
     pub last_post_at: i64,
 }
@@ -63,6 +66,39 @@ impl Chan {
         let other = if a == me { b } else { a };
         super::safe_id(other).then(|| other.to_owned())
     }
+
+    /// Unread posts in the channel. With Collapsed Reply Threads, replies live in their own
+    /// threads and are not channel unread: use the root counters so a thread reply does not leave
+    /// a dot on a channel with no way to open the thread it came from.
+    pub(super) fn unread(&self, member: &Member) -> i64 {
+        match (self.total_msg_count_root, member.msg_count_root) {
+            (Some(total), Some(read)) => total.saturating_sub(read),
+            _ => self.total_msg_count.saturating_sub(member.msg_count),
+        }
+    }
+
+    /// Whether the member has read every root post in the channel.
+    pub(super) fn caught_up(&self, member: &Member) -> bool {
+        match (self.total_msg_count_root, member.msg_count_root) {
+            (Some(total), Some(read)) => read >= total,
+            _ => member.msg_count >= self.total_msg_count,
+        }
+    }
+
+    /// The channel and member brought up to the latest copy either holds, as a view of it lands.
+    pub(super) fn viewed(&mut self, member: &mut Member) {
+        match (self.total_msg_count_root, member.msg_count_root) {
+            (Some(total), Some(read)) => {
+                let total = total.max(read);
+                self.total_msg_count_root = Some(total);
+                member.msg_count_root = Some(total);
+            }
+            _ => {
+                self.total_msg_count = self.total_msg_count.max(member.msg_count);
+                member.msg_count = self.total_msg_count;
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -70,6 +106,9 @@ pub(super) struct Member {
     pub channel_id: String,
     #[serde(default)]
     pub msg_count: i64,
+    /// Root posts this member has viewed (Collapsed Reply Threads servers).
+    #[serde(default)]
+    pub msg_count_root: Option<i64>,
     #[serde(default)]
     pub mention_count: i64,
     #[serde(default)]
@@ -467,6 +506,37 @@ mod tests {
         let message = make(&reply, false);
         assert!(reply.is_reply() && message.thread.is_none() && message.reply_to.is_none());
         assert_eq!(reply.home(), "c:r", "a reply is shown in its thread, not in the channel");
+    }
+
+    #[test]
+    fn a_thread_reply_does_not_make_its_channel_unread() {
+        let mut chan: Chan = serde_json::from_value(json!({
+            "id": "c", "total_msg_count": 9, "total_msg_count_root": 7
+        }))
+        .unwrap();
+        let mut member: Member = serde_json::from_value(json!({
+            "channel_id": "c", "msg_count": 9, "msg_count_root": 7
+        }))
+        .unwrap();
+        assert_eq!(chan.unread(&member), 0, "both thread replies are read; the channel has nothing unread");
+        assert!(chan.caught_up(&member));
+
+        // A new root post is channel unread; a new thread reply is not.
+        let mut member_behind: Member = serde_json::from_value(json!({
+            "channel_id": "c", "msg_count": 9, "msg_count_root": 6
+        }))
+        .unwrap();
+        assert_eq!(chan.unread(&member_behind), 1);
+        assert!(!chan.caught_up(&member_behind));
+
+        // A server without Collapsed Reply Threads still reports all posts.
+        let old_chan: Chan = serde_json::from_value(json!({"id": "c", "total_msg_count": 5})).unwrap();
+        let old_member: Member = serde_json::from_value(json!({"channel_id": "c", "msg_count": 4})).unwrap();
+        assert_eq!(old_chan.unread(&old_member), 1);
+
+        // Viewing catches the member's root counter up.
+        chan.viewed(&mut member_behind);
+        assert_eq!((member_behind.msg_count_root, chan.unread(&member_behind)), (Some(7), 0));
     }
 
     fn with_file(file: File) -> Post {
