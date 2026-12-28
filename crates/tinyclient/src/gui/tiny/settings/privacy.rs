@@ -118,5 +118,14 @@ pub(in crate::gui::tiny) fn privacy(shell: &Shell, facts: &Facts, window: &mut W
     } else {
         page.child(div().flex().child(button("tiny-privacy-change", ButtonKind::Secondary, "Change").on_click(cx.listener(|this, _, _, cx| this.tiny_privacy_change(cx)))))
     };
+    if !setup.members.is_empty() {
+        page = page.child(
+            section("Someone locked out?")
+                .child(div().whitespace_normal().type_small().text_color(theme::text_soft()).child("Make a link that lets a member set up a new way to sign in. Their account stays as it is."))
+                .child(div().flex().child(
+                    button("tiny-privacy-reset-signin", ButtonKind::Secondary, "Make a sign-in link…").on_click(cx.listener(|this, _, window, cx| this.tiny_setup_reset_links(window, cx))),
+                )),
+        );
+    }
     page.into_any_element()
 }

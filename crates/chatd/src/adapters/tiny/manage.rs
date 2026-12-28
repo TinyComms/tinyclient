@@ -750,9 +750,14 @@ fn setup_refusal(body: &Value) -> Option<TinySetupRefusal> {
         "passkeys_unavailable" => Some(TinySetupRefusal::PasskeysUnavailable),
         "owner_needs_passkey" => Some(TinySetupRefusal::OwnerNeedsPasskey),
         "owner_needs_provider" => Some(TinySetupRefusal::OwnerNeedsProvider),
-        "members_without_passkey" | "members_without_provider" => {
+        "owner_needs_password" => Some(TinySetupRefusal::OwnerNeedsPassword),
+        "members_without_passkey" | "members_without_provider" | "members_without_password" => {
             let count = body.get("count").and_then(Value::as_u64).map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX));
-            Some(if error == "members_without_passkey" { TinySetupRefusal::MembersWithoutPasskey { count } } else { TinySetupRefusal::MembersWithoutProvider { count } })
+            Some(match error {
+                "members_without_passkey" => TinySetupRefusal::MembersWithoutPasskey { count },
+                "members_without_password" => TinySetupRefusal::MembersWithoutPassword { count },
+                _ => TinySetupRefusal::MembersWithoutProvider { count },
+            })
         }
         _ => None,
     }

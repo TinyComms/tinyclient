@@ -1,0 +1,14 @@
+{
+  "id": "tiny-password-sign-in",
+  "title": "A member of a Tiny server that takes passwords finds their username and Change password on its Sign-in page",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The page is the same view and handler on every desktop. The driver finds it through Windows UI Automation.",
+    "linux": "The page is the same view and handler on every desktop. The driver finds it through Windows UI Automation.",
+    "android": "The page is the same shared view. The driver finds it through Windows UI Automation.",
+    "ios": "The page is the same shared view. The driver finds it through Windows UI Automation."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

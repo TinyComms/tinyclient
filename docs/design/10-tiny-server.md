@@ -304,11 +304,14 @@ server is the only place the answer is kept. It shows, in this order:
 
 Under the sign-in choice sits a checklist of what switching to passkeys needs: the provider is
 named, the owner's own passkey is ticked or not, and members without one are counted from the
-total. Each line with something to do has its button. "Make passkey links" asks chatd for a link
-per member; they come back in a modal with a copy button each, to be handed out by hand. The
+total. Switching to passwords is the same, by who has a password (or either). Each line with
+something to do has its button. "Send links…" asks chatd for a link per member; they come back in a
+modal with a copy button each, to be handed out by hand. The Privacy page has "Make a sign-in
+link…" at any time, for one member who is locked out. The
 Sign-in page in Settings has a Passkeys section for the signed-in member: list, add, rename and
-remove their own passkeys (`settings/passkeys.rs`), and make new recovery codes. Removing the last
-one is refused, in words, while no recovery code is left.
+remove their own passkeys (`settings/passkeys.rs`), and make new recovery codes. Where the server
+takes passwords it also has their username and "Change password", or "Set a password". Removing the
+last passkey is refused, in words, while no recovery code or password is left.
 
 The foot holds Later, Keep what I have (an empty answer, `{}`, and a complete one) and Apply
 (or "Use Privacy" with a preset picked). What it shows and sends is `tiny_setup.rs`, tested

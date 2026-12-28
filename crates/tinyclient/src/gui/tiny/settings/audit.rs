@@ -282,8 +282,10 @@ pub(in crate::gui::tiny) fn marked(community: &TinyCommunity, row: &TinyAudit, c
         "account.delete" => format!("{who} deleted their account."),
         "passkey.add" => format!("{who} added a passkey."),
         "passkey.claim" => format!("{who} claimed their passkey."),
-        "passkey.claim_link" if about.is_some() && whom != who => format!("{who} created a passkey link for {whom}."),
-        "passkey.claim_link" => format!("{who} created a passkey link."),
+        "passkey.claim_link" if about.is_some() && whom != who => format!("{who} created a sign-in link for {whom}."),
+        "passkey.claim_link" => format!("{who} created a sign-in link."),
+        "password.add" => format!("{who} set a password."),
+        "password.change" => format!("{who} changed their password."),
         "passkey.link" => format!("{who} created a link to add a passkey."),
         "passkey.remove" => format!("{who} removed a passkey."),
         "passkey.flag" => format!("{who}'s passkey was flagged: it may have been copied."),
@@ -710,8 +712,8 @@ mod tests {
         let with = |actor: Option<&str>, action: &str, detail: &str| TinyAudit { actor_id: actor.map(str::to_owned), subject_user_id: Some("l".into()), action: action.into(), detail: detail.into(), ..TinyAudit::default() };
         assert_eq!(sentence(&community, &with(Some("m"), "passkey.add", ""), 1), "Mara added a passkey.");
         assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim", ""), 1), "Leila claimed their passkey.");
-        assert_eq!(sentence(&community, &with(None, "passkey.claim_link", r#"{"days":7}"#), 1), "Server setup created a passkey link for Leila.");
-        assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim_link", ""), 1), "Leila created a passkey link.");
+        assert_eq!(sentence(&community, &with(None, "passkey.claim_link", r#"{"days":7}"#), 1), "Server setup created a sign-in link for Leila.");
+        assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim_link", ""), 1), "Leila created a sign-in link.");
         assert_eq!(sentence(&community, &with(Some("m"), "session.handoff_redeemed", r#"{"device_label":"Pixel 9"}"#), 1), "Mara added a device: Pixel 9.");
         assert_eq!(sentence(&community, &with(Some("m"), "call.server_mute", r#"{"server_muted":null,"server_deafened":true}"#), 1), "Mara server-deafened Leila.");
         assert_eq!(sentence(&community, &with(Some("m"), "call.server_mute", r#"{"server_muted":false,"server_deafened":null}"#), 1), "Mara let Leila speak again.");

@@ -150,7 +150,8 @@ pub(in crate::gui::tiny) fn signin(shell: &Shell, facts: &Facts, window: &mut Wi
                 ),
         ),
     );
-    page = page.children(super::passkeys::passkeys(shell, &community.provider, window, cx));
+    let methods = community.server.as_ref().map(|server| server.sign_in_methods.as_str()).unwrap_or_default();
+    page = page.children(super::passkeys::passkeys(shell, &community.provider, methods, window, cx));
     page = page.child(
         section("Provider")
             .child(

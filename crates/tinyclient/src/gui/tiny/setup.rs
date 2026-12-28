@@ -366,13 +366,20 @@ impl Shell {
         cx.notify();
     }
 
-    /// "Send passkey links…": the modal opens with every member who has no passkey ticked.
+    /// "Reset a member's sign-in…": the same modal with nobody ticked, for someone who lost their
+    /// passkey or forgot their password.
+    pub(super) fn tiny_setup_reset_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tiny_open_modal(Modal::PasskeyLinks { picked: Vec::new(), links: Vec::new(), busy: false, error: None }, window, cx);
+    }
+
+    /// "Send links…": the modal opens with every member who could not sign in under the choice
+    /// picked ticked.
     fn tiny_setup_open_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(setup) = self.tiny_state.setup.data.as_ref() else {
             return;
         };
         let me = self.tiny_state.community.as_ref().map(|community| community.me.as_str()).unwrap_or_default();
-        let picked = setup.members.iter().filter(|member| !member.passkey && member.user_id != me).map(|member| member.user_id.clone()).collect();
+        let picked = setup.members.iter().filter(|member| tiny_setup::lacks(member, &self.tiny_state.setup.form.picked.sign_in_methods) && member.user_id != me).map(|member| member.user_id.clone()).collect();
         self.tiny_open_modal(Modal::PasskeyLinks { picked, links: Vec::new(), busy: false, error: None }, window, cx);
     }
 
@@ -514,8 +521,14 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.tiny_passkey_link(LinkFrom::Setup, cx)))
                         .into_any_element(),
                 ),
+                Some(Action::SetPassword) if linking => Some(button_disabled("Set a password for me").into_any_element()),
+                Some(Action::SetPassword) => Some(
+                    button(SharedString::from(format!("{prefix}-step-password")), ButtonKind::Secondary, "Set a password for me")
+                        .on_click(cx.listener(|this, _, _, cx| this.tiny_passkey_link(LinkFrom::Setup, cx)))
+                        .into_any_element(),
+                ),
                 Some(Action::SendLinks) => Some(
-                    button(SharedString::from(format!("{prefix}-step-links")), ButtonKind::Secondary, "Send passkey links…")
+                    button(SharedString::from(format!("{prefix}-step-links")), ButtonKind::Secondary, "Send links…")
                         .on_click(cx.listener(|this, _, window, cx| this.tiny_setup_open_links(window, cx)))
                         .into_any_element(),
                 ),

@@ -624,7 +624,7 @@ impl Shell {
     /// send. They are shown once and go when this closes. A server that can't make them (an older
     /// one) is said in a note where the list was.
     fn passkey_links_modal(&self, page: &Page, picked: &[String], links: &[protocol::TinyClaimLink], busy: bool, error: Option<&str>, cx: &mut Context<Self>) -> Div {
-        let panel = modal("Passkey links").w(px(520.));
+        let panel = modal("Sign-in links").w(px(520.));
         let close = |label: &'static str, kind: ButtonKind| button("tiny-setup-links-done", kind, label).h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)));
         if let Some(detail) = error {
             return panel
@@ -651,7 +651,7 @@ impl Shell {
                         .when(!busy, |row| row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.tiny_setup_tick_link(&id, cx))))
                         .child(super::settings::check_box(("tiny-setup-links-tick", ix), Some(on), !busy))
                         .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(member.display_name.clone()))
-                        .when(member.passkey, |row| row.child(div().flex_none().type_small().text_color(theme::text_faint()).child("Has a passkey"))),
+                        .children(has(member).map(|words| div().flex_none().type_small().text_color(theme::text_faint()).child(words))),
                 );
             }
             let make = if busy {
@@ -662,7 +662,7 @@ impl Shell {
                 button("tiny-setup-links-make", ButtonKind::Primary, "Make links").h(tall(32.)).on_click(cx.listener(|this, _, _, cx| this.tiny_setup_make_links(cx))).into_any_element()
             };
             return panel
-                .child(words("Make a link for each member ticked. They open it in a browser to add a passkey, then sign in with it."))
+                .child(words("Make a link for each member ticked. They open it in a browser to set up a new way to sign in. Use it for someone who is locked out, too."))
                 .child(rows.child(list))
                 .child(div().mt(px(20.)).flex().justify_end().gap(px(8.)).child(close("Cancel", ButtonKind::Secondary)).child(make));
         }
@@ -692,7 +692,7 @@ impl Shell {
         let all = links.iter().map(|link| format!("{}\t{}", link.display_name, link.url)).collect::<Vec<_>>().join("\n");
         let copied = self.tiny_state.copied;
         panel
-            .child(words("Each link works once, for that person only, for 14 days. Send it to them yourself; the server does not."))
+            .child(words("Each link works once, for 14 days. Whoever opens it gets into that account, so be sure who you send it to. The server does not send it."))
             .child(rows.child(list))
             .child(
                 div()
@@ -892,6 +892,16 @@ impl Shell {
 }
 
 /// Names as a sentence lists them: `Ann`, `Ann and Bea`, `Ann, Bea and 3 others`.
+/// What a member has to sign in with already, for the list links are made from.
+fn has(member: &protocol::TinySetupMember) -> Option<&'static str> {
+    match (member.passkey, member.password) {
+        (true, true) => Some("Has a passkey and a password"),
+        (true, false) => Some("Has a passkey"),
+        (false, true) => Some("Has a password"),
+        (false, false) => None,
+    }
+}
+
 fn list_names(names: &[String]) -> String {
     match names {
         [] => "They".to_owned(),
