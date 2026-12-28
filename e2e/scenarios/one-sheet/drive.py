@@ -4,8 +4,8 @@
 chatd serves its invented accounts (`--seed-demo`). The driver opens the Tiny server, whose people
 stand in a column at the right, and reads the window's own pixels: the panel's left edge has to be
 as straight at its top as lower down, its right corners round, and nothing of the window's ground may
-show between the channel and the people. Then it hides the channel list, so the ground is on the
-left too, and the left corners have to be round. A build that draws each pane as a panel of its own
+show between the page and the people. Then it opens a channel and hides the list, so the ground is
+on the left too, and the left corners have to be round. A build that draws each pane as a panel of its own
 rounds the left corners against the list and leaves a gap before the people.
 
 Env from the lab: E2E_OUT, E2E_T0, E2E_APP_DIR.
@@ -62,7 +62,7 @@ class Panel:
         """Where the panel begins just under its top edge, and well below where a corner ends."""
         x = self.w // 2
         found = []
-        for y in (self.top + self.px(2), self.top + self.px(24)):
+        for y in (self.top + self.px(2), self.top + self.px(16)):
             while x > 0 and self.on_panel(x - 1, y):
                 x -= 1
             found.append(x)
@@ -107,13 +107,17 @@ def main():
             right = panel.w - panel.px(GAP) - 1
             step("its right corners are round", not panel.on_panel(right - 1, panel.top + 1) and not panel.on_panel(right - 1, panel.foot - 1))
             gap = panel.widest_gap(panel.top + panel.px(4))
-            step(f"no ground shows between the channel and the people ({gap:.0f} points)", gap < GAP / 2)
+            step(f"no ground shows between the page and the people ({gap:.0f} points)", gap < GAP / 2)
 
+            click(app.pid, "general")
+            step("a channel is open", until(lambda: named(app.pid, "Composer"), 20))
             click(app.pid, "Hide sidebar")
-            step("the channel list is away", until(lambda: named(app.pid, "Show sidebar"), 10))
+            step("the list is away", until(lambda: not named(app.pid, "Hide sidebar"), 10))
             time.sleep(1)
-            top, below = Panel(app.pid, "without-list").left_edges()
+            panel = Panel(app.pid, "without-list")
+            top, below = panel.left_edges()
             print(f"left edge: {top} at the top, {below} below", flush=True)
+            step("with nothing at its left, its left corners are round", panel.px(3) <= top - below < panel.px(14))
         finally:
             stop(app)
             stop(chatd)
