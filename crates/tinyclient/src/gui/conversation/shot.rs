@@ -23,6 +23,7 @@
 //! - `TINYCLIENT_SHOT_STEPS=<step;step;…>`: things the user does to the window, 120 ms apart
 //!   from the first conversation drawn (use with `--open`), before the picture: `open:N` (row N of the list on show), `members`,
 //!   `details`, `search` (the header's buttons), `format` (the composer's "Aa"), `thread` (the first thread in the open conversation),
+//!   `row:<conversation id>` (click that row in the sidebar tree),
 //!   `back`, `forward`, `close` (the pane's ✕), `escape` (in the composer, with nothing of its
 //!   own up), `members-on` (the channel switch, as a wider window left it), `wait:ms` (let `--mode` and `--open` land first), `play:<message id>` (press play on its voice message or audio file),
 //!   `touch:x1,y1,x2,y2` (a finger down, moved and held there), `lift` (that finger up), `keyboard:<points>` (a phone keyboard that tall). Prints the pane after each.
@@ -418,6 +419,8 @@ pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
                             None => tracing::warn!("shot: no activity item {ix}"),
                         }
                     }
+                    // `row:<conversation id>`: a click on that conversation's sidebar tree row.
+                    Some(("row", id)) => shell.click_tree_row(id, cx),
                     // `profile:<person id>`: a tap on someone of the open conversation, as on a
                     // member's row (over Members, the Profile is pushed on it).
                     Some(("profile", id)) => {

@@ -1,0 +1,13 @@
+{
+  "id": "mattermost-unread-thread-link",
+  "title": "An unread Mattermost thread appears under its channel in the sidebar, and clicking it lands on its root message with the thread open in the right pane",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The lab's phone demo build does not run the desktop window or chatd.",
+    "ios": "The lab's phone demo build does not run the desktop window or chatd."
+  },
+  "needs": [],
+  "release": false,
+  "build": "gui-shot",
+  "max_still_seconds": 40
+}

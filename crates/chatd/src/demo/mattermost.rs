@@ -237,6 +237,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             (usize::MAX, 145, "Great. I'll post the map after lunch."),
         ],
     )?;
+    s.counts(&thread, 1, 0, None)?;
     root.thread = Some(ThreadSummary {
         id: thread.id.clone(),
         replies: 3,
@@ -432,6 +433,7 @@ mod tests {
         assert!(!row(TOWN).private);
         assert!(row(RELEASE_PLANNING).private);
         assert_eq!(row(TOWN).unread, 2);
+        assert_eq!(row("town-square-visit-thread").unread, 1);
         assert_eq!(row(FIELD_NOTES).unread, 0);
         assert_eq!(row(cast_id(0)).kind, ConversationKind::Direct);
         assert_eq!(row(GROUP_DM).kind, ConversationKind::Group);
