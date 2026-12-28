@@ -247,7 +247,7 @@ fn class_of(action: &str) -> Class {
         "bootstrap" | "account.delete" => Class::Security,
         _ if under(&["call.", "report."]) => Class::Moderation,
         _ if under(&["channel.", "room.", "category.", "layout."]) => Class::Channels,
-        _ if under(&["passkey.", "recovery.", "identity.", "session.", "setup.", "group."]) => Class::Security,
+        _ if under(&["passkey.", "password.", "recovery.", "identity.", "session.", "setup.", "group."]) => Class::Security,
         _ => Class::Admin,
     }
 }
@@ -1173,7 +1173,7 @@ mod tests {
         assert_eq!(ids(RoleTier::Owner, Filter::Admin), ["a-1", "a-3", "a-4"]);
         let admin = build_timeline(&community, &[], &may_all(), RoleTier::Owner, Filter::Admin);
         assert!(matches!(&admin[0].entry, Entry::Audit { said, count: 2, .. } if said::plain(said) == "Ada added a passkey"));
-        assert!(matches!(&admin[2].entry, Entry::Audit { said, count: 1, .. } if said::plain(said) == "Server setup created a passkey link for Mo"));
+        assert!(matches!(&admin[2].entry, Entry::Audit { said, count: 1, .. } if said::plain(said) == "Server setup created a sign-in link for Mo"));
         // A moderator never sees them.
         assert!(ids(RoleTier::Moderator, Filter::All).iter().all(|id| id != "a-1" && id != "a-3"));
         // A ban of someone else is not a repeat.

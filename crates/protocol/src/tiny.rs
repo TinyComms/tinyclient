@@ -964,7 +964,7 @@ pub mod tiny_words {
 /// newer server still reads; these are the ones this build has words for.
 pub const TINY_PROVIDER_PROFILES: [&str; 3] = ["full", "name", "none"];
 pub const TINY_ACTIVITY_VISIBILITIES: [&str; 3] = ["everyone", "admins", "nobody"];
-pub const TINY_SIGN_IN_METHODS: [&str; 3] = ["provider", "any", "passkey"];
+pub const TINY_SIGN_IN_METHODS: [&str; 5] = ["provider", "any", "passkey", "passkey_or_password", "password"];
 
 /// The three choices, each as the server names its value. Empty is "not said".
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1032,6 +1032,10 @@ pub struct TinySetupCounts {
     pub members_without_provider: u32,
     #[serde(default, deserialize_with = "or_default")]
     pub owner_has_provider: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub members_without_password: u32,
+    #[serde(default, deserialize_with = "or_default")]
+    pub owner_has_password: bool,
 }
 
 /// One member as setup lists them: who they are, and which ways of signing in they have.
@@ -1045,6 +1049,9 @@ pub struct TinySetupMember {
     /// Has signed in through a provider.
     #[serde(default, deserialize_with = "or_default")]
     pub provider: bool,
+    /// Has a username and password on this server.
+    #[serde(default, deserialize_with = "or_default")]
+    pub password: bool,
 }
 
 /// One way to settle all three choices at once, with the server's own words for it.
@@ -1176,6 +1183,10 @@ pub enum TinySetupRefusal {
     /// Provider only, while this many members have not signed in through one: they could not
     /// sign in.
     MembersWithoutProvider { count: u32 },
+    /// Username and password only, while the owner has no password of their own.
+    OwnerNeedsPassword,
+    /// Username and password only, while this many members have none.
+    MembersWithoutPassword { count: u32 },
 }
 
 /// A link for one member to add a passkey, made by `POST /v1/setup/claim-links`.
@@ -1211,6 +1222,9 @@ pub struct TinyPasskey {
 pub struct TinyPasskeys {
     #[serde(default, deserialize_with = "readable_rows")]
     pub passkeys: Vec<TinyPasskey>,
+    /// The username they sign in with, for someone who has a password there.
+    #[serde(default)]
+    pub username: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     pub recovery_codes_left: u32,
 }
@@ -2361,7 +2375,7 @@ mod tests {
         assert_eq!(setup.completed_at, "", "null until an owner answers");
         assert_eq!(setup.current, TinyPosture { provider_profile: "full".into(), activity_visibility: "everyone".into(), sign_in_methods: "any".into() });
         assert_eq!(setup.deployment, TinyDeployment { passkeys: true, sso: false });
-        assert_eq!(setup.counts, TinySetupCounts { members: 2, members_without_passkey: 1, members_without_provider: 1, emails_stored: 1, owner_has_passkey: false, owner_has_provider: true });
+        assert_eq!(setup.counts, TinySetupCounts { members: 2, members_without_passkey: 1, members_without_provider: 1, emails_stored: 1, owner_has_passkey: false, owner_has_provider: true, ..TinySetupCounts::default() });
         assert!(setup.counts.owner_has_provider);
         assert_eq!(setup.members.len(), 2);
         assert_eq!((setup.members[0].user_id.as_str(), setup.members[0].display_name.as_str()), ("u1", "Justin"));
@@ -2454,6 +2468,8 @@ mod tests {
             serde_json::from_str(r#"[{"why":"owner_needs_provider"},{"why":"members_without_provider","count":2}]"#).unwrap();
         assert_eq!(refusals, [TinySetupRefusal::OwnerNeedsProvider, TinySetupRefusal::MembersWithoutProvider { count: 2 }]);
         assert_eq!(serde_json::to_string(&refusals).unwrap(), r#"[{"why":"owner_needs_provider"},{"why":"members_without_provider","count":2}]"#);
+        let refusals: Vec<TinySetupRefusal> = serde_json::from_str(r#"[{"why":"owner_needs_password"},{"why":"members_without_password","count":3}]"#).unwrap();
+        assert_eq!(refusals, [TinySetupRefusal::OwnerNeedsPassword, TinySetupRefusal::MembersWithoutPassword { count: 3 }]);
         assert!(serde_json::from_str::<TinySetupRefusal>(r#"{"why":"something_new"}"#).is_err());
     }
 
@@ -2471,9 +2487,10 @@ mod tests {
         assert_eq!(list.passkeys[1].last_used_at.as_deref(), Some("2026-11-01T09:00:00Z"));
         assert!(list.passkeys[0].synced && !list.passkeys[0].flagged && list.passkeys[1].flagged);
         assert_eq!(list.recovery_codes_left, 0);
+        assert_eq!(list.username, None, "a server from before passwords");
         let link: TinyClaimLink = serde_json::from_str(r#"{"user_id":"u2","display_name":"Dayo","url":"https://x/claim/abc"}"#).unwrap();
         assert_eq!((link.user_id.as_str(), link.url.as_str()), ("u2", "https://x/claim/abc"));
-        assert_eq!(TINY_SIGN_IN_METHODS, ["provider", "any", "passkey"]);
+        assert_eq!(TINY_SIGN_IN_METHODS, ["provider", "any", "passkey", "passkey_or_password", "password"]);
     }
 
     #[test]

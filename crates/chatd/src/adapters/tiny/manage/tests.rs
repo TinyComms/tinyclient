@@ -698,7 +698,7 @@ fn a_refusal_about_the_provider_reaches_the_gui_as_a_refusal() {
 #[test]
 fn the_setup_member_list_is_held_to_what_a_window_can_draw() {
     let members = (0..SETUP_ROWS_MAX * 8 + 5)
-        .map(|n| protocol::TinySetupMember { user_id: format!("u{n}"), display_name: "n".repeat(SETUP_TEXT_MAX + 10), passkey: false, provider: false })
+        .map(|n| protocol::TinySetupMember { user_id: format!("u{n}"), display_name: "n".repeat(SETUP_TEXT_MAX + 10), passkey: false, provider: false, password: false })
         .collect();
     let setup = setup_bounded(TinySetup { members, ..TinySetup::default() });
     assert_eq!(setup.members.len(), SETUP_ROWS_MAX * 8);

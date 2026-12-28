@@ -733,7 +733,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             created_at: "2025-11-02T18:00:00Z".to_owned(),
             provider_profile: String::new(),
             activity_visibility: String::new(),
-            sign_in_methods: String::new(),
+            sign_in_methods: "passkey_or_password".to_owned(),
             setup_completed_at: String::new(),
             device_handoff: None,
             icon_path,
@@ -1840,6 +1840,7 @@ pub fn answer(hub: &Hub, request: &Request) -> Option<Response> {
                     },
                 ],
                 recovery_codes_left: 7,
+                username: Some("nightowl".to_owned()),
             },
         }),
         Request::TinyE2ee { account, ask } if ours(account) => match ask {
