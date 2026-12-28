@@ -1406,9 +1406,9 @@ fn with_alpha(rgb24: u32, alpha: u8) -> Rgba {
 pub fn rail() -> Rgba { rgb(base().rail) }
 pub fn sidebar() -> Rgba { rgb(base().sidebar) }
 pub fn canvas() -> Rgba { rgb(base().canvas) }
-/// The ground shows this wide around a sheet: the conversation, and whatever stands beside it.
+/// The ground shows this wide around the sheet that holds the conversation and what stands beside it.
 pub const SHEET_GAP: f32 = 8.;
-/// What lifts a sheet off the ground.
+/// What lifts the sheet off the ground.
 pub fn shadow_sheet() -> Vec<BoxShadow> {
     vec![
         BoxShadow { color: hsla(0., 0., 0., shadow_alpha(0.5)).into(), offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: false },

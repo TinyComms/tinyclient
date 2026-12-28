@@ -160,6 +160,8 @@ pub struct InfoPane {
     hero: Option<(String, Option<PathBuf>)>,
     /// The content width, from the pane's.
     width: f32,
+    /// See `layout::State::right_alone`.
+    pub(in crate::gui) alone: bool,
     /// The shell's Spaces, for In common and Details' icons.
     spaces: Vec<Space>,
     /// Editable private note on the person on show (`Capabilities::person_notes`).
@@ -244,6 +246,7 @@ impl InfoPane {
             boost_confirm: false,
             hero: None,
             width: 268.,
+            alone: false,
             spaces: Vec::new(),
             note_input: None,
             note_baseline: String::new(),
@@ -280,8 +283,7 @@ impl InfoPane {
     }
 
     fn set_width(&mut self, pane: f32) {
-        let sheet = if crate::gui::phone::active() { 0. } else { theme::SHEET_GAP };
-        self.width = (pane - sheet - 2. * theme::PANE_PAD).max(200.);
+        self.width = (pane - 2. * theme::PANE_PAD).max(200.);
     }
 
     /// From the People hooks: a person, with the Space inferred from the open conversation.
@@ -2567,10 +2569,12 @@ pub(in crate::gui) fn draw_details(shell: &Shell, _: &mut Window, cx: &mut Conte
     shell.people_state.attach(cx);
     let scene = shell.scene();
     let width = shell.layout_state.right_width;
+    let alone = shell.layout_state.right_alone.get();
     let info = shell.details_entity(cx);
     let spaces = &shell.spaces;
     info.update(cx, |info, cx| {
         info.set_width(width);
+        info.alone = alone;
         if info.spaces != *spaces {
             info.spaces = spaces.clone();
         }

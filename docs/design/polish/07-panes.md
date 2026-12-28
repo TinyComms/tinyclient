@@ -38,10 +38,13 @@ The `STRIP` of `polish/01` (52, hairline below, buttons 28 four apart, 12 from t
 ## 2. The right pane: one frame, many kinds (frames B, C)
 **Two layers.** The window is a navigation surface and a content layer. The rail and the sidebar are the surface:
 `sidebar`, no line between them unless the Discord overview stands there. The conversation, the right pane and the
-drawer are one sheet of `canvas` over it: top-left radius 10, a hairline along its top and left, flush with the
-window's other edges so the Close button still answers at the very corner. The edge is drawn over the panes and takes
-no room, so strips on both sides share a baseline. With no navigation beside it (a phone) the sheet is square and has
-no hairline. A floating sidebar lies over the sheet, with a hairline at its right.
+drawer are one sheet of `canvas` over it (`layout.rs` `sheet`), 8 (`SHEET_GAP`) in from the window's top, right and
+bottom, with one hairline around the whole of it. Its right corners have radius 14 (`R_SHEET`). Its left edge is
+straight where it meets navigation, so the list and what it opens read as one piece; with no navigation beside it the
+left has the same gap and corners. A right pane or drawer is part of the sheet, parted from the conversation by a
+hairline and no gap, and takes the right corners. The edge is drawn over the panes and takes no room, so strips on both
+sides share a baseline. On a phone there is no sheet: panes are square and flush. A floating sidebar lies over the
+sheet, with a hairline at its right.
 
 - **One width for every kind: 300, drag 260–420**, double-click the 6 hit strip resets, remembered. `layout.rs` `RIGHT_WIDTH` / `RIGHT_RANGE` are these numbers. A Tiny server page has its own members column; it is not this pane.
 - **Title strip** (`STRIP`): close `x` 28 leads it, then `[‹ crumb]` title 16/600, no count beside it
