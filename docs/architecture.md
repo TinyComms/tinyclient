@@ -14,7 +14,7 @@ How the processes fit together and who may edit what. The contract itself is the
 
 `notifier` (`crates/notifier`) is a library, not a process and not an adapter. chatd decides what to post (`chatd/src/notify.rs`) and the library shows it. The window reports focus and draws the taskbar or Dock count. Tests use `notifier::Fake`.
 
-Seven adapters ship, one per `Network::ALL`, started from `adapters::start`: Discord, Slack, Telegram, Teams, Signal, Messages (Google Messages paired from the phone), and Tiny. `adapters/tiny_bots.rs` is a REST helper an owner uses to create and revoke a Tiny server's application bots. It is not an adapter and has no `start`.
+Eight adapters ship, one per `Network::ALL`, started from `adapters::start`: Discord, Slack, Telegram, Teams, Signal, Messages (Google Messages paired from the phone), Tiny, and Mattermost. `adapters/tiny_bots.rs` is a REST helper an owner uses to create and revoke a Tiny server's application bots. It is not an adapter and has no `start`.
 
 ## Contract in brief (`crates/protocol`)
 
@@ -432,14 +432,15 @@ WebM: stills.
 ## The demo (`chatd --seed-demo`, `chatd/src/demo*`)
 
 Invented data in a scratch `TINYCLIENT_DIR`, and an adapter with no network behind it
-(`demo/adapter.rs`) that answers for the seven demo accounts (Discord, two Slack workspaces,
-Telegram, Teams, Signal, and one Tiny server, "Night Shift", with voice channels): a send is accepted, files "upload" from their paths with progress and can be
+(`demo/adapter.rs`) that answers for the eight demo accounts (Discord, two Slack workspaces,
+Telegram, Teams, Signal, Mattermost, and one Tiny server, "Night Shift", with voice channels):
+a send is accepted, files "upload" from their paths with progress and can be
 cancelled, a reaction toggles, edit and delete work, a friend request can be answered, our
 presence set, a typed profile, a conversation's and a Space's info, a member list, pinned
 messages, a shared-media search and the pickers' catalogs read, a mute set, a group left, a DM
 closed, rows with no preview filled when on screen, and a call in a voice channel puts us among
 its occupants. What each account holds is listed at the top of `demo.rs` (`demo/telegram.rs`,
-`demo/teams.rs`, `demo/signal.rs`, `demo/polish.rs` for this round). Its portraits, icons and
+`demo/teams.rs`, `demo/signal.rs`, `demo/mattermost.rs`, `demo/polish.rs` for this round). Its portraits, icons and
 photographs are files in `demo/photos/`, read when seeding and credited in `demo/photos/CREDITS.md`. The server's own tests use it as their network
 (`tests/e2e.rs`, `tests/calls.rs`, `tests/polish.rs`). Variants, comma separated: `live`,
 `expired`, `many` (50 Discord servers), `attention`, `reconnecting`. `TINYCLIENT_DEMO_VOICE` hands
@@ -448,6 +449,13 @@ calls a voice server; `TINYCLIENT_DEMO_ANSWER_MS`, `TINYCLIENT_DEMO_SIGN_OUT_MS`
 take each quarter of a file. In a scratch directory only, `TINYCLIENT_TEST_KEYCHAIN_MS` makes each
 session read that slow and `TINYCLIENT_TEST_PANIC=<query>` makes a `Find` for it panic while it
 holds the store.
+
+Google Messages has no seeded demo account. When a network is added to `Network::ALL`, seed its
+demo account in `crates/chatd/src/demo/<network>.rs` and register it in `demo.rs` (`seed`, `me_of`,
+stage links) and `demo/adapter.rs`. The shell-only `--demo` fixture in
+`crates/tinyclient/src/gui/shot_demo.rs` is separate and lighter: add a network there when its
+screens need offline data, or state in this section and the fixture's header that it is not
+covered. Update the network lists in `CONTRIBUTING.md` and here whenever either demo changes.
 
 ## Ownership (polish round)
 
