@@ -301,6 +301,7 @@ pub(in crate::gui::tiny) fn marked(community: &TinyCommunity, row: &TinyAudit, c
             None => format!("{who} added a device."),
         },
         "setup.apply" => format!("{who} changed the server's privacy settings."),
+        "setup.password_rules" => format!("{who} changed the rules for new passwords."),
         "setup.device_handoff" => match flag("device_handoff") {
             Some(false) => format!("{who} turned off adding devices with a code."),
             _ => format!("{who} turned on adding devices with a code."),
@@ -381,7 +382,7 @@ pub(in crate::gui) fn icon(action: &str) -> (&'static str, gpui::Rgba) {
         "message.delete" => ("icons/trash-2.svg", theme::warning()),
         "message.pin" | "message.unpin" => ("icons/pin.svg", theme::text_soft()),
         "report.create" => ("icons/triangle-alert.svg", theme::warning()),
-        "setup.apply" => ("icons/lock.svg", theme::accent_text()),
+        "setup.apply" | "setup.password_rules" => ("icons/lock.svg", theme::accent_text()),
         _ if action.starts_with("passkey.") || action.starts_with("identity.") => ("icons/key.svg", theme::text_soft()),
         _ if action.starts_with("session.handoff") || action == "setup.device_handoff" => ("icons/smartphone.svg", theme::text_soft()),
         _ if action.starts_with("session.") => ("icons/log-out.svg", theme::text_soft()),
@@ -691,7 +692,7 @@ mod tests {
         "recovery.regenerate", "report.annotate", "report.create", "report.expire", "report.link", "report.preserve", "report.triage",
         "report.unpreserve", "role.create", "role.delete", "role.order", "role.update", "room.create", "room.delete", "room.override",
         "room.rename", "room.update", "server.icon", "server.update", "session.close_all", "session.handoff_issued", "session.handoff_redeemed",
-        "session.logout", "setup.apply", "setup.device_handoff",
+        "session.logout", "setup.apply", "setup.device_handoff", "setup.password_rules",
     ];
 
     #[test]

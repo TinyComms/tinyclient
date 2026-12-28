@@ -313,6 +313,12 @@ remove their own passkeys (`settings/passkeys.rs`), and make new recovery codes.
 takes passwords it also has their username and "Change password", or "Set a password". Removing the
 last passkey is refused, in words, while no recovery code or password is left.
 
+Where the sign-in choice takes passwords and the server says its `password_rules`, "Password rules"
+sits under the choices: the shortest password (8 to 64 characters, by Shorter and Longer) and a
+check box each for upper and lower case letters, a number and a symbol. They go in the same Save, and
+only when changed. The Privacy page says what is in force as "A new password needs", and so does the
+Sign-in page, to every member.
+
 The foot holds Later, Keep what I have (an empty answer, `{}`, and a complete one) and Apply
 (or "Use Privacy" with a preset picked). What it shows and sends is `tiny_setup.rs`, tested
 without a window. It is shown to no one but an owner of a server with the feature: not an admin

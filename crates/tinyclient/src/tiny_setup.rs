@@ -7,7 +7,7 @@
 //! this file writes such words itself is [`keeps`]: a member who is not an owner cannot ask for the
 //! server's outline, and still may read what it keeps about them.
 
-use protocol::{TinyCommunity, TinyPosture, TinyServerInfo, TinySetup, TinySetupApplied, TinySetupMember, TinySetupApply, TinySetupRefusal, TINY_FEATURE_FIRST_RUN_SETUP};
+use protocol::{TinyCommunity, TinyPasswordRules, TinyPosture, TinyServerInfo, TinySetup, TinySetupApplied, TinySetupMember, TinySetupApply, TinySetupRefusal, TINY_FEATURE_FIRST_RUN_SETUP};
 
 /// The server has setup. An older server, a bot's session and every other network never do, and
 /// nothing about setup is drawn for them.
@@ -41,7 +41,8 @@ pub fn stale(setup: &TinySetup, server: Option<&TinyServerInfo>) -> bool {
     let handoff_changed = setup.device_handoff.is_some()
         && server.device_handoff.is_some()
         && server.device_handoff != setup.device_handoff;
-    (says_choices && said != setup.current) || (setup.needed && !server.setup_completed_at.is_empty()) || handoff_changed
+    let rules_changed = setup.password_rules.is_some() && server.password_rules.is_some() && server.password_rules != setup.password_rules;
+    (says_choices && said != setup.current) || (setup.needed && !server.setup_completed_at.is_empty()) || handoff_changed || rules_changed
 }
 
 /// What the window holds of setup, as far as deciding what to do next goes.
@@ -102,12 +103,14 @@ pub struct Form {
     pub allow_lockout: bool,
     /// Whether members can hand off their session to a new device. `None` on older servers.
     pub device_handoff: Option<bool>,
+    /// What a new password must be. `None` on older servers.
+    pub password_rules: Option<TinyPasswordRules>,
 }
 
 impl Form {
     /// The form as it starts: every choice as the server has it now, no preset picked.
     pub fn starting(setup: &TinySetup) -> Form {
-        Form { picked: setup.current.clone(), device_handoff: setup.device_handoff, ..Form::default() }
+        Form { picked: setup.current.clone(), device_handoff: setup.device_handoff, password_rules: setup.password_rules, ..Form::default() }
     }
 
     /// Picks a preset: all three choices become what it sets. One this server cannot do (or one it
@@ -144,10 +147,13 @@ impl Form {
     }
 
     /// Something in the form differs from what the server keeps now: a choice, the email
-    /// addresses to be erased, or the device handoff switch. A preset that sets what is already
-    /// set is not a change.
+    /// addresses to be erased, the device handoff switch, or the password rules. A preset that sets
+    /// what is already set is not a change.
     pub fn changed(&self, setup: &TinySetup) -> bool {
-        self.picked != setup.current || self.erases(setup) || (setup.device_handoff.is_some() && self.device_handoff != setup.device_handoff)
+        self.picked != setup.current
+            || self.erases(setup)
+            || (setup.device_handoff.is_some() && self.device_handoff != setup.device_handoff)
+            || self.new_rules(setup).is_some()
     }
 
     /// The form can be applied as it stands: a preset was picked, or something differs.
@@ -164,6 +170,19 @@ impl Form {
     /// The addresses will really be erased: asked for, and there are some.
     pub fn erases(&self, setup: &TinySetup) -> bool {
         self.erase_emails && setup.counts.emails_stored > 0
+    }
+
+    /// The password rules to send: set here, on a server that has them, to something else, while
+    /// the choice picked takes passwords (the rules are drawn only then).
+    fn new_rules(&self, setup: &TinySetup) -> Option<TinyPasswordRules> {
+        self.password_rules.filter(|_| setup.password_rules.is_some() && self.password_rules != setup.password_rules && takes_password(&self.picked.sign_in_methods))
+    }
+
+    /// Makes the shortest password one character shorter or longer, within what a server takes.
+    pub fn step_length(&mut self, by: i8) {
+        if let Some(rules) = self.password_rules.as_mut() {
+            rules.min_length = rules.min_length.saturating_add_signed(by).clamp(*protocol::TINY_PASSWORD_LENGTHS.start(), *protocol::TINY_PASSWORD_LENGTHS.end());
+        }
     }
 
     /// What `PUT /v1/setup` is sent. A preset goes as itself, then each choice that differs from
@@ -186,6 +205,7 @@ impl Form {
             erase_emails: self.erases(setup),
             allow_lockout: self.allow_lockout,
             device_handoff,
+            password_rules: self.new_rules(setup),
         }
     }
 
@@ -195,6 +215,18 @@ impl Form {
     pub fn apply_for(&self, setup: &TinySetup, checklist: Option<&Checklist>) -> TinySetupApply {
         TinySetupApply { allow_lockout: checklist.is_some_and(|list| list.anyway) || self.allow_lockout, ..self.apply(setup) }
     }
+}
+
+/// The rules for a new password in one line: "12 or more characters, with a number and a symbol".
+pub fn password_rules_words(rules: &TinyPasswordRules) -> String {
+    let parts: Vec<&str> =
+        [(rules.mixed_case, "upper and lower case letters"), (rules.number, "a number"), (rules.symbol, "a symbol")].into_iter().filter_map(|(on, words)| on.then_some(words)).collect();
+    let with = match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => format!(", with {last}"),
+        Some((last, rest)) => format!(", with {} and {last}", rest.join(", ")),
+    };
+    format!("{} or more characters{with}", rules.min_length)
 }
 
 /// Whether this choice of sign-in method takes a username and password.
@@ -617,6 +649,7 @@ mod tests {
             ],
             always: vec!["There are no usernames.".into()],
             device_handoff: None,
+            password_rules: None,
         }
     }
 
@@ -624,7 +657,7 @@ mod tests {
     /// the protocol crate's to test.
     fn answer(preset: Option<&str>, choices: [Option<&str>; 3], erase_emails: bool, allow_lockout: bool) -> TinySetupApply {
         let [provider_profile, activity_visibility, sign_in_methods] = choices.map(|choice| choice.map(str::to_owned));
-        TinySetupApply { preset: preset.map(str::to_owned), provider_profile, activity_visibility, sign_in_methods, erase_emails, allow_lockout, device_handoff: None }
+        TinySetupApply { preset: preset.map(str::to_owned), provider_profile, activity_visibility, sign_in_methods, erase_emails, allow_lockout, device_handoff: None, password_rules: None }
     }
 
     fn community(features: &[&str], owner: bool) -> TinyCommunity {
@@ -1115,6 +1148,46 @@ mod tests {
         assert!(form.unsaved(&modern));
         assert_eq!(form.apply(&modern).device_handoff, Some(false));
         assert_eq!(form.apply(&modern).preset, None);
+    }
+
+    #[test]
+    fn password_rules_are_sent_only_when_changed_on_a_server_that_takes_passwords() {
+        let rules = TinyPasswordRules { min_length: 12, mixed_case: false, number: false, symbol: false };
+        assert_eq!(password_rules_words(&rules), "12 or more characters");
+        assert_eq!(password_rules_words(&TinyPasswordRules { symbol: true, ..rules }), "12 or more characters, with a symbol");
+        assert_eq!(
+            password_rules_words(&TinyPasswordRules { min_length: 8, mixed_case: true, number: true, symbol: true }),
+            "8 or more characters, with upper and lower case letters, a number and a symbol"
+        );
+
+        let mut setup = setup();
+        setup.current.sign_in_methods = "passkey_or_password".into();
+        // An older server has no rules to change.
+        let mut form = Form::starting(&setup);
+        form.step_length(1);
+        assert!(!form.changed(&setup));
+
+        setup.password_rules = Some(rules);
+        let mut form = Form::starting(&setup);
+        assert!(!form.changed(&setup));
+        assert_eq!(form.apply(&setup), TinySetupApply::default());
+        form.step_length(1);
+        let longer = TinyPasswordRules { min_length: 13, ..rules };
+        assert!(form.unsaved(&setup));
+        assert_eq!(form.apply(&setup), TinySetupApply { password_rules: Some(longer), ..TinySetupApply::default() });
+        // Not drawn under passkeys only, so not sent with it.
+        form.picked.sign_in_methods = "passkey".into();
+        assert_eq!(form.apply(&setup).password_rules, None);
+
+        for (by, end) in [(-1, 8), (1, 64)] {
+            (0..100).for_each(|_| form.step_length(by));
+            assert_eq!(form.password_rules.unwrap().min_length, end);
+        }
+        // Changed on another device: what is held is read again.
+        let server = |rules| TinyServerInfo { password_rules: rules, ..TinyServerInfo::default() };
+        assert!(stale(&setup, Some(&server(Some(longer)))));
+        assert!(!stale(&setup, Some(&server(Some(rules)))));
+        assert!(!stale(&setup, Some(&server(None))));
     }
 
     #[test]

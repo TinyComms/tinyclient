@@ -6,7 +6,7 @@
 
 use super::kit::card;
 use super::{page_head, section};
-use crate::gui::components::{button, button_disabled, glyph, ButtonKind};
+use crate::gui::components::{button, button_disabled, glyph, spoken, ButtonKind};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use crate::gui::tiny::Page as Facts;
@@ -25,7 +25,7 @@ fn line(heading: &str, value: Option<String>, words: impl Into<SharedString>, la
         .gap(px(3.))
         .when(!last, |row| row.border_b_1().border_color(theme::hairline()))
         .child(crate::gui::components::section_label(heading.to_owned(), None))
-        .children(value.map(|value| div().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child(value)))
+        .children(value.map(|value| spoken(gpui::Role::Paragraph, value.clone()).type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child(value)))
         .when(!words.is_empty(), |row| row.child(div().whitespace_normal().type_small().text_color(theme::text_soft()).child(words.clone())))
 }
 
@@ -96,6 +96,9 @@ pub(in crate::gui::tiny) fn privacy(shell: &Shell, facts: &Facts, window: &mut W
         .into_iter()
         .map(|(heading, option, _effect)| (heading, option))
         .collect();
+    if let Some(rules) = setup.password_rules.filter(|_| tiny_setup::takes_password(&setup.current.sign_in_methods)) {
+        rows.push(("A new password needs".to_owned(), tiny_setup::password_rules_words(&rules)));
+    }
     if let Some(handoff) = setup.device_handoff {
         rows.push((
             "Device sign-in handoff".to_owned(),

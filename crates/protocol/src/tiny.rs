@@ -619,6 +619,9 @@ pub struct TinyServerInfo {
     /// `None` on an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_handoff: Option<bool>,
+    /// What a new password must be, where members may have one. `None` on an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_rules: Option<TinyPasswordRules>,
     /// The icon as a file on this computer, filled in by chatd. Empty while there is none or it
     /// could not be fetched.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -651,6 +654,7 @@ impl Default for TinyServerInfo {
             sign_in_methods: String::new(),
             setup_completed_at: String::new(),
             device_handoff: None,
+            password_rules: None,
             icon_path: String::new(),
         }
     }
@@ -1131,7 +1135,25 @@ pub struct TinySetup {
     /// browser auth. `None` on an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_handoff: Option<bool>,
+    /// What a new password must be. `None` on an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_rules: Option<TinyPasswordRules>,
 }
+
+/// What the owner asks of a new password. The server checks it when one is set, so a password from
+/// before a change keeps working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TinyPasswordRules {
+    pub min_length: u8,
+    /// An upper case letter and a lower case one.
+    pub mixed_case: bool,
+    pub number: bool,
+    /// Something that is neither a letter nor a number.
+    pub symbol: bool,
+}
+
+/// The least and the most an owner may set `min_length` to.
+pub const TINY_PASSWORD_LENGTHS: std::ops::RangeInclusive<u8> = 8..=64;
 
 /// `PUT /v1/setup`. A preset sets all three choices and any named choice then overrides it; `{}`
 /// keeps everything as it is and finishes setup. Only what is set is sent.
@@ -1154,6 +1176,9 @@ pub struct TinySetupApply {
     /// Enable or disable member device session handoff. `None` leaves it unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_handoff: Option<bool>,
+    /// `None` leaves the rules for a new password unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_rules: Option<TinyPasswordRules>,
 }
 
 /// What `PUT /v1/setup` answered: the whole settings, and what applying did beyond the choices.
@@ -2435,10 +2460,11 @@ mod tests {
             erase_emails: true,
             allow_lockout: true,
             device_handoff: Some(false),
+            password_rules: Some(TinyPasswordRules { min_length: 16, mixed_case: true, number: false, symbol: true }),
         };
         assert_eq!(
             body(&every),
-            r#"{"preset":"privacy","provider_profile":"name","activity_visibility":"admins","sign_in_methods":"any","erase_emails":true,"allow_lockout":true,"device_handoff":false}"#
+            r#"{"preset":"privacy","provider_profile":"name","activity_visibility":"admins","sign_in_methods":"any","erase_emails":true,"allow_lockout":true,"device_handoff":false,"password_rules":{"min_length":16,"mixed_case":true,"number":false,"symbol":true}}"#
         );
         assert_eq!(serde_json::from_str::<TinySetupApply>(&body(&every)).unwrap(), every);
     }

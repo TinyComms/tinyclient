@@ -740,6 +740,12 @@ fn setup_body(apply: &TinySetupApply) -> Result<Value, Response> {
     if let Some(on) = apply.device_handoff {
         body.insert("device_handoff".into(), json!(on));
     }
+    if let Some(rules) = apply.password_rules {
+        if !protocol::TINY_PASSWORD_LENGTHS.contains(&rules.min_length) {
+            return Err(refused(CHECK));
+        }
+        body.insert("password_rules".into(), json!(rules));
+    }
     Ok(Value::Object(body))
 }
 

@@ -9,12 +9,13 @@
 use super::settings::{card, check_box, provider_words, section, LinkFrom, Page as SettingsPage};
 use super::{Modal, Page};
 use crate::client::ask;
-use crate::gui::components::{button, button_disabled, glyph, ButtonKind};
+use crate::gui::components::{button, button_disabled, glyph, spoken, ButtonKind};
+use crate::gui::phone::{self, tokens};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use crate::tiny_setup::{self, Action, Checklist, Form, Hint, Remedy, StepState};
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, ElementId, SharedString, Stateful, Window};
-use protocol::{Request, Response, TinySetup, TinySetupApply, TinySetupRefusal};
+use protocol::{Request, Response, TinyPasswordRules, TinySetup, TinySetupApply, TinySetupRefusal};
 
 /// What the window holds of setup, for the server on show.
 #[derive(Default)]
@@ -254,6 +255,14 @@ impl Shell {
             state.touched();
             cx.notify();
         }
+    }
+
+    /// Changes the rules for a new password in the form.
+    fn tiny_setup_password_rules(&mut self, change: impl FnOnce(&mut Form), cx: &mut Context<Self>) {
+        let state = &mut self.tiny_state.setup;
+        change(&mut state.form);
+        state.touched();
+        cx.notify();
     }
 
     /// "Change" on the Privacy page.
@@ -674,6 +683,58 @@ impl Shell {
                 );
             }
             body = body.child(touch);
+        }
+
+        // What a new password must be, while the choice picked takes passwords.
+        if let Some(rules) = form.password_rules.filter(|_| (!state.prompt || customizing) && tiny_setup::takes_password(&form.picked.sign_in_methods)) {
+            let step = |part: &str, icon: &'static str, words: &'static str, by: i8, cx: &mut Context<Self>| {
+                div()
+                    .id(SharedString::from(format!("{prefix}-{part}")))
+                    .size(px(if phone::active() { tokens::TOUCH } else { 28. }))
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                    .rounded(px(theme::R_CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .aria_label(words)
+                    .hover(|style| style.bg(theme::hover()))
+                    .child(glyph(icon, 14., theme::text_soft()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.tiny_setup_password_rules(|form| form.step_length(by), cx)))
+            };
+            let length = format!("{} characters", rules.min_length);
+            let mut passwords = section("Password rules").gap(px(8.)).child(about("For the next password someone sets. Passwords already set keep working.")).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(div().flex_1().min_w_0().child(title("Shortest password")))
+                    .child(step("shorter", "icons/minus.svg", "Shorter", -1, cx))
+                    .child(spoken(gpui::Role::Status, length.clone()).min_w(px(96.)).flex_none().flex().justify_center().type_ui().font_weight(theme::MEDIUM).child(length))
+                    .child(step("longer", "icons/plus.svg", "Longer", 1, cx)),
+            );
+            let needs: [(&str, &'static str, bool, fn(&mut TinyPasswordRules)); 3] = [
+                ("mixed", "Upper and lower case letters", rules.mixed_case, |rules| rules.mixed_case = !rules.mixed_case),
+                ("number", "A number", rules.number, |rules| rules.number = !rules.number),
+                ("symbol", "A symbol", rules.symbol, |rules| rules.symbol = !rules.symbol),
+            ];
+            for (part, words, on, flip) in needs {
+                passwords = passwords.child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-password-{part}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .when(phone::active(), |row| row.min_h(px(tokens::TOUCH)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.tiny_setup_password_rules(|form| form.password_rules.iter_mut().for_each(flip), cx)))
+                        .child(check_box(SharedString::from(format!("{prefix}-password-{part}-box")), Some(on), true).aria_label(words))
+                        .child(title(words)),
+                );
+            }
+            body = body.child(passwords);
         }
 
         if (!state.prompt || customizing) && setup.device_handoff.is_some()

@@ -41,6 +41,10 @@ pub(in crate::gui::tiny) fn signin(shell: &Shell, facts: &Facts, window: &mut Wi
     let community = facts.community;
     let mut page = div().flex().flex_col().gap(px(28.)).child(page_head("Manage your profile, display name, picture, passkeys, sessions, and account on this server."));
     let (provider, unknown) = provider_words(&community.provider);
+    let methods = community.server.as_ref().map(|server| server.sign_in_methods.as_str()).unwrap_or_default();
+    // The server signs people in itself, and no provider has a part in it.
+    let built_in = matches!(methods, "passkey" | "passkey_or_password" | "password");
+    let by = if built_in { "with" } else { "through" };
     let host = protocol::join_host(&community.origin);
     let groups = community.members.iter().filter(|member| member.joined_via.as_deref() == Some("groups")).count();
     let me = community.member(facts.me);
@@ -121,7 +125,7 @@ pub(in crate::gui::tiny) fn signin(shell: &Shell, facts: &Facts, window: &mut Wi
                             div().type_small().text_color(theme::text_soft()).child(if unknown {
                                 "Signed in through the server's provider".to_owned()
                             } else {
-                                format!("Signed in through {provider}")
+                                format!("Signed in {by} {provider}")
                             }),
                         ))
                         .when(facts.may.owner, |row| {
@@ -141,7 +145,7 @@ pub(in crate::gui::tiny) fn signin(shell: &Shell, facts: &Facts, window: &mut Wi
                         ),
                 )
                 .child(display_name_row)
-                .child(line("Email", if email.is_empty() { "The provider gave none".to_owned() } else { email.clone() }, email.is_empty()))
+                .child(line("Email", if email.is_empty() { if built_in { "None" } else { "The provider gave none" }.to_owned() } else { email.clone() }, email.is_empty()))
                 .children(joined.map(|joined| line("Member since", joined, false)))
                 .child(
                     line("User ID", id.clone(), false)
@@ -150,28 +154,38 @@ pub(in crate::gui::tiny) fn signin(shell: &Shell, facts: &Facts, window: &mut Wi
                 ),
         ),
     );
-    let methods = community.server.as_ref().map(|server| server.sign_in_methods.as_str()).unwrap_or_default();
     page = page.children(super::passkeys::passkeys(shell, &community.provider, methods, window, cx));
     page = page.child(
-        section("Provider")
-            .child(
-                card().child(line("Signs in through", provider.clone(), unknown)).child(line("Server", if host.is_empty() { "—".to_owned() } else { host.clone() }, host.is_empty())).child(
-                    line(
-                        "Joined by sign-in group",
-                        match groups {
-                            0 => "Nobody".to_owned(),
-                            1 => "1 person".to_owned(),
-                            n => format!("{n} people"),
-                        },
-                        groups == 0,
+        section(if built_in { "How this server signs people in" } else { "Provider" })
+            .child({
+                let how = line(if built_in { "Signs in with" } else { "Signs in through" }, provider.clone(), unknown);
+                let server = line("Server", if host.is_empty() { "—".to_owned() } else { host.clone() }, host.is_empty());
+                let rules = community.server.as_ref().and_then(|server| server.password_rules).filter(|_| crate::tiny_setup::takes_password(methods));
+                if built_in {
+                    card().child(how).children(rules.map(|rules| line("A new password needs", crate::tiny_setup::password_rules_words(&rules), false))).child(server.border_b_0())
+                } else {
+                    card().child(how).child(server).child(
+                        line(
+                            "Joined by sign-in group",
+                            match groups {
+                                0 => "Nobody".to_owned(),
+                                1 => "1 person".to_owned(),
+                                n => format!("{n} people"),
+                            },
+                            groups == 0,
+                        )
+                        .border_b_0(),
                     )
-                    .border_b_0(),
-                ),
-            )
+                }
+            })
             .child(note(
                 "icons/info.svg",
                 theme::text_faint(),
-                "People sign in in their own browser, at the provider; tinyclient never sees a password. Which provider groups let people in, and with which roles, is set on the server.",
+                match (built_in, facts.may.owner) {
+                    (true, true) => "People sign in in their own browser, on this server's own page; tinyclient never sees a password. You choose how they sign in, and what a new password needs, in Privacy.",
+                    (true, false) => "You sign in in your own browser, on this server's own page; tinyclient never sees a password.",
+                    (false, _) => "People sign in in their own browser, at the provider; tinyclient never sees a password. Which provider groups let people in, and with which roles, is set on the server.",
+                },
             )),
     );
     page = page.child(
