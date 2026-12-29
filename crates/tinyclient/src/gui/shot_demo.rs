@@ -497,7 +497,7 @@ fn carpool(key: &Key) -> Vec<Message> {
     let i = at(&mut all, "m19");
     all[i].reactions = vec![
         Reaction { who: vec!["ines".into()], ..reaction("😬", 1, false) },
-        Reaction { who: vec![ME.into(), "yusuf".into()], ..reaction("🚗", 2, true) },
+        Reaction { who: vec![ME.into(), "ines".into(), "tomasz".into()], ..reaction("🚗", 6, true) },
     ];
     let i = at(&mut all, "m20");
     let text = all[i].text.clone();

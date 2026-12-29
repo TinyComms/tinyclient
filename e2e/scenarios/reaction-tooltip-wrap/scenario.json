@@ -1,0 +1,15 @@
+{
+  "id": "reaction-tooltip-wrap",
+  "title": "A reaction tooltip whose reactor names wrap keeps its hint line clear of the names",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The tooltip is the same GPUI component on every desktop. The driver reads the --shot PNG with the lab's Windows Python and PIL.",
+    "linux": "The tooltip is the same GPUI component on every desktop. The driver reads the --shot PNG with the lab's Windows Python and PIL.",
+    "android": "A phone has no hover tooltip for a reaction chip.",
+    "ios": "A phone has no hover tooltip for a reaction chip."
+  },
+  "needs": [],
+  "release": false,
+  "build": "gui-shot",
+  "max_still_seconds": 40
+}
