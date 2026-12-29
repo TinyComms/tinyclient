@@ -241,22 +241,28 @@ impl Render for ReactionTip {
             .border_1()
             .border_color(theme::border())
             .shadow(theme::shadow_tooltip())
-            .flex()
-            .flex_col()
-            .gap(px(4.))
             .font_family(theme::FONT)
             .type_small()
             .text_color(theme::text())
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .when(self.burst, |row| row.child(div().flex_none().type_micro().text_color(theme::accent()).child("✦")))
-                    .child(face)
-                    .children(self.who.clone().map(|who| div().flex_1().min_w_0().whitespace_normal().font_weight(theme::MEDIUM).child(who))),
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .when(self.burst, |row| row.child(div().flex_none().type_micro().text_color(theme::accent()).child("✦")))
+                            .child(face)
+                            .children(self.who.clone().map(|who| div().flex_1().min_w_0().whitespace_normal().font_weight(theme::MEDIUM).child(who))),
+                    )
+                    .when(!self.hint.is_empty(), |col| {
+                        col.child(div().type_micro().text_color(theme::text_faint()).whitespace_normal().child(self.hint.clone()))
+                    }),
             )
-            .when(!self.hint.is_empty(), |card| card.child(div().type_micro().text_color(theme::text_faint()).child(self.hint.clone())))
     }
 }
 
