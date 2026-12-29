@@ -228,6 +228,12 @@ struct ReactionTip {
 
 impl Render for ReactionTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.view()
+    }
+}
+
+impl ReactionTip {
+    fn view(&self) -> Div {
         let face = match &self.image {
             Some(image) => div().size(px(18.)).flex_none().child(anim::picture(image.clone(), ObjectFit::Contain, 0., Play::Inline)).into_any_element(),
             None => div().flex_none().text_size(px(18.)).line_height(px(22.)).child(self.emoji.clone()).into_any_element(),
@@ -5680,6 +5686,8 @@ impl Pane {
             }
         }
         let total_chips = entries.len();
+        #[cfg(feature = "gui-shot")]
+        let mut shot_tip: Option<ReactionTip> = None;
         let hidden_tip: Option<String> = (total_chips > CHIPS).then(|| {
             entries[CHIPS..]
                 .iter()
@@ -5776,6 +5784,16 @@ impl Pane {
                 who,
                 hint: SharedString::from(hint),
             });
+            #[cfg(feature = "gui-shot")]
+            if shot_tip.is_none() {
+                if let (Some(card), Some(spec)) = (card.as_ref(), std::env::var("TINYCLIENT_SHOT_REACTION_TIP").ok()) {
+                    if let Some((id, emoji)) = spec.split_once(':') {
+                        if id == message.id && emoji == reaction.emoji {
+                            shot_tip = Some(card.clone());
+                        }
+                    }
+                }
+            }
             let clickable = joins || paid_allowed;
             let already_mine = reaction.mine;
             // Right-click names them in a list, where one was sent or the account can fetch them.
@@ -5879,6 +5897,19 @@ impl Pane {
                 .when(!phone, |el| el.when_some(hidden_tip, |el, words| el.tooltip(tip(words, None))))
                 .child(format!("+{hidden}"));
             row = row.child(more);
+        }
+        // `TINYCLIENT_SHOT_REACTION_TIP=<message id>:<emoji>` draws a reaction's tooltip for `--shot`,
+        // since the pointer is nowhere in a shot. It uses the same card the chip shows on hover.
+        #[cfg(feature = "gui-shot")]
+        if let Some(card) = shot_tip {
+            row = row.child(
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(gpui::point(px(380.), px(260.)))
+                        .child(div().id("shot-reaction-tip").child(card.view())),
+                )
+                .priority(1),
+            );
         }
         // Only lay out the hover-revealed add button when adding a reaction is actually allowed;
         // otherwise an invisible chip can wrap onto an empty ghost second line.
