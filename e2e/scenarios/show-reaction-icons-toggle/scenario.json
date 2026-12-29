@@ -2,6 +2,10 @@
   "id": "show-reaction-icons-toggle",
   "title": "Showing user icons in reaction count follows the Settings › Messages toggle",
   "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run desktop chatd. The same reaction toggle check is what this desktop run covers.",
+    "ios": "The phone proof build does not run desktop chatd. The same reaction toggle check is what this desktop run covers."
+  },
   "needs": [],
   "release": false,
   "max_still_seconds": 120
