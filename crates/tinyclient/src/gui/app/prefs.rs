@@ -68,7 +68,7 @@ pub struct Choices {
     pub send_link_previews: bool,
     /// V26: automatically pop out a watched share when the main window loses focus.
     pub auto_popout_call: bool,
-    /// Reaction display: show little user icons (true) or just the count number (false).
+    /// Show user icons in reaction count: true shows little user icons below messages; false shows only the count number.
     pub reaction_icons: bool,
     /// The Settings section last shown. Written by its name, which stays when sections are
     /// added or moved; a name this build does not know opens Accounts.

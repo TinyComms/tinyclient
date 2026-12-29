@@ -75,7 +75,7 @@ pub const ROWS: &[Row] = &[
     row("M1", Messages, "", "Send with", &["Return", "⌘Return"], &["enter", "return", "newline", "send key", "cmd"]),
     row("M2", Messages, "", "Open conversations at", &["First unread", "Newest message"], &["scroll", "unread", "bottom", "jump"]),
     row("M3", Messages, "", "Show when others are typing", &[], &["typing", "indicator"]),
-    row("RN", Messages, "", "Reaction display", &[], &["reaction", "display", "icons", "emoji", "count"]),
+    row("RN", Messages, "", "Show user icons in reaction count", &[], &["reaction", "display", "icons", "emoji", "count"]),
     row("M4", Messages, "", "Convert emoticons to emoji", &[], &["smiley", "emoji", "emoticon", ":)"]),
     row("M5", Messages, "", "Play GIFs and animated stickers", &["Automatically", "On hover", "Never"], &["gif", "animated", "autoplay", "sticker", "motion", "animation"]),
     row("M6", Messages, "", "Check spelling", &[], &["spell", "spelling", "spellcheck", "dictionary", "underline"]),
