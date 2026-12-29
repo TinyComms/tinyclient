@@ -5806,7 +5806,11 @@ impl Pane {
             } else {
                 // Who reacted, as faces while every one of them is known and few; the count is
                 // for the rest.
-                let people = self.reactor_faces(&reaction.who, window, cx);
+                let people = if crate::gui::app::prefs::choices().reaction_icons {
+                    self.reactor_faces(&reaction.who, window, cx)
+                } else {
+                    Vec::new()
+                };
                 let all = people.len() as u32 == shown_count;
                 let has_faces = !people.is_empty();
                 let faces = div().flex_none().flex().items_center().children(people.into_iter().enumerate().map(|(at, face)| {
