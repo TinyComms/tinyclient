@@ -4474,7 +4474,7 @@ impl Composer {
         let start = self.input.read(cx).cursor();
         self.input.update(cx, |input, cx| input.insert(name, cx));
         self.follow_text(cx);
-        let id = if animated { format!("a:{id}") } else { id.to_owned() };
+        let id = mention::emoji_token_id(id, animated);
         self.tokens.push(Token { range: start..start + name.len(), label: name.to_owned(), kind: mention::Kind::Emoji, id });
         self.follow_text(cx);
         cx.notify();
@@ -5420,7 +5420,7 @@ impl Composer {
         self.input.update(cx, |input, cx| input.replace(start..caret, &text, cx));
         self.follow_text(cx);
         if let Some(custom) = custom {
-            let id = if custom.animated { format!("a:{}", custom.id) } else { custom.id };
+            let id = mention::emoji_token_id(&custom.id, custom.animated);
             self.tokens.push(Token { range: start..start + text.len(), label: text, kind: mention::Kind::Emoji, id });
             self.follow_text(cx);
         }
