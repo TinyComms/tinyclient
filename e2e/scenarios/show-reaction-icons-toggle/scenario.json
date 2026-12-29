@@ -1,0 +1,8 @@
+{
+  "id": "show-reaction-icons-toggle",
+  "title": "Showing user icons in reaction count follows the Settings › Messages toggle",
+  "platforms": ["windows", "macos", "linux"],
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 120
+}
