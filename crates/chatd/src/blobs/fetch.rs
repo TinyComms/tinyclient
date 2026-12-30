@@ -77,8 +77,9 @@ impl Hosts {
         }
         let (open, session): (&[&str], &[&str]) = match network {
             // The CDN and the media proxy. Their addresses are signed and expire.
-            // Discord's own GIF search answers with stills on Tenor's host.
-            Network::Discord => (&["cdn.discordapp.com", "discordapp.net", "media.tenor.com"], &[]),
+            // Discord's own GIF search answers with media on its provider's host (Klipy, and
+            // older answers on Tenor's).
+            Network::Discord => (&["cdn.discordapp.com", "discordapp.net", "klipy.com", "media.tenor.com"], &[]),
             // Avatars, emoji, unfurled images, and GIF picker thumbnails (GIPHY/Tenor) are public;
             // workspace files need the session's token.
             Network::Slack => (&["slack-edge.com", "slack-imgs.com", "slack-files.com", "giphy.com", "media.tenor.com"], &["files.slack.com"]),
@@ -792,6 +793,9 @@ mod tests {
         use Network::{Discord, Slack, Teams};
         assert_eq!(trust(Discord, "https://cdn.discordapp.com/avatars/1/a.webp?size=80"), Some(Trust::Open));
         assert_eq!(trust(Discord, "https://media.discordapp.net/attachments/1/2/a.png?ex=1&is=2&hm=3"), Some(Trust::Open));
+        assert_eq!(trust(Discord, "https://static.klipy.com/ii/abc/xy/dQHkxQtx.gif"), Some(Trust::Open));
+        assert_eq!(trust(Discord, "https://media.tenor.com/abc/cat.gif"), Some(Trust::Open));
+        assert_eq!(trust(Slack, "https://static.klipy.com/ii/abc/xy/dQHkxQtx.gif"), None);
         assert_eq!(trust(Slack, "https://files.slack.com/files-tmb/T1-F1/a_480.png"), Some(Trust::Session));
         assert_eq!(trust(Slack, "https://avatars.slack-edge.com/2024/a_72.png"), Some(Trust::Open));
         // One network's hosts are not another's.
@@ -807,6 +811,8 @@ mod tests {
         assert_eq!(trust(Discord, "http://cdn.discordapp.com/avatars/1/a.webp"), None);
         assert_eq!(trust(Discord, "https://cdn.discordapp.com.example.org/a.png"), None);
         assert_eq!(trust(Discord, "https://evilcdn.discordapp.com/a.png"), None);
+        assert_eq!(trust(Discord, "https://klipy.com.example.org/a.gif"), None);
+        assert_eq!(trust(Discord, "https://evilklipy.com/a.gif"), None);
         assert_eq!(trust(Slack, "https://notslack-edge.com/a.png"), None);
         assert_eq!(trust(Slack, "https://files.slack.com@example.org/a.png"), None);
         assert_eq!(trust(Slack, "https://example.org\\@files.slack.com/a.png"), None);
