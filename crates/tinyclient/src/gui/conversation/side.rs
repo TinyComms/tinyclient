@@ -1725,7 +1725,7 @@ impl Shell {
     }
 
     /// Joins (`on: true`) or leaves (`on: false`) a Discord thread.
-    pub(super) fn toggle_follow_thread(&mut self, thread: Key, on: bool, cx: &mut Context<Self>) {
+    pub(in crate::gui) fn toggle_follow_thread(&mut self, thread: Key, on: bool, cx: &mut Context<Self>) {
         let request = Request::FollowThread { conversation: thread.clone(), on };
         self.off_thread(
             cx,

@@ -7,12 +7,17 @@
 use crate::client::ask;
 use crate::gui::components::{button, ButtonKind};
 use crate::gui::input::TextInput;
+use crate::gui::layout::Menu;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
-use gpui::{div, img, prelude::*, px, AnyElement, ClickEvent, Context, Entity, Focusable, IntoElement, ObjectFit, SharedString, WeakEntity, Window};
-use protocol::{Change, Conversation, ForumInfo, Key, MediaFile, Request, Response, TopicSort};
+use gpui::{
+    div, img, prelude::*, px, AnyElement, ClickEvent, Context, Entity, Focusable, IntoElement, MouseButton,
+    ObjectFit, Pixels, Point, SharedString, WeakEntity, Window,
+};
+use protocol::{Change, Conversation, ForumInfo, Key, MediaFile, Network, Request, Response, TopicSort};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 const PAGE: u32 = 25;
 /// Longest side, in pixels, of a post thumbnail on a card or in the gallery.
@@ -22,6 +27,8 @@ pub(super) struct Board {
     shell: WeakEntity<Shell>,
     search: Entity<TextInput>,
     forum: Option<Key>,
+    /// The forum row as last shown: its Space for post links, and whether it takes new posts.
+    forum_row: Option<Conversation>,
     info: Option<ForumInfo>,
     posts: Vec<Conversation>,
     sort: TopicSort,
@@ -47,6 +54,7 @@ impl Board {
             shell,
             search,
             forum: None,
+            forum_row: None,
             info: None,
             posts: Vec::new(),
             sort: TopicSort::Activity,
@@ -66,6 +74,7 @@ impl Board {
 
     /// Draws `open`. A later frame of the same forum does not fetch again.
     pub(super) fn show(&mut self, open: &Conversation, cx: &mut Context<Self>) {
+        self.forum_row = Some(open.clone());
         if self.forum.as_ref() == Some(&open.key) {
             return;
         }
@@ -83,6 +92,13 @@ impl Board {
         self.search.update(cx, |input, cx| input.clear(cx));
         self.load_info(cx);
         self.load_at(0, cx);
+    }
+
+    /// Asks for the first page again after a new post was created under this forum.
+    pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.forum.is_some() {
+            self.load_at(0, cx);
+        }
     }
 
     fn set_sort(&mut self, sort: TopicSort, cx: &mut Context<Self>) {
@@ -281,14 +297,38 @@ impl Board {
                 let Some(post) = this.posts.iter_mut().find(|post| post.key == conversation.key) else {
                     return;
                 };
-                if post.unread != conversation.unread || post.mentions != conversation.mentions {
+                let changed = post.unread != conversation.unread
+                    || post.mentions != conversation.mentions
+                    || post.muted != conversation.muted
+                    || post.followed != conversation.followed
+                    || post.starred != conversation.starred
+                    || post.archived != conversation.archived
+                    || post.folders != conversation.folders
+                    || post.pin != conversation.pin;
+                if changed {
                     post.unread = conversation.unread;
                     post.mentions = conversation.mentions;
+                    post.muted = conversation.muted;
+                    post.followed = conversation.followed;
+                    post.starred = conversation.starred;
+                    post.archived = conversation.archived;
+                    post.folders = conversation.folders;
+                    post.pin = conversation.pin;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// Opens the right-click menu for one post. The menu is drawn by the shell; the post carries
+    /// its forum's Space so its Discord link names the server.
+    fn open_post_menu(&mut self, mut post: Conversation, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if post.space.is_none() {
+            post.space = self.forum_row.as_ref().and_then(|forum| forum.space.clone());
+        }
+        let shell = self.shell.clone();
+        let _ = shell.update(cx, |shell, cx| shell.open_menu(Menu::ForumPost(Rc::new(post), at), cx));
     }
 
     /// Copies a landed path onto the post that shows that file. Returns whether any card changed.
@@ -396,6 +436,7 @@ impl Board {
         }
         body = body.child(div().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(meta));
         let unread = post.unread > 0 || post.mentions > 0;
+        let menu_post = post.clone();
         let card = div()
             .id(SharedString::from(format!("forum-post-{}", post.key.id)))
             .cursor_pointer()
@@ -407,7 +448,11 @@ impl Board {
             .when(unread, |card| card.border_2().border_color(theme::border()))
             .hover(|style| style.bg(theme::over(theme::hover(), theme::raised())).border_color(theme::border()))
             .gap(px(8.))
-            .flex();
+            .flex()
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_post_menu(menu_post.clone(), event.position, cx);
+            }));
         let card = if gallery { card.w(px(200.)).flex_col() } else { card.w_full() };
         card.children(tile).child(body).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
             let _ = shell.update(cx, |shell, cx| shell.select(key.clone(), &title, cx));
@@ -439,6 +484,17 @@ impl Render for Board {
             div().type_ui().text_color(theme::text_faint()).child(info.guidelines.clone())
         });
         let more = self.total > self.offset.saturating_add(self.posts.len() as u32);
+        let new_post = self
+            .forum_row
+            .as_ref()
+            .filter(|forum| !forum.read_only && forum.key.network == Network::Discord)
+            .map(|forum| {
+                let forum = forum.clone();
+                let shell = self.shell.clone();
+                button("forum-new-post", ButtonKind::Primary, "New Post").on_click(cx.listener(move |_, _, _, cx| {
+                    let _ = shell.update(cx, |shell, cx| shell.begin_forum_post(&forum, cx));
+                }))
+            });
         let posts = self.posts.clone();
         let cards: Vec<_> = posts.iter().map(|post| self.post_card(post, gallery, cx)).collect();
         let mut list = div().flex().gap(px(8.));
@@ -497,7 +553,8 @@ impl Render for Board {
                             .child(
                                 button("forum-search", ButtonKind::Secondary, "Search")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_search(cx))),
-                            ),
+                            )
+                            .children(new_post),
                     )
                     .children(guidelines),
             )

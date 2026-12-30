@@ -4631,6 +4631,14 @@ impl Shell {
         self.composer_playback_redraw(cx);
     }
 
+    /// A forum post was created: the board on show asks for its first page again, so the new
+    /// post is there when the post just opened is left.
+    pub(super) fn refresh_forum_board(&mut self, cx: &mut Context<Self>) {
+        if let Some(board) = self.conversation_state.forum.get().cloned() {
+            board.update(cx, |board, cx| board.reload(cx));
+        }
+    }
+
     /// Offered every change chatd reports, after `Shell` has applied its own part.
     pub(super) fn conversation_changed(&mut self, change: &Change, cx: &mut Context<Self>) {
         for pane in self.message_panes() {
