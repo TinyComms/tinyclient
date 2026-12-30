@@ -132,6 +132,8 @@ enum MuteTarget {
     Space(Key, Option<String>),
     /// The notification level choices of one forum post.
     Notify(Key),
+    /// Confirmation before deleting a forum post.
+    DeletePost(Key),
 }
 
 // The three-hour preset belongs to conversations only.
@@ -1147,6 +1149,20 @@ impl Shell {
             }
             return items;
         }
+        if let MuteTarget::DeletePost(conversation) = target {
+            let conversation = conversation.clone();
+            return vec![
+                back().into_any_element(),
+                menu_separator().into_any_element(),
+                menu_label("Delete this post?").into_any_element(),
+                menu_item_danger("forum-post-delete-confirm", Some("icons/trash-2.svg"), "Delete Post")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_menu(cx);
+                        this.delete_thread(conversation.clone(), cx);
+                    }))
+                    .into_any_element(),
+            ];
+        }
         let mut items = vec![back().into_any_element(), menu_separator().into_any_element(), menu_label("Mute for").into_any_element()];
         for (index, (label, seconds)) in mute_durations(matches!(target, MuteTarget::Chat(_))).enumerate() {
             let target = target.clone();
@@ -1157,7 +1173,7 @@ impl Shell {
                     match &target {
                         MuteTarget::Chat(key) => this.set_row_mute_until(key.clone(), true, until, cx),
                         MuteTarget::Space(space, group) => this.set_space_notify(space.clone(), Notify::Nothing, until, group.clone(), cx),
-                        MuteTarget::Notify(_) => {}
+                        MuteTarget::Notify(_) | MuteTarget::DeletePost(_) => {}
                     }
                 })).into_any_element());
         }
@@ -1672,6 +1688,23 @@ impl Shell {
                         }))
                         .into_any_element(),
                 );
+                let me = snapshot.account(&post.key.account()).map(|account| account.me.as_str()).unwrap_or("");
+                let own = !post.owner.is_empty() && post.owner == me;
+                if own || post.rights.rename || post.rights.manage_threads {
+                    items.push(menu_separator().into_any_element());
+                    let delete = key.clone();
+                    items.push(
+                        menu_item_danger("forum-post-delete", Some("icons/trash-2.svg"), "Delete Post")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !super::phone::active() {
+                                    window.focus(&this.focus, cx);
+                                }
+                                this.layout_state.mute_target = Some(MuteTarget::DeletePost(delete.clone()));
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                }
             }
             Menu::Row(conversation, _) => {
                 let (key, starred) = (conversation.key.clone(), conversation.starred);

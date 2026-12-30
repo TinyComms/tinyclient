@@ -291,30 +291,40 @@ impl Board {
                 if this.post_epochs.get(&id).copied() != Some(epoch) {
                     return;
                 }
-                let Ok(Response::Conversation { conversation }) = answer else {
-                    return;
-                };
-                let Some(post) = this.posts.iter_mut().find(|post| post.key == conversation.key) else {
-                    return;
-                };
-                let changed = post.unread != conversation.unread
-                    || post.mentions != conversation.mentions
-                    || post.muted != conversation.muted
-                    || post.followed != conversation.followed
-                    || post.starred != conversation.starred
-                    || post.archived != conversation.archived
-                    || post.folders != conversation.folders
-                    || post.pin != conversation.pin;
-                if changed {
-                    post.unread = conversation.unread;
-                    post.mentions = conversation.mentions;
-                    post.muted = conversation.muted;
-                    post.followed = conversation.followed;
-                    post.starred = conversation.starred;
-                    post.archived = conversation.archived;
-                    post.folders = conversation.folders;
-                    post.pin = conversation.pin;
-                    cx.notify();
+                match answer {
+                    Ok(Response::Conversation { conversation }) => {
+                        let Some(post) = this.posts.iter_mut().find(|post| post.key == conversation.key) else {
+                            return;
+                        };
+                        let changed = post.unread != conversation.unread
+                            || post.mentions != conversation.mentions
+                            || post.muted != conversation.muted
+                            || post.followed != conversation.followed
+                            || post.starred != conversation.starred
+                            || post.archived != conversation.archived
+                            || post.folders != conversation.folders
+                            || post.pin != conversation.pin;
+                        if changed {
+                            post.unread = conversation.unread;
+                            post.mentions = conversation.mentions;
+                            post.muted = conversation.muted;
+                            post.followed = conversation.followed;
+                            post.starred = conversation.starred;
+                            post.archived = conversation.archived;
+                            post.folders = conversation.folders;
+                            post.pin = conversation.pin;
+                            cx.notify();
+                        }
+                    }
+                    Ok(Response::Error { code: protocol::ErrorCode::NotFound, .. }) => {
+                        let before = this.posts.len();
+                        this.posts.retain(|post| post.key.id != id);
+                        if this.posts.len() != before {
+                            this.total = this.total.saturating_sub((before - this.posts.len()) as u32);
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
                 }
             });
         })
