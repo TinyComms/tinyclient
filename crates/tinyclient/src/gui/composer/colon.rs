@@ -17,6 +17,14 @@ const ROW: f32 = 28.;
 pub struct Trigger {
     pub start: usize,
     pub query: String,
+    /// The colon belongs to a `+:name:` reaction shortcut, with the `+` before it.
+    pub shortcut: bool,
+}
+
+/// What a chosen emoji puts in the shortcut in place of `:query`: `:glyph:` or `:name:`, so
+/// the completed field stays a `+:name:` whole-message shortcut.
+pub fn shortcut_text(emoji: &str) -> String {
+    format!(":{}:", emoji.trim_matches(':'))
 }
 
 pub fn trigger(text: &str, caret: usize) -> Option<Trigger> {
@@ -29,12 +37,22 @@ pub fn trigger(text: &str, caret: usize) -> Option<Trigger> {
     let query = &before[word_start..];
     // A colon right after a letter or digit is a time or a scheme ("10:30", "https:").
     let lead = before[..start].chars().next_back();
-    if lead.is_some_and(|ch| !ch.is_whitespace() && !matches!(ch, '(' | '[' | '"' | '\'')) {
+    // `+:name:` lists the picker too, once the `+` itself starts a word.
+    let shortcut = lead == Some('+')
+        && before[..start - 1]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\''));
+    if !shortcut && lead.is_some_and(|ch| !ch.is_whitespace() && !matches!(ch, '(' | '[' | '"' | '\'')) {
         return None;
     }
     // Inside a link that has spaces around it is excluded by the rule above; a word that
     // already closed (`:tada:`) is done.
-    (query.chars().count() >= 2 && !query.starts_with(|ch: char| ch.is_ascii_digit())).then(|| Trigger { start, query: query.to_owned() })
+    (query.chars().count() >= 2 && !query.starts_with(|ch: char| ch.is_ascii_digit())).then(|| Trigger {
+        start,
+        query: query.to_owned(),
+        shortcut,
+    })
 }
 
 pub struct List {
@@ -123,9 +141,9 @@ mod tests {
 
     #[test]
     fn a_colon_completes_only_after_two_letters_at_the_start_of_a_word() {
-        assert_eq!(trigger("We found it :tad", 16), Some(Trigger { start: 12, query: "tad".into() }));
-        assert_eq!(trigger(":ta", 3), Some(Trigger { start: 0, query: "ta".into() }));
-        assert_eq!(trigger("(:+1", 4), Some(Trigger { start: 1, query: "+1".into() }));
+        assert_eq!(trigger("We found it :tad", 16), Some(Trigger { start: 12, query: "tad".into(), shortcut: false }));
+        assert_eq!(trigger(":ta", 3), Some(Trigger { start: 0, query: "ta".into(), shortcut: false }));
+        assert_eq!(trigger("(:+1", 4), Some(Trigger { start: 1, query: "+1".into(), shortcut: false }));
         assert_eq!(trigger("so :t", 5), None, "one letter is not enough");
         assert_eq!(trigger("at 10:30", 8), None, "a time");
         assert_eq!(trigger("see https://example.com", 23), None, "a link");
@@ -133,15 +151,27 @@ mod tests {
         assert_eq!(trigger("done :tada: ", 12), None);
         assert_eq!(trigger("ok :12", 6), None);
         // The caret mid-text completes what is before it.
-        assert_eq!(trigger("x :smi more", 6), Some(Trigger { start: 2, query: "smi".into() }));
-        assert_eq!(trigger("é :ça", "é :ça".len()), Some(Trigger { start: 3, query: "ça".into() }));
+        assert_eq!(trigger("x :smi more", 6), Some(Trigger { start: 2, query: "smi".into(), shortcut: false }));
+        assert_eq!(trigger("é :ça", "é :ça".len()), Some(Trigger { start: 3, query: "ça".into(), shortcut: false }));
         assert_eq!(trigger("abc", 99), None);
+    }
+
+    #[test]
+    fn a_reaction_shortcut_lists_the_same_emoji_and_keeps_its_colons() {
+        assert_eq!(trigger("+:ta", 4), Some(Trigger { start: 1, query: "ta".into(), shortcut: true }));
+        assert_eq!(trigger("hi +:tad", 8), Some(Trigger { start: 4, query: "tad".into(), shortcut: true }));
+        assert_eq!(trigger("+:+1", 4), Some(Trigger { start: 1, query: "+1".into(), shortcut: true }));
+        assert_eq!(trigger("a+:ta", 5), None, "not after a word");
+        assert_eq!(trigger("x +:t", 5), None, "one letter is not enough");
+        assert_eq!(trigger("+:ta:", 5), None, "a closed shortcut is done");
+        assert_eq!(shortcut_text("🎉"), ":🎉:");
+        assert_eq!(shortcut_text(":party_parrot:"), ":party_parrot:");
     }
 
     #[test]
     fn the_list_ranks_the_exact_name_first_and_wraps() {
         let customs = [Custom { name: ":tada_marten:".into(), id: "1".into(), file: None, pack: "Moss & Lichen".into(), animated: false }];
-        let mut list = List::new(Trigger { start: 0, query: "tada".into() }, &[], &customs);
+        let mut list = List::new(Trigger { start: 0, query: "tada".into(), shortcut: false }, &[], &customs);
         assert_eq!(emoji::text_of(&list.cells[0], 0, &customs), "🎉");
         assert!(list.cells.len() <= ROWS && list.cells.len() >= 2);
         list.step(false);

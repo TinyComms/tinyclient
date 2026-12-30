@@ -120,6 +120,20 @@ pub fn bare_emoji(emoji: &str) -> String {
     emoji.chars().filter(|ch| *ch != '\u{FE0F}').collect()
 }
 
+/// The name inside a whole-message reaction shortcut, `+:name:`. The outer whitespace is
+/// ignored; an empty name, or one with whitespace or a leading or trailing colon, is not one.
+pub fn reaction_shortcut(text: &str) -> Option<&str> {
+    let inner = text.trim().strip_prefix("+:")?.strip_suffix(':')?;
+    if inner.is_empty()
+        || inner.chars().any(char::is_whitespace)
+        || inner.starts_with(':')
+        || inner.ends_with(':')
+    {
+        return None;
+    }
+    Some(inner)
+}
+
 /// An emoji without its variation selector or skin tone.
 fn untoned(emoji: &str) -> String {
     emoji.chars().filter(|ch| *ch != '\u{FE0F}' && !('\u{1F3FB}'..='\u{1F3FF}').contains(ch)).collect()
@@ -238,6 +252,23 @@ mod tests {
 
     fn on(emoji: &str, count: u32, mine: bool) -> Reaction {
         Reaction { emoji: emoji.into(), file: None, count, mine, who: Vec::new(), ..Reaction::default() }
+    }
+
+    #[test]
+    fn a_whole_message_reaction_shortcut_names_its_emoji() {
+        assert_eq!(reaction_shortcut("+:tada:"), Some("tada"));
+        assert_eq!(reaction_shortcut("  +:thumbsup:  "), Some("thumbsup"));
+        assert_eq!(reaction_shortcut("+:+1:"), Some("+1"));
+        assert_eq!(reaction_shortcut("+:+1::skin-tone-3:"), Some("+1::skin-tone-3"));
+        assert_eq!(reaction_shortcut("+:🎉:"), Some("🎉"));
+        assert_eq!(reaction_shortcut("+:party_parrot:"), Some("party_parrot"));
+        assert_eq!(reaction_shortcut("+:tada: more"), None, "only the whole message");
+        assert_eq!(reaction_shortcut("say +:tada:"), None);
+        assert_eq!(reaction_shortcut("+::"), None);
+        assert_eq!(reaction_shortcut("+:"), None);
+        assert_eq!(reaction_shortcut("+:two words:"), None);
+        assert_eq!(reaction_shortcut("+:a::"), None);
+        assert_eq!(reaction_shortcut("plain"), None);
     }
 
     #[test]

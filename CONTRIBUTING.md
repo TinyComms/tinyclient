@@ -50,7 +50,9 @@ TINYCLIENT_DIR=/tmp/tinyclient-demo cargo run -p tinyclient --features gui
 
 With `TINYCLIENT_DIR` set, chatd never reads or writes the credential store, and sign-in runs
 only a helper a test names. `--seed-demo` fills the directory with invented data served by an
-adapter with no network behind it (`crates/chatd/src/demo/adapter.rs`). Variants and the timing
+adapter with no network behind it (`crates/chatd/src/demo/adapter.rs`). It currently seeds
+Discord, two Slack workspaces, Telegram, Teams, Signal, Mattermost, and one Tiny server; Google
+Messages is not seeded yet. Variants and the timing
 knobs (`TINYCLIENT_DEMO_ANSWER_MS`, `TINYCLIENT_DEMO_UPLOAD_MS`, ...) are listed under "The demo"
 in [`docs/architecture.md`](docs/architecture.md).
 
@@ -169,7 +171,13 @@ To add one:
 5. Add the network's icon to `crates/tinyclient/assets/networks/` and its place in the shell's
    `NETWORK_ORDER` (`gui/layout.rs`).
 6. Add `crates/chatd/tests/<network>.rs` driving the adapter through chatd's socket.
-7. Add the network to the README's status table and its terms to "Read this before you sign in".
+7. Seed the network in the demo: add `crates/chatd/src/demo/<network>.rs` and register it in
+   `crates/chatd/src/demo.rs` (`seed`'s cleanup and stage links, `me_of`) and
+   `crates/chatd/src/demo/adapter.rs` (the demo's answers and capabilities). Add it to the
+   shell-only `--demo` fixture in `crates/tinyclient/src/gui/shot_demo.rs` when its screens
+   need offline data, or state in these docs and the fixture's header that it is not covered
+   yet. Update the network lists in this file and `docs/architecture.md`.
+8. Add the network to the README's status table and its terms to "Read this before you sign in".
 
 The rules every adapter follows are in "What an adapter must do" in
 [`docs/architecture.md`](docs/architecture.md), and the account-safety rules in section 5 of

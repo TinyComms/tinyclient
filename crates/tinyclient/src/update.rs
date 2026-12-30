@@ -228,16 +228,18 @@ pub fn recall() {
     }
     let mut memory = memory();
     memory.checked = saved.checked;
-    memory.shown = match saved.shown {
-        Shown::Ready { version } if payload_ready(&work_dir()).is_some() => {
-            Shown::Ready { version }
-        }
-        Shown::Ready { version } => Shown::Available {
-            version,
-            page: saved.page,
-        },
+    memory.shown = still_shown(saved, payload_ready(&work_dir()).is_some(), current());
+}
+
+/// What the last run left to say, now that this copy is `current`. The version it named may be
+/// this one, installed since: the next check would say so, but not while GitHub is out of reach
+/// or the newest release has no archive for this machine yet, so it is not left to the check.
+fn still_shown(saved: Saved, downloaded: bool, current: &str) -> Shown {
+    match saved.shown {
+        Shown::Available { version, .. } | Shown::Ready { version } | Shown::Failed { version } if !newer(&version, current) => Shown::Quiet,
+        Shown::Ready { version } if !downloaded => Shown::Available { version, page: saved.page },
         other => other,
-    };
+    }
 }
 
 /// Asks, and downloads when the policy says to. Safe to call while another check is running:
@@ -1345,6 +1347,26 @@ mod tests {
         );
         assert_eq!(sum_for(sums, "other"), None);
         assert_eq!(sum_for("dead beef", "tinyclient-macos.zip"), None);
+    }
+
+    #[test]
+    fn a_version_installed_since_the_last_run_is_not_offered_again() {
+        let left = |shown: &Shown, downloaded| still_shown(Saved { shown: shown.clone(), page: RELEASES.to_owned(), checked: 1 }, downloaded, "0.2.115");
+        let available = |version: &str| Shown::Available { version: version.to_owned(), page: RELEASES.to_owned() };
+        for version in ["0.2.115", "0.2.114"] {
+            let version = version.to_owned();
+            for shown in [available(&version), Shown::Ready { version: version.clone() }, Shown::Failed { version }] {
+                assert_eq!(left(&shown, true), Shown::Quiet, "{shown:?}");
+                assert_eq!(left(&shown, false), Shown::Quiet, "{shown:?}");
+            }
+        }
+        // A later one is still waiting, downloaded or not.
+        let later = "0.2.116".to_owned();
+        assert_eq!(left(&available(&later), false), available(&later));
+        assert_eq!(left(&Shown::Ready { version: later.clone() }, true), Shown::Ready { version: later.clone() });
+        assert_eq!(left(&Shown::Ready { version: later.clone() }, false), available(&later));
+        assert_eq!(left(&Shown::Failed { version: later.clone() }, false), Shown::Failed { version: later });
+        assert_eq!(left(&Shown::Quiet, true), Shown::Quiet);
     }
 
     #[test]

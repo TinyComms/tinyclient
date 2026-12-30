@@ -215,6 +215,19 @@ fn queueable(with: &Outgoing) -> bool {
     with.files.is_empty() && with.voice.is_none() && with.pick.is_none() && with.schedule.is_none()
 }
 
+/// A send that carries only text, so a `+:name:` whole-message shortcut in it is a reaction
+/// instead of a post. Files, voice or video notes, polls, picks, contacts and scheduled sends
+/// stay posts.
+fn plain_for_reaction(with: &Outgoing) -> bool {
+    with.files.is_empty()
+        && with.voice.is_none()
+        && with.video.is_none()
+        && with.poll.is_none()
+        && with.pick.is_none()
+        && with.contact.is_none()
+        && with.schedule.is_none()
+}
+
 /// What a refused offline send says. A file names that it needs a connection. Nothing here
 /// promises the send will go by itself.
 fn offline_words(account: &AccountKey, with: &Outgoing) -> String {
@@ -224,6 +237,26 @@ fn offline_words(account: &AccountKey, with: &Outgoing) -> String {
     } else {
         format!("{name} is offline. Files need a connection.")
     }
+}
+
+/// A Unicode emoji glyph: no ASCII letters or digits (a keycap's digit counts as emoji), no
+/// `:` or `/`, and at least one non-ASCII character. Mirrors the Tiny adapter's check.
+fn is_unicode_emoji(emoji: &str) -> bool {
+    let mut textual = false;
+    if emoji.is_empty() {
+        return false;
+    }
+    for (at, ch) in emoji.char_indices() {
+        let after = &emoji[at + ch.len_utf8()..];
+        let keycap = ch.is_ascii_digit() && (after.starts_with('\u{20E3}') || after.starts_with("\u{FE0F}\u{20E3}"));
+        if !keycap && (ch.is_ascii_alphanumeric() || ch == ':' || ch == '/') {
+            return false;
+        }
+        if !ch.is_ascii() {
+            textual = true;
+        }
+    }
+    textual
 }
 
 /// A language tag Telegram can be asked for: `en`, `pt-BR`. Empty and anything else is refused.
@@ -2113,6 +2146,75 @@ impl Chat {
                 *refused
             }
         }
+    }
+
+    /// A `+:name:` shortcut: resolve the emoji and add it to the newest message in the
+    /// conversation that can take one. Nothing is posted.
+    fn react_latest(&self, conversation: Key, emoji: String) -> Response {
+        let account = conversation.account();
+        if let Err(refused) = self.online(&account) {
+            return *refused;
+        }
+        let message_id = match self.hub.store().newest_reactable(&conversation, now()) {
+            Ok(Some(id)) => id,
+            Ok(None) => return error(ErrorCode::Refused, "There is no message to react to yet."),
+            Err(err) => return internal(err),
+        };
+        let emoji = self.resolve_reaction_emoji(&conversation, &emoji);
+        self.react(conversation, message_id, emoji, true, false)
+    }
+
+    /// Turns the name from a `+:name:` shortcut into what `React` carries: a standard
+    /// shortcode becomes its Unicode glyph, a custom emoji becomes its catalog id (or `:name:`
+    /// when the account has no catalog to ask), and a Unicode emoji stays as it is.
+    fn resolve_reaction_emoji(&self, conversation: &Key, name: &str) -> String {
+        let name = name.trim();
+        if let Some(glyph) = adapters::slack::emoji::standard(name)
+            .or_else(|| name.is_ascii().then(|| adapters::slack::emoji::standard(&name.to_ascii_lowercase())).flatten())
+        {
+            return glyph;
+        }
+        if is_unicode_emoji(name) {
+            return name.to_owned();
+        }
+        if !name.contains(':') {
+            if let Some(id) = self.custom_emoji(conversation, name) {
+                return id;
+            }
+        }
+        format!(":{name}:")
+    }
+
+    /// The account's own emoji called `name`, as the id its picker would react with. The
+    /// catalog answers one query, so a name the adapter does not hold is asked about only once.
+    fn custom_emoji(&self, conversation: &Key, name: &str) -> Option<String> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '.'))
+        {
+            return None;
+        }
+        let account = conversation.account();
+        let space = self
+            .hub
+            .store()
+            .conversation(conversation)
+            .ok()
+            .flatten()
+            .and_then(|row| row.space)
+            .filter(|id| !id.is_empty())
+            .map(|id| Key::new(&account, id));
+        let Response::Catalog { items, .. } = self.catalog(account, CatalogKind::Emoji, space, name.to_owned(), None, false)
+        else {
+            return None;
+        };
+        let wanted = name.trim_matches(':');
+        items.into_iter().find_map(|item| {
+            let item_name = item.name.trim_matches(':');
+            (item_name.eq_ignore_ascii_case(wanted) || item.id.eq_ignore_ascii_case(wanted)).then(|| {
+                if item.id.is_empty() { format!(":{item_name}:") } else { item.id }
+            })
+        })
     }
 
     /// Moderator removal of all reactions, all of one emoji, or one person's reaction.
@@ -6490,6 +6592,13 @@ impl Chat {
                 let began = std::time::Instant::now();
                 crate::sendtime::submitted(&client_id);
                 let logged = client_id.clone();
+                if reply_to.is_none() && plain_for_reaction(&with) {
+                    if let Some(emoji) = protocol::reaction_shortcut(&text) {
+                        let answer = self.react_latest(conversation, emoji.to_owned());
+                        tracing::info!(client_id = %logged, elapsed_ms = began.elapsed().as_millis() as u64, "chatd: reaction shortcut handled");
+                        return answer;
+                    }
+                }
                 let message = self.new_message(&conversation, client_id, text, reply_to.as_deref(), &with);
                 let pending = began.elapsed();
                 let answer = self.send(conversation, message, reply_to, with);
@@ -6561,6 +6670,7 @@ impl Chat {
             }
 
             Request::React { conversation, message_id, emoji, on, burst } => self.react(conversation, message_id, emoji, on, burst),
+            Request::ReactLatest { conversation, emoji } => self.react_latest(conversation, emoji),
             Request::Reactions { conversation } => self.reactions(conversation),
             Request::StarsBalance { account } => {
                 if let Err(refused) = self.online(&account) {
@@ -10703,6 +10813,129 @@ mod tests {
         assert_eq!(acquired.join().unwrap(), 2);
         drop(p2);
         assert_eq!(permits.active_count(), 0);
+    }
+
+    #[test]
+    fn a_reaction_shortcut_reacts_to_the_newest_message_that_can_take_one() {
+        use crate::adapters::{self, CatalogPage, Command};
+        use crate::hub::{lock, now};
+        use crate::store::{ConversationRow, Store};
+        use protocol::{CatalogItem, ConversationKind, Key, Link, Message, MessageKind, Network, Outgoing, Page, Request, Response, SendState};
+
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let chat = std::sync::Arc::new(super::Chat::new(store));
+        let account = AccountKey { network: Network::Discord, account: "shortcut".into() };
+        let conversation = Key::new(&account, "general");
+        let (adapter, ctx, inbox) = adapters::local(account.clone(), std::sync::Arc::clone(&chat.hub));
+        lock(&chat.adapters).insert(account.clone(), adapter);
+        chat.hub.set_link(&account, Link::Connected, "");
+        ctx.conversation(&ConversationRow::new("general", ConversationKind::Channel, "#general")).unwrap();
+        {
+            let mut store = chat.hub.store();
+            let mut old = Message::plain("old", "Mara", "hi", 100, false);
+            old.sender.name = "Mara".into();
+            store.ingest(&conversation, &old, false).unwrap();
+            let mut system = Message::plain("system", "Mara", "joined", 200, false);
+            system.kind = MessageKind::System;
+            store.ingest(&conversation, &system, false).unwrap();
+            let mut deleted = Message::plain("deleted", "Mara", "gone", 300, false);
+            deleted.deleted = true;
+            store.ingest(&conversation, &deleted, false).unwrap();
+            let mut pending = Message::plain("pending", "me", "on its way", 400, true);
+            pending.state = SendState::Pending;
+            store.ingest(&conversation, &pending, true).unwrap();
+            let mut newest = Message::plain("newest", "Mara", "new", 500, false);
+            newest.sender.name = "Mara".into();
+            store.ingest(&conversation, &newest, false).unwrap();
+        }
+
+        let (recorded, seen) = std::sync::mpsc::channel();
+        let _worker = std::thread::spawn(move || {
+            while let Ok(command) = inbox.recv() {
+                match command {
+                    Command::ReactionRules { reply, .. } => {
+                        let _ = reply.send(Ok(protocol::ReactionRules { custom: protocol::EmojiScope::All, ..protocol::ReactionRules::default() }));
+                    }
+                    Command::Catalog { reply, .. } => {
+                        let _ = reply.send(Ok(CatalogPage {
+                            items: vec![CatalogItem {
+                                id: "emoji:party_parrot:42".into(),
+                                name: ":party_parrot:".into(),
+                                file: None,
+                                pack: String::new(),
+                                animated: false,
+                                set: String::new(),
+                                locked: false,
+                            }],
+                            cursor: None,
+                        }));
+                    }
+                    Command::React { conversation_id, message_id, emoji, on, burst, reply } => {
+                        let _ = recorded.send((conversation_id, message_id, emoji, on, burst));
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let before = chat.hub.store().messages(&conversation, &Page::Newest, 20, now()).unwrap().unwrap().messages.len();
+        let response = chat.handle(Request::ReactLatest { conversation: conversation.clone(), emoji: "tada".into() });
+        assert!(matches!(response, Response::Ok), "{response:?}");
+        let (conversation_id, target, emoji, on, burst) = seen.recv().unwrap();
+        assert_eq!((conversation_id.as_str(), target.as_str(), emoji.as_str(), on, burst), ("general", "newest", "🎉", true, false));
+        let after = chat.hub.store().messages(&conversation, &Page::Newest, 20, now()).unwrap().unwrap().messages.len();
+        assert_eq!(before, after, "the shortcut did not post a message");
+        let stored = chat.hub.store().message(&conversation, "newest").unwrap().unwrap();
+        assert!(stored.reactions.iter().any(|reaction| reaction.emoji == "🎉" && reaction.mine));
+
+        let response = chat.handle(Request::ReactLatest { conversation: conversation.clone(), emoji: "party_parrot".into() });
+        assert!(matches!(response, Response::Ok), "{response:?}");
+        let (_, target, emoji, ..) = seen.recv().unwrap();
+        assert_eq!((target.as_str(), emoji.as_str()), ("newest", "emoji:party_parrot:42"));
+
+        // A direct Send with the shortcut text is a reaction too, never a posted message.
+        let response = chat.handle(Request::Send {
+            conversation: conversation.clone(),
+            client_id: "shortcut".into(),
+            text: "+:tada:".into(),
+            reply_to: None,
+            with: Outgoing::default(),
+        });
+        assert!(matches!(response, Response::Ok), "{response:?}");
+        let (_, target, emoji, ..) = seen.recv().unwrap();
+        assert_eq!((target.as_str(), emoji.as_str()), ("newest", "🎉"));
+        let still = chat.hub.store().messages(&conversation, &Page::Newest, 20, now()).unwrap().unwrap().messages.len();
+        assert_eq!(before, still, "a Send shortcut posted no message");
+
+        // In a reply it is the reply's text: the newest message is not the one it is about.
+        chat.handle(Request::Send {
+            conversation: conversation.clone(),
+            client_id: "reply".into(),
+            text: "+:tada:".into(),
+            reply_to: Some("old".into()),
+            with: Outgoing::default(),
+        });
+        assert!(seen.try_recv().is_err(), "a reply is not a reaction");
+    }
+
+    #[test]
+    fn a_reaction_shortcut_with_no_message_to_react_to_is_refused() {
+        use crate::adapters;
+        use crate::hub::lock;
+        use crate::store::{ConversationRow, Store};
+        use protocol::{ConversationKind, Key, Link, Network, Request, Response};
+
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let chat = std::sync::Arc::new(super::Chat::new(store));
+        let account = AccountKey { network: Network::Discord, account: "empty".into() };
+        let conversation = Key::new(&account, "general");
+        let (adapter, ctx, _inbox) = adapters::local(account.clone(), std::sync::Arc::clone(&chat.hub));
+        lock(&chat.adapters).insert(account.clone(), adapter);
+        chat.hub.set_link(&account, Link::Connected, "");
+        ctx.conversation(&ConversationRow::new("general", ConversationKind::Channel, "#general")).unwrap();
+        let response = chat.handle(Request::ReactLatest { conversation, emoji: "tada".into() });
+        assert!(matches!(response, Response::Error { code: protocol::ErrorCode::Refused, .. }), "{response:?}");
     }
 
     #[test]
