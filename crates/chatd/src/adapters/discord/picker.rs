@@ -728,9 +728,24 @@ enum EmojiToken {
     Custom { animated: bool, name: String, id: String },
 }
 
+/// A standard emoji key as Discord stores it: a known name is its glyph, any other ASCII is an
+/// unknown name, and anything else is already a glyph.
+fn emoji_glyph(text: &str) -> Option<&str> {
+    if let Ok(ix) = super::names::NAMES.binary_search_by(|(name, _)| name.as_bytes().cmp(text.as_bytes())) {
+        return Some(super::names::NAMES[ix].1);
+    }
+    if text.is_ascii() {
+        return None;
+    }
+    Some(text)
+}
+
 /// `emoji:{id}`, `a:name:id`, `name:id`, a bare snowflake, or a Unicode glyph.
 fn emoji_token(raw: &str) -> EmojiToken {
     let text = raw.trim().trim_matches(':');
+    if let Some(glyph) = emoji_glyph(text) {
+        return EmojiToken::Unicode(glyph.to_owned());
+    }
     if let Some(rest) = text.strip_prefix("emoji:") {
         let id = rest.split(':').next().unwrap_or(rest);
         if !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit()) {
@@ -767,7 +782,11 @@ fn same_emoji(left: &str, right: &str) -> bool {
     }
     match (emoji_token(left), emoji_token(right)) {
         (EmojiToken::Custom { id: left, .. }, EmojiToken::Custom { id: right, .. }) => !left.is_empty() && left == right,
-        (EmojiToken::Unicode(left), EmojiToken::Unicode(right)) => !left.is_empty() && left == right,
+        (EmojiToken::Unicode(left), EmojiToken::Unicode(right)) => {
+            let bare = |text: &str| text.chars().filter(|ch| *ch != '\u{FE0F}').collect::<String>();
+            let left = bare(&left);
+            !left.is_empty() && left == bare(&right)
+        }
         _ => false,
     }
 }
@@ -781,7 +800,7 @@ fn offer_emoji(
 ) -> Option<(CatalogItem, Option<(MediaFile, String)>)> {
     match emoji_token(raw) {
         EmojiToken::Unicode(glyph) => {
-            if glyph.is_empty() {
+            if glyph.is_empty() || glyph.is_ascii() {
                 return None;
             }
             Some((
@@ -951,6 +970,21 @@ mod tests {
         assert!(matches!(emoji_token("emoji:5101"), EmojiToken::Custom { id, animated: false, .. } if id == "5101"));
         assert!(matches!(emoji_token("a:party:5103"), EmojiToken::Custom { animated: true, id, .. } if id == "5103"));
         assert!(matches!(emoji_token("😀"), EmojiToken::Unicode(glyph) if glyph == "😀"));
+    }
+
+    #[test]
+    fn a_standard_emoji_name_resolves_to_its_glyph_and_matches_it() {
+        assert!(matches!(emoji_token("laughing"), EmojiToken::Unicode(glyph) if glyph == "😆"));
+        assert!(matches!(emoji_token("thumbsup"), EmojiToken::Unicode(glyph) if glyph == "👍"));
+        assert!(matches!(emoji_token("not_an_emoji_name"), EmojiToken::Unicode(glyph) if glyph == "not_an_emoji_name"));
+        assert!(same_emoji("laughing", "😆"));
+        assert!(same_emoji("❤️", "❤"));
+        assert!(!same_emoji("👍", "👎"));
+    }
+
+    #[test]
+    fn the_standard_emoji_names_are_sorted_for_binary_search() {
+        assert!(super::super::names::NAMES.windows(2).all(|pair| pair[0].0.as_bytes() < pair[1].0.as_bytes()));
     }
 
     #[test]

@@ -13193,6 +13193,53 @@ fn account_favourites_lead_the_picker_and_a_locked_emoji_is_a_public_link() {
 }
 
 #[test]
+fn standard_emoji_names_from_frecency_are_offered_as_their_glyphs() {
+    let world = polished();
+    let settings = frecency_settings(&[], &[], Some(("laughing", 40)), None);
+    world.discord.script("/users/@me/settings-proto/2", 200, json!({"settings": settings}));
+    let emoji = catalog_of(&world, protocol::CatalogKind::Emoji, "", Some("4000"));
+    let shown: Vec<(&str, &str, &str)> = emoji.iter().map(|item| (item.id.as_str(), item.name.as_str(), item.pack.as_str())).collect();
+    assert_eq!(shown, [("😆", "😆", "Frequently used"), ("emoji:5101", ":ferris:", "Rustaceans")]);
+}
+
+#[test]
+fn an_unknown_standard_emoji_name_is_not_offered() {
+    let world = polished();
+    let settings = frecency_settings(&[], &[], Some(("not_an_emoji_name", 40)), None);
+    world.discord.script("/users/@me/settings-proto/2", 200, json!({"settings": settings}));
+    let emoji = catalog_of(&world, protocol::CatalogKind::Emoji, "", Some("4000"));
+    assert!(emoji.iter().all(|item| item.id != "not_an_emoji_name" && item.name != "not_an_emoji_name"), "{emoji:?}");
+    assert!(emoji.iter().all(|item| item.pack != "Frequently used"), "{emoji:?}");
+}
+
+#[test]
+fn a_favourite_saved_as_a_name_shows_as_its_glyph_and_is_not_repeated() {
+    let world = polished();
+    let settings = frecency_settings(&["laughing", "ferris:5101"], &[], Some(("laughing", 40)), None);
+    world.discord.script("/users/@me/settings-proto/2", 200, json!({"settings": settings}));
+    let emoji = catalog_of(&world, protocol::CatalogKind::Emoji, "", Some("4000"));
+    let shown: Vec<(&str, &str, &str)> = emoji.iter().map(|item| (item.id.as_str(), item.name.as_str(), item.pack.as_str())).collect();
+    assert_eq!(shown, [("😆", "😆", "Favorites"), ("emoji:5101", ":ferris:", "Favorites")]);
+
+    assert_eq!(
+        world.ask(Request::Favourite {
+            account: world.account(),
+            kind: protocol::CatalogKind::Emoji,
+            id: "😆".into(),
+            on: false,
+        }),
+        Response::Ok
+    );
+    let patches = world.discord.requests_to("PATCH", "/users/@me/settings-proto/2");
+    assert_eq!(patches.len(), 1);
+    let sent = base64::engine::general_purpose::STANDARD.decode(patches[0].body["settings"].as_str().unwrap()).unwrap();
+    let sent = String::from_utf8_lossy(&sent);
+    // The frecency map still keys "laughing"; the favourite list no longer does.
+    assert_eq!(sent.matches("laughing").count(), 1, "{sent:?}");
+    assert!(sent.contains("ferris:5101"), "the favourite left alone is written back as it was");
+}
+
+#[test]
 fn nitro_offers_standard_sticker_packs_once_and_animated_emoji() {
     let world = polished_premium(2);
     world.discord.script(

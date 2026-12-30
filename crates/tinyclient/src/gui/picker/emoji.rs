@@ -460,23 +460,53 @@ pub(super) fn account_word(account: &AccountKey) -> String {
 
 /// The file: one line per account, `account\ttone\temoji weight\temoji weight…`.
 pub fn parse(text: &str) -> HashMap<String, (usize, Frecency)> {
+    parse_cleaned(text).0
+}
+
+/// Parses the file and says whether any saved name had to be replaced or dropped.
+fn parse_cleaned(text: &str) -> (HashMap<String, (usize, Frecency)>, bool) {
     let mut all = HashMap::new();
+    let mut changed = false;
     for line in text.lines() {
         let mut fields = line.split('\t');
         let (Some(account), Some(tone)) = (fields.next(), fields.next()) else {
             continue;
         };
         let tone = tone.parse::<usize>().unwrap_or(0).min(TONES.len() - 1);
-        let used = fields
-            .filter_map(|field| {
-                let (emoji, weight) = field.rsplit_once(' ')?;
-                Some((emoji.to_owned(), weight.parse::<f32>().ok()?))
-            })
-            .take(KEPT)
-            .collect();
+        let mut used: Vec<(String, f32)> = Vec::new();
+        let mut account_changed = false;
+        for field in fields {
+            let Some((emoji, weight)) = field.rsplit_once(' ') else {
+                continue;
+            };
+            let Some(weight) = weight.parse::<f32>().ok() else {
+                continue;
+            };
+            let emoji = if emoji.is_ascii() && !emoji.starts_with(':') {
+                account_changed = true;
+                match EMOJI.iter().find(|entry| entry.code == emoji) {
+                    Some(found) => found.glyph.to_owned(),
+                    None => continue,
+                }
+            } else {
+                emoji.to_owned()
+            };
+            match used.iter_mut().find(|(held, _)| *held == emoji) {
+                Some((_, total)) => {
+                    *total += weight;
+                    account_changed = true;
+                }
+                None => used.push((emoji, weight)),
+            }
+        }
+        if account_changed {
+            used.sort_by(|a, b| b.1.total_cmp(&a.1));
+            changed = true;
+        }
+        used.truncate(KEPT);
         all.insert(account.to_owned(), (tone, Frecency { used }));
     }
-    all
+    (all, changed)
 }
 
 pub fn write(all: &HashMap<String, (usize, Frecency)>) -> String {
@@ -515,7 +545,12 @@ fn with<T>(f: impl FnOnce(&mut Recents) -> T) -> T {
         let recents = slot.get_or_insert_with(|| {
             let path = (!cfg!(test)).then(|| protocol::support_dir().join(FILE));
             let text = path.as_ref().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
-            Recents { all: parse(&text), current: None, path }
+            let (all, changed) = parse_cleaned(&text);
+            let recents = Recents { all, current: None, path };
+            if changed {
+                save(&recents);
+            }
+            recents
         });
         f(recents)
     })
@@ -770,6 +805,20 @@ mod tests {
         assert_eq!(f.list().len(), KEPT);
         assert_eq!(filled(&[], 3), ["👍", "❤️", "😂"]);
         assert_eq!(filled(&[":parrot:".into(), "🚀".into(), "👍".into()], 3), ["🚀", "👍", "❤️"]);
+    }
+
+    #[test]
+    fn parse_replaces_saved_names_with_glyphs_merges_them_and_drops_unknown_names() {
+        let back = parse("discord:1\t0\tlaughing 1.672\t😆 2.301\tnot_an_emoji_name 5.000\t:troll: 1.000\t❤️ 0.500\n");
+        let (tone, frecency) = &back["discord:1"];
+        assert_eq!(*tone, 0);
+        assert_eq!(frecency.list(), ["😆", ":troll:", "❤️"]);
+        assert_eq!(format!("{:.3}", frecency.used[0].1), "3.973");
+        assert_eq!(format!("{:.3}", frecency.used[1].1), "1.000");
+        assert_eq!(format!("{:.3}", frecency.used[2].1), "0.500");
+        // Custom and non-ASCII entries are left exactly as they were.
+        let kept = parse("discord:2\t0\t:troll: 1.000\t❤️ 2.000\n");
+        assert_eq!(kept["discord:2"].1.list(), [":troll:", "❤️"]);
     }
 
     #[test]
