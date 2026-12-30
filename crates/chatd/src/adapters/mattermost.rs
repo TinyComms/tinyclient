@@ -14,9 +14,10 @@
 //! is opened or scrolled, and arrive live over the websocket. Nothing is kept in memory but the
 //! names of people seen and the kind of each channel.
 //!
-//! Not yet: files and pictures, avatars, typing sent by us, threads in their own pane (a reply
-//! shows in the channel and quotes its root), search, calls. A post that holds files shows their
-//! names. See `docs/parity.md` for what each network offers.
+//! Files are uploaded to `/files` before the post that names them, and read back as attachments.
+//!
+//! Not yet: avatars, typing sent by us, threads in their own pane (a reply shows in the channel
+//! and quotes its root), search, calls. See `docs/parity.md` for what each network offers.
 
 mod api;
 mod live;
@@ -26,9 +27,10 @@ mod names;
 pub mod signin;
 
 use super::{keep_connected, serve_commands, CatalogPage, Command, Context, Download, Failure, Refusal, Signed};
+use crate::blobs::upload::{Target, Upload};
 use api::{Api, Fault};
 use model::{Cast, Chan, Member, Page, Post, Team, User};
-use protocol::{AccountKey, Capabilities, CatalogItem, CatalogKind, EmojiScope, Group, GroupKind, Key, Link, MediaFile, MediaKind, Message, Network, ThreadSummary};
+use protocol::{AccountKey, Capabilities, CatalogItem, CatalogKind, EmojiScope, Group, GroupKind, Key, Link, MediaFile, MediaKind, Message, Network, Outgoing, ThreadSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -58,6 +60,10 @@ const KEEP: usize = 5000;
 const PACE: Duration = Duration::from_millis(150);
 /// Mattermost's default `MaxPostSize`, in characters. A server can set another.
 const TEXT_LIMIT: u32 = 16_383;
+/// Mattermost's default `MaxFileSize`, in bytes: 100 MiB.
+const FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Files one message may carry.
+const FILES: u32 = protocol::ATTACHMENTS_LIMIT as u32;
 
 /// One server and the token for it. The token is never in `Debug` or a log line.
 #[derive(Clone, Serialize, Deserialize)]
@@ -199,6 +205,8 @@ pub(crate) fn combine(existing: &str, fresh: &str) -> Result<String, String> {
 pub fn capability_ceiling() -> Capabilities {
     Capabilities {
         text_limit: TEXT_LIMIT,
+        max_file_bytes: FILE_BYTES,
+        max_files: FILES,
         // What the adapter does. The shell draws a menu item or a button only for what is said
         // here, so a thing left out is hidden, however well it works underneath.
         // A reply is a thread, opened beside the channel, as Slack's is: there is no quoted reply.
@@ -933,6 +941,14 @@ impl Mattermost {
                 self.report("the messages around one", self.around(&conversation_id, &around));
             }
             Command::Send { conversation_id, client_id, text, reply_to } => self.send(&conversation_id, &client_id, &text, reply_to.as_deref()),
+            Command::SendWith { conversation_id, client_id, text, reply_to, with } => {
+                let mm = self.clone();
+                let (channel, client) = (conversation_id.clone(), client_id.clone());
+                crate::blobs::upload::spawn(&self.ctx, &conversation_id, &client_id, &with.files.clone(), move |up| {
+                    crate::sendtime::run(&client, || mm.send_with(&channel, &client, &text, reply_to.as_deref(), &with, up))
+                });
+            }
+            Command::CancelSend { client_id, .. } => crate::blobs::upload::cancel(&self.ctx.account, &client_id),
             Command::Edit { conversation_id, message_id, text, reply, .. } => {
                 let done = self.edit(&conversation_id, &message_id, &text);
                 answer(reply, done);
@@ -999,11 +1015,56 @@ impl Mattermost {
     }
 
     fn send(&self, conversation: &str, client_id: &str, text: &str, reply_to: Option<&str>) {
-        let outcome = self.post(conversation, client_id, text, reply_to).map_err(|fault| fault.words().to_owned());
+        let outcome = self.post(conversation, client_id, text, reply_to, &[]).map_err(|fault| fault.words().to_owned());
         self.ctx.sent(conversation, client_id, outcome);
     }
 
-    fn post(&self, conversation: &str, client_id: &str, text: &str, reply_to: Option<&str>) -> Result<Message, Fault> {
+    /// A send with files or options, run by the upload helper on a thread of its own. Each file is
+    /// uploaded to `/files` first, and one post names them all.
+    fn send_with(&self, conversation: &str, client_id: &str, text: &str, reply_to: Option<&str>, with: &Outgoing, up: &mut Upload) -> Result<Message, String> {
+        if with.schedule.is_some() {
+            return Err("Mattermost cannot schedule a message.".to_owned());
+        }
+        if up.files().is_empty() {
+            return self.post(conversation, client_id, text, reply_to, &[]).map_err(|fault| fault.words().to_owned());
+        }
+        let (channel, root) = match thread_of(conversation) {
+            Some((channel, root)) => (channel, root),
+            None => (conversation, ""),
+        };
+        if !safe_id(channel) || (!root.is_empty() && !safe_id(root)) {
+            return Err("That channel id is not valid.".to_owned());
+        }
+        let ids = self.upload_files(channel, up)?;
+        crate::sendtime::stage("upload");
+        up.check()?;
+        let message = self.post(conversation, client_id, text, reply_to, &ids).map_err(|fault| fault.words().to_owned())?;
+        crate::sendtime::stage("post");
+        Ok(message)
+    }
+
+    /// Uploads each file of `up` to the server's `/files` endpoint, in order, and answers the ids
+    /// the server gave them.
+    fn upload_files(&self, channel: &str, up: &mut Upload) -> Result<Vec<String>, String> {
+        if up.files().len() > FILES as usize {
+            return Err(format!("Mattermost takes {FILES} files in one message."));
+        }
+        let target = Target::post(format!("{}/files", self.api.base())).header("Authorization", self.api.bearer());
+        let mut ids = Vec::with_capacity(up.files().len());
+        for at in 0..up.files().len() {
+            up.check()?;
+            let name = up.files()[at].name.clone();
+            let answer = up.send_form(at, &target, "files", &[("channel_id", channel)])?;
+            let found = uploaded_ids(&answer.body);
+            if found.is_empty() {
+                return Err(format!("{name} could not be sent: Mattermost did not name the file it took."));
+            }
+            ids.extend(found);
+        }
+        Ok(ids)
+    }
+
+    fn post(&self, conversation: &str, client_id: &str, text: &str, reply_to: Option<&str>, file_ids: &[String]) -> Result<Message, Fault> {
         // Into a thread, the post goes under its root. In a channel it is a new post: a reply there is
         // a thread, opened beside it, and this account says it has no quoted reply.
         let (channel, root) = match thread_of(conversation) {
@@ -1011,13 +1072,16 @@ impl Mattermost {
             None => (conversation, ""),
         };
         let _ = reply_to;
-        let body = json!({
+        let mut body = json!({
             "channel_id": channel,
             "message": text,
             "root_id": root,
             // The server answers a repeated nonce with the first post, so a retry cannot double it.
             "pending_post_id": format!("{}:{client_id}", self.me),
         });
+        if !file_ids.is_empty() {
+            body["file_ids"] = json!(file_ids);
+        }
         let post: Post = serde_json::from_value(self.api.post("/posts", &body)?).map_err(|_| Fault::Failed("Mattermost answered something tinyclient does not read.".to_owned()))?;
         let message = self.messages(conversation, &[&post]).remove(0);
         if post.is_reply() {
@@ -1142,6 +1206,19 @@ fn refused(fault: Fault) -> Refusal {
     Refusal::Refused(fault.words().to_owned())
 }
 
+/// The ids of the files an upload answer names, from `file_infos` (or a bare array on an old
+/// server). Unsafe ids are left out, as anywhere else a file id is put in a path.
+fn uploaded_ids(body: &str) -> Vec<String> {
+    let answer: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let rows = answer.get("file_infos").and_then(Value::as_array).or_else(|| answer.as_array());
+    rows.into_iter()
+        .flatten()
+        .filter_map(|row| row["id"].as_str())
+        .filter(|id| safe_id(id))
+        .map(str::to_owned)
+        .collect()
+}
+
 fn answer(reply: super::Reply<()>, done: Result<(), Refusal>) {
     let _ = reply.send(done);
 }
@@ -1230,6 +1307,7 @@ mod tests {
     fn the_account_says_what_the_adapter_does_and_nothing_it_does_not() {
         let can = capability_ceiling();
         assert!(can.edit && can.delete && can.reactions && can.threads && can.direct_threads);
+        assert!(can.max_file_bytes > 0 && can.max_files > 0, "files can be sent");
         assert!(!can.reply, "a reply is a thread");
         // Not built yet: each would draw a control that does nothing.
         assert!(!can.reactors && !can.pins && !can.forward && !can.search);
@@ -1283,6 +1361,16 @@ mod tests {
     #[test]
     fn http_403_maps_to_signed_out_not_infinite_retry() {
         assert!(matches!(Failure::from(Fault::Forbidden("no".into())), Failure::SignedOut(_)));
+    }
+
+    #[test]
+    fn an_upload_answer_names_the_files_and_unsafe_ids_are_left_out() {
+        let modern = json!({"file_infos": [{"id": "f1", "name": "a.png"}, {"id": "../bad"}, {"id": "f2"}]}).to_string();
+        assert_eq!(uploaded_ids(&modern), ["f1", "f2"]);
+        let old = json!([{"id": "f3"}]).to_string();
+        assert_eq!(uploaded_ids(&old), ["f3"]);
+        assert!(uploaded_ids("not json").is_empty());
+        assert!(uploaded_ids(&json!({"file_infos": []}).to_string()).is_empty());
     }
 }
 

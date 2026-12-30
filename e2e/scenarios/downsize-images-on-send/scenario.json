@@ -1,0 +1,16 @@
+{
+  "id": "downsize-images-on-send",
+  "title": "A large picture is scaled down to 1600 px on its longest side before upload when the setting is on",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "Phone drivers are a later pass; the desktop composer carries the proof.",
+    "ios": "Phone drivers are a later pass; the desktop composer carries the proof."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}

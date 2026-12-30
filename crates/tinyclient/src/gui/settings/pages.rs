@@ -454,7 +454,7 @@ impl SettingsWindow {
             ],
             // A phone has no Return key to choose: its keyboard's own key sends.
             Section::Messages => {
-                let mut writing = if phone::active() { vec!["M3", "M4", "M6"] } else { vec!["M1", "M3", "M4", "M6"] };
+                let mut writing = if phone::active() { vec!["M3", "M4", "M6", "RN"] } else { vec!["M1", "M3", "M4", "M6", "RN"] };
                 // Only for someone with a Mattermost server: it names people, and no other network lets you choose.
                 let mattermost = self.shell.upgrade().is_some_and(|shell| shell.read(cx).snapshot.as_ref().is_some_and(|snapshot| snapshot.accounts.iter().any(|account| account.key.network == Network::Mattermost)));
                 if mattermost {
@@ -463,7 +463,7 @@ impl SettingsWindow {
                 vec![
                     self.group(&["M2", "M8"], Some("Reading"), window, cx),
                     self.group(&writing, Some("Writing"), window, cx),
-                    self.group(&["M5", "M7"], Some("Media and links"), window, cx),
+                    self.group(&["M5", "M7", "M11"], Some("Media and links"), window, cx),
                 ]
             }
             Section::Privacy => {
@@ -869,10 +869,18 @@ impl SettingsWindow {
                 let second = "Tiny fetches the page from this device before sending.".to_owned();
                 self.switch_row(id, choices.send_link_previews, true, Some(second), |this, on, cx| this.choose(|c| c.send_link_previews = on, cx), cx)
             }
+            "M11" => {
+                let second = "Images whose longest side is over 1600 pixels are scaled down to 1600 before upload. Smaller images and animations stay as they are.".to_owned();
+                self.switch_row(id, choices.downsize_images, false, Some(second), |this, on, cx| this.choose(|c| c.downsize_images = on, cx), cx)
+            }
             "M8" => {
                 let at = TRANSLATE_TO_CHOICES.iter().position(|w| *w == values.word(GLOBAL, TRANSLATE_TO)).unwrap_or(0);
                 let second = Some("On demand, for one message. End-to-end encrypted chats are never sent out to be translated.".to_owned());
                 self.menu_choice_row(id, &TRANSLATE_LABELS, at, 0, second, None, cx)
+            }
+            "RN" => {
+                let second = (!choices.reaction_icons).then(|| "Reactions show a count only, without the small pictures of who reacted.".to_owned());
+                self.switch_row(id, choices.reaction_icons, true, second, |this, on, cx| this.choose(|c| c.reaction_icons = on, cx), cx)
             }
             // A finger never hovers: a phone plays them or it does not.
             "M5" if phone::active() => {

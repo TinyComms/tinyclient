@@ -38,7 +38,18 @@ struct Call {
     path: String,
     query: HashMap<String, String>,
     bearer: String,
+    content_type: String,
     body: Value,
+    raw: Vec<u8>,
+}
+
+/// One file the fake was sent in `POST /files`.
+#[derive(Clone, Debug)]
+struct Uploaded {
+    info: Value,
+    bytes: Vec<u8>,
+    channel_id: String,
+    filename: String,
 }
 
 /// Holds one API path's answer until the test has observed what came before it.
@@ -70,6 +81,7 @@ struct Fake {
     calls: Mutex<Vec<Call>>,
     gate: Mutex<Option<(String, Arc<Gate>)>>,
     fail: Mutex<Option<String>>,
+    uploads: Mutex<Vec<Uploaded>>,
     sockets: Mutex<Vec<Sender<String>>>,
     /// Bearers the websocket was opened with.
     shakes: Mutex<Vec<String>>,
@@ -91,6 +103,7 @@ impl Fake {
             calls: Mutex::new(Vec::new()),
             gate: Mutex::new(None),
             fail: Mutex::new(None),
+            uploads: Mutex::new(Vec::new()),
             sockets: Mutex::new(Vec::new()),
             shakes: Mutex::new(Vec::new()),
             read: Mutex::new(Vec::new()),
@@ -141,7 +154,7 @@ impl Fake {
         let (method, target) = (parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or("").to_owned());
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         let query = query.split('&').filter_map(|pair| pair.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-        let (mut length, mut bearer) = (0usize, String::new());
+        let (mut length, mut bearer, mut content_type) = (0usize, String::new(), String::new());
         loop {
             let mut header = String::new();
             reader.read_line(&mut header).unwrap();
@@ -153,13 +166,15 @@ impl Fake {
                 match name.to_ascii_lowercase().as_str() {
                     "content-length" => length = value.trim().parse().unwrap_or(0),
                     "authorization" => bearer = value.trim().strip_prefix("Bearer ").unwrap_or_default().to_owned(),
+                    "content-type" => content_type = value.trim().to_owned(),
                     _ => {}
                 }
             }
         }
         let mut body = vec![0u8; length];
         reader.read_exact(&mut body).unwrap();
-        let call = Call { method, path: path.to_owned(), query, bearer, body: serde_json::from_slice(&body).unwrap_or(Value::Null) };
+        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let call = Call { method, path: path.to_owned(), query, bearer, content_type, body: value, raw: body };
         self.calls.lock().unwrap().push(call.clone());
         if let Some(picture) = self.picture(&call) {
             let mut stream = stream;
@@ -290,11 +305,48 @@ impl Fake {
                 }
                 ok(member)
             }
+            ("POST", ["files"]) => {
+                let fields = multipart(&call.content_type, &call.raw);
+                let channel_id = fields
+                    .iter()
+                    .find(|field| field.name == "channel_id")
+                    .map(|field| String::from_utf8_lossy(&field.data).into_owned())
+                    .unwrap_or_default();
+                let Some(file) = fields.into_iter().find(|field| field.name == "files") else {
+                    return (400, Vec::new(), json!({"id": "api.file.upload.no_file.app_error", "message": "no file"}));
+                };
+                let filename = file.filename.unwrap_or_else(|| "file".to_owned());
+                let extension = filename.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+                let mime_type = match extension.as_str() {
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "gif" => "image/gif",
+                    "mp4" => "video/mp4",
+                    "txt" => "text/plain",
+                    "pdf" => "application/pdf",
+                    _ => "application/octet-stream",
+                };
+                let info = {
+                    let mut uploads = self.uploads.lock().unwrap();
+                    let id = format!("f_upload{}", uploads.len() + 1);
+                    let info = json!({
+                        "id": id, "user_id": ME, "channel_id": channel_id.clone(), "create_at": 1_760_000_100_000_i64,
+                        "update_at": 1_760_000_100_000_i64, "delete_at": 0, "name": filename.clone(), "extension": extension,
+                        "size": file.data.len(), "mime_type": mime_type, "width": 0, "height": 0, "has_preview_image": false
+                    });
+                    uploads.push(Uploaded { info: info.clone(), bytes: file.data, channel_id, filename });
+                    info
+                };
+                ok(json!({"file_infos": [info]}))
+            }
             ("POST", ["posts"]) => {
+                let ids: Vec<String> = call.body["file_ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                let files: Vec<Value> = self.uploads.lock().unwrap().iter().filter(|uploaded| ids.iter().any(|id| id == uploaded.info["id"].as_str().unwrap_or_default())).map(|uploaded| uploaded.info.clone()).collect();
+                let metadata = if files.is_empty() { json!({}) } else { json!({"files": files}) };
                 let post = json!({
                     "id": "newpost1", "create_at": 1_760_000_100_000_i64, "edit_at": 0, "delete_at": 0, "user_id": ME,
                     "channel_id": call.body["channel_id"], "root_id": call.body["root_id"], "message": call.body["message"],
-                    "pending_post_id": call.body["pending_post_id"], "type": "", "metadata": {}
+                    "pending_post_id": call.body["pending_post_id"], "type": "", "metadata": metadata
                 });
                 self.echo("posted", &post);
                 ok(post)
@@ -391,6 +443,57 @@ impl Fake {
     fn calls(&self, method: &str, path: &str) -> Vec<Call> {
         self.calls.lock().unwrap().iter().filter(|call| call.method == method && call.path == format!("/api/v4{path}")).cloned().collect()
     }
+}
+
+/// One field of a `multipart/form-data` body.
+struct FormPart {
+    name: String,
+    filename: Option<String>,
+    data: Vec<u8>,
+}
+
+/// Splits a `multipart/form-data` body into its fields, or nothing for any other body.
+fn multipart(content_type: &str, raw: &[u8]) -> Vec<FormPart> {
+    let boundary = content_type
+        .split(';')
+        .filter_map(|part| part.trim().strip_prefix("boundary="))
+        .next()
+        .unwrap_or("")
+        .trim_matches('"');
+    if boundary.is_empty() {
+        return Vec::new();
+    }
+    let marker = format!("--{boundary}").into_bytes();
+    let end_marker = format!("\r\n--{boundary}").into_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(found) = raw[pos..].windows(marker.len()).position(|window| window == marker) {
+        let after = pos + found + marker.len();
+        if raw[after..].starts_with(b"--") {
+            break;
+        }
+        let head_start = if raw[after..].starts_with(b"\r\n") { after + 2 } else { after };
+        let Some(head_len) = raw[head_start..].windows(4).position(|window| window == b"\r\n\r\n") else { break };
+        let headers = String::from_utf8_lossy(&raw[head_start..head_start + head_len]);
+        let data_start = head_start + head_len + 4;
+        let Some(next) = raw[data_start..].windows(end_marker.len()).position(|window| window == end_marker) else { break };
+        let data_end = data_start + next;
+        let header = |key: &str| -> Option<String> {
+            headers.lines().find(|line| line.to_ascii_lowercase().starts_with("content-disposition:")).and_then(|line| {
+                line.split(';').skip(1).find_map(|part| {
+                    let (name, value) = part.split_once('=')?;
+                    name.trim().eq_ignore_ascii_case(key).then(|| value.trim().trim_matches('"').to_owned())
+                })
+            })
+        };
+        out.push(FormPart {
+            name: header("name").unwrap_or_default(),
+            filename: header("filename"),
+            data: raw[data_start..data_end].to_vec(),
+        });
+        pos = data_end + 2;
+    }
+    out
 }
 
 struct World {
@@ -990,6 +1093,63 @@ fn sending_editing_deleting_reacting_and_reading_go_to_the_server() {
     assert_eq!(world.ask(Request::MarkRead { conversation: town, message_id: "p5".into() }), Response::Ok);
     let viewed = world.until("the channel to be marked read", || world.fake.calls("POST", "/channels/members/u_me/view").pop());
     assert_eq!(viewed.body["channel_id"], "c_town");
+}
+
+#[test]
+fn files_and_pictures_are_uploaded_then_named_by_one_post() {
+    let world = World::start();
+    world.ready();
+    world.until("history", || Some(world.messages("c_town")).filter(|messages| messages.len() >= 5));
+    let town = world.key("c_town");
+    let dir = world.dir.with_extension("uploads-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (notes, photo, clip) = (dir.join("notes.txt"), dir.join("photo.png"), dir.join("clip.mp4"));
+    std::fs::write(&notes, b"hello files").unwrap();
+    std::fs::write(&photo, b"\x89PNG\r\n\x1a\nnot-really-png").unwrap();
+    std::fs::write(&clip, b"video-bytes").unwrap();
+
+    let file = |path: &std::path::Path| protocol::OutgoingFile {
+        alt: String::new(),
+        path: path.to_string_lossy().into_owned(),
+        name: String::new(),
+        spoiler: false,
+        as_file: false,
+        original: false,
+        view_once: false,
+        media: None,
+    };
+    let with = protocol::Outgoing { files: vec![file(&notes), file(&photo), file(&clip)], ..Default::default() };
+    let asked = Request::Send { conversation: town.clone(), client_id: "client-files".into(), text: "take a look".into(), reply_to: None, with };
+    let Response::Sent { message: pending } = world.ask(asked) else { panic!("not sent") };
+    assert_eq!(pending.attachments.iter().map(|attachment| attachment.name.as_str()).collect::<Vec<_>>(), ["notes.txt", "photo.png", "clip.mp4"]);
+
+    // Each file goes up on its own, with the channel and the session, before one post names them all.
+    let uploaded = world.until("the three files to be uploaded", || {
+        let uploads = world.fake.uploads.lock().unwrap();
+        (uploads.len() == 3).then(|| uploads.clone())
+    });
+    assert_eq!(uploaded.iter().map(|upload| upload.filename.as_str()).collect::<Vec<_>>(), ["notes.txt", "photo.png", "clip.mp4"]);
+    assert_eq!(uploaded.iter().map(|upload| upload.bytes.as_slice()).collect::<Vec<_>>(), [&b"hello files"[..], &b"\x89PNG\r\n\x1a\nnot-really-png"[..], &b"video-bytes"[..]]);
+    assert!(uploaded.iter().all(|upload| upload.channel_id == "c_town"));
+    assert!(world.fake.calls("POST", "/files").iter().all(|call| call.bearer == SESSION));
+    let posted = world.until("the post naming the files", || world.fake.calls("POST", "/posts").pop());
+    assert_eq!(posted.body["message"], "take a look");
+    assert_eq!(posted.body["file_ids"], json!(["f_upload1", "f_upload2", "f_upload3"]));
+
+    let settled = world.until("the sent message", || world.message("c_town", "newpost1"));
+    assert!(settled.outgoing && settled.client_id.as_deref() == Some("client-files"));
+    assert_eq!(settled.text, "take a look");
+    let shown: Vec<(&str, &str, protocol::MediaKind)> = settled.attachments.iter().map(|attachment| (attachment.name.as_str(), attachment.file.id.as_str(), attachment.file.kind)).collect();
+    assert_eq!(
+        shown,
+        [
+            ("notes.txt", "file:f_upload1", protocol::MediaKind::File),
+            ("photo.png", "file:f_upload2", protocol::MediaKind::Image),
+            ("clip.mp4", "file:f_upload3", protocol::MediaKind::Video),
+        ]
+    );
+    assert_eq!(settled.attachments[1].mime, "image/png");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
