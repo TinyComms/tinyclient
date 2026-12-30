@@ -29,6 +29,7 @@ mod commands;
 mod interactions;
 mod members;
 mod model;
+mod names;
 mod polls;
 mod picker;
 mod proto;

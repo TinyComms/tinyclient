@@ -9,7 +9,7 @@
 
 use protocol::{
     clip, AccountKey, CallSupport, Conversation, ConversationKind, Folder, Group, InboxCounts,
-    InboxFilter, Key, Mark, MediaFile, MediaKind, Message, MessageHit, Network, Page, Person,
+    InboxFilter, Key, Mark, MediaFile, MediaKind, Message, MessageHit, MessageKind, Network, Page, Person,
     Presence, Reaction, Relation, Revision, Seal, SendState, SharedItem, SharedKind, Shelf, Space,
     Special, DRAFT_LIMIT, FOLDERS_LIMIT, FOLDERS_PER_ROW, FOLDER_MEMBERS,
 };
@@ -5201,6 +5201,33 @@ impl Store {
             .optional()
     }
 
+    /// The id of the newest settled message in a conversation that can take a reaction: not a
+    /// system line, not deleted, and not expired. Pending and failed rows are not on the network,
+    /// nor is the row that stands for a scheduled message.
+    pub fn newest_reactable(&self, conversation: &Key, now: i64) -> rusqlite::Result<Option<String>> {
+        let mut query = self.db.prepare(&format!(
+            "SELECT id, text, body FROM message
+              WHERE network = ?1 AND account = ?2 AND conversation = ?3 AND pending = 0
+              {NEWEST_FIRST}"
+        ))?;
+        let rows = query.query_map(
+            params![word(&conversation.network), conversation.account, conversation.id],
+            message_from,
+        )?;
+        for row in rows {
+            let message = row?;
+            let live = message.expires_at.is_none_or(|at| at > now);
+            let reacts = message.state == SendState::Sent
+                && !message.deleted
+                && !message.id.starts_with("scheduled:")
+                && matches!(message.kind, MessageKind::Normal | MessageKind::Unsupported { .. });
+            if live && reacts {
+                return Ok(Some(message.id));
+            }
+        }
+        Ok(None)
+    }
+
     /// One page of a conversation, oldest first, with file paths filled in. Notes that the
     /// conversation was opened, which retention reads. `None` when it does not exist.
     pub fn messages(
@@ -7954,6 +7981,38 @@ mod tests {
         let failed = store.message(&key, "c-2").unwrap().unwrap();
         assert_eq!(failed.state, SendState::Failed { reason: "no answer".into() });
         assert_eq!(store.fail_pending(i64::MAX, "no answer").unwrap(), []);
+    }
+
+    #[test]
+    fn the_newest_reactable_message_skips_system_deleted_pending_and_expired_rows() {
+        let (mut store, key) = store();
+        store.ingest(&key, &said("1", "old", 100), false).unwrap();
+        assert_eq!(store.newest_reactable(&key, 1000).unwrap().as_deref(), Some("1"));
+
+        let mut system = said("2", "Mara joined", 200);
+        system.kind = MessageKind::System;
+        store.ingest(&key, &system, false).unwrap();
+        let mut deleted = said("3", "gone", 300);
+        deleted.deleted = true;
+        store.ingest(&key, &deleted, false).unwrap();
+        let mut pending = said("4", "on its way", 400);
+        pending.state = SendState::Pending;
+        store.ingest(&key, &pending, true).unwrap();
+        let mut expired = said("5", "ran out", 500);
+        expired.expires_at = Some(400);
+        store.ingest(&key, &expired, false).unwrap();
+        store.ingest(&key, &said("scheduled:9", "tomorrow", 900), false).unwrap();
+        assert_eq!(store.newest_reactable(&key, 400).unwrap().as_deref(), Some("1"));
+
+        let mut live = said("6", "back", 600);
+        live.expires_at = Some(1000);
+        store.ingest(&key, &live, false).unwrap();
+        live.id = "7".into();
+        live.sent = 700;
+        live.expires_at = Some(800);
+        store.ingest(&key, &live, false).unwrap();
+        assert_eq!(store.newest_reactable(&key, 900).unwrap().as_deref(), Some("6"));
+        assert_eq!(store.newest_reactable(&key, 1000).unwrap().as_deref(), Some("1"));
     }
 
     #[test]

@@ -26,6 +26,13 @@ pub struct Token {
     pub id: String,
 }
 
+/// The token id a custom emoji's catalog id stands for. Discord's catalog names an emoji's
+/// file `emoji:<snowflake>`; the wire form wants the bare snowflake, with `a:` when animated.
+pub fn emoji_token_id(catalog_id: &str, animated: bool) -> String {
+    let id = catalog_id.strip_prefix("emoji:").unwrap_or(catalog_id);
+    if animated { format!("a:{id}") } else { id.to_owned() }
+}
+
 /// The text as the network takes it: every token that still reads as its label is replaced by
 /// the format reported in `Capabilities::mention_format`. A token whose text was edited is ordinary text.
 pub fn wire(text: &str, tokens: &[Token], format: MentionFormat) -> String {
@@ -416,6 +423,16 @@ mod tests {
         let emoji = [token(text, ":mossparrot:", Kind::Emoji, "11"), token(text, ":party:", Kind::Emoji, "a:12")];
         assert_eq!(wire(text, &emoji, MentionFormat::Discord), "nice <:mossparrot:11> <a:party:12>");
         assert_eq!(wire(text, &emoji, MentionFormat::Slack), text);
+    }
+
+    #[test]
+    fn custom_emoji_catalog_ids_become_discord_wire_tokens() {
+        let still = "nice :lolsob:";
+        let tokens = [token(still, ":lolsob:", Kind::Emoji, &emoji_token_id("emoji:833831056565600277", false))];
+        assert_eq!(wire(still, &tokens, MentionFormat::Discord), "nice <:lolsob:833831056565600277>");
+        let moving = "nice :party:";
+        let tokens = [token(moving, ":party:", Kind::Emoji, &emoji_token_id("emoji:833831056565600277", true))];
+        assert_eq!(wire(moving, &tokens, MentionFormat::Discord), "nice <a:party:833831056565600277>");
     }
 
     #[test]

@@ -2296,6 +2296,16 @@ impl Composer {
             self.save_edit(&target, cx);
             return;
         }
+        // A whole-message `+:name:` shortcut reacts to the newest message here instead of
+        // posting the text. It is not a message, so slow mode and send options do not apply.
+        // Anything staged in the tray stays staged. A reply or a scheduled send names its own
+        // message or time, so there the text is a message.
+        let text = self.input.read(cx).text().to_owned();
+        let plain = self.reply.is_none() && self.schedule_at.is_none();
+        if let Some(emoji) = protocol::reaction_shortcut(&text).filter(|_| plain) {
+            self.react_shortcut(target, emoji.to_owned(), text, cx);
+            return;
+        }
         if self.slowmode_blocks() {
             self.schedule_at = None;
             self.schedule_slowmode_tick(cx);
@@ -2475,6 +2485,66 @@ impl Composer {
             voice_chip,
         };
         self.dispatch(out, with, cx);
+    }
+
+    /// Return on a `+:name:` shortcut: chatd adds that reaction to the newest message here.
+    /// The text stays until chatd accepts it, so a refusal loses nothing.
+    fn react_shortcut(&mut self, target: Target, emoji: String, field: String, cx: &mut Context<Self>) {
+        self.schedule_at = None;
+        self.armed = None;
+        self.paid_confirmed = None;
+        self.send_menu = false;
+        self.actions_menu = false;
+        self.mic_menu = false;
+        self.schedule_day = None;
+        if !live() {
+            return;
+        }
+        let key = target.key;
+        let request = Request::ReactLatest { conversation: key.clone(), emoji };
+        let this = cx.weak_entity();
+        ask_later(cx, request, move |answer, cx| {
+            let _ = this.update(cx, |this, cx| this.shortcut_answered(&key, &field, answer, cx));
+        });
+        cx.notify();
+    }
+
+    fn shortcut_answered(&mut self, key: &Key, field: &str, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
+        match answer {
+            Ok(Response::Ok) => {
+                if self.target.as_ref().is_some_and(|target| &target.key == key) {
+                    self.caption = None;
+                    if self.input.read(cx).text() == field {
+                        self.set_field(&Draft::default(), cx);
+                        self.subject_open = false;
+                        self.draft_timer = None;
+                        self.save_draft(cx);
+                    }
+                } else {
+                    let same = self.drafts.get_mut(key).is_some_and(|draft| {
+                        if draft.text != field {
+                            return false;
+                        }
+                        draft.text.clear();
+                        draft.subject.clear();
+                        draft.tokens.clear();
+                        draft.note = None;
+                        true
+                    });
+                    if same {
+                        self.store_draft(key.clone(), String::new(), cx);
+                    }
+                }
+            }
+            Ok(Response::Error { detail, .. }) => self.tell(key, (format!("Couldn't react: {detail}"), Tone::Refused), cx),
+            Ok(_) => self.tell(
+                key,
+                ("Couldn't react: tinyclient's background process answered something it should not have.".to_owned(), Tone::Refused),
+                cx,
+            ),
+            Err(_) => self.tell(key, (format!("{NOT_ANSWERING} Couldn't react."), Tone::Refused), cx),
+        }
+        cx.notify();
     }
 
     fn dispatch(&mut self, out: Outgoing, with: protocol::Outgoing, cx: &mut Context<Self>) {
@@ -4484,7 +4554,7 @@ impl Composer {
         let start = self.input.read(cx).cursor();
         self.input.update(cx, |input, cx| input.insert(name, cx));
         self.follow_text(cx);
-        let id = if animated { format!("a:{id}") } else { id.to_owned() };
+        let id = mention::emoji_token_id(id, animated);
         self.tokens.push(Token { range: start..start + name.len(), label: name.to_owned(), kind: mention::Kind::Emoji, id });
         self.follow_text(cx);
         cx.notify();
@@ -5423,15 +5493,16 @@ impl Composer {
         };
         let text = picker::emoji::text_of(cell, picker::emoji::tone(), &self.customs);
         picker::emoji::used(&text);
+        let insert = if list.trigger.shortcut { colon::shortcut_text(&text) } else { text };
         let custom = match cell {
             picker::emoji::Cell::Custom(ix) => self.customs.get(*ix as usize).cloned().filter(|custom| !custom.id.is_empty()),
             _ => None,
         };
-        self.input.update(cx, |input, cx| input.replace(start..caret, &text, cx));
+        self.input.update(cx, |input, cx| input.replace(start..caret, &insert, cx));
         self.follow_text(cx);
         if let Some(custom) = custom {
-            let id = if custom.animated { format!("a:{}", custom.id) } else { custom.id };
-            self.tokens.push(Token { range: start..start + text.len(), label: text, kind: mention::Kind::Emoji, id });
+            let id = mention::emoji_token_id(&custom.id, custom.animated);
+            self.tokens.push(Token { range: start..start + insert.len(), label: insert, kind: mention::Kind::Emoji, id });
             self.follow_text(cx);
         }
         cx.notify();

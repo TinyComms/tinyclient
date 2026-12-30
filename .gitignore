@@ -13,3 +13,6 @@
 
 # Local build credentials (Telegram's app id and hash) for the release's own builds.
 /telegram.env
+
+# What Python leaves beside a scenario it ran.
+__pycache__/

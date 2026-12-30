@@ -3094,6 +3094,13 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         burst: bool,
     },
+    /// Adds a reaction to the newest message in the conversation that can take one, for the
+    /// `+:name:` shortcut. `emoji` is the name from the shortcut: a standard shortcode, a
+    /// custom emoji's name, or a Unicode emoji. Nothing is posted. Answers `Ok` once taken.
+    ReactLatest {
+        conversation: Key,
+        emoji: String,
+    },
     /// What reactions the conversation takes from this account: asked when it opens, kept
     /// five minutes. chatd refuses a `React` these rules refuse, before the network hears of it.
     Reactions {
