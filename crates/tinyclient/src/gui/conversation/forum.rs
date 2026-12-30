@@ -11,7 +11,7 @@ use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{div, img, prelude::*, px, AnyElement, ClickEvent, Context, Entity, Focusable, IntoElement, ObjectFit, SharedString, WeakEntity, Window};
 use protocol::{Change, Conversation, ForumInfo, Key, MediaFile, Request, Response, TopicSort};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 const PAGE: u32 = 25;
@@ -35,6 +35,9 @@ pub(super) struct Board {
     info_epoch: u64,
     /// Thumbnail ids already asked for. Cleared when the open forum changes.
     asked: HashSet<String>,
+    /// The latest read-state refresh asked for each post, so an older answer does not land over it.
+    post_epoch: u64,
+    post_epochs: HashMap<String, u64>,
 }
 
 impl Board {
@@ -56,6 +59,8 @@ impl Board {
             epoch: 0,
             info_epoch: 0,
             asked: HashSet::new(),
+            post_epoch: 0,
+            post_epochs: HashMap::new(),
         }
     }
 
@@ -74,6 +79,7 @@ impl Board {
         self.total = 0;
         self.error.clear();
         self.asked.clear();
+        self.post_epochs.clear();
         self.search.update(cx, |input, cx| input.clear(cx));
         self.load_info(cx);
         self.load_at(0, cx);
@@ -232,17 +238,57 @@ impl Board {
         .detach();
     }
 
-    /// A picture landed for a post on screen. The shell hears the same change and keeps its own copy.
-    pub(super) fn media_changed(&mut self, change: &Change, cx: &mut Context<Self>) {
-        let Change::Media { account, file } = change else {
-            return;
-        };
-        if self.forum.as_ref().map(Key::account) != Some(account.clone()) {
-            return;
+    /// A change that touches the open forum's posts: a thumbnail landed, or a post's read state
+    /// moved (a reply arrived, or it was read here or on another device).
+    pub(super) fn changed(&mut self, change: &Change, cx: &mut Context<Self>) {
+        match change {
+            Change::Media { account, file } => {
+                if self.forum.as_ref().map(Key::account) != Some(account.clone()) {
+                    return;
+                }
+                if self.take_paths(std::slice::from_ref(file)) {
+                    cx.notify();
+                }
+            }
+            Change::Conversation { conversation } => {
+                if self.forum.as_ref().map(Key::account) != Some(conversation.account()) {
+                    return;
+                }
+                if self.posts.iter().any(|post| &post.key == conversation) {
+                    self.refresh_post(conversation.clone(), cx);
+                }
+            }
+            _ => {}
         }
-        if self.take_paths(std::slice::from_ref(file)) {
-            cx.notify();
-        }
+    }
+
+    /// Asks chatd for one post's current state. An older answer for the same post is dropped.
+    fn refresh_post(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.post_epoch = self.post_epoch.wrapping_add(1);
+        let epoch = self.post_epoch;
+        self.post_epochs.insert(key.id.clone(), epoch);
+        let id = key.id.clone();
+        let request = Request::Conversation { conversation: key };
+        cx.spawn(async move |this, cx| {
+            let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.post_epochs.get(&id).copied() != Some(epoch) {
+                    return;
+                }
+                let Ok(Response::Conversation { conversation }) = answer else {
+                    return;
+                };
+                let Some(post) = this.posts.iter_mut().find(|post| post.key == conversation.key) else {
+                    return;
+                };
+                if post.unread != conversation.unread || post.mentions != conversation.mentions {
+                    post.unread = conversation.unread;
+                    post.mentions = conversation.mentions;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Copies a landed path onto the post that shows that file. Returns whether any card changed.
@@ -349,6 +395,7 @@ impl Board {
             meta.push_str(&post.owner);
         }
         body = body.child(div().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(meta));
+        let unread = post.unread > 0 || post.mentions > 0;
         let card = div()
             .id(SharedString::from(format!("forum-post-{}", post.key.id)))
             .cursor_pointer()
@@ -357,6 +404,7 @@ impl Board {
             .bg(theme::raised())
             .border_1()
             .border_color(theme::hairline())
+            .when(unread, |card| card.border_2().border_color(theme::border()))
             .hover(|style| style.bg(theme::over(theme::hover(), theme::raised())).border_color(theme::border()))
             .gap(px(8.))
             .flex();

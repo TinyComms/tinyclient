@@ -4637,7 +4637,7 @@ impl Shell {
             pane.update(cx, |pane, cx| pane.changed(change, cx));
         }
         if let Some(board) = self.conversation_state.forum.get().cloned() {
-            board.update(cx, |board, cx| board.media_changed(change, cx));
+            board.update(cx, |board, cx| board.changed(change, cx));
         }
     }
 
