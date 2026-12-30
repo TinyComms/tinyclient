@@ -5146,7 +5146,8 @@ impl Store {
     }
 
     /// The id of the newest settled message in a conversation that can take a reaction: not a
-    /// system line, not deleted, and not expired. Pending and failed rows are not on the network.
+    /// system line, not deleted, and not expired. Pending and failed rows are not on the network,
+    /// nor is the row that stands for a scheduled message.
     pub fn newest_reactable(&self, conversation: &Key, now: i64) -> rusqlite::Result<Option<String>> {
         let mut query = self.db.prepare(&format!(
             "SELECT id, text, body FROM message
@@ -5162,6 +5163,7 @@ impl Store {
             let live = message.expires_at.is_none_or(|at| at > now);
             let reacts = message.state == SendState::Sent
                 && !message.deleted
+                && !message.id.starts_with("scheduled:")
                 && matches!(message.kind, MessageKind::Normal | MessageKind::Unsupported { .. });
             if live && reacts {
                 return Ok(Some(message.id));
@@ -7928,6 +7930,7 @@ mod tests {
         let mut expired = said("5", "ran out", 500);
         expired.expires_at = Some(400);
         store.ingest(&key, &expired, false).unwrap();
+        store.ingest(&key, &said("scheduled:9", "tomorrow", 900), false).unwrap();
         assert_eq!(store.newest_reactable(&key, 400).unwrap().as_deref(), Some("1"));
 
         let mut live = said("6", "back", 600);

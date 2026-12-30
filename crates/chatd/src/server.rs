@@ -6591,7 +6591,7 @@ impl Chat {
                 let began = std::time::Instant::now();
                 crate::sendtime::submitted(&client_id);
                 let logged = client_id.clone();
-                if plain_for_reaction(&with) {
+                if reply_to.is_none() && plain_for_reaction(&with) {
                     if let Some(emoji) = protocol::reaction_shortcut(&text) {
                         let answer = self.react_latest(conversation, emoji.to_owned());
                         tracing::info!(client_id = %logged, elapsed_ms = began.elapsed().as_millis() as u64, "chatd: reaction shortcut handled");
@@ -10906,6 +10906,16 @@ mod tests {
         assert_eq!((target.as_str(), emoji.as_str()), ("newest", "🎉"));
         let still = chat.hub.store().messages(&conversation, &Page::Newest, 20, now()).unwrap().unwrap().messages.len();
         assert_eq!(before, still, "a Send shortcut posted no message");
+
+        // In a reply it is the reply's text: the newest message is not the one it is about.
+        chat.handle(Request::Send {
+            conversation: conversation.clone(),
+            client_id: "reply".into(),
+            text: "+:tada:".into(),
+            reply_to: Some("old".into()),
+            with: Outgoing::default(),
+        });
+        assert!(seen.try_recv().is_err(), "a reply is not a reaction");
     }
 
     #[test]

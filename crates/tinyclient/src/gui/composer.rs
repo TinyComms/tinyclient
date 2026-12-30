@@ -2298,9 +2298,11 @@ impl Composer {
         }
         // A whole-message `+:name:` shortcut reacts to the newest message here instead of
         // posting the text. It is not a message, so slow mode and send options do not apply.
-        // Anything staged in the tray stays staged.
+        // Anything staged in the tray stays staged. A reply or a scheduled send names its own
+        // message or time, so there the text is a message.
         let text = self.input.read(cx).text().to_owned();
-        if let Some(emoji) = protocol::reaction_shortcut(&text) {
+        let plain = self.reply.is_none() && self.schedule_at.is_none();
+        if let Some(emoji) = protocol::reaction_shortcut(&text).filter(|_| plain) {
             self.react_shortcut(target, emoji.to_owned(), text, cx);
             return;
         }
