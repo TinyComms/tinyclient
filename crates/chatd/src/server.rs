@@ -4042,7 +4042,8 @@ impl Chat {
         match self.hub.store().delete_message(&conversation, client_id) {
             Ok(_) => {
                 crate::blobs::upload::discard(&outgoing_files(message));
-                self.hub.changed(Change::Messages { conversation });
+                self.hub.changed(Change::Messages { conversation: conversation.clone() });
+                self.hub.changed(Change::Conversation { conversation });
                 Response::Ok
             }
             Err(err) => internal(err),

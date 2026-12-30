@@ -1,0 +1,14 @@
+{
+  "id": "close-button-in-panel",
+  "title": "The window's close button lights up inside the main panel, as far from its right edge as from its top",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "macOS draws the window's buttons itself.",
+    "linux": "A lab window has the compositor's title bar, so the app draws no buttons there.",
+    "android": "A phone has no window buttons.",
+    "ios": "A phone has no window buttons."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

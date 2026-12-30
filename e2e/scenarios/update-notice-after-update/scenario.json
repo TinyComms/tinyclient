@@ -1,0 +1,14 @@
+{
+  "id": "update-notice-after-update",
+  "title": "A person who has just updated is not offered the version they are on",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The saved notice is read by the same code on every desktop. The driver reads the window through Windows UI Automation.",
+    "linux": "The saved notice is read by the same code on every desktop. The driver reads the window through Windows UI Automation.",
+    "android": "The phone's store owns its updates: the app has no such notice.",
+    "ios": "The phone's store owns its updates: the app has no such notice."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

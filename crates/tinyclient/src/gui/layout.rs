@@ -189,6 +189,9 @@ pub struct State {
     pub last_viewport: std::cell::Cell<Option<(f32, f32)>>,
     /// Measured top Y of `main_row` in window coordinates (nonzero when `live_location_bar` is shown).
     main_top: Rc<std::cell::Cell<f32>>,
+    /// The right pane is all the sheet holds and no navigation touches it, so the sheet's left
+    /// corners are its own to round.
+    pub right_alone: std::cell::Cell<bool>,
 }
 
 impl State {
@@ -216,6 +219,7 @@ impl State {
             link_ask: None,
             last_viewport: std::cell::Cell::new(None),
             main_top: Rc::new(std::cell::Cell::new(0.)),
+            right_alone: std::cell::Cell::new(false),
         }
     }
 }
@@ -756,8 +760,8 @@ impl Shell {
             .overflow_hidden()
             .child(row);
         let resizable = !replaces;
-        // No fill of its own: it lies on its sheet, whose rounded corners a fill would cover (GPUI
-        // clips to rectangles).
+        // No fill of its own: it lies on the sheet, whose rounded corners a fill would cover (GPUI
+        // clips to rectangles). Beside the conversation, a line is all that parts the two.
         let page = div().size_full().flex().flex_col();
         let body = div().flex_1().min_h_0().child((pane.body)(self, window, cx));
         // Over a picture the strip is only its buttons: the picture says whose pane it is.
@@ -765,11 +769,10 @@ impl Shell {
         Some(
             div()
                 .relative()
-                .w(px(width))
                 .h_full()
-                .flex_none()
-                .child(if super::phone::active() { page } else { sheet(page) })
-                .when(resizable, |pane| pane.child(self.resize_handle(Edge::Right, cx))),
+                .map(|pane| if replaces && !super::phone::active() { pane.flex_1().min_w_0() } else { pane.w(px(width)).flex_none() })
+                .child(page)
+                .when(resizable, |pane| pane.child(side_line()).child(self.resize_handle(Edge::Right, cx))),
         )
     }
 
@@ -2589,12 +2592,17 @@ impl Render for Shell {
         } else {
             plan.sidebar.unwrap_or(state.sidebar_width)
         };
-        // Navigation sits on the ground; the conversation, and whatever stands beside it, is each
-        // a sheet lying on it. Navigation starts where the sheets do, so every strip is level.
+        // Navigation sits on the ground; the conversation and whatever stands beside it are one
+        // sheet lying on it. Navigation starts where the sheet does, so every strip is level.
         let nav = rail + overview + plan.sidebar.unwrap_or(0.);
         let pictured = plan.right.is_some() && self.tiny_state.settings.is_none() && self.right_kind() == Some(RightKind::Info) && self.info_pictured(cx);
         let over_picture = if pictured { theme::text() } else { theme::text_soft() };
-        let drop = if list_alone { 0. } else { theme::SHEET_GAP };
+        self.layout_state.right_alone.set(nav == 0. && replaced);
+        // A narrow window's list is on the ground. Tiny draws its people in its page, since the
+        // sidebar is not there, so that is a page like any other.
+        let tiny_page = matches!(self.sidebar_state.mode, super::sidebar::Mode::Network(Network::Tiny)) && self.tiny_open();
+        let list_only = list_alone && !tiny_page;
+        let drop = if list_only { 0. } else { theme::SHEET_GAP };
         let main_row = div()
             .relative()
             .flex_1()
@@ -2617,28 +2625,24 @@ impl Render for Shell {
             .children(plan.sidebar.map(|width| {
                 self.sidebar(snapshot, width, window, cx).pt(px(drop)).child(self.resize_handle(Edge::Sidebar, cx))
             }))
-            .when(list_alone, |row| {
-                // A narrow window has no pane beside the list. Tiny draws its people in the
-                // page, since the sidebar is not there.
-                if matches!(self.sidebar_state.mode, super::sidebar::Mode::Network(Network::Tiny)) && self.tiny_open() {
-                    row.child(div().flex_1().min_w_0().h_full().child(self.tiny_page(false, window, cx)))
-                } else {
-                    row.child(self.sidebar(snapshot, width - RAIL_WIDTH, window, cx))
-                }
-            })
-            .when(!replaced && !list_alone, |row| {
-                let pane = match (&snapshot.open, self.keychain_state(window, cx)) {
+            .when(list_only, |row| row.child(self.sidebar(snapshot, width - RAIL_WIDTH, window, cx)))
+            .when(!list_only, |row| {
+                let pane = (!replaced).then(|| match (&snapshot.open, self.keychain_state(window, cx)) {
                     (_, Some(waiting)) => waiting,
                     (_, None) if call_view => self.call_view_pane(snapshot, window, cx),
                     (Some(_), None) => self.conversation(snapshot, window, cx),
                     (None, None) if self.tiny_open() => self.tiny_page(plan.sidebar.is_some() || floating, window, cx),
                     (None, None) if self.sidebar_state.mode.network().is_some() => self.network_home(snapshot, window, cx),
                     (None, None) => self.nothing_open(window, cx),
-                };
-                row.child(div().flex_1().min_w_0().h_full().when(nav == 0., |place| place.pl(px(theme::SHEET_GAP))).child(sheet(pane)))
+                });
+                let panes = div()
+                    .size_full()
+                    .flex()
+                    .children(pane.map(|pane| div().flex_1().min_w_0().h_full().child(pane)))
+                    .children(plan.right.and_then(|(width, replaces)| self.right_pane(width, replaces, window, cx)))
+                    .children(tiny_drawer.and_then(|(width, replaces)| self.tiny_members_drawer(width, replaces, window, cx)));
+                row.child(div().flex_1().min_w_0().h_full().child(sheet(panes, nav > 0.)))
             })
-            .children(plan.right.and_then(|(width, replaces)| self.right_pane(width, replaces, window, cx)))
-            .children(tiny_drawer.and_then(|(width, replaces)| self.tiny_members_drawer(width, replaces, window, cx)))
             .when(floating, |row| {
                 row.child(
                     deferred(
@@ -2703,8 +2707,8 @@ impl Render for Shell {
             .children(self.meeting_layer(window, cx))
             .children(self.story_viewer_layer(window, cx))
             .children(self.toast_layer(width, cx))
-            // Level with the sheets' strips, or with a page that covers the window.
-            .children(window_chrome(window, if list_alone || self.tiny_state.settings.is_some() { 0. } else { theme::SHEET_GAP }, over_picture))
+            // Level with the sheet's strip, or with a page that covers the window.
+            .children(window_chrome(window, if list_only || self.tiny_state.settings.is_some() { 0. } else { theme::SHEET_GAP }, over_picture))
             .children(self.floating(cx))
             .children(self.streamer_mark(window, cx));
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -2713,19 +2717,26 @@ impl Render for Shell {
     }
 }
 
-/// One pane lying on the window's ground, with the ground showing over, under and after it. Its
-/// edge is drawn over what it holds, so it takes no room.
-pub(super) fn sheet(content: impl IntoElement) -> Div {
-    div().size_full().py(px(theme::SHEET_GAP)).pr(px(theme::SHEET_GAP)).child(
-        div()
-            .relative()
-            .size_full()
-            .rounded(px(theme::R_SHEET))
+/// The one sheet on the window's ground: the conversation, and what stands beside it. Its left
+/// edge is a straight line where it meets navigation; every other corner is round. The edge is drawn over what the sheet holds, so it takes no room.
+fn sheet(content: impl IntoElement, beside_navigation: bool) -> Div {
+    let gap = px(theme::SHEET_GAP);
+    let shaped = |sheet: Div| {
+        let sheet = sheet.rounded_r(px(theme::R_SHEET));
+        if beside_navigation { sheet } else { sheet.rounded_l(px(theme::R_SHEET)) }
+    };
+    div().size_full().py(gap).pr(gap).when(!beside_navigation, |place| place.pl(gap)).child(
+        shaped(div().relative().size_full())
             .bg(theme::canvas())
             .shadow(theme::shadow_sheet())
             .child(content)
-            .child(div().absolute().inset_0().rounded(px(theme::R_SHEET)).border_1().border_color(theme::hairline())),
+            .child(shaped(div().absolute().inset_0()).border_1().border_color(theme::hairline())),
     )
+}
+
+/// The line between the conversation and what stands beside it, on the latter's left edge.
+pub(super) fn side_line() -> Div {
+    div().absolute().left_0().top_0().h_full().w(px(1.)).bg(theme::hairline())
 }
 
 impl Shell {

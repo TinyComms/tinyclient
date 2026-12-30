@@ -25,7 +25,6 @@ fn inline_column(head: Div, list: impl IntoElement) -> Div {
         .w(px(INLINE))
         .h_full()
         .flex_none()
-        .rounded_l(px(theme::R_SHEET))
         .flex()
         .flex_col()
         .bg(theme::sidebar())
@@ -189,8 +188,6 @@ impl Shell {
                 .h_full()
                 .flex()
                 .flex_col()
-                // A narrow window has no sheet under the pane.
-                .when(!beside, |home| home.rounded_l(px(theme::R_SHEET)).bg(theme::pane()))
                 .child(self.tiny_home_head(&page, pane, people, window, cx))
                 .children(super::settings::passkeys::migration_banner(self, &page, cx))
                 .child(div().flex_1().min_h_0().child(self.tiny_home(&page, pane, cx)));

@@ -1,0 +1,14 @@
+{
+  "id": "one-sheet",
+  "title": "A Tiny server's channel and its people are one panel, straight against the channel list and round at the right",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The panel is the same drawing on every desktop. The driver reads its pixels through PrintWindow.",
+    "linux": "The panel is the same drawing on every desktop. The driver reads its pixels through PrintWindow.",
+    "android": "A phone has no panel: its pages are square and fill the screen.",
+    "ios": "A phone has no panel: its pages are square and fill the screen."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

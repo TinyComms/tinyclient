@@ -19,6 +19,13 @@ use std::cell::Cell;
 
 /// Windows' caption buttons: 46 wide, the strip's height, flush with the corner.
 const CAPTION: f32 = 46.;
+/// Over a panel, whose corner is round: the fill is a box this size, as far in from the panel's
+/// right edge as from its top, and this far from the next one.
+const BOX: (f32, f32) = (36., 32.);
+const BOX_GAP: f32 = 4.;
+const BOX_MARGIN: f32 = (TOP_BAR - BOX.1) / 2.;
+// `width` answers for both kinds: the boxes stay in the room the strips leave.
+const _: () = assert!(3. * BOX.0 + 2. * BOX_GAP + BOX_MARGIN <= 3. * CAPTION);
 /// Windows' close button under the pointer.
 const CLOSE_RED: u32 = 0xc42b1c;
 /// GNOME's round buttons, centered in the strip.
@@ -131,7 +138,7 @@ fn clear(width: f32, pad: f32) -> f32 {
 /// The buttons, over the top-right corner, painted after everything else: the image viewer
 /// covers the window and they stay on it. `close` is what the platform's own close button
 /// would do to this window. `ink`: what the marks are drawn in, over whatever lies there.
-/// `drop`: how far below the window's top the strip under them starts.
+/// `drop`: how far in from the window's top and right the strip under them starts.
 pub fn buttons(window: &Window, drop: f32, ink: Rgba, close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Option<AnyElement> {
     let style = style(window);
     if style == Style::Platform {
@@ -142,7 +149,7 @@ pub fn buttons(window: &Window, drop: f32, ink: Rgba, close: impl Fn(&ClickEvent
     // Up to the corner whatever the drop: thrown there, the pointer still closes the window.
     let row = row.h(px(TOP_BAR + 2. * drop));
     let row = match style {
-        Style::Linux => row.pr(px(ROUND_MARGIN)).items_center().gap(px(ROUND_GAP)),
+        Style::Linux => row.pr(px(drop + ROUND_MARGIN)).items_center().gap(px(ROUND_GAP)),
         _ => row,
     };
     let mut close = Some(close);
@@ -160,7 +167,7 @@ pub fn buttons(window: &Window, drop: f32, ink: Rgba, close: impl Fn(&ClickEvent
         };
         let face = div().id(id).flex().items_center().justify_center().occlude();
         match style {
-            Style::Windows => windows_button(face, button, icon, drop > 0., ink),
+            Style::Windows => windows_button(face, button, icon, drop, ink),
             _ => linux_button(face, button, icon)
                 .when(button == Button::Close, |face| face.when_some(close.take(), |face, close| face.on_click(close))),
         }
@@ -170,7 +177,7 @@ pub fn buttons(window: &Window, drop: f32, ink: Rgba, close: impl Fn(&ClickEvent
 
 /// Windows presses it: a press on a `WindowControlArea` is the caption's own, so the window
 /// gets Snap layouts on maximize and closes through `on_window_should_close`.
-fn windows_button(face: Stateful<Div>, button: Button, icon: &'static str, inset: bool, ink: Rgba) -> Stateful<Div> {
+fn windows_button(face: Stateful<Div>, button: Button, icon: &'static str, drop: f32, ink: Rgba) -> Stateful<Div> {
     let area = match button {
         Button::Minimize => WindowControlArea::Min,
         Button::Maximize => WindowControlArea::Max,
@@ -204,14 +211,25 @@ fn windows_button(face: Stateful<Div>, button: Button, icon: &'static str, inset
     } else {
         glyph(icon, 14., ink).into_any_element()
     };
-    let face = face.w(px(CAPTION)).h_full().window_control_area(area).when(button == Button::Close, |face| face.group("win-close"));
-    if inset {
-        // Over a sheet, whose corner is round: the fill is a round box in the button.
-        return face.when(button != Button::Close, |face| face.group("win-button")).child(
-            div().w(px(36.)).h(px(32.)).rounded(px(theme::R_CARD)).flex().items_center().justify_center().group_hover(if button == Button::Close { "win-close" } else { "win-button" }, move |style| style.bg(hover)).child(mark),
+    let group = if button == Button::Close { "win-close" } else { "win-button" };
+    let face = face.h_full().window_control_area(area).group(group);
+    if drop > 0. {
+        // Close reaches the window's corner; its box stays in the panel.
+        let after = if button == Button::Close { BOX_MARGIN + drop } else { BOX_GAP };
+        return face.pr(px(after)).child(
+            div()
+                .w(px(BOX.0))
+                .h(px(BOX.1))
+                .flex_none()
+                .rounded(px(theme::R_CARD))
+                .flex()
+                .items_center()
+                .justify_center()
+                .group_hover(group, move |style| style.bg(hover))
+                .child(mark),
         );
     }
-    face.hover(|style| style.bg(hover)).active(|style| style.bg(pressed)).child(mark)
+    face.w(px(CAPTION)).hover(|style| style.bg(hover)).active(|style| style.bg(pressed)).child(mark)
 }
 
 /// GNOME's round buttons. The compositor knows nothing of them, so a click does the work;

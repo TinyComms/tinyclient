@@ -3453,7 +3453,8 @@ impl Context {
     pub fn deleted(&self, conversation_id: &str, message_id: &str) -> Stores {
         let conversation = self.key(conversation_id);
         if self.hub.store().delete_message(&conversation, message_id)? {
-            self.hub.changed(Change::Messages { conversation });
+            self.hub.changed(Change::Messages { conversation: conversation.clone() });
+            self.hub.changed(Change::Conversation { conversation });
         }
         Ok(())
     }
@@ -3463,7 +3464,8 @@ impl Context {
     pub fn deleted_by_moderator(&self, conversation_id: &str, message_id: &str) -> Stores {
         let conversation = self.key(conversation_id);
         if self.hub.store().delete_message_moderated(&conversation, message_id)? {
-            self.hub.changed(Change::Messages { conversation });
+            self.hub.changed(Change::Messages { conversation: conversation.clone() });
+            self.hub.changed(Change::Conversation { conversation });
         }
         Ok(())
     }
@@ -3611,7 +3613,8 @@ impl Context {
     pub fn command_done(&self, conversation_id: &str, client_id: &str, notice: Option<Message>) {
         let conversation = self.key(conversation_id);
         let _ = self.hub.store().delete_message(&conversation, client_id);
-        self.hub.changed(Change::Messages { conversation });
+        self.hub.changed(Change::Messages { conversation: conversation.clone() });
+        self.hub.changed(Change::Conversation { conversation });
         if let Some(msg) = notice {
             self.ephemeral(conversation_id, msg);
         }
