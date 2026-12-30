@@ -19,11 +19,11 @@ use crate::store::{ConversationRow, PersonRow, SpaceRow};
 use protocol::{
     AccountKey, Attachment, CallSupport, Change, ConversationKind, Encryption, Key, MediaKind, Network,
     Occupant, Occupants, Presence, Reaction, ReplyTo, Request, Response, Seal, TinyAccess, TinyAudit, TinyBan,
-    TinyBot, TinyCapabilities, TinyCategory, TinyChannel, TinyCode, TinyCommunity, TinyInvite, TinyMember,
-    TinyMultiVideoCapabilities, TinyOverride, TinyPasskey, TinyPasskeys, TinyRole, TinyRoleEdit, TinyRoom,
-    TinySeat, TinyServerInfo, TINY_ALL, TINY_BAN_MEMBERS, TINY_CREATE_INVITES, TINY_DEAFEN_MEMBERS,
+    TinyBot, TinyCapabilities, TinyCategory, TinyChannel, TinyChoice, TinyCode, TinyCommunity, TinyInvite, TinyMember,
+    TinyMultiVideoCapabilities, TinyOption, TinyOverride, TinyPasskey, TinyPasskeys, TinyPasswordRules, TinyRole, TinyRoleEdit, TinyRoom,
+    TinySeat, TinyServerInfo, TinySetup, TinySetupApplied, TINY_ALL, TINY_BAN_MEMBERS, TINY_CREATE_INVITES, TINY_DEAFEN_MEMBERS,
     TINY_DISCONNECT_MEMBERS, TINY_EVERYONE_DEFAULT, TINY_FEATURE_BLOCKS, TINY_FEATURE_CUSTOM_EMOJI,
-    TINY_FEATURE_DIRECT_CALLS, TINY_FEATURE_E2EE_CALLS, TINY_FEATURE_E2EE_TEXT, TINY_FEATURE_GROUPS,
+    TINY_FEATURE_DIRECT_CALLS, TINY_FEATURE_E2EE_CALLS, TINY_FEATURE_E2EE_TEXT, TINY_FEATURE_FIRST_RUN_SETUP, TINY_FEATURE_GROUPS,
     TINY_FEATURE_GROUP_CALLS, TINY_FEATURE_LINK_PREVIEWS, TINY_FEATURE_MENTIONS, TINY_FEATURE_MESSAGE_SEARCH,
     TINY_FEATURE_MULTI_VIDEO, TINY_FEATURE_PINS, TINY_FEATURE_PRESENCE_STATUS, TINY_FEATURE_STICKERS,
     TINY_FEATURE_THREADS, TINY_KICK_MEMBERS, TINY_MOVE_MEMBERS, TINY_MUTE_MEMBERS, TINY_PRIORITY_SPEAKER,
@@ -711,6 +711,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 TINY_FEATURE_PINS, TINY_FEATURE_MESSAGE_SEARCH, TINY_FEATURE_BLOCKS,
                 TINY_FEATURE_MENTIONS, TINY_FEATURE_CUSTOM_EMOJI, TINY_FEATURE_STICKERS,
                 TINY_FEATURE_LINK_PREVIEWS, TINY_FEATURE_THREADS, TINY_FEATURE_PRESENCE_STATUS,
+                TINY_FEATURE_FIRST_RUN_SETUP,
             ]
             .into_iter()
             .map(str::to_owned)
@@ -731,11 +732,12 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             file_max_bytes: protocol::TINY_FILE_MAX_DEFAULT,
             allow_archives: false,
             created_at: "2025-11-02T18:00:00Z".to_owned(),
-            provider_profile: String::new(),
-            activity_visibility: String::new(),
-            sign_in_methods: String::new(),
-            setup_completed_at: String::new(),
+            provider_profile: "full".to_owned(),
+            activity_visibility: "everyone".to_owned(),
+            sign_in_methods: "passkey_or_password".to_owned(),
+            setup_completed_at: "2025-11-02T18:05:00Z".to_owned(),
             device_handoff: None,
+            password_rules: Some(TinyPasswordRules { min_length: 12, mixed_case: false, number: false, symbol: false }),
             icon_path,
         }),
         roles,
@@ -772,7 +774,7 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 expires_at: Some(from_now(3 * 24)),
             },
         ],
-        provider: "Pocket ID".to_owned(),
+        provider: "passkey or password".to_owned(),
         new_devices: Vec::new(),
         unavailable: Vec::new(),
     };
@@ -1819,6 +1821,15 @@ pub fn answer(hub: &Hub, request: &Request) -> Option<Response> {
             bots_store().retain(|bot| bot.id != *bot_id);
             Some(Response::Ok)
         }
+        // `--seed-demo=role=owner`: Server Settings › Privacy, where only the password rules change.
+        Request::TinySetupRead { account } if ours(account) => Some(Response::TinySetup { setup: demo_setup(community) }),
+        Request::TinySetupApply { account, apply } if ours(account) => {
+            let server = community.server.get_or_insert_default();
+            server.password_rules = apply.password_rules.or(server.password_rules);
+            let applied = TinySetupApplied { settings: server.clone(), ..TinySetupApplied::default() };
+            changed(community);
+            Some(Response::TinySetupApplied { applied })
+        }
         Request::TinyPasskeysRead { account } if ours(account) => Some(Response::TinyPasskeys {
             passkeys: TinyPasskeys {
                 passkeys: vec![
@@ -1840,6 +1851,7 @@ pub fn answer(hub: &Hub, request: &Request) -> Option<Response> {
                     },
                 ],
                 recovery_codes_left: 7,
+                username: Some("nightowl".to_owned()),
             },
         }),
         Request::TinyE2ee { account, ask } if ours(account) => match ask {
@@ -1857,6 +1869,30 @@ pub fn answer(hub: &Hub, request: &Request) -> Option<Response> {
             _ => Some(Response::Ok),
         },
         _ => None,
+    }
+}
+
+/// The setup outline as a server with built-in sign-in sends it to its owner, cut to the choice of
+/// sign-in method.
+fn demo_setup(community: &TinyCommunity) -> TinySetup {
+    let server = community.server.clone().unwrap_or_default();
+    let option = |id: &str, title: &str, effect: &str| TinyOption { id: id.into(), title: title.into(), effect: effect.into(), needs: Vec::new() };
+    TinySetup {
+        completed_at: server.setup_completed_at.clone(),
+        current: server.posture(),
+        choices: vec![TinyChoice {
+            id: "sign_in_methods".into(),
+            title: "How members sign in".into(),
+            question: "Which sign-in methods should the server accept?".into(),
+            relevant: true,
+            options: vec![
+                option("passkey", "Passkeys only", "Members sign in with a passkey and nothing else."),
+                option("passkey_or_password", "Passkeys, or username and password", "Each member picks a passkey or a username and password when they join, and may have both."),
+                option("password", "Username and password only", "Members sign in with a username and password, and passkeys stop working."),
+            ],
+        }],
+        password_rules: server.password_rules,
+        ..TinySetup::default()
     }
 }
 

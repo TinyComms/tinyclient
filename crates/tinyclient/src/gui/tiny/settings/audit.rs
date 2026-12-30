@@ -282,8 +282,10 @@ pub(in crate::gui::tiny) fn marked(community: &TinyCommunity, row: &TinyAudit, c
         "account.delete" => format!("{who} deleted their account."),
         "passkey.add" => format!("{who} added a passkey."),
         "passkey.claim" => format!("{who} claimed their passkey."),
-        "passkey.claim_link" if about.is_some() && whom != who => format!("{who} created a passkey link for {whom}."),
-        "passkey.claim_link" => format!("{who} created a passkey link."),
+        "passkey.claim_link" if about.is_some() && whom != who => format!("{who} created a sign-in link for {whom}."),
+        "passkey.claim_link" => format!("{who} created a sign-in link."),
+        "password.add" => format!("{who} set a password."),
+        "password.change" => format!("{who} changed their password."),
         "passkey.link" => format!("{who} created a link to add a passkey."),
         "passkey.remove" => format!("{who} removed a passkey."),
         "passkey.flag" => format!("{who}'s passkey was flagged: it may have been copied."),
@@ -299,6 +301,7 @@ pub(in crate::gui::tiny) fn marked(community: &TinyCommunity, row: &TinyAudit, c
             None => format!("{who} added a device."),
         },
         "setup.apply" => format!("{who} changed the server's privacy settings."),
+        "setup.password_rules" => format!("{who} changed the rules for new passwords."),
         "setup.device_handoff" => match flag("device_handoff") {
             Some(false) => format!("{who} turned off adding devices with a code."),
             _ => format!("{who} turned on adding devices with a code."),
@@ -379,7 +382,7 @@ pub(in crate::gui) fn icon(action: &str) -> (&'static str, gpui::Rgba) {
         "message.delete" => ("icons/trash-2.svg", theme::warning()),
         "message.pin" | "message.unpin" => ("icons/pin.svg", theme::text_soft()),
         "report.create" => ("icons/triangle-alert.svg", theme::warning()),
-        "setup.apply" => ("icons/lock.svg", theme::accent_text()),
+        "setup.apply" | "setup.password_rules" => ("icons/lock.svg", theme::accent_text()),
         _ if action.starts_with("passkey.") || action.starts_with("identity.") => ("icons/key.svg", theme::text_soft()),
         _ if action.starts_with("session.handoff") || action == "setup.device_handoff" => ("icons/smartphone.svg", theme::text_soft()),
         _ if action.starts_with("session.") => ("icons/log-out.svg", theme::text_soft()),
@@ -689,7 +692,7 @@ mod tests {
         "recovery.regenerate", "report.annotate", "report.create", "report.expire", "report.link", "report.preserve", "report.triage",
         "report.unpreserve", "role.create", "role.delete", "role.order", "role.update", "room.create", "room.delete", "room.override",
         "room.rename", "room.update", "server.icon", "server.update", "session.close_all", "session.handoff_issued", "session.handoff_redeemed",
-        "session.logout", "setup.apply", "setup.device_handoff",
+        "session.logout", "setup.apply", "setup.device_handoff", "setup.password_rules",
     ];
 
     #[test]
@@ -710,8 +713,8 @@ mod tests {
         let with = |actor: Option<&str>, action: &str, detail: &str| TinyAudit { actor_id: actor.map(str::to_owned), subject_user_id: Some("l".into()), action: action.into(), detail: detail.into(), ..TinyAudit::default() };
         assert_eq!(sentence(&community, &with(Some("m"), "passkey.add", ""), 1), "Mara added a passkey.");
         assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim", ""), 1), "Leila claimed their passkey.");
-        assert_eq!(sentence(&community, &with(None, "passkey.claim_link", r#"{"days":7}"#), 1), "Server setup created a passkey link for Leila.");
-        assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim_link", ""), 1), "Leila created a passkey link.");
+        assert_eq!(sentence(&community, &with(None, "passkey.claim_link", r#"{"days":7}"#), 1), "Server setup created a sign-in link for Leila.");
+        assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim_link", ""), 1), "Leila created a sign-in link.");
         assert_eq!(sentence(&community, &with(Some("m"), "session.handoff_redeemed", r#"{"device_label":"Pixel 9"}"#), 1), "Mara added a device: Pixel 9.");
         assert_eq!(sentence(&community, &with(Some("m"), "call.server_mute", r#"{"server_muted":null,"server_deafened":true}"#), 1), "Mara server-deafened Leila.");
         assert_eq!(sentence(&community, &with(Some("m"), "call.server_mute", r#"{"server_muted":false,"server_deafened":null}"#), 1), "Mara let Leila speak again.");

@@ -970,7 +970,7 @@ impl Shell {
         let passkeys_active = community
             .server
             .as_ref()
-            .is_some_and(|server| matches!(server.sign_in_methods.as_str(), "any" | "passkey"));
+            .is_some_and(|server| matches!(server.sign_in_methods.as_str(), "any" | "passkey" | "passkey_or_password" | "password"));
         let check_passkeys = passkeys_active && state.passkeys.list.is_none() && !state.passkeys.older;
         if let Some(account) = state.account.as_ref() {
             self.people_state.hub().learn_tiny_pictures(account, &community.members);

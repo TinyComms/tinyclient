@@ -70,6 +70,8 @@ pub struct Choices {
     pub downsize_images: bool,
     /// V26: automatically pop out a watched share when the main window loses focus.
     pub auto_popout_call: bool,
+    /// Show user icons in reaction count: true shows little user icons below messages; false shows only the count number.
+    pub reaction_icons: bool,
     /// The Settings section last shown. Written by its name, which stays when sections are
     /// added or moved; a name this build does not know opens Accounts.
     pub section: Section,
@@ -77,7 +79,7 @@ pub struct Choices {
 
 impl Default for Choices {
     fn default() -> Choices {
-        Choices { appearance: Appearance::System, dark_theme: ThemeId::Graphite, light_theme: ThemeId::Paper, accent: Accent::Auto, high_contrast: false, compact: false, previews: true, command_return: false, newest: false, typing: true, emoticons: false, images: true, text_previews: true, format_bar: false, updates: true, open_at_login: false, tray: false, confirm_links: true, strip_tracking: false, spell: true, send_link_previews: true, downsize_images: false, auto_popout_call: false, section: Section::Accounts }
+        Choices { appearance: Appearance::System, dark_theme: ThemeId::Graphite, light_theme: ThemeId::Paper, accent: Accent::Auto, high_contrast: false, compact: false, previews: true, command_return: false, newest: false, typing: true, emoticons: false, images: true, text_previews: true, format_bar: false, updates: true, open_at_login: false, tray: false, confirm_links: true, strip_tracking: false, spell: true, send_link_previews: true, downsize_images: false, auto_popout_call: false, reaction_icons: true, section: Section::Accounts }
     }
 }
 
@@ -106,6 +108,7 @@ static CHOICES: Mutex<Choices> = Mutex::new(Choices {
     send_link_previews: true,
     downsize_images: false,
     auto_popout_call: false,
+    reaction_icons: true,
     section: Section::Accounts,
 });
 // The domains this device was told not to ask about (`link_ok` lines), read on each click.
@@ -422,6 +425,7 @@ pub fn parse(text: &str) -> Prefs {
             "send_link_previews" => prefs.choices.send_link_previews = fields.next() != Some("off"),
             "downsize_images" => prefs.choices.downsize_images = fields.next() == Some("on"),
             "auto_popout_call" => prefs.choices.auto_popout_call = fields.next() == Some("on"),
+            "reaction_icons" => prefs.choices.reaction_icons = fields.next() != Some("off"),
             "link_ok" => {
                 prefs.trusted_links.add(fields.next().unwrap_or(""));
             }
@@ -488,7 +492,7 @@ pub fn write(prefs: &Prefs) -> String {
     text.push_str(&format!("details\t{}\t{}\n", word(prefs.details_channels), word(prefs.details_directs)));
     text.push_str(&format!("text\t{}\n", prefs.text_step));
     let (choices, default) = (prefs.choices, Choices::default());
-    let lines: [(&str, bool, &str); 24] = [
+    let lines: [(&str, bool, &str); 25] = [
         ("appearance", choices.appearance != default.appearance, choices.appearance.word()),
         ("dark_theme", choices.dark_theme != default.dark_theme, choices.dark_theme.word()),
         ("light_theme", choices.light_theme != default.light_theme, choices.light_theme.word()),
@@ -512,6 +516,7 @@ pub fn write(prefs: &Prefs) -> String {
         ("send_link_previews", choices.send_link_previews != default.send_link_previews, "off"),
         ("downsize_images", choices.downsize_images != default.downsize_images, "on"),
         ("auto_popout_call", choices.auto_popout_call != default.auto_popout_call, "on"),
+        ("reaction_icons", choices.reaction_icons != default.reaction_icons, "off"),
         ("settings_section", choices.section != default.section, ""),
     ];
     for (name, changed, value) in lines {
@@ -623,7 +628,7 @@ mod tests {
             details_channels: true,
             details_directs: false,
             text_step: 2,
-            choices: Choices { appearance: Appearance::Light, dark_theme: ThemeId::Mocha, light_theme: ThemeId::Stone, accent: Accent::Emerald, high_contrast: true, compact: true, previews: false, send_link_previews: false, downsize_images: true, auto_popout_call: true, command_return: true, newest: true, typing: false, emoticons: true, images: false, text_previews: false, format_bar: true, updates: false, open_at_login: true, tray: true, confirm_links: false, strip_tracking: true, spell: false, section: Section::Audio },
+            choices: Choices { appearance: Appearance::Light, dark_theme: ThemeId::Mocha, light_theme: ThemeId::Stone, accent: Accent::Emerald, high_contrast: true, compact: true, previews: false, send_link_previews: false, downsize_images: true, auto_popout_call: true, reaction_icons: false, command_return: true, newest: true, typing: false, emoticons: true, images: false, text_previews: false, format_bar: true, updates: false, open_at_login: true, tray: true, confirm_links: false, strip_tracking: true, spell: false, section: Section::Audio },
             kept: Vec::new(),
             autoplay: Autoplay::Hover,
             tiny_members: false,

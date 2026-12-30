@@ -7,7 +7,7 @@
 //! this file writes such words itself is [`keeps`]: a member who is not an owner cannot ask for the
 //! server's outline, and still may read what it keeps about them.
 
-use protocol::{TinyCommunity, TinyPosture, TinyServerInfo, TinySetup, TinySetupApplied, TinySetupApply, TinySetupRefusal, TINY_FEATURE_FIRST_RUN_SETUP};
+use protocol::{TinyCommunity, TinyPasswordRules, TinyPosture, TinyServerInfo, TinySetup, TinySetupApplied, TinySetupMember, TinySetupApply, TinySetupRefusal, TINY_FEATURE_FIRST_RUN_SETUP};
 
 /// The server has setup. An older server, a bot's session and every other network never do, and
 /// nothing about setup is drawn for them.
@@ -41,7 +41,8 @@ pub fn stale(setup: &TinySetup, server: Option<&TinyServerInfo>) -> bool {
     let handoff_changed = setup.device_handoff.is_some()
         && server.device_handoff.is_some()
         && server.device_handoff != setup.device_handoff;
-    (says_choices && said != setup.current) || (setup.needed && !server.setup_completed_at.is_empty()) || handoff_changed
+    let rules_changed = setup.password_rules.is_some() && server.password_rules.is_some() && server.password_rules != setup.password_rules;
+    (says_choices && said != setup.current) || (setup.needed && !server.setup_completed_at.is_empty()) || handoff_changed || rules_changed
 }
 
 /// What the window holds of setup, as far as deciding what to do next goes.
@@ -102,12 +103,14 @@ pub struct Form {
     pub allow_lockout: bool,
     /// Whether members can hand off their session to a new device. `None` on older servers.
     pub device_handoff: Option<bool>,
+    /// What a new password must be. `None` on older servers.
+    pub password_rules: Option<TinyPasswordRules>,
 }
 
 impl Form {
     /// The form as it starts: every choice as the server has it now, no preset picked.
     pub fn starting(setup: &TinySetup) -> Form {
-        Form { picked: setup.current.clone(), device_handoff: setup.device_handoff, ..Form::default() }
+        Form { picked: setup.current.clone(), device_handoff: setup.device_handoff, password_rules: setup.password_rules, ..Form::default() }
     }
 
     /// Picks a preset: all three choices become what it sets. One this server cannot do (or one it
@@ -144,10 +147,13 @@ impl Form {
     }
 
     /// Something in the form differs from what the server keeps now: a choice, the email
-    /// addresses to be erased, or the device handoff switch. A preset that sets what is already
-    /// set is not a change.
+    /// addresses to be erased, the device handoff switch, or the password rules. A preset that sets
+    /// what is already set is not a change.
     pub fn changed(&self, setup: &TinySetup) -> bool {
-        self.picked != setup.current || self.erases(setup) || (setup.device_handoff.is_some() && self.device_handoff != setup.device_handoff)
+        self.picked != setup.current
+            || self.erases(setup)
+            || (setup.device_handoff.is_some() && self.device_handoff != setup.device_handoff)
+            || self.new_rules(setup).is_some()
     }
 
     /// The form can be applied as it stands: a preset was picked, or something differs.
@@ -164,6 +170,19 @@ impl Form {
     /// The addresses will really be erased: asked for, and there are some.
     pub fn erases(&self, setup: &TinySetup) -> bool {
         self.erase_emails && setup.counts.emails_stored > 0
+    }
+
+    /// The password rules to send: set here, on a server that has them, to something else, while
+    /// the choice picked takes passwords (the rules are drawn only then).
+    fn new_rules(&self, setup: &TinySetup) -> Option<TinyPasswordRules> {
+        self.password_rules.filter(|_| setup.password_rules.is_some() && self.password_rules != setup.password_rules && takes_password(&self.picked.sign_in_methods))
+    }
+
+    /// Makes the shortest password one character shorter or longer, within what a server takes.
+    pub fn step_length(&mut self, by: i8) {
+        if let Some(rules) = self.password_rules.as_mut() {
+            rules.min_length = rules.min_length.saturating_add_signed(by).clamp(*protocol::TINY_PASSWORD_LENGTHS.start(), *protocol::TINY_PASSWORD_LENGTHS.end());
+        }
     }
 
     /// What `PUT /v1/setup` is sent. A preset goes as itself, then each choice that differs from
@@ -186,6 +205,7 @@ impl Form {
             erase_emails: self.erases(setup),
             allow_lockout: self.allow_lockout,
             device_handoff,
+            password_rules: self.new_rules(setup),
         }
     }
 
@@ -194,6 +214,33 @@ impl Form {
     /// out) or "Do it anyway" after a refusal; any other answer leaves it off.
     pub fn apply_for(&self, setup: &TinySetup, checklist: Option<&Checklist>) -> TinySetupApply {
         TinySetupApply { allow_lockout: checklist.is_some_and(|list| list.anyway) || self.allow_lockout, ..self.apply(setup) }
+    }
+}
+
+/// The rules for a new password in one line: "12 or more characters, with a number and a symbol".
+pub fn password_rules_words(rules: &TinyPasswordRules) -> String {
+    let parts: Vec<&str> =
+        [(rules.mixed_case, "upper and lower case letters"), (rules.number, "a number"), (rules.symbol, "a symbol")].into_iter().filter_map(|(on, words)| on.then_some(words)).collect();
+    let with = match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => format!(", with {last}"),
+        Some((last, rest)) => format!(", with {} and {last}", rest.join(", ")),
+    };
+    format!("{} or more characters{with}", rules.min_length)
+}
+
+/// Whether this choice of sign-in method takes a username and password.
+pub fn takes_password(methods: &str) -> bool {
+    matches!(methods, "passkey_or_password" | "password")
+}
+
+/// A member has nothing to sign in with at the server itself under this choice, so a link is what
+/// gets them in.
+pub fn lacks(member: &TinySetupMember, methods: &str) -> bool {
+    match methods {
+        "password" => !member.password,
+        "passkey_or_password" => !member.passkey && !member.password,
+        _ => !member.passkey,
     }
 }
 
@@ -239,6 +286,8 @@ pub fn remedy(refusal: &TinySetupRefusal) -> Option<Remedy> {
         // The client cannot sign someone in through a provider for them: the owner does it once.
         TinySetupRefusal::OwnerNeedsProvider => None,
         TinySetupRefusal::MembersWithoutProvider { .. } => Some(Remedy::DoItAnyway),
+        TinySetupRefusal::OwnerNeedsPassword => None,
+        TinySetupRefusal::MembersWithoutPassword { .. } => Some(Remedy::DoItAnyway),
     }
 }
 
@@ -256,10 +305,10 @@ pub fn refusal_words(refusal: &TinySetupRefusal, provider: &str) -> String {
             "This server was started without passkey sign-in, so members can't be limited to passkeys. Choose another way to sign in, or ask whoever runs the server to turn passkeys on.".to_owned()
         }
         TinySetupRefusal::OwnerNeedsPasskey => {
-            "You don't have a passkey of your own yet. If members were limited to passkeys now, you could not sign in again. Add a passkey for yourself first, then choose this again.".to_owned()
+            "You don't have a passkey of your own yet, so you could not sign in again. Add one for yourself first, then choose this again.".to_owned()
         }
         TinySetupRefusal::MembersWithoutPasskey { count } => format!(
-            "{} no passkey yet. If you go on, they can't sign in until you give each of them a passkey link. Anyone already signed in stays signed in until their session ends.",
+            "{} no passkey yet. If you go on, they can't sign in until you give each of them a link. Anyone already signed in stays signed in until their session ends.",
             people_without(*count)
         ),
         TinySetupRefusal::OwnerNeedsProvider => {
@@ -268,6 +317,11 @@ pub fn refusal_words(refusal: &TinySetupRefusal, provider: &str) -> String {
         TinySetupRefusal::MembersWithoutProvider { count } => {
             format!("{} no account with {provider} and couldn't sign in until they get one.", people_without(*count))
         }
+        TinySetupRefusal::OwnerNeedsPassword => format!("You don't have a password of your own yet, so you could not sign in again. {PASSWORD_FIRST_WORDS}"),
+        TinySetupRefusal::MembersWithoutPassword { count } => format!(
+            "{} no password yet. If you go on, they can't sign in until you give each of them a link. Anyone already signed in stays signed in until their session ends.",
+            people_without(*count)
+        ),
     }
 }
 
@@ -276,6 +330,10 @@ pub fn refusal_words(refusal: &TinySetupRefusal, provider: &str) -> String {
 pub fn provider_first_words(provider: &str) -> String {
     format!("Choose \u{201c}Passkeys, or through {provider}\u{201d} first, sign in through {provider} once, then come back and pick this.")
 }
+
+/// How an owner with no password gets one: the server has to take passwords before it lets them
+/// set one, so the middle way comes first.
+const PASSWORD_FIRST_WORDS: &str = "Choose \u{201c}Passkeys, or username and password\u{201d} first, set a password for yourself, then come back and pick this.";
 
 /// `1 member has`, `3 members have`.
 fn people_without(count: u32) -> String {
@@ -291,9 +349,15 @@ pub fn counts_words(setup: &TinySetup) -> Vec<String> {
     let counts = &setup.counts;
     let mut lines = Vec::new();
     if setup.deployment.passkeys {
-        lines.push(match counts.members_without_passkey {
-            0 => "Every member has a passkey.".to_owned(),
-            n => format!("{} no passkey yet.", people_without(n)),
+        let methods = setup.current.sign_in_methods.as_str();
+        let (without, what) = match methods {
+            "password" => (counts.members_without_password, "password"),
+            "passkey_or_password" => (without_either(setup), "passkey or password"),
+            _ => (counts.members_without_passkey, "passkey"),
+        };
+        lines.push(match without {
+            0 => format!("Every member has a {what}."),
+            n => format!("{} no {what} yet.", people_without(n)),
         });
     }
     if setup.deployment.sso && counts.members_without_provider > 0 {
@@ -305,6 +369,13 @@ pub fn counts_words(setup: &TinySetup) -> Vec<String> {
         n => lines.push(format!("{n} email addresses are stored.")),
     }
     lines
+}
+
+/// Members with neither a passkey nor a password. The server counts each alone, so this is from its
+/// list of members; where that is cut short, the server still refuses with the whole count.
+fn without_either(setup: &TinySetup) -> u32 {
+    let count = setup.members.iter().filter(|member| lacks(member, "passkey_or_password")).count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// One thing in the way of a switch of sign-in method, or done already.
@@ -319,7 +390,9 @@ pub enum StepState {
 pub enum Action {
     /// Ask the server for a link that adds a passkey for this account, and open it.
     AddPasskey,
-    /// Make a passkey link for each member who has none.
+    /// The same link, for the owner to set a password of their own.
+    SetPassword,
+    /// Make a link for each member who has no way to sign in under the choice.
     SendLinks,
     /// Sign in through the community's provider once, so the owner is not locked out.
     SignInWithProvider,
@@ -383,6 +456,28 @@ pub fn checklist(setup: &TinySetup, form: &Form, provider: &str) -> Option<Check
                     step(format!("{} of {total} members can sign in through {provider}", total.saturating_sub(without)), without == 0, None),
                 ],
                 anyway: counts.owner_has_provider && without > 0,
+            })
+        }
+        "passkey_or_password" | "password" => {
+            let only = picked == "password";
+            let (without, mine, what) = if only {
+                (counts.members_without_password, counts.owner_has_password, "password")
+            } else {
+                (without_either(setup), counts.owner_has_passkey || counts.owner_has_password, "passkey or a password")
+            };
+            let own = if mine {
+                step(format!("You have a {what}"), true, None)
+            } else if !only {
+                step("You have a passkey".to_owned(), false, Some(Action::AddPasskey))
+            } else if takes_password(&setup.current.sign_in_methods) {
+                step("You have a password".to_owned(), false, Some(Action::SetPassword))
+            } else {
+                step(format!("You don't have a password yet. {PASSWORD_FIRST_WORDS}"), false, None)
+            };
+            let links = setup.members.iter().any(|member| lacks(member, picked)).then_some(Action::SendLinks);
+            Some(Checklist {
+                steps: vec![own, step(format!("{} of {total} members have a {what}", total.saturating_sub(without)), without == 0, links.filter(|_| without > 0))],
+                anyway: mine && without > 0,
             })
         }
         "any" => Some(Checklist { steps: Vec::new(), anyway: false }),
@@ -453,7 +548,9 @@ pub fn activity_words(value: &str) -> &'static str {
 pub fn sign_in_words(value: &str) -> &'static str {
     match value {
         "provider" => "Members sign in through the sign-in provider and nothing else. A passkey alone does not get in.",
-        "any" => "Members can sign in with any method this server offers.",
+        "any" => "Members can sign in with a passkey or through the sign-in provider.",
+        "passkey_or_password" => "Members sign in with a passkey, or with a username and password.",
+        "password" => "Members sign in with a username and password and nothing else. A passkey alone does not get in.",
         "passkey" => "Members sign in with a passkey and nothing else. A single sign-on account alone does not get in.",
         _ => UNKNOWN,
     }
@@ -489,7 +586,7 @@ pub fn decided_words(server: &TinyServerInfo) -> &'static str {
 mod tests {
     use super::*;
     use protocol::{
-        TinyAccess, TinyCapabilities, TinyChoice, TinyDeployment, TinyOption, TinyPreset, TinySetupCounts, TinySetupMember, TINY_ACTIVITY_VISIBILITIES, TINY_PROVIDER_PROFILES, TINY_SIGN_IN_METHODS,
+        TinyAccess, TinyCapabilities, TinyChoice, TinyDeployment, TinyOption, TinyPreset, TinySetupCounts, TINY_ACTIVITY_VISIBILITIES, TINY_PROVIDER_PROFILES, TINY_SIGN_IN_METHODS,
     };
 
     fn option(id: &str, needs: &[&str]) -> TinyOption {
@@ -497,7 +594,7 @@ mod tests {
     }
 
     fn member(name: &str, passkey: bool, provider: bool) -> TinySetupMember {
-        TinySetupMember { user_id: name.to_lowercase(), display_name: name.into(), passkey, provider }
+        TinySetupMember { user_id: name.to_lowercase(), display_name: name.into(), passkey, provider, password: false }
     }
 
     fn posture(profile: &str, activity: &str, sign_in: &str) -> TinyPosture {
@@ -520,6 +617,7 @@ mod tests {
                 owner_has_passkey: false,
                 members_without_provider: 1,
                 owner_has_provider: true,
+                ..TinySetupCounts::default()
             },
             members: vec![member("Ana", false, true), member("Ben", false, false), member("Cy", true, true)],
             presets: vec![
@@ -551,6 +649,7 @@ mod tests {
             ],
             always: vec!["There are no usernames.".into()],
             device_handoff: None,
+            password_rules: None,
         }
     }
 
@@ -558,7 +657,7 @@ mod tests {
     /// the protocol crate's to test.
     fn answer(preset: Option<&str>, choices: [Option<&str>; 3], erase_emails: bool, allow_lockout: bool) -> TinySetupApply {
         let [provider_profile, activity_visibility, sign_in_methods] = choices.map(|choice| choice.map(str::to_owned));
-        TinySetupApply { preset: preset.map(str::to_owned), provider_profile, activity_visibility, sign_in_methods, erase_emails, allow_lockout, device_handoff: None }
+        TinySetupApply { preset: preset.map(str::to_owned), provider_profile, activity_visibility, sign_in_methods, erase_emails, allow_lockout, device_handoff: None, password_rules: None }
     }
 
     fn community(features: &[&str], owner: bool) -> TinyCommunity {
@@ -728,10 +827,10 @@ mod tests {
     #[test]
     fn each_refusal_says_what_is_in_the_way_and_offers_what_can_be_done() {
         let owner = refusal_words(&TinySetupRefusal::OwnerNeedsPasskey, "Pocket ID");
-        assert!(owner.contains("passkey of your own") && owner.contains("Add a passkey for yourself first"), "{owner}");
+        assert!(owner.contains("passkey of your own") && owner.contains("Add one for yourself first"), "{owner}");
         assert_eq!(remedy(&TinySetupRefusal::OwnerNeedsPasskey), Some(Remedy::AddPasskey));
         let members = refusal_words(&TinySetupRefusal::MembersWithoutPasskey { count: 3 }, "Pocket ID");
-        assert!(members.starts_with("3 members have no passkey yet.") && members.contains("can't sign in until you give each of them a passkey link"), "{members}");
+        assert!(members.starts_with("3 members have no passkey yet.") && members.contains("can't sign in until you give each of them a link"), "{members}");
         assert!(refusal_words(&TinySetupRefusal::MembersWithoutPasskey { count: 1 }, "Pocket ID").starts_with("1 member has no passkey yet."));
         assert_eq!(remedy(&TinySetupRefusal::MembersWithoutPasskey { count: 3 }), Some(Remedy::DoItAnyway));
         let off = refusal_words(&TinySetupRefusal::PasskeysUnavailable, "Pocket ID");
@@ -1049,5 +1148,75 @@ mod tests {
         assert!(form.unsaved(&modern));
         assert_eq!(form.apply(&modern).device_handoff, Some(false));
         assert_eq!(form.apply(&modern).preset, None);
+    }
+
+    #[test]
+    fn password_rules_are_sent_only_when_changed_on_a_server_that_takes_passwords() {
+        let rules = TinyPasswordRules { min_length: 12, mixed_case: false, number: false, symbol: false };
+        assert_eq!(password_rules_words(&rules), "12 or more characters");
+        assert_eq!(password_rules_words(&TinyPasswordRules { symbol: true, ..rules }), "12 or more characters, with a symbol");
+        assert_eq!(
+            password_rules_words(&TinyPasswordRules { min_length: 8, mixed_case: true, number: true, symbol: true }),
+            "8 or more characters, with upper and lower case letters, a number and a symbol"
+        );
+
+        let mut setup = setup();
+        setup.current.sign_in_methods = "passkey_or_password".into();
+        // An older server has no rules to change.
+        let mut form = Form::starting(&setup);
+        form.step_length(1);
+        assert!(!form.changed(&setup));
+
+        setup.password_rules = Some(rules);
+        let mut form = Form::starting(&setup);
+        assert!(!form.changed(&setup));
+        assert_eq!(form.apply(&setup), TinySetupApply::default());
+        form.step_length(1);
+        let longer = TinyPasswordRules { min_length: 13, ..rules };
+        assert!(form.unsaved(&setup));
+        assert_eq!(form.apply(&setup), TinySetupApply { password_rules: Some(longer), ..TinySetupApply::default() });
+        // Not drawn under passkeys only, so not sent with it.
+        form.picked.sign_in_methods = "passkey".into();
+        assert_eq!(form.apply(&setup).password_rules, None);
+
+        for (by, end) in [(-1, 8), (1, 64)] {
+            (0..100).for_each(|_| form.step_length(by));
+            assert_eq!(form.password_rules.unwrap().min_length, end);
+        }
+        // Changed on another device: what is held is read again.
+        let server = |rules| TinyServerInfo { password_rules: rules, ..TinyServerInfo::default() };
+        assert!(stale(&setup, Some(&server(Some(longer)))));
+        assert!(!stale(&setup, Some(&server(Some(rules)))));
+        assert!(!stale(&setup, Some(&server(None))));
+    }
+
+    #[test]
+    fn a_switch_to_passwords_counts_who_has_what_it_takes() {
+        let mut setup = setup();
+        setup.current.sign_in_methods = "any".into();
+        setup.members = vec![member("Ada", true, false), member("Bo", false, true), TinySetupMember { password: true, ..member("Cy", false, false) }];
+        setup.counts = TinySetupCounts { members: 3, members_without_passkey: 2, members_without_password: 2, owner_has_passkey: true, ..TinySetupCounts::default() };
+        let mut form = Form::starting(&setup);
+
+        // Either will do: only Bo has neither, and the owner's passkey is enough.
+        form.picked.sign_in_methods = "passkey_or_password".into();
+        let either = checklist(&setup, &form, "Pocket ID").unwrap();
+        assert_eq!(either.steps[0], Step { words: "You have a passkey or a password".into(), state: StepState::Done, action: None });
+        assert_eq!(either.steps[1], Step { words: "2 of 3 members have a passkey or a password".into(), state: StepState::Open, action: Some(Action::SendLinks) });
+        assert!(either.anyway);
+        assert_eq!(setup.members.iter().filter(|member| lacks(member, "passkey_or_password")).map(|member| member.display_name.as_str()).collect::<Vec<_>>(), ["Bo"]);
+
+        // Passwords only: the owner has none, and cannot set one until the server takes them.
+        form.picked.sign_in_methods = "password".into();
+        let only = checklist(&setup, &form, "Pocket ID").unwrap();
+        assert!(only.steps[0].words.contains("first") && only.steps[0].action.is_none() && !only.anyway, "{only:?}");
+        setup.current.sign_in_methods = "passkey_or_password".into();
+        assert_eq!(checklist(&setup, &form, "Pocket ID").unwrap().steps[0].action, Some(Action::SetPassword));
+        assert!(counts_words(&setup).contains(&"1 member has no passkey or password yet.".to_owned()));
+        setup.counts.owner_has_password = true;
+        let ready = checklist(&setup, &form, "Pocket ID").unwrap();
+        assert_eq!(ready.steps[1].words, "1 of 3 members have a password");
+        assert!(ready.anyway, "Switch anyway");
+        assert_eq!(remedy(&TinySetupRefusal::MembersWithoutPassword { count: 2 }), Some(Remedy::DoItAnyway));
     }
 }

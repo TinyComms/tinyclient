@@ -497,7 +497,7 @@ fn carpool(key: &Key) -> Vec<Message> {
     let i = at(&mut all, "m19");
     all[i].reactions = vec![
         Reaction { who: vec!["ines".into()], ..reaction("😬", 1, false) },
-        Reaction { who: vec![ME.into(), "yusuf".into()], ..reaction("🚗", 2, true) },
+        Reaction { who: vec![ME.into(), "ines".into(), "tomasz".into()], ..reaction("🚗", 6, true) },
     ];
     let i = at(&mut all, "m20");
     let text = all[i].text.clone();
@@ -1222,6 +1222,7 @@ fn premier() -> protocol::TinyCommunity {
         access: None,
         me: ME.into(),
         server: Some(protocol::TinyServerInfo {
+            sign_in_methods: "passkey_or_password".into(),
             name: "Premier".into(),
             description: "Friends from the Thursday league. Games most nights, music on Fridays.".into(),
             welcome: "Say hi in the lobby and pick up a role. Voice is open all evening.".into(),
@@ -1248,7 +1249,7 @@ fn premier() -> protocol::TinyCommunity {
 }
 
 /// My passkeys on Premier: one synced and used this morning, one flagged and never used, with
-/// seven recovery codes left.
+/// seven recovery codes left, and a password beside them.
 fn my_passkeys() -> protocol::TinyPasskeys {
     let passkey = |id: &str, label: &str, made: i64, used: Option<i64>, synced: bool, flagged: bool| protocol::TinyPasskey {
         id: id.into(),
@@ -1261,6 +1262,7 @@ fn my_passkeys() -> protocol::TinyPasskeys {
     protocol::TinyPasskeys {
         passkeys: vec![passkey("pk-laptop", "1Password", 120, Some(now() - 3 * 3_600), true, false), passkey("pk-key", "YubiKey 5C", 30, None, false, true)],
         recovery_codes_left: 7,
+        username: Some("robin".into()),
     }
 }
 

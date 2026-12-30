@@ -341,7 +341,7 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
 
     // Keep section builders in separate frames. GPUI's chained controls have large
     // temporaries in debug builds, even for actions the active network doesn't offer.
-    let hero = pane.hero().map(|path| hero(path, row, info, members, window));
+    let hero = pane.hero().map(|path| hero(path, pane.alone, row, info, members, window));
     let mut top = div().px(px(theme::PANE_PAD)).flex().flex_col();
     if hero.is_none() {
         top = top.child(plain_head(pane, row, info, cx));
@@ -454,9 +454,11 @@ fn identity(row: &Conversation, info: Option<&protocol::ConversationInfo>, membe
 
 /// The picture across the top of the sheet, running into the page at its foot, with the name on
 /// it. The window's own buttons and the pane's close lie over its top.
-fn hero(path: std::path::PathBuf, row: &Conversation, info: Option<&protocol::ConversationInfo>, members: &[protocol::Person], window: &Window) -> Div {
-    // GPUI clips to rectangles, so all that touches the sheet's corners is rounded by itself.
+fn hero(path: std::path::PathBuf, alone: bool, row: &Conversation, info: Option<&protocol::ConversationInfo>, members: &[protocol::Person], window: &Window) -> Div {
+    // GPUI clips to rectangles, so all that touches the sheet's corners is rounded by itself: the
+    // right one, and the left one where the conversation is not beside it.
     let corner = px(if crate::gui::phone::active() { 0. } else { theme::R_SHEET });
+    let left = if alone { corner } else { px(0.) };
     // A short window keeps most of its height for the page.
     let high = (window.viewport_size().height * 0.26).clamp(px(140.), px(212.)) + px(crate::gui::phone::tokens::safe_top());
     let ground = theme::pane();
@@ -468,8 +470,8 @@ fn hero(path: std::path::PathBuf, row: &Conversation, info: Option<&protocol::Co
         .flex_none()
         .w_full()
         .h(high)
-        .child(gpui::img(path).absolute().inset_0().size_full().object_fit(gpui::ObjectFit::Cover).rounded_tl(corner).rounded_tr(corner))
-        .child(div().absolute().top_0().left_0().right_0().h(px(110.)).rounded_tl(corner).rounded_tr(corner).bg(gradient(shade, clear, 1.)))
+        .child(gpui::img(path).absolute().inset_0().size_full().object_fit(gpui::ObjectFit::Cover).rounded_tl(left).rounded_tr(corner))
+        .child(div().absolute().top_0().left_0().right_0().h(px(110.)).rounded_tl(left).rounded_tr(corner).bg(gradient(shade, clear, 1.)))
         .child(div().absolute().bottom_0().left_0().right_0().h(px(120.)).bg(gradient(clear, ground, 0.92)))
         .child(identity(row, info, members).absolute().bottom_0().left(px(theme::PANE_PAD)).right(px(theme::PANE_PAD)))
 }
