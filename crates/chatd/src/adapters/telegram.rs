@@ -878,11 +878,14 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                 &ctx,
                 cmd_rx,
                 PACE,
-                |id| match account() {
-                    Some(account) => sync::backfill(&account, id),
-                    // The link is down. The store holds its answer already and the ask waits
-                    // for the next connect, where it fills what was opened.
-                    None => held_back(&ctx.account.account, id.to_owned()),
+                |id| {
+                    match account() {
+                        Some(account) => sync::backfill(&account, id),
+                        // The link is down. The store holds its answer already and the ask waits
+                        // for the next connect, where it fills what was opened.
+                        None => held_back(&ctx.account.account, id.to_owned()),
+                    }
+                    true
                 },
                 |command| match account() {
                     Some(account) => serve(&account, command),

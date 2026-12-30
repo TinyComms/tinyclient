@@ -5,6 +5,8 @@
 
 use std::time::{Duration, Instant};
 
+use protocol::HistoryCheck;
+
 use super::icons::{icon, Icon};
 use crate::gui::components::{glyph, spoken};
 use crate::gui::theme::{self, Type};
@@ -16,6 +18,8 @@ pub const DELAY: Duration = Duration::from_millis(400);
 pub const HOLD: Duration = Duration::from_millis(600);
 /// How long one wait may keep the mark up.
 pub const GIVE_UP: Duration = Duration::from_secs(15);
+/// What the notice says when the check for new messages failed or went unanswered.
+pub const CHECK_FAILED: &str = "Couldn't check for new messages";
 
 /// chatd can answer from an empty cache before its network backfill starts. Once this
 /// grace period ends, describe what is on screen without claiming the channel is new.
@@ -40,7 +44,44 @@ pub enum Status {
 
 pub struct Presentation {
     pub status: Option<Status>,
+    /// The "Couldn't check for new messages" notice is up, never with the thin line.
+    pub note: bool,
     pub wake: Option<Duration>,
+}
+
+fn earliest(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Whether the check is a failure now: chatd said so, or it has gone unanswered for [`GIVE_UP`].
+pub fn check_failed(check: Option<(HistoryCheck, Instant)>, now: Instant) -> bool {
+    match check {
+        Some((HistoryCheck::Failed, _)) => true,
+        Some((HistoryCheck::Checking, at)) => now.saturating_duration_since(at) >= GIVE_UP,
+        _ => false,
+    }
+}
+
+/// What the pane draws for the history check now, as logged for the lab. `None` when nothing
+/// of it is on screen or when the network does not report a check at all.
+pub fn drawn_history_state(check: Option<HistoryCheck>, waiting: bool, presentation: &Presentation) -> Option<&'static str> {
+    let check = check?;
+    if presentation.note {
+        return Some("check failed shown");
+    }
+    match check {
+        HistoryCheck::Checking => matches!(presentation.status, Some(Status::Background) | Some(Status::Loading)).then_some("checking shown"),
+        HistoryCheck::Current => match presentation.status {
+            Some(Status::Background) => Some("checking shown"),
+            Some(Status::Loading) => None,
+            _ if waiting => None,
+            _ => Some("current"),
+        },
+        HistoryCheck::Failed => None,
+    }
 }
 
 pub fn mark(status: Status) -> Stateful<Div> {
@@ -102,29 +143,64 @@ pub struct Verdict {
 }
 
 impl Busy {
-    pub fn present(&mut self, surface: Surface, waiting: bool, now: Instant) -> Presentation {
+    pub fn present(&mut self, surface: Surface, waiting: bool, check: Option<(HistoryCheck, Instant)>, now: Instant) -> Presentation {
         // A hold must never carry a centered loader over newly arrived messages or Retry.
         if self.surface != surface {
             self.reset();
             self.surface = surface;
         }
         if surface == Surface::Hidden {
-            return Presentation { status: None, wake: None };
+            return Presentation { status: None, note: false, wake: None };
         }
-        let blank = surface == Surface::Blank;
-        let verdict = self.observe(waiting || blank, now);
-        if blank {
-            let elapsed = now.saturating_duration_since(self.since.unwrap_or(now));
-            let limit = if waiting { GIVE_UP } else { BACKFILL };
-            if elapsed >= limit {
-                return Presentation { status: Some(if waiting { Status::Slow } else { Status::Empty }), wake: None };
+        if check_failed(check, now) {
+            self.since = None;
+            self.shown = None;
+            return Presentation { status: None, note: true, wake: None };
+        }
+        let check_wake = match check {
+            Some((HistoryCheck::Checking, at)) => Some(GIVE_UP.saturating_sub(now.saturating_duration_since(at))),
+            _ => None,
+        };
+        match surface {
+            Surface::Hidden => unreachable!(),
+            Surface::Blank => match check {
+                Some((HistoryCheck::Current, _)) if !waiting => {
+                    self.since = None;
+                    self.shown = None;
+                    Presentation { status: Some(Status::Empty), note: false, wake: None }
+                }
+                Some((HistoryCheck::Checking, _)) => {
+                    let verdict = self.observe(true, now);
+                    Presentation {
+                        status: verdict.visible.then_some(Status::Loading),
+                        note: false,
+                        wake: earliest(verdict.wake, check_wake),
+                    }
+                }
+                _ => {
+                    let verdict = self.observe(true, now);
+                    let elapsed = now.saturating_duration_since(self.since.unwrap_or(now));
+                    let limit = if waiting { GIVE_UP } else { BACKFILL };
+                    if elapsed >= limit {
+                        return Presentation { status: Some(if waiting { Status::Slow } else { Status::Empty }), note: false, wake: None };
+                    }
+                    Presentation {
+                        status: verdict.visible.then_some(Status::Loading),
+                        note: false,
+                        wake: earliest(verdict.wake, Some(limit.saturating_sub(elapsed))),
+                    }
+                }
+            },
+            Surface::History => {
+                let waiting = waiting || matches!(check, Some((HistoryCheck::Checking, _)));
+                let verdict = self.observe(waiting, now);
+                Presentation {
+                    status: verdict.visible.then_some(Status::Background),
+                    note: false,
+                    wake: earliest(verdict.wake, check_wake),
+                }
             }
-            return Presentation {
-                status: verdict.visible.then_some(Status::Loading),
-                wake: verdict.wake.map(|wake| wake.min(limit - elapsed)),
-            };
         }
-        Presentation { status: verdict.visible.then_some(Status::Background), wake: verdict.wake }
     }
 
     pub fn reset(&mut self) {
@@ -186,23 +262,177 @@ mod tests {
     fn an_empty_cache_stops_spinning_and_the_first_message_clears_the_status_immediately() {
         let start = Instant::now();
         let mut busy = Busy::default();
-        let first = busy.present(Surface::Blank, false, start);
+        let first = busy.present(Surface::Blank, false, None, start);
         assert_eq!(first.status, None);
         assert_eq!(first.wake, Some(DELAY));
-        let waiting = busy.present(Surface::Blank, false, at(start, 500));
+        let waiting = busy.present(Surface::Blank, false, None, at(start, 500));
         assert_eq!(waiting.status, Some(Status::Loading));
         assert_eq!(waiting.wake, Some(Duration::from_millis(3500)));
-        assert_eq!(busy.present(Surface::Blank, false, at(start, 4000)).status, Some(Status::Empty));
-        assert_eq!(busy.present(Surface::History, false, at(start, 4010)).status, None);
+        assert_eq!(busy.present(Surface::Blank, false, None, at(start, 4000)).status, Some(Status::Empty));
+        assert_eq!(busy.present(Surface::History, false, None, at(start, 4010)).status, None);
 
-        busy.present(Surface::Blank, true, at(start, 5000));
-        assert_eq!(busy.present(Surface::Blank, true, at(start, 5500)).status, Some(Status::Loading));
+        busy.present(Surface::Blank, true, None, at(start, 5000));
+        assert_eq!(busy.present(Surface::Blank, true, None, at(start, 5500)).status, Some(Status::Loading));
         let mut slow = Busy::default();
-        slow.present(Surface::Blank, true, start);
-        assert_eq!(slow.present(Surface::Blank, true, at(start, 15_000)).status, Some(Status::Slow), "a request still out does not say the chat is empty");
-        assert_eq!(busy.present(Surface::History, true, at(start, 5510)).status, None);
-        assert_eq!(busy.present(Surface::History, true, at(start, 6010)).status, Some(Status::Background));
-        assert_eq!(busy.present(Surface::Hidden, false, at(start, 6020)).status, None);
+        slow.present(Surface::Blank, true, None, start);
+        assert_eq!(slow.present(Surface::Blank, true, None, at(start, 15_000)).status, Some(Status::Slow), "a request still out does not say the chat is empty");
+        assert_eq!(busy.present(Surface::History, true, None, at(start, 5510)).status, None);
+        assert_eq!(busy.present(Surface::History, true, None, at(start, 6010)).status, Some(Status::Background));
+        assert_eq!(busy.present(Surface::Hidden, false, None, at(start, 6020)).status, None);
+    }
+
+    #[test]
+    fn a_checking_history_check_shows_the_thin_line_and_current_clears_it() {
+        let start = Instant::now();
+        let checking = Some((HistoryCheck::Checking, start));
+        let mut busy = Busy::default();
+        assert_eq!(busy.present(Surface::History, true, checking, start).status, None, "waits out the delay");
+        let line = busy.present(Surface::History, true, checking, at(start, 400));
+        assert_eq!(line.status, Some(Status::Background));
+        assert!(!line.note);
+        // Current ends the check; the mark keeps its hold so it does not strobe.
+        let settling = busy.present(Surface::History, false, Some((HistoryCheck::Current, at(start, 500))), at(start, 500));
+        assert!(!settling.note);
+        assert_eq!(settling.status, Some(Status::Background));
+        let clear = busy.present(Surface::History, false, Some((HistoryCheck::Current, at(start, 500))), at(start, 1_001));
+        assert_eq!((clear.status, clear.note, clear.wake), (None, false, None));
+    }
+
+    #[test]
+    fn a_failed_check_shows_the_note_never_with_the_line_and_a_late_current_clears_it() {
+        let start = Instant::now();
+        let failed = Some((HistoryCheck::Failed, start));
+        let mut busy = Busy::default();
+        let verdict = busy.present(Surface::History, true, failed, start);
+        assert_eq!(verdict.status, None, "no thin line beside the note");
+        assert!(verdict.note);
+        // A blank conversation shows the note instead of "No messages to show".
+        let blank = busy.present(Surface::Blank, false, failed, start);
+        assert_eq!(blank.status, None);
+        assert!(blank.note);
+        // A late Current clears the note at once.
+        let current = busy.present(Surface::History, false, Some((HistoryCheck::Current, at(start, 1_000))), at(start, 1_000));
+        assert_eq!((current.status, current.note), (None, false));
+        let blank = busy.present(Surface::Blank, false, Some((HistoryCheck::Current, at(start, 1_000))), at(start, 1_000));
+        assert_eq!((blank.status, blank.note), (Some(Status::Empty), false));
+    }
+
+    #[test]
+    fn a_check_unanswered_for_fifteen_seconds_shows_the_note_and_wakes_at_its_deadline() {
+        let start = Instant::now();
+        let checking = Some((HistoryCheck::Checking, start));
+        let mut busy = Busy::default();
+        assert_eq!(busy.present(Surface::History, true, checking, start).status, None);
+        let line = busy.present(Surface::History, true, checking, at(start, 400));
+        assert_eq!(line.status, Some(Status::Background));
+        assert!(!line.note);
+        assert_eq!(line.wake, Some(Duration::from_secs(15) - Duration::from_millis(400)));
+        let overdue = busy.present(Surface::History, true, checking, at(start, 15_000));
+        assert_eq!(overdue.status, None, "the line and the note are never shown together");
+        assert!(overdue.note);
+
+        let mut blank = Busy::default();
+        assert_eq!(blank.present(Surface::Blank, true, checking, start).status, None);
+        assert_eq!(blank.present(Surface::Blank, true, checking, at(start, 400)).status, Some(Status::Loading));
+        let overdue = blank.present(Surface::Blank, true, checking, at(start, 15_000));
+        assert_eq!(overdue.status, None);
+        assert!(overdue.note);
+    }
+
+    #[test]
+    fn a_blank_pane_without_a_report_keeps_the_four_second_guess_and_checking_holds_loading() {
+        let start = Instant::now();
+        let mut busy = Busy::default();
+        let first = busy.present(Surface::Blank, false, None, start);
+        assert_eq!((first.status, first.note), (None, false));
+        assert_eq!(first.wake, Some(DELAY));
+        assert_eq!(busy.present(Surface::Blank, false, None, at(start, 3_999)).status, Some(Status::Loading));
+        assert_eq!(busy.present(Surface::Blank, false, None, at(start, 4_000)).status, Some(Status::Empty));
+
+        let checking = Some((HistoryCheck::Checking, at(start, 5_000)));
+        let mut checking_busy = Busy::default();
+        assert_eq!(checking_busy.present(Surface::Blank, true, checking, at(start, 5_000)).status, None);
+        let loading = checking_busy.present(Surface::Blank, true, checking, at(start, 5_400));
+        assert_eq!(loading.status, Some(Status::Loading));
+        assert_eq!(loading.wake, Some(GIVE_UP - Duration::from_millis(400)));
+        assert_eq!(checking_busy.present(Surface::Blank, true, checking, at(start, 12_000)).status, Some(Status::Loading), "stays loading past four seconds");
+        let current = Some((HistoryCheck::Current, at(start, 12_000)));
+        assert_eq!(checking_busy.present(Surface::Blank, false, current, at(start, 12_100)).status, Some(Status::Empty), "current shows empty at once");
+    }
+
+    #[test]
+    fn a_blank_pane_with_current_stays_loading_until_the_re_read_ends() {
+        let start = Instant::now();
+        let current = Some((HistoryCheck::Current, start));
+        let mut busy = Busy::default();
+        let first = busy.present(Surface::Blank, true, current, start);
+        assert_eq!((first.status, first.note), (None, false), "waits out the delay while re-reading");
+        assert_eq!(first.wake, Some(DELAY));
+        let loading = busy.present(Surface::Blank, true, current, at(start, 400));
+        assert_eq!(loading.status, Some(Status::Loading));
+        assert!(!loading.note);
+        assert_eq!(busy.present(Surface::Blank, true, current, at(start, 5_000)).status, Some(Status::Loading), "not Empty while still re-reading");
+        let settled = busy.present(Surface::Blank, false, current, at(start, 5_100));
+        assert_eq!((settled.status, settled.note), (Some(Status::Empty), false), "Empty once the re-read finishes and the pane is still blank");
+    }
+
+    #[test]
+    fn the_drawn_history_state_logs_only_what_is_on_screen_and_only_for_reported_checks() {
+        let start = Instant::now();
+        let checking = Some((HistoryCheck::Checking, start));
+        let current = Some((HistoryCheck::Current, at(start, 500)));
+        let failed = Some((HistoryCheck::Failed, start));
+
+        let mut busy = Busy::default();
+        assert_eq!(drawn_history_state(None, false, &busy.present(Surface::History, false, None, start)), None);
+        assert_eq!(drawn_history_state(Some(HistoryCheck::Checking), true, &busy.present(Surface::History, true, checking, start)), None);
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Checking), true, &busy.present(Surface::History, true, checking, at(start, 400))),
+            Some("checking shown")
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Current), false, &busy.present(Surface::History, false, current, at(start, 500))),
+            Some("checking shown"),
+            "the line is still held"
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Current), false, &busy.present(Surface::History, false, current, at(start, 1_001))),
+            Some("current")
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Failed), true, &busy.present(Surface::History, true, failed, start)),
+            Some("check failed shown")
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Failed), true, &busy.present(Surface::Hidden, true, failed, start)),
+            None,
+            "a hidden surface draws no note"
+        );
+        let mut blank = Busy::default();
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Current), true, &blank.present(Surface::Blank, true, current, at(start, 400))),
+            None,
+            "a generic loading pane before the check settles logs nothing"
+        );
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Current), false, &blank.present(Surface::Blank, false, current, at(start, 500))),
+            Some("current")
+        );
+        let mut overdue = Busy::default();
+        assert_eq!(
+            drawn_history_state(Some(HistoryCheck::Checking), true, &overdue.present(Surface::History, true, checking, at(start, 15_000))),
+            Some("check failed shown")
+        );
+    }
+
+    #[test]
+    fn a_failed_check_never_shows_the_note_beside_an_inline_history_failure() {
+        let start = Instant::now();
+        let failed = Some((HistoryCheck::Failed, start));
+        let mut busy = Busy::default();
+        // Render maps history_miss and older_failed to Hidden so they take precedence.
+        let verdict = busy.present(Surface::Hidden, true, failed, start);
+        assert_eq!((verdict.status, verdict.note, verdict.wake), (None, false, None));
     }
 
     #[test]

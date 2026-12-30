@@ -1107,7 +1107,7 @@ impl Slack {
                 Command::Previews(ids) => cmd_slack.previews(ids),
                 command => cmd_slack.serve(command),
             };
-            serve_commands(&cmd_slack.ctx, cmd_rx, PACE, |id| cmd_slack.report(cmd_slack.fetch(id)), other);
+            serve_commands(&cmd_slack.ctx, cmd_rx, PACE, |id| cmd_slack.fetch(id), other);
         });
 
         self.route_inbox(inbox, send_tx, cmd_tx);
@@ -1893,23 +1893,34 @@ impl Slack {
     }
 
     /// What `serve_commands` hands over: a conversation the user opened, or one this adapter
-    /// queued for itself after connecting (marked with [`WARM`]).
-    fn fetch(&self, id: &str) -> Result<(), Failure> {
+    /// queued for itself after connecting (marked with [`WARM`]). True when the newest page was
+    /// read (or was already fresh); failures are logged through [`Self::report`].
+    fn fetch(&self, id: &str) -> bool {
+        match self.fetch_history(id) {
+            Ok(read) => read,
+            Err(failure) => {
+                self.report(Err(failure));
+                false
+            }
+        }
+    }
+
+    fn fetch_history(&self, id: &str) -> Result<bool, Failure> {
         let warm = id.strip_prefix(WARM);
         let conversation = warm.unwrap_or(id);
         if warm.is_some() {
             // Spaced out, and not in step: these are the only fetches nobody clicked for.
             if self.ctx.pause(WARM_GAP.mul_f64(1. + jitter() / 2.)) {
-                return Ok(());
+                return Ok(false);
             }
             let counted = self.state().warm.remove(conversation);
             // A conversation already in the tree when warming was queued (`counted.is_none()`)
             // that has since been closed or left must not be resurrected by warming.
             if counted.is_none() && self.ctx.known(conversation)?.is_none() {
-                return Ok(());
+                return Ok(false);
             }
             if !self.known(conversation)? {
-                return Ok(());
+                return Ok(false);
             }
             if let Some(counted) = counted {
                 self.count(conversation, &counted)?;
@@ -1917,16 +1928,18 @@ impl Slack {
         }
         // Warmed a moment ago and opened now, or the other way round: one fetch serves both.
         if self.state().fetched.get(conversation).is_some_and(|at| at.elapsed() < FRESH) {
-            return Ok(());
+            return Ok(true);
         }
-        self.backfill(conversation)?;
+        if !self.backfill(conversation)? {
+            return Ok(false);
+        }
         let mut state = self.state();
         state.fetched.retain(|_, at| at.elapsed() < FRESH);
         state.fetched.insert(conversation.to_owned(), Instant::now());
-        Ok(())
+        Ok(true)
     }
 
-    fn backfill(&self, conversation: &str) -> Result<(), Failure> {
+    fn backfill(&self, conversation: &str) -> Result<bool, Failure> {
         match thread_of(conversation) {
             Some((channel, root)) => self.replies(channel, root),
             None => self.page(conversation, Bounds::Newest),
@@ -1938,7 +1951,7 @@ impl Slack {
     ///
     /// Unverified: with `oldest` and no `latest`, Slack is taken to answer the messages just
     /// after `oldest` (not the newest of the channel), with `has_more` saying there are newer.
-    fn page(&self, channel: &str, bounds: Bounds) -> Result<(), Failure> {
+    fn page(&self, channel: &str, bounds: Bounds) -> Result<bool, Failure> {
         let (latest, oldest, inclusive, limit) = match bounds {
             Bounds::Newest => ("", "", "", HISTORY),
             Bounds::Before(ts) => (ts, "", "", HISTORY),
@@ -1951,7 +1964,7 @@ impl Slack {
         )?;
         let entries = history["messages"].as_array().map_or(&[][..], Vec::as_slice);
         if !self.known(channel)? {
-            return Ok(());
+            return Ok(false);
         }
         self.authors(entries);
         let mut messages: Vec<Message> = entries.iter().filter_map(|entry| self.message(channel, entry)).collect();
@@ -2013,7 +2026,7 @@ impl Slack {
             state.covered.clear();
         }
         cover(state.covered.entry(channel.to_owned()).or_default(), oldest, newest);
-        Ok(())
+        Ok(true)
     }
 
     /// The page after a message, when the cache is not known to hold it: reading forward from
@@ -2025,7 +2038,7 @@ impl Slack {
                 return Ok(());
             }
         }
-        self.page(channel, Bounds::After(after))
+        self.page(channel, Bounds::After(after)).map(|_| ())
     }
 
     /// The messages around one the user jumped to: it and those before it, then those after.
@@ -2036,16 +2049,16 @@ impl Slack {
             return Ok(());
         }
         self.page(channel, Bounds::Through(ts))?;
-        self.page(channel, Bounds::After(ts))
+        self.page(channel, Bounds::After(ts)).map(|_| ())
     }
 
     /// A thread, first message included, from the start. Its first message says whether the
     /// user follows it and how far they have read (documented for `conversations.replies`;
     /// unverified that this kind of session is given those fields).
-    fn replies(&self, channel: &str, root: &str) -> Result<(), Failure> {
+    fn replies(&self, channel: &str, root: &str) -> Result<bool, Failure> {
         let thread = thread_id(channel, root);
         if !self.known(channel)? {
-            return Ok(());
+            return Ok(false);
         }
         self.thread_known(channel, root)?;
         let mut cursor = String::new();
@@ -2084,7 +2097,7 @@ impl Slack {
                 break;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// How many replies of a thread are unread, where the channel shows its first message.
@@ -2148,7 +2161,7 @@ impl Slack {
             // pages before, after or around a message to ask for.
             Command::History { conversation_id, before } => {
                 if thread_of(&conversation_id).is_none() {
-                    self.report(self.page(&conversation_id, Bounds::Before(&before)));
+                    self.report(self.page(&conversation_id, Bounds::Before(&before)).map(|_| ()));
                 }
             }
             Command::HistoryAfter { conversation_id, after } => {

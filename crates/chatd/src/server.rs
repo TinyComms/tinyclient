@@ -1422,7 +1422,15 @@ impl Chat {
                 let account = conversation.account();
                 let conversation_id = conversation.id.clone();
                 match &page {
-                    Page::Newest => self.command(&account, Command::Backfill(conversation_id)),
+                    Page::Newest => {
+                        if adapters::reports_history(account.network) {
+                            self.hub.changed(Change::History {
+                                conversation: conversation.clone(),
+                                check: protocol::HistoryCheck::Checking,
+                            });
+                        }
+                        self.command(&account, Command::Backfill(conversation_id));
+                    }
                     Page::Before { id } => {
                         // `before` excludes that id. The oldest row extends the cache. The anchor
                         // is the page on screen, which a window of blank plaintext still needs.
@@ -11074,5 +11082,70 @@ mod tests {
         };
         assert!(told(), "the open conversation is read again, now with more above it");
         assert!(!told(), "the same page twice says nothing new");
+    }
+
+    #[test]
+    fn opening_a_conversation_reports_history_checking_before_its_outcome() {
+        use crate::adapters::{self, serve_commands};
+        use crate::hub::lock;
+        use crate::store::{ConversationRow, Store};
+        use protocol::{AccountKey, Change, ConversationKind, HistoryCheck, Key, Link, Message, Network, Page, Request, Response};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let chat = Arc::new(super::Chat::new(Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let account = AccountKey { network: Network::Slack, account: "history".into() };
+        let conversation = Key::new(&account, "c1");
+        let (adapter, ctx, rx) = adapters::local(account.clone(), Arc::clone(&chat.hub));
+        lock(&chat.adapters).insert(account.clone(), adapter);
+        ctx.link(Link::Connected);
+        ctx.conversation(&ConversationRow::new("c1", ConversationKind::Channel, "General")).unwrap();
+        {
+            let mut store = chat.hub.store();
+            store.ingest(&conversation, &Message::plain("m1", "Ada", "hello", 10, false), false).unwrap();
+        }
+
+        let seq = chat.hub.seq();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_worker = Arc::clone(&seen);
+        let hub_worker = Arc::clone(&chat.hub);
+        let thread_ctx = ctx.clone();
+        let worker = std::thread::spawn(move || {
+            serve_commands(
+                &thread_ctx,
+                rx,
+                Duration::ZERO,
+                move |_| {
+                    let (_, _, changes) = hub_worker.wait(seq, Duration::ZERO);
+                    *lock(&seen_worker) = changes;
+                    true
+                },
+                |_| {},
+            );
+        });
+
+        let answer = chat.handle(Request::Messages { conversation: conversation.clone(), page: Page::Newest, limit: 10 });
+        assert!(matches!(answer, Response::Messages { .. }), "{answer:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            let (_, _, changes) = chat.hub.wait(seq, Duration::from_millis(20));
+            if let Some(change) = changes.into_iter().find(|change| {
+                matches!(
+                    change,
+                    Change::History { check: HistoryCheck::Current | HistoryCheck::Failed, .. }
+                )
+            }) {
+                break change;
+            }
+            assert!(Instant::now() < deadline, "no history check outcome arrived");
+        };
+        assert_eq!(outcome, Change::History { conversation: conversation.clone(), check: HistoryCheck::Current });
+        let first = lock(&seen).clone();
+        assert!(
+            first.iter().any(|change| *change == Change::History { conversation: conversation.clone(), check: HistoryCheck::Checking }),
+            "checking was emitted before the outcome: {first:?}"
+        );
+        drop(lock(&chat.adapters).remove(&account));
+        worker.join().unwrap();
     }
 }

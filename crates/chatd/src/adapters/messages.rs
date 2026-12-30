@@ -949,6 +949,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
                     if let Some(account) = account() {
                         backfill(&account, id);
                     }
+                    true
                 },
                 |command| match (account(), command) {
                     (Some(account), command) => serve(&account, command),

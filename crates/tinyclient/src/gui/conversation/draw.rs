@@ -14,7 +14,7 @@ use super::text::{Look, Rich, TextEvent};
 use super::tokens::{self, Metrics, MEASURE};
 use super::{edited_tip, Pane, PaneEvent, Selection, Then};
 use crate::gui::anim::{self, Play};
-use crate::gui::components::{button, glyph, sensitive_cover, tint_of, tip, Avatar, ButtonKind, Shape};
+use crate::gui::components::{button, glyph, sensitive_cover, spoken, tint_of, tip, Avatar, ButtonKind, Shape};
 use crate::gui::phone::{swipe, tokens as tokens_phone};
 use crate::gui::theme::{self, Type};
 use crate::gui::time;
@@ -1166,6 +1166,55 @@ impl Pane {
                             this.history_miss = None;
                             this.load(page.clone(), purpose.clone(), cx);
                         })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A failed or unanswered check for new messages, in flow under the message list so it
+    /// shrinks the list instead of covering its newest row. Never shown beside `history_miss`
+    /// or `older_failed`, which the render's surface already gives precedence.
+    pub(super) fn history_check_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let words = super::busy::CHECK_FAILED.to_owned();
+        Some(
+            div()
+                .id("history-check-row")
+                .flex_none()
+                .w_full()
+                .px(px(theme::PANE_PAD))
+                .pb(px(6.))
+                .flex()
+                .child(
+                    div()
+                        .id("history-check")
+                        .max_w_full()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(theme::R_CONTROL))
+                        .bg(theme::overlay())
+                        .border_1()
+                        .border_color(theme::border())
+                        .shadow(theme::shadow_popover())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            spoken(gpui::Role::Status, words.clone())
+                                .min_w_0()
+                                .type_small()
+                                .text_color(theme::text())
+                                .child(words),
+                        )
+                        .child(
+                            tokens_phone::reach(div().id("history-check-retry"), 14.)
+                                .flex_none()
+                                .type_small()
+                                .text_color(theme::accent_text())
+                                .cursor_pointer()
+                                .child("Retry")
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_history_check(cx))),
+                        ),
                 )
                 .into_any_element(),
         )

@@ -1790,8 +1790,19 @@ impl Discord {
         stretches.is_some_and(|stretches| stretches.iter().any(|(from, to)| *from <= after && after < *to))
     }
 
-    /// One page of a conversation's history into the store.
-    fn page(&self, conversation: &Conversation, stretch: Stretch) -> Result<(), Failure> {
+    /// One page of a conversation's history into the store. True when it was read (the forum
+    /// and empty-page cases included); a failure is logged and false.
+    fn page(&self, conversation: &Conversation, stretch: Stretch) -> bool {
+        match self.page_result(conversation, stretch) {
+            Ok(()) => true,
+            Err(Failure::SignedOut(why) | Failure::Dropped(why)) => {
+                self.log("history", why);
+                false
+            }
+        }
+    }
+
+    fn page_result(&self, conversation: &Conversation, stretch: Stretch) -> Result<(), Failure> {
         let channel = &conversation.key.id;
         let query = match stretch {
             Stretch::Newest => format!("limit={PAGE}"),
@@ -1860,33 +1871,31 @@ impl Discord {
         }
     }
 
-    fn backfill(&self, channel: &str) {
+    fn backfill(&self, channel: &str) -> bool {
         // The shell asked for this channel. Live messages are kept from here, including the
         // ones that arrive while the history page is still empty.
         crate::hub::lock(&self.state).opened.insert(channel.to_owned());
         // Warming is nobody's click, so it does not run at a machine's pace.
         if crate::hub::lock(&self.state).warming.remove(channel) {
             if self.ctx.pause(jitter(400, 2500)) {
-                return;
+                return false;
             }
         } else {
             self.asked();
         }
         let conversation = match self.ctx.known(channel) {
             Ok(Some(conversation)) => conversation,
-            _ => return,
+            _ => return false,
         };
         // A forum's posts are its threads; it has no messages of its own.
         if conversation.kind == ConversationKind::Forum {
-            return;
+            return true;
         }
-        self.fetch(&conversation, Stretch::Newest);
+        self.fetch(&conversation, Stretch::Newest)
     }
 
-    fn fetch(&self, conversation: &Conversation, stretch: Stretch) {
-        if let Err(Failure::SignedOut(why) | Failure::Dropped(why)) = self.page(conversation, stretch) {
-            self.log("history", why);
-        }
+    fn fetch(&self, conversation: &Conversation, stretch: Stretch) -> bool {
+        self.page(conversation, stretch)
     }
 
     /// Resolves `emoji` to the path segment Discord expects (either the unicode emoji,
@@ -4143,7 +4152,9 @@ impl Discord {
         }
         match command {
             // `serve_commands` keeps these two for itself.
-            Command::Backfill(id) => self.backfill(&id),
+            Command::Backfill(id) => {
+                self.backfill(&id);
+            }
             Command::Warm(id) => {
                 self.backfill(&id);
                 self.ctx.shrink_memory();

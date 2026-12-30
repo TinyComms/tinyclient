@@ -238,7 +238,8 @@ impl Dirty {
             | Change::InteractionModal { .. }
             | Change::InteractionFailed { .. }
             | Change::Stories { .. }
-            | Change::LiveLocations { .. } => {}
+            | Change::LiveLocations { .. }
+            | Change::History { .. } => {}
             Change::Folders { .. } => self.spaces = true,
         }
     }

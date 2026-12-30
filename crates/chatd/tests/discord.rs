@@ -8,7 +8,7 @@ mod test_mediad;
 use base64::Engine;
 use protocol::{
     read_frame, write_frame, AccountKey, AutomodAction, AutomodRule, AutomodTrigger, Call, CallState, CallSupport,
-    Change, Conversation, ConversationKind, ErrorCode, Key, Link, MediaKind, MentionKind, Message, MessageKind,
+    Change, Conversation, ConversationKind, ErrorCode, HistoryCheck, Key, Link, MediaKind, MentionKind, Message, MessageKind,
     MediaRequest, Network, Occupants, Page, Person, Presence, ReactionSet, EmojiScope, RelateAction, Relation, Request, Response, StageVoiceAction,
     SendState, SpaceSafety, Style, Watching,
 };
@@ -46,6 +46,7 @@ fn process_memory_kb(pid: u32) -> u64 {
 }
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -180,8 +181,33 @@ enum Control {
     Close(u16),
 }
 
+/// Holds one API path's answer until the test has observed what came before it.
+struct Gate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new() })
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.cv.wait(open).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
 struct Shared {
     requests: Mutex<Vec<Seen>>,
+    gate: Mutex<Option<(String, Arc<Gate>)>>,
     /// Fetches of our own picture, kept out of `requests`: chatd gets the rail's picture on its
     /// own clock, which no test can time.
     own_pictures: AtomicUsize,
@@ -1001,6 +1027,10 @@ fn serve_http(shared: Arc<Shared>, stream: TcpStream) {
             }
             continue;
         }
+        let gate = shared.gate.lock().unwrap().as_ref().filter(|(path, _)| *path == bare).map(|(_, gate)| gate.clone());
+        if let Some(gate) = gate {
+            gate.wait();
+        }
         let stalled = shared.stall.lock().unwrap().clone().filter(|(path, _)| *path == bare);
         if let Some((_, takes)) = stalled {
             sleep(takes);
@@ -1170,6 +1200,7 @@ impl World {
         let (control, controlled) = channel();
         let shared = Arc::new(Shared {
             requests: Mutex::new(Vec::new()),
+            gate: Mutex::new(None),
             own_pictures: AtomicUsize::new(0),
             frames: Mutex::new(Vec::new()),
             control: Mutex::new(control),
@@ -13957,4 +13988,62 @@ fn watching_two_go_live_streams_keeps_both_active_and_unwatching_one_preserves_t
         json!({"stream_key": "guild:4000:4201:2006", "viewer_ids": ["1000"], "paused": true}),
     );
     wait("remaining stream 2006 still tracked", || call().filter(|c| c.stream_paused));
+}
+
+fn history_seq(world: &World) -> u64 {
+    match world.ask(Request::Status) {
+        Response::Status { seq, .. } => seq,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn wait_history_check(world: &World, since: &mut u64, conversation: &Key, want: HistoryCheck) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match world.ask(Request::Wait { since: *since }) {
+            Response::Changes { seq, changes, .. } => {
+                *since = seq;
+                if changes.iter().any(|change| *change == Change::History { conversation: conversation.clone(), check: want }) {
+                    return;
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for a history check {want:?}");
+    }
+}
+
+#[test]
+fn opening_a_discord_channel_reports_checking_then_current() {
+    let world = World::start();
+    let channel = world.key("4101");
+    wait("the channel row", || {
+        matches!(world.ask(Request::Conversation { conversation: channel.clone() }), Response::Conversation { .. }).then_some(())
+    });
+    let gate = Gate::new();
+    *world.discord.gate.lock().unwrap() = Some(("/channels/4101/messages".to_owned(), gate.clone()));
+    let mut seq = history_seq(&world);
+    let answer = world.ask(Request::Messages { conversation: channel.clone(), page: Page::Newest, limit: 10 });
+    assert!(matches!(answer, Response::Messages { .. }), "{answer:?}");
+    wait_history_check(&world, &mut seq, &channel, HistoryCheck::Checking);
+    gate.release();
+    wait_history_check(&world, &mut seq, &channel, HistoryCheck::Current);
+}
+
+#[test]
+fn opening_a_discord_channel_reports_failed_when_discord_refuses_it() {
+    let world = World::start();
+    let channel = world.key("4101");
+    wait("the channel row", || {
+        matches!(world.ask(Request::Conversation { conversation: channel.clone() }), Response::Conversation { .. }).then_some(())
+    });
+    world.discord.forbidden.lock().unwrap().push("/channels/4101/messages".to_owned());
+    let gate = Gate::new();
+    *world.discord.gate.lock().unwrap() = Some(("/channels/4101/messages".to_owned(), gate.clone()));
+    let mut seq = history_seq(&world);
+    let answer = world.ask(Request::Messages { conversation: channel.clone(), page: Page::Newest, limit: 10 });
+    assert!(matches!(answer, Response::Messages { .. }), "{answer:?}");
+    wait_history_check(&world, &mut seq, &channel, HistoryCheck::Checking);
+    gate.release();
+    wait_history_check(&world, &mut seq, &channel, HistoryCheck::Failed);
 }
