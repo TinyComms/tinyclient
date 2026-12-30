@@ -356,8 +356,7 @@ pub(crate) fn prove_tiny_call_ux() -> Result<(), &'static str> {
 }
 
 /// The lab's ui-wave2-polish driver. Verifies Wave 2 invariants: desktop phone-form safe insets
-/// default to zero, Inbox stacks below 370 px so Activity + Mark all read do not clip, Lock timer
-/// (LK) and Reaction notifications (NR) use dropdown menus, and overlay z-layers stay ordered.
+/// default to zero, Lock timer (LK) and Reaction notifications (NR) use dropdown menus, and overlay z-layers stay ordered.
 pub(crate) fn prove_ui_wave2_polish() -> Result<(), &'static str> {
     if !phone::HANDHELD {
         if phone::tokens::safe_top() != 0.
@@ -367,14 +366,6 @@ pub(crate) fn prove_ui_wave2_polish() -> Result<(), &'static str> {
         {
             return Err("desktop narrow window reported nonzero simulated phone safe insets");
         }
-    }
-    let mid = sidebar::inbox_strip_fit(316., false, 1., true);
-    if !mid.stacked || !mid.mark_all {
-        return Err("desktop inbox strip did not stack at 316 px to avoid clipping Activity");
-    }
-    let wide = sidebar::inbox_strip_fit(400., false, 1., true);
-    if wide.stacked || !wide.counts || !wide.mark_all {
-        return Err("desktop inbox strip did not stay single-line at 400 px");
     }
     if !settings::pages::menu_choice("LK") || settings::pages::choice_id("LK") != Some("LK") {
         return Err("Lock timer (LK) was not converted to a dropdown menu");
@@ -543,16 +534,15 @@ pub(crate) fn prove_responsive_shell_ux() -> Result<(), &'static str> {
 }
 
 /// The lab's clean-composer-bar driver. Verifies TextInput draws no inset focus outline when
-/// typing, the composer card uses subtle `border_strong` focus without a glow halo, no default
+/// typing, the composer card draws no edge at rest, no default
 /// floating pills appear above the composer at rest, left-side actions stay consolidated behind
 /// a single button, and the Teams subject bar stays hidden until requested.
 pub(crate) fn prove_clean_composer() -> Result<(), &'static str> {
     if input::text_input_inner_focus_ring().is_some() {
         return Err("TextInput still draws an inner inset focus ring while typing");
     }
-    let (focused_border, focused_halo) = composer::card_focus_style(false, true);
-    if focused_border != theme::border_strong() || focused_halo {
-        return Err("focused composer card still draws an accent border or halo");
+    if composer::card_edge(false).alpha != 0. {
+        return Err("the composer card draws an edge with nothing waiting to be confirmed");
     }
     if composer::send_options_visible(protocol::Importance::Normal, false, false) {
         return Err("default floating pills still render above the composer at rest");

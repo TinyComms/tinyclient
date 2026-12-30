@@ -1,7 +1,7 @@
 //! Bots: application tokens an owner or an admin adds to this server. The token is shown once,
 //! when the bot is created. A listed bot has no token. Revoke ends it.
 
-use super::kit::{self, cell, table_head, table_row};
+use super::kit::{self, cell, columns, table_head, table_row};
 use super::page_head;
 use crate::client::ask;
 use crate::gui::components::{button, button_with_icon, ButtonKind};
@@ -199,9 +199,7 @@ pub(in crate::gui::tiny) fn bots(shell: &Shell, _facts: &Facts, window: &mut Win
     let Some(draft) = shell.tiny_state.settings.as_ref().map(|overlay| &overlay.bots) else {
         return div().into_any_element();
     };
-    let mut page = div().flex().flex_col().gap(px(20.)).child(page_head(
-        "Bots",
-        "An application token for this server. It is not a member. The token is shown once, when you create the bot.",
+    let mut page = div().flex().flex_col().gap(px(20.)).child(page_head("An application token for this server. It is not a member. The token is shown once, when you create the bot.",
     ));
     if let Some(token) = draft.token.clone() {
         let copied = token.clone();
@@ -260,11 +258,12 @@ pub(in crate::gui::tiny) fn bots(shell: &Shell, _facts: &Facts, window: &mut Win
             button(("tiny-bots-revoke", ix), ButtonKind::Ghost, "Revoke").on_click(cx.listener(move |this, _, _, cx| this.tiny_bot_revoke(id.clone(), cx)))
         });
         table = table.child(
-            table_row(SharedString::from(format!("tiny-bots-row-{}", bot.id)), false)
-                .when(ix + 1 == draft.rows.len(), |row| row.border_b_0())
-                .child(div().flex_1().min_w_0().truncate().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child(bot.name.clone()))
-                .child(cell(220., can, theme::text_soft()))
-                .child(div().flex_none().w(px(72.)).flex().justify_end().children(revoke)),
+            columns(
+                table_row(SharedString::from(format!("tiny-bots-row-{}", bot.id)), false).when(ix + 1 == draft.rows.len(), |row| row.border_b_0()),
+                div().flex_1().min_w_0().truncate().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child(bot.name.clone()),
+                vec![cell(220., can, theme::text_soft())],
+                Some(div().flex_none().w(px(72.)).flex().justify_end().children(revoke)),
+            ),
         );
     }
     page.child(table).into_any_element()

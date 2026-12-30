@@ -39,30 +39,37 @@ def run(data):
 
         def listed():
             shot = frame("list")
-            if shot and sum(shot.at(380, 175)) > sum(shot.at(385, 175)) + 40:
+            # The newest row's blue mention count, beside its white numeral.
+            red, _, blue = shot.at(346, 224) if shot else (0, 0, 0)
+            if blue > red + 80:
                 return shot
 
         before = ui.until(listed, 30)
-        ui.step("A scrollbar runs past the pinned row", bool(before), "list.bmp")
+        ui.step("The newest conversation is the first row", bool(before), "list.bmp")
         def choose(shot, y, text):
             x, y = shot.pixel(173, y)
             ui.powershell(window.pid, "-Action", "click", "-X", x, "-Y", y, "-TypeAfter", text)
 
-        choose(before, 174, "firstdraft")
+        choose(before, 214, "firstdraft")
 
         def selected():
             shot = frame("selected")
-            if shot and sum(shot.at(85, 175)) > sum(shot.at(385, 175)) + 35:
+            if shot and sum(shot.at(76, 214)) > sum(shot.at(378, 214)) + 35:
                 return shot
 
         after = ui.until(selected, 15)
-        ui.step("The pinned row is highlighted", bool(after), "selected.bmp")
-        # At 1000 logical pixels the default list ends at x387. The thumb
-        # is centered at x380. Its left margin must show the list background.
-        clear = all(after.at(374, y) == after.at(385, y) != after.at(380, y)
-                    for y in (172, 175, 178))
-        # The first unpinned chat in the fixture is blocked. Use #general.
-        choose(after, 352, "seconddraft")
+        ui.step("The chosen row is highlighted", bool(after), "selected.bmp")
+        # At 1000 logical pixels the list ends at x380 and the rows at x368. The pointer is over
+        # the list, so its thumb shows, centred at x374 with list background either side.
+        # The ground is a gradient, so two points of it may differ by a step.
+        def apart(x, y):
+            return max(abs(a - b) for a, b in zip(after.at(x, y), after.at(378, y)))
+
+        clear = all(apart(370, y) <= 3 and apart(76, y) > 10 for y in (211, 214, 217))
+        thumb = sum(after.at(374, 130)) > sum(after.at(378, 130)) + 40
+        ui.step("A scrollbar shows while the pointer is over the list", thumb, "selected.bmp")
+        # The rows between are a request and an account that takes no reply. Use #general.
+        choose(after, 358, "seconddraft")
         with closing(sqlite3.connect((data / "chat.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             def drafts():
                 return dict(db.execute("SELECT draft, title FROM conversation WHERE draft IN ('firstdraft','seconddraft')"))
@@ -78,7 +85,7 @@ def run(data):
             # Move focus to the message pane. Choosing the same row must give
             # focus back even though no new conversation needs to be loaded.
             ui.click(window.pid, second, (956, 214))
-            choose(second, 352, "again")
+            choose(second, 358, "again")
 
             def refocused():
                 return db.execute("SELECT count(*) FROM conversation WHERE title='general' "

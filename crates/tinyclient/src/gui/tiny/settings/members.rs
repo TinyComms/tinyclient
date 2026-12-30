@@ -4,7 +4,7 @@
 //! take a role from all of them at once, or to kick them. A row's "…" (or a right-click) opens
 //! the same person menu as anywhere else.
 
-use super::kit::{self, cell, check_box, table_head, table_row};
+use super::kit::{self, cell, check_box, column, columns, table_head, table_row};
 use super::page_head;
 use crate::gui::components::place::{anchor, placed, Layer, Place};
 use crate::gui::components::{button, glyph, icon_button, menu, menu_item_check, menu_label, tip, Avatar, ButtonKind};
@@ -124,7 +124,7 @@ pub(in crate::gui::tiny) fn members(shell: &Shell, facts: &Facts, window: &mut W
     let query = fields.member_search.read(cx).text().to_owned();
     let roles_known = community.has(TINY_FEATURE_ROLES);
     let rows = listed(community, &query, draft.role.as_deref());
-    let mut page = div().flex().flex_col().gap(px(20.)).child(page_head("Members", "Everyone on this server. Tick people to change their roles or remove them together."));
+    let mut page = div().flex().flex_col().gap(px(20.)).child(page_head("Everyone on this server. Tick people to change their roles or remove them together."));
 
     // Search, filter, and how many.
     let filter_name = draft.role.as_ref().and_then(|id| community.roles.iter().find(|role| role.id == *id)).map_or("All roles".to_owned(), |role| role.name.clone());
@@ -282,6 +282,7 @@ pub(in crate::gui::tiny) fn members(shell: &Shell, facts: &Facts, window: &mut W
             .items_center()
             .pl(px(12.))
             .child(head_check)
+            .when(crate::gui::phone::active(), |head| head.h(px(44.)).gap(px(12.)).child(crate::gui::components::section_label("Select everyone", None)))
             .child(div().flex_1().child(table_head(&[("Name", None), ("Roles", Some(150.)), ("Joined", Some(84.)), ("Last seen", Some(84.)), ("", Some(28.))]).border_b_0())),
     );
     table = table.child(div().h(px(1.)).bg(theme::hairline()));
@@ -324,9 +325,10 @@ fn row(facts: &Facts, member: &TinyMember, on: bool, now: i64, cx: &mut Context<
     // Who they sign in as, for those who manage people.
     let identity = (facts.may.see_email && !member.email.is_empty()).then(|| member.email.clone());
     let by_group = facts.may.see_email && member.joined_via.as_deref() == Some("groups");
-    let mut roles = div().flex_none().w(px(150.)).flex().flex_wrap().gap(px(4.));
+    let mut roles = column(150.).flex().flex_wrap().gap(px(4.));
     let mine = model::roles_of(community, member);
-    if mine.is_empty() {
+    let phone = crate::gui::phone::active();
+    if mine.is_empty() && !(phone && !community.roles.is_empty()) {
         roles = roles.child(div().type_small().text_color(theme::text_faint()).child(if community.roles.is_empty() { model::role_word(&member.role) } else { "—" }));
     }
     for role in mine.iter().take(2) {
@@ -340,10 +342,10 @@ fn row(facts: &Facts, member: &TinyMember, on: bool, now: i64, cx: &mut Context<
     let seen = if online { "Online".to_owned() } else { member.last_seen_at.as_deref().and_then(protocol::tiny_unix).map(|at| model::relative(now, at)).unwrap_or_else(|| "—".to_owned()) };
     let timed_out = member.timeout_until.as_deref().and_then(protocol::tiny_unix).is_some_and(|until| until > now);
     let (menu_id, right_id) = (member.user_id.clone(), member.user_id.clone());
-    table_row(SharedString::from(format!("tiny-members-row-{}", member.user_id)), on)
-        .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Person { user_id: right_id.clone(), at: event.position }, cx)))
-        .child(tick)
-        .child(
+    columns(
+        table_row(SharedString::from(format!("tiny-members-row-{}", member.user_id)), on)
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| this.tiny_open_float(Float::Person { user_id: right_id.clone(), at: event.position }, cx)))
+            .child(tick),
             div().flex_1().min_w_0().flex().items_center().gap(px(10.)).child(avatar.build()).child(
                 div()
                     .flex_1()
@@ -363,18 +365,24 @@ fn row(facts: &Facts, member: &TinyMember, on: bool, now: i64, cx: &mut Context<
                     )
                     .children(identity.map(|identity| div().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(identity))),
             ),
-        )
-        .child(roles)
-        .child(cell(84., joined, theme::text_soft()))
-        .child(cell(84., seen, if online { theme::positive() } else { theme::text_soft() }))
-        .child(icon_button(SharedString::from(format!("tiny-members-more-{}", member.user_id)), "icons/ellipsis.svg", false).tooltip(tip("More", None)).on_mouse_down(
+        [
+            Some(roles).filter(|_| !phone || !mine.is_empty() || community.roles.is_empty()),
+            Some(cell(84., if phone { format!("Joined {joined}") } else { joined }, theme::text_soft())),
+            // A phone has no empty column to fill with a dash.
+            Some(seen).filter(|seen| !phone || seen != "—").map(|seen| cell(84., seen, if online { theme::positive() } else { theme::text_soft() })),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        Some(div().flex_none().child(icon_button(SharedString::from(format!("tiny-members-more-{}", member.user_id)), "icons/ellipsis.svg", false).tooltip(tip("More", None)).on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 this.tiny_open_float(Float::Person { user_id: menu_id.clone(), at: event.position }, cx);
             }),
-        ))
-        .into_any_element()
+        ))),
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]

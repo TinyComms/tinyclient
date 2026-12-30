@@ -1374,6 +1374,28 @@ pub fn created_line(info: &ConversationInfo) -> String {
     }
 }
 
+/// "Started by ", who, ", Nov 2025", for the line under a group's name, where who is drawn apart.
+pub fn started_words(info: &ConversationInfo) -> Option<(String, String, String)> {
+    match (info.created, info.creator.trim()) {
+        (None, "") => None,
+        (Some(created), "") => Some((format!("Started {}", month_year(created)), String::new(), String::new())),
+        (created, creator) => Some(("Started by ".to_owned(), creator.to_owned(), created.map(|at| format!(", {}", month_year(at))).unwrap_or_default())),
+    }
+}
+
+/// The line under a name in a conversation's list: only what their face's dot does not say.
+/// Being online or offline is the dot's.
+pub fn member_line(person: &Person, shown: Presence, network: Network) -> String {
+    let owner = if person.title == "Owner" { "Owner" } else { "" };
+    let status = person.status.trim();
+    let said = match shown {
+        _ if !status.is_empty() => status,
+        Presence::Idle | Presence::Dnd | Presence::Busy => crate::gui::people::presence::word(shown, network),
+        _ => "",
+    };
+    [owner, said].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
 /// The tag after a conversation's name.
 pub fn conversation_tag(conversation: &Conversation, info: Option<&ConversationInfo>) -> Option<String> {
     if let Some(external) = info.map(|info| info.external.trim()).filter(|external| !external.is_empty()) {
@@ -1489,6 +1511,19 @@ mod tests {
     }
 
     const DM: Seen = Seen { native_calls: false, in_their_dm: true, direct: Some((CallSupport::Native, false)), online: true, close_direct: true, can_block: false, can_friend_nickname: false, moderate: None };
+
+    #[test]
+    fn a_members_line_says_only_what_the_dot_does_not() {
+        let mut one = person(Network::Discord, Relation::Friend);
+        (one.title, one.status) = (String::new(), String::new());
+        assert_eq!(member_line(&one, Presence::Online, Network::Discord), "");
+        assert_eq!(member_line(&one, Presence::Offline, Network::Discord), "");
+        assert_eq!(member_line(&one, Presence::Idle, Network::Discord), "Idle");
+        one.title = "Owner".into();
+        assert_eq!(member_line(&one, Presence::Online, Network::Discord), "Owner");
+        one.status = "Out with the trail cams".into();
+        assert_eq!(member_line(&one, Presence::Idle, Network::Discord), "Owner, Out with the trail cams");
+    }
 
     #[test]
     fn a_member_menu_offers_only_the_moderation_this_account_may_do() {

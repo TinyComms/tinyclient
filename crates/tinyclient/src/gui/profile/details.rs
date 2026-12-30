@@ -2,14 +2,18 @@
 //! channel) and for a Space: the person pane's frame and order, with their own head.
 
 use super::draw;
+use palette::IntoColor;
 use super::facts::{self, MembersShown, NotifyControl};
-use crate::gui::components::{button, button_with_icon, glyph, icon_button, pair, segment, segmented, tip, Avatar, ButtonKind, Shape as Plate};
+use crate::gui::components::{button, button_with_icon, glyph, icon_button, pair, segment, segmented, tint_of, tip, Avatar, ButtonKind, Shape as Plate};
 use crate::gui::people::card::Float;
 use crate::gui::people::info::{InfoPane, ManageKind, PendingMod};
 use crate::gui::people::presence::{self, Ring, Shape};
 use crate::gui::theme::{self, Type};
 use gpui::{div, prelude::*, px, Context, Div, Focusable, MouseButton, Window};
 use protocol::{CallSupport, Conversation, ConversationKind, Key, MeetingResponse, Network, Notify, Presence, Request};
+
+/// A face in the list of people.
+const FACE: f32 = 36.;
 
 /// A Telegram channel's boost level, and a confirmed Boost for a Premium account.
 fn boost_row(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>) -> Option<Div> {
@@ -272,7 +276,7 @@ fn notify_segments(pane: &InfoPane, row: &Conversation, local: bool, cx: &mut Co
 
 fn head_picture(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>) -> Div {
     let (hub, ..) = pane.parts();
-    let size = if crate::gui::phone::active() { 44. } else { 36. };
+    let size = draw::AVATAR;
     let account = row.key.account();
     let picture = hub.avatar(&account, row.avatar.as_ref(), cx);
     match row.kind {
@@ -296,14 +300,12 @@ fn head_picture(pane: &InfoPane, row: &Conversation, cx: &mut Context<InfoPane>)
             };
             div()
                 .size(px(size))
-                .rounded(px(10.))
+                .rounded(px(theme::R_SHEET))
                 .bg(theme::raised())
-                .border_1()
-                .border_color(theme::hairline())
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(glyph(icon, 20., theme::text_soft()))
+                .child(glyph(icon, 28., theme::text_soft()))
         }
     }
 }
@@ -315,8 +317,15 @@ fn open_https_link(pane: &InfoPane, url: &str, window: &mut Window, cx: &mut Con
     });
 }
 
-/// A conversation's Details.
-pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &mut Context<InfoPane>) -> Div {
+/// The colour of someone's name in what a conversation shares: theirs once they are listed, else
+/// the soft ink, as no colour is known to be theirs.
+fn ink_of(members: &[protocol::Person], name: &str) -> gpui::Rgba {
+    members.iter().find(|person| person.name == name).map_or(theme::text_soft(), |person| theme::person_ink(tint_of(&person.name)))
+}
+
+/// A conversation's Details: the picture that stays over the page while the rest scrolls, when
+/// there is one large enough, and the page.
+pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &mut Context<InfoPane>) -> (Option<Div>, Div) {
     let network = row.key.network;
     let (_, _, info, .., members) = pane.parts();
     let mut info = info.filter(|info| info.conversation.key == row.key).cloned();
@@ -332,24 +341,35 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
 
     // Keep section builders in separate frames. GPUI's chained controls have large
     // temporaries in debug builds, even for actions the active network doesn't offer.
-    let top = conversation_head(pane, row, info, link.clone(), window, cx);
-    let top = manage_conversation(top, pane, row, info, cx);
+    let hero = pane.hero().map(|path| hero(path, pane.alone, row, info, members, window));
+    let mut top = div().px(px(theme::PANE_PAD)).flex().flex_col();
+    if hero.is_none() {
+        top = top.child(plain_head(pane, row, info, cx));
+    }
+    let (buttons, more) = conversation_buttons(pane, row, link.clone(), window, cx);
+    let top = top.child(buttons);
+    let top = manage_field(top, pane, row, true, window, cx);
     let top = manage_prompts(top, pane, row, window, cx);
     let mut body = div().flex().flex_col().pb(px(theme::PANE_PAD)).child(top);
     let (sections, any) = conversation_about(pane, row, info, link.as_deref(), cx);
     let (sections, any) = conversation_members(sections, any, pane, row, info, cx);
     if any {
-        body = body.child(draw::rule().mt(px(16.))).child(sections.pt(px(4.)));
+        body = body.child(sections);
     } else if failed {
-        body = body.child(draw::rule().mt(px(16.))).child(pane.failed_of(cx));
+        body = body.child(pane.failed_of(cx));
     } else if waiting && late {
-        body = body.child(draw::rule().mt(px(16.))).child(div().px(px(theme::PANE_PAD)).pt(px(16.)).child(draw::skeleton()));
+        body = body.child(div().px(px(theme::PANE_PAD)).pt(px(16.)).child(draw::skeleton()));
+    }
+    if !waiting || late {
+        body = body.child(pane.shared_of(network, window, cx));
     }
     body = conversation_extras(body, row, info, link.as_deref(), cx);
-    if !waiting || late {
-        body = body.child(draw::rule().mt(px(16.))).child(pane.shared_of(network, window, cx).mt(px(8.)));
-    }
-    let created = info.map(facts::created_line).unwrap_or_default();
+    let settings = div().px(px(theme::PANE_PAD)).flex().flex_col().child(draw::label("Settings"));
+    let settings = conversation_settings(settings, pane, row, info, cx);
+    let settings = manage_conversation(settings, pane, row, info, cx);
+    body = body.child(manage_field(settings, pane, row, false, window, cx));
+    // A group's own line on the picture says who started it, and when.
+    let created = info.filter(|_| row.kind != ConversationKind::Group).map(facts::created_line).unwrap_or_default();
     let export_key = row.key.clone();
     let export_row = div()
         .flex()
@@ -382,89 +402,193 @@ pub fn conversation(pane: &InfoPane, row: &Conversation, window: &Window, cx: &m
                 .text_color(theme::text_faint())
                 .child("The copy is not encrypted."),
         );
-    body.child(
+    let body = body.child(
         div()
             .px(px(theme::PANE_PAD))
-            .pt(px(16.))
+            .pt(px(12.))
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .children(draw::foot_line(created))
+            .children(more)
             .children(link.filter(|_| facts::foot_opens(network)).map(|url| draw::open_in("details-open", network).on_click(move |_, _, cx| cx.open_url(&url))))
-            .child(export_row),
-    )
+            .child(export_row)
+            .children(draw::foot_line(created).map(|line| line.mt(px(4.)))),
+    );
+    (hero, body)
 }
 
-fn conversation_head(
-    pane: &InfoPane,
-    row: &Conversation,
-    info: Option<&protocol::ConversationInfo>,
-    link: Option<String>,
-    window: &Window,
-    cx: &mut Context<InfoPane>,
-) -> Div {
-    let online = pane.online_of(row.key.network);
-
-    let mark = facts::conversation_tag(row, info).map(|words| draw::tag(words, false));
-    let verified = (row.mark == Some(protocol::Mark::Verified)).then(|| glyph("icons/check.svg", 14., theme::text_soft()));
-    let name = draw::name_line(row.title.clone(), None).children(verified).children(mark);
-    let (call, more) = actions(pane, row, link, online, window, cx);
-    // "…" alone sits at the head's right; with Call it closes the action row.
-    let (more_in_head, more) = if call.is_none() { (more, None) } else { (None, more) };
+/// Who started a group and when, or where the conversation is and how many are in it.
+fn said_of(row: &Conversation, info: Option<&protocol::ConversationInfo>, members: &[protocol::Person]) -> Option<Div> {
+    let line = div().type_micro().text_color(theme::text_soft());
+    let started = info.filter(|_| row.kind == ConversationKind::Group).and_then(facts::started_words);
+    if let Some((lead, creator, after)) = started {
+        let named = gpui::HighlightStyle { color: Some(ink_of(members, &creator).into_color()), font_weight: Some(theme::SEMIBOLD), ..Default::default() };
+        let who = lead.len()..lead.len() + creator.len();
+        let words = gpui::StyledText::new(format!("{lead}{creator}{after}")).with_highlights((!creator.is_empty()).then_some((who, named)));
+        return Some(line.child(div().line_clamp(2).child(words)));
+    }
     let context = facts::conversation_line(row, info);
-    let identity = div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
-        .child(name)
-        .children((!context.is_empty()).then(|| div().type_small().text_color(theme::text_soft()).line_clamp(2).child(context)));
-    let head = div().pt(px(16.)).pb(px(4.)).flex().items_center().gap(px(10.))
-        .child(div().flex_none().child(head_picture(pane, row, cx)))
-        .child(identity)
-        .children(more_in_head);
-    let mut top = div()
-        .px(px(theme::PANE_PAD))
+    (!context.is_empty()).then(|| line.child(div().line_clamp(2).child(context)))
+}
+
+/// The conversation's name with its marks, and the line under it.
+fn identity(row: &Conversation, info: Option<&protocol::ConversationInfo>, members: &[protocol::Person]) -> Div {
+    let mark = facts::conversation_tag(row, info).map(|words| draw::tag(words, false));
+    let verified = (row.mark == Some(protocol::Mark::Verified)).then(|| div().flex_none().child(glyph("icons/check.svg", 14., theme::text_soft())));
+    let name = div()
         .flex()
-        .flex_col()
-        .child(head);
-    if online && crate::gui::sidebar::discord_voice_editor(row) {
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .min_w_0()
+                .line_clamp(2)
+                .text_size(theme::sized(18.))
+                .line_height(theme::sized(23.))
+                .font_weight(theme::SEMIBOLD)
+                .child(row.title.clone()),
+        )
+        .children(verified)
+        .children(mark);
+    div().flex().flex_col().gap(px(1.)).child(name).children(said_of(row, info, members))
+}
+
+/// The picture across the top of the sheet, running into the page at its foot, with the name on
+/// it. The window's own buttons and the pane's close lie over its top.
+fn hero(path: std::path::PathBuf, alone: bool, row: &Conversation, info: Option<&protocol::ConversationInfo>, members: &[protocol::Person], window: &Window) -> Div {
+    // GPUI clips to rectangles, so all that touches the sheet's corners is rounded by itself: the
+    // right one, and the left one where the conversation is not beside it.
+    let corner = px(if crate::gui::phone::active() { 0. } else { theme::R_SHEET });
+    let left = if alone { corner } else { px(0.) };
+    // A short window keeps most of its height for the page.
+    let high = (window.viewport_size().height * 0.26).clamp(px(140.), px(212.)) + px(crate::gui::phone::tokens::safe_top());
+    let ground = theme::pane();
+    let clear = gpui::Rgba { alpha: 0., ..ground };
+    let shade = gpui::Rgba { alpha: 0.96, ..ground };
+    let gradient = |from, to, stop| gpui::linear_gradient(180., gpui::linear_color_stop(from, 0.), gpui::linear_color_stop(to, stop));
+    div()
+        .relative()
+        .flex_none()
+        .w_full()
+        .h(high)
+        .child(gpui::img(path).absolute().inset_0().size_full().object_fit(gpui::ObjectFit::Cover).rounded_tl(left).rounded_tr(corner))
+        .child(div().absolute().top_0().left_0().right_0().h(px(110.)).rounded_tl(left).rounded_tr(corner).bg(gradient(shade, clear, 1.)))
+        .child(div().absolute().bottom_0().left_0().right_0().h(px(120.)).bg(gradient(clear, ground, 0.92)))
+        .child(identity(row, info, members).absolute().bottom_0().left(px(theme::PANE_PAD)).right(px(theme::PANE_PAD)))
+}
+
+/// The head where there is no picture, or one too small to stretch: a face and the name.
+fn plain_head(pane: &InfoPane, row: &Conversation, info: Option<&protocol::ConversationInfo>, cx: &mut Context<InfoPane>) -> Div {
+    let picture = head_picture(pane, row, cx);
+    let (.., members) = pane.parts();
+    div()
+        .pt(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(div().flex_none().child(picture))
+        .child(identity(row, info, members).flex_1().min_w_0())
+}
+
+/// One of the buttons under the head: they share the row equally.
+fn wide_button(id: &'static str, icon: &'static str, words: impl Into<gpui::SharedString>) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .flex_1()
+        .min_w_0()
+        .h(px(if crate::gui::phone::active() { 44. } else { 34. }))
+        .px(px(8.))
+        .rounded(px(theme::R_FLOAT))
+        .bg(theme::raised())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .type_ui()
+        .font_weight(theme::SEMIBOLD)
+        .cursor_pointer()
+        .tab_index(0)
+        .hover(|button| button.bg(theme::over(theme::hover(), theme::raised())))
+        .active(|button| button.bg(theme::over(theme::pressed(), theme::raised())))
+        .focus_visible(|button| button.shadow(theme::focus_ring()))
+        .child(glyph(icon, 16., theme::text()))
+        .child(div().min_w_0().truncate().child(words.into()))
+}
+
+/// Mute, then Add and Call where the conversation has them. The menu is a button of its own only
+/// when it would leave Mute alone; otherwise its row for the foot comes back.
+fn conversation_buttons(pane: &InfoPane, row: &Conversation, link: Option<String>, window: &Window, cx: &mut Context<InfoPane>) -> (Div, Option<gpui::Stateful<Div>>) {
+    let local = matches!(facts::notify_control(row), NotifyControl::LocalSwitch | NotifyControl::LocalSegmented);
+    let notify = if local { local_notify_shown(row) } else { pane.notify_shown(row) };
+    let (muted, key) = (notify == Notify::Nothing, row.key.clone());
+    let (icon, words) = if muted { ("icons/bell-off.svg", "Unmute") } else { ("icons/bell.svg", "Mute") };
+    let mute = wide_button("details-mute", icon, words).on_click(cx.listener(move |pane, _, _, cx| {
+        let to = if muted { Notify::All } else { Notify::Nothing };
+        if local {
+            set_local_notify(&key, to, cx);
+            cx.notify();
+        } else {
+            pane.notify_to(key.clone(), to, cx);
+        }
+    }));
+    let add = facts::can_add_members(row).then(|| {
+        let key = row.key.clone();
+        wide_button("details-add-members", "icons/user-plus.svg", "Add").on_click(cx.listener(move |pane, _, window, cx| {
+            // A Tiny group picks people by name, not by id.
+            if key.network == Network::Tiny {
+                let key = key.clone();
+                let _ = pane.shell_weak().update(cx, |shell, cx| {
+                    let row = shell.held_rows().find(|row| row.key == key).cloned();
+                    if let Some(row) = row {
+                        shell.open_add_people(&row, window, cx);
+                    }
+                });
+                return;
+            }
+            pane.start_manage(key.clone(), ManageKind::AddMembers, "", "Person IDs (comma-separated)", cx);
+        }))
+    });
+    let call = call_button(pane, row, pane.online_of(row.key.network), window, cx);
+    let alone = add.is_none() && call.is_none();
+    let menu = !facts::conversation_menu(row, link.as_deref(), false).is_empty();
+    let more = menu.then(|| {
+        let more = if alone {
+            wide_button("details-more", "icons/ellipsis.svg", "More")
+        } else {
+            draw::foot_action("details-more", "icons/ellipsis.svg", "More actions")
+        };
+        let (row, shell) = (row.clone(), pane.shell_weak());
+        more.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            let float = Float::Conversation { conversation: row.clone(), link: link.clone(), alt: window.modifiers().alt };
+            let _ = shell.update(cx, |shell, cx| shell.open_float(float, event.position, cx));
+        })
+    });
+    let (beside, foot) = if alone { (more, None) } else { (None, more) };
+    (div().mt(px(14.)).flex().gap(px(8.)).child(mute).children(add).children(call).children(beside), foot)
+}
+
+/// What can be set for a conversation: voice, notifications, its sound, and what its network adds.
+fn conversation_settings(mut top: Div, pane: &InfoPane, row: &Conversation, info: Option<&protocol::ConversationInfo>, cx: &mut Context<InfoPane>) -> Div {
+    if pane.online_of(row.key.network) && crate::gui::sidebar::discord_voice_editor(row) {
         let target = row.key.clone();
-        top = top.child(
-            div().mt(px(12.)).flex().justify_between().items_center()
-                .child(div().type_small().text_color(theme::text_soft()).child("Voice"))
-                .child(button_with_icon("details-discord-voice", ButtonKind::Secondary, "icons/settings.svg", "Voice settings")
-                    .on_click(cx.listener(move |pane, _, _, cx| {
-                        pane.shell_do(cx, |shell, cx| shell.open_discord_voice_settings(target.clone(), false, cx));
-                    }))),
-        );
+        top = top.child(draw::setting_row(
+            "Voice",
+            button_with_icon("details-discord-voice", ButtonKind::Secondary, "icons/settings.svg", "Voice settings")
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    pane.shell_do(cx, |shell, cx| shell.open_discord_voice_settings(target.clone(), false, cx));
+                })),
+        ));
     }
-    if let Some(call) = call {
-        top = top.child(div().mt(px(16.)).flex().items_center().gap(px(8.)).child(call).children(more));
-    }
+    // On or off is the Mute button's; the row is for a network with more to choose from.
     let control = facts::notify_control(row);
     let local = matches!(control, NotifyControl::LocalSwitch | NotifyControl::LocalSegmented);
-    let notify = if local { local_notify_shown(row) } else { pane.notify_shown(row) };
-    let key = row.key.clone();
-    top = top.child(
-        draw::notifications_row(match control {
-            NotifyControl::Switch => draw::switch("details-switch", notify != Notify::Nothing)
-                .on_click(cx.listener(move |pane, _, _, cx| {
-                    let to = if notify == Notify::Nothing { Notify::All } else { Notify::Nothing };
-                    pane.notify_to(key.clone(), to, cx)
-                }))
-                .into_any_element(),
-            NotifyControl::LocalSwitch => draw::switch("details-switch", notify != Notify::Nothing)
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    let to = if notify == Notify::Nothing { Notify::All } else { Notify::Nothing };
-                    set_local_notify(&key, to, cx);
-                    cx.notify();
-                }))
-                .into_any_element(),
-            NotifyControl::Segmented => notify_segments(pane, row, false, cx).into_any_element(),
-            NotifyControl::LocalSegmented => notify_segments(pane, row, true, cx).into_any_element(),
-        })
-        .mt(px(12.)),
-    );
+    if matches!(control, NotifyControl::Segmented | NotifyControl::LocalSegmented) {
+        top = top.child(draw::notifications_row(notify_segments(pane, row, local, cx)));
+    }
     top = top.child(sound_row(pane, row, cx).mt(px(4.)));
     if local {
-        top = top.child(div().mt(px(2.)).type_small().text_color(theme::text_faint()).child("Kept on this device."));
+        top = top.child(div().mt(px(2.)).type_small().text_color(theme::text_faint()).child("Mute and sound are kept on this device."));
     }
     if let Some(boosts) = boost_row(pane, row, cx) {
         top = top.child(boosts.mt(px(8.)));
@@ -479,7 +603,6 @@ fn manage_conversation(mut top: Div, pane: &InfoPane, row: &Conversation, info: 
     let network = row.key.network;
     let show_manage = facts::can_rename(row)
         || facts::can_edit_topic(row)
-        || facts::can_add_members(row)
         || facts::can_edit_picture(row)
         || facts::can_manage_settings(row)
         || facts::can_view_admin_log(row)
@@ -547,29 +670,6 @@ fn manage_conversation(mut top: Div, pane: &InfoPane, row: &Conversation, info: 
                     .type_small()
                     .on_click(cx.listener(move |pane, _, _, cx| {
                         pane.start_manage(desc_key.clone(), ManageKind::Description, &current_desc, "Channel description", cx);
-                    })),
-            );
-        }
-        if facts::can_add_members(row) {
-            let key = row.key.clone();
-            manage_bar = manage_bar.child(
-                button("details-add-members", ButtonKind::Secondary, "Add people…")
-                    .h(px(26.))
-                    .px(px(8.))
-                    .type_small()
-                    .on_click(cx.listener(move |pane, _, window, cx| {
-                        // A Tiny group picks people by name, not by id.
-                        if key.network == Network::Tiny {
-                            let key = key.clone();
-                            let _ = pane.shell_weak().update(cx, |shell, cx| {
-                                let row = shell.held_rows().find(|row| row.key == key).cloned();
-                                if let Some(row) = row {
-                                    shell.open_add_people(&row, window, cx);
-                                }
-                            });
-                            return;
-                        }
-                        pane.start_manage(key.clone(), ManageKind::AddMembers, "", "Person IDs (comma-separated)", cx);
                     })),
             );
         }
@@ -766,10 +866,11 @@ fn manage_conversation(mut top: Div, pane: &InfoPane, row: &Conversation, info: 
     top
 }
 
-fn manage_prompts(mut top: Div, pane: &InfoPane, row: &Conversation, window: &Window, cx: &mut Context<InfoPane>) -> Div {
-    let network = row.key.network;
+/// The field a button opened: the people to add, under the buttons at the top (`adding`), or
+/// the name or topic, under the ones that change it.
+fn manage_field(mut top: Div, pane: &InfoPane, row: &Conversation, adding: bool, window: &Window, cx: &mut Context<InfoPane>) -> Div {
     if let Some((mkey, mkind, input)) = pane.managing() {
-        if mkey == &row.key {
+        if mkey == &row.key && (*mkind == ManageKind::AddMembers) == adding {
             let discord_friends_hint = *mkind == ManageKind::AddMembers && row.key.network == Network::Discord;
             let show_history = *mkind == ManageKind::AddMembers
                 && row.key.network == Network::Teams
@@ -827,6 +928,11 @@ fn manage_prompts(mut top: Div, pane: &InfoPane, row: &Conversation, window: &Wi
             );
         }
     }
+    top
+}
+
+fn manage_prompts(mut top: Div, pane: &InfoPane, row: &Conversation, window: &Window, cx: &mut Context<InfoPane>) -> Div {
+    let network = row.key.network;
     if let Some((rkey, _, person_name)) = pane.pending_remove() {
         if rkey == &row.key {
             let prompt = facts::remove_member_confirm_text(person_name, &row.title);
@@ -924,7 +1030,7 @@ fn conversation_about(
     let about = info.map(|info| info.description.trim().to_owned()).filter(|about| !about.is_empty()).unwrap_or_else(|| row.topic.trim().to_owned());
     if !about.is_empty() {
         any = true;
-        sections = sections.child(draw::label("About", true)).child(div().type_ui().line_clamp(6).child(about));
+        sections = sections.child(draw::label("About")).child(div().type_ui().line_clamp(6).child(about));
     }
     if network == Network::Telegram && row.kind != ConversationKind::Direct {
         // The chat's own link and the ones this account made: each to copy, and to revoke where
@@ -934,9 +1040,8 @@ fn conversation_about(
         let made = facts::invite_links(own, pane.invites_for(&row.key).unwrap_or_default());
         let (can_invite, admin) = (facts::can_create_invite(&row), facts::can_revoke_chat_link(&row));
         if !made.is_empty() || can_invite {
-            let first = !any;
             any = true;
-            sections = sections.child(draw::label("Invite link", first));
+            sections = sections.child(draw::label("Invite link"));
             // The chat's own link leads the list when it is an invite link.
             let leads = protocol::link::telegram_invite_hash(own).is_some();
             for (ix, url) in made.iter().enumerate() {
@@ -966,8 +1071,8 @@ fn conversation_about(
             sections = sections.child(
                 div()
                     .id("details-requests")
-                    .h(px(theme::ROW_ONE))
-                    .mt(px(if first { 0. } else { 8. }))
+                    .h(px(theme::row_one()))
+                    .mt(px(if first { 12. } else { 8. }))
                     .mx(px(-8.))
                     .px(px(8.))
                     .rounded(px(theme::R_CONTROL))
@@ -1020,7 +1125,7 @@ fn conversation_members(
                 .map(|a| a.me.as_str())
                 .unwrap_or("");
             if !members.is_empty() {
-                sections = sections.child(draw::label("Members", !any));
+                sections = sections.child(draw::label("People"));
                 any = true;
                 let ring = Ring::on(theme::pane());
                 let mods = facts::member_mod_actions(row);
@@ -1029,13 +1134,14 @@ fn conversation_members(
                         Presence::Unknown => person.presence,
                         known => known,
                     };
-                    let owner = if person.title == "Owner" { "Owner" } else { "" };
-                    let said = [owner, presence::word(shown, network)].into_iter().filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" · ");
+                    let said = facts::member_line(person, shown, network);
                     let avatar = hub.person_picture(person, cx);
-                    let face = Avatar::new(&person.key, &person.name, 24.).image_at(avatar).build();
-                    let face = face.children(Shape::of(shown).and_then(|shape| presence::dot(shape, 24., &ring)));
+                    let face = Avatar::new(&person.key, &person.name, FACE).image_at(avatar).build();
+                    let face = face.children(Shape::of(shown).and_then(|shape| presence::dot(shape, FACE, &ring)));
                     let key = person.key.clone();
                     let is_self = !me_id.is_empty() && person.key.id == me_id;
+                    // As in the conversation: everyone's name in their colour but our own.
+                    let ink = if is_self { theme::text() } else { theme::person_ink(tint_of(&person.name)) };
                     let can_remove = facts::can_remove_members(row) && !is_self;
                     let can_transfer = can_remove && row.key.network == Network::Discord && person.title != "Owner";
                     let signal = row.key.network == Network::Signal;
@@ -1044,130 +1150,159 @@ fn conversation_members(
                     let remove_name = person.name.clone();
                     let owner_conv = row.key.clone();
                     let owner_id = person.key.id.clone();
+                    let asking = signal && can_remove && person.status == "Requested to join";
+                    let any_act = can_transfer || can_remove || mods.ban || mods.promote || mods.transfer;
+                    let acts = any_act.then(|| {
+                        // What may be done to someone waits for the pointer, over the row's end; a
+                        // finger has none, and a person asking to join is waiting for the answer.
+                        let shown = asking || crate::gui::phone::active();
+                        div()
+                            .flex()
+                            .items_center()
+                            .when(shown, |acts| acts.flex_wrap())
+                            .when(!shown, |acts| {
+                                acts.absolute()
+                                    .right(px(4.))
+                                    .top_0()
+                                    .bottom_0()
+                                    // The row's own hover fill, solid: a long name ends under it.
+                                    .bg(theme::over(theme::hover(), theme::pane()))
+                                    .invisible()
+                                    .group_hover(format!("details-member-{ix}"), |acts| acts.visible())
+                            })
+                    .when(can_transfer, |item| {
+                        item.child(
+                            button(("details-member-owner", ix), ButtonKind::Ghost, "Make owner")
+                                .h(px(22.))
+                                .px(px(6.))
+                                .type_micro()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                    pane.transfer_owner(owner_conv.clone(), owner_id.clone(), cx);
+                                })),
+                        )
+                    })
+                    .when(can_remove, |item| {
+                        item.child(
+                            icon_button(("details-member-remove", ix), "icons/x.svg", false)
+                                .tooltip(tip("Remove from group", None))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                    pane.ask_remove_member(remove_conv.clone(), remove_id.clone(), remove_name.clone(), cx);
+                                })),
+                        )
+                    })
+                    .when(mods.ban && person.title != "Owner", |item| {
+                        let conv = row.key.clone();
+                        let id = person.key.id.clone();
+                        let name = person.name.clone();
+                        item.child(
+                            button(("details-member-ban", ix), ButtonKind::Ghost, "Ban")
+                                .h(px(22.))
+                                .px(px(6.))
+                                .type_small()
+                                .tooltip(tip("Ban from group", None))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                    pane.ask_ban_member(conv.clone(), id.clone(), name.clone(), cx);
+                                })),
+                        )
+                    })
+                    // Signal has one admin role and no title, so both ways are one click,
+                    // and a person asking to join is let in or turned away.
+                    .when(signal && mods.promote && !is_self && (person.status.is_empty() || person.status == "Admin"), |item| {
+                        let admin = person.status == "Admin";
+                        let conv = row.key.clone();
+                        let id = person.key.id.clone();
+                        item.child(
+                            button(("details-member-role", ix), ButtonKind::Ghost, if admin { "Remove admin" } else { "Make admin" })
+                                .h(px(22.))
+                                .px(px(6.))
+                                .type_small()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                    let rights = protocol::AdminRights { add_admins: !admin, ..protocol::AdminRights::default() };
+                                    pane.manage_now(Request::SetAdmin { conversation: conv.clone(), person: id.clone(), rights }, cx);
+                                })),
+                        )
+                    })
+                    .when(signal && can_remove && person.status == "Requested to join", |item| {
+                        let mut item = item;
+                        for (approved, label) in [(true, "Approve"), (false, "Deny")] {
+                            let conv = row.key.clone();
+                            let id = person.key.id.clone();
+                            item = item.child(
+                                button((if approved { "details-member-approve" } else { "details-member-deny" }, ix), ButtonKind::Ghost, label)
+                                    .h(px(22.))
+                                    .px(px(6.))
+                                    .type_small()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |pane, _, _, cx| {
+                                        pane.manage_now(facts::join_request_answer(&conv, &id, approved), cx);
+                                    })),
+                            );
+                        }
+                        item
+                    })
+                    .when(!signal && mods.promote && person.title != "Owner", |item| {
+                        let conv = row.key.clone();
+                        let id = person.key.id.clone();
+                        let name = person.name.clone();
+                        item.child(
+                            button(("details-member-admin", ix), ButtonKind::Ghost, "Admin")
+                                .h(px(22.))
+                                .px(px(6.))
+                                .type_small()
+                                .tooltip(tip("Make admin", None))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                    pane.ask_promote_admin(conv.clone(), id.clone(), name.clone(), cx);
+                                })),
+                        )
+                    })
+                    .when(mods.transfer && person.title != "Owner", |item| {
+                        let conv = row.key.clone();
+                        let id = person.key.id.clone();
+                        let name = person.name.clone();
+                        item.child(
+                            button(("details-member-owner", ix), ButtonKind::Ghost, "Owner")
+                                .h(px(22.))
+                                .px(px(6.))
+                                .type_small()
+                                .tooltip(tip("Transfer ownership", None))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                    pane.ask_transfer_owner(conv.clone(), id.clone(), name.clone(), cx);
+                                })),
+                        )
+                    })
+                    });
                     sections = sections.child(
                         div()
                             .id(("details-member", ix))
-                            .min_h(px(theme::ROW_MID))
+                            .relative()
+                            .group(format!("details-member-{ix}"))
+                            .min_h(px(48.))
                             .py(px(4.))
                             .mx(px(-8.))
                             .px(px(8.))
                             .rounded(px(theme::R_CONTROL))
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_x(px(8.))
-                            .gap_y(px(4.))
+                            .gap(px(12.))
                             .cursor_pointer()
                             .hover(|row| row.bg(theme::hover()))
                             .child(face)
-                            .child(div().flex_1().min_w(px(90.)).truncate().type_ui().child(person.name.clone()))
-                            .children((!said.is_empty()).then(|| div().flex_none().type_small().text_color(theme::text_faint()).child(said)))
-                            .when(can_transfer, |item| {
-                                item.child(
-                                    button(("details-member-owner", ix), ButtonKind::Ghost, "Make owner")
-                                        .h(px(22.))
-                                        .px(px(6.))
-                                        .type_micro()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |pane, _, _, cx| {
-                                            pane.transfer_owner(owner_conv.clone(), owner_id.clone(), cx);
-                                        })),
-                                )
-                            })
-                            .when(can_remove, |item| {
-                                item.child(
-                                    icon_button(("details-member-remove", ix), "icons/x.svg", false)
-                                        .tooltip(tip("Remove from group", None))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |pane, _, _, cx| {
-                                            pane.ask_remove_member(remove_conv.clone(), remove_id.clone(), remove_name.clone(), cx);
-                                        })),
-                                )
-                            })
-                            .when(mods.ban && person.title != "Owner", |item| {
-                                let conv = row.key.clone();
-                                let id = person.key.id.clone();
-                                let name = person.name.clone();
-                                item.child(
-                                    button(("details-member-ban", ix), ButtonKind::Ghost, "Ban")
-                                        .h(px(22.))
-                                        .px(px(6.))
-                                        .type_small()
-                                        .tooltip(tip("Ban from group", None))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |pane, _, _, cx| {
-                                            pane.ask_ban_member(conv.clone(), id.clone(), name.clone(), cx);
-                                        })),
-                                )
-                            })
-                            // Signal has one admin role and no title, so both ways are one click,
-                            // and a person asking to join is let in or turned away.
-                            .when(signal && mods.promote && !is_self && (person.status.is_empty() || person.status == "Admin"), |item| {
-                                let admin = person.status == "Admin";
-                                let conv = row.key.clone();
-                                let id = person.key.id.clone();
-                                item.child(
-                                    button(("details-member-role", ix), ButtonKind::Ghost, if admin { "Remove admin" } else { "Make admin" })
-                                        .h(px(22.))
-                                        .px(px(6.))
-                                        .type_small()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |pane, _, _, cx| {
-                                            let rights = protocol::AdminRights { add_admins: !admin, ..protocol::AdminRights::default() };
-                                            pane.manage_now(Request::SetAdmin { conversation: conv.clone(), person: id.clone(), rights }, cx);
-                                        })),
-                                )
-                            })
-                            .when(signal && can_remove && person.status == "Requested to join", |item| {
-                                let mut item = item;
-                                for (approved, label) in [(true, "Approve"), (false, "Deny")] {
-                                    let conv = row.key.clone();
-                                    let id = person.key.id.clone();
-                                    item = item.child(
-                                        button((if approved { "details-member-approve" } else { "details-member-deny" }, ix), ButtonKind::Ghost, label)
-                                            .h(px(22.))
-                                            .px(px(6.))
-                                            .type_small()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .on_click(cx.listener(move |pane, _, _, cx| {
-                                                pane.manage_now(facts::join_request_answer(&conv, &id, approved), cx);
-                                            })),
-                                    );
-                                }
-                                item
-                            })
-                            .when(!signal && mods.promote && person.title != "Owner", |item| {
-                                let conv = row.key.clone();
-                                let id = person.key.id.clone();
-                                let name = person.name.clone();
-                                item.child(
-                                    button(("details-member-admin", ix), ButtonKind::Ghost, "Admin")
-                                        .h(px(22.))
-                                        .px(px(6.))
-                                        .type_small()
-                                        .tooltip(tip("Make admin", None))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |pane, _, _, cx| {
-                                            pane.ask_promote_admin(conv.clone(), id.clone(), name.clone(), cx);
-                                        })),
-                                )
-                            })
-                            .when(mods.transfer && person.title != "Owner", |item| {
-                                let conv = row.key.clone();
-                                let id = person.key.id.clone();
-                                let name = person.name.clone();
-                                item.child(
-                                    button(("details-member-owner", ix), ButtonKind::Ghost, "Owner")
-                                        .h(px(22.))
-                                        .px(px(6.))
-                                        .type_small()
-                                        .tooltip(tip("Transfer ownership", None))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |pane, _, _, cx| {
-                                            pane.ask_transfer_owner(conv.clone(), id.clone(), name.clone(), cx);
-                                        })),
-                                )
-                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(ink).child(person.name.clone()))
+                                    .children((!said.is_empty()).then(|| div().truncate().type_micro().text_color(theme::text_soft()).child(said))),
+                            )
+                            .children(acts)
                             .on_mouse_down(MouseButton::Left, cx.listener(move |pane, event: &gpui::MouseDownEvent, _, cx| {
                                 let (key, at) = (key.clone(), event.position);
                                 pane.shell_do(cx, move |shell, cx| shell.open_profile(key, at, cx));
@@ -1177,13 +1312,13 @@ fn conversation_members(
             }
         }
         MembersShown::Row { members, online } => {
-            sections = sections.child(draw::label("Members", !any));
+            sections = sections.child(draw::label("People"));
             any = true;
             let words = facts::members_words(members, online);
             sections = sections.child(
                 div()
                     .id("details-members")
-                    .h(px(theme::ROW_ONE))
+                    .h(px(theme::row_one()))
                     .mx(px(-8.))
                     .px(px(8.))
                     .rounded(px(theme::R_CONTROL))
@@ -1244,13 +1379,13 @@ fn conversation_extras(mut body: Div, row: &Conversation, info: Option<&protocol
                 });
             chips = chips.child(chip);
         }
-        body = body.child(draw::rule().mt(px(16.))).child(
+        body = body.child(
             div()
                 .px(px(theme::PANE_PAD))
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(draw::label("Bookmarks", true))
+                .child(draw::label("Bookmarks"))
                 .child(chips),
         );
     }
@@ -1284,13 +1419,13 @@ fn conversation_extras(mut body: Div, row: &Conversation, info: Option<&protocol
                 })));
             }
         }
-        body = body.child(draw::rule().mt(px(16.))).child(
+        body = body.child(
             div()
                 .px(px(theme::PANE_PAD))
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(draw::label("Meeting", true))
+                .child(draw::label("Meeting"))
                 .child(div().type_small().text_color(theme::text_soft()).child(line))
                 .child(actions),
         );
@@ -1312,7 +1447,7 @@ fn conversation_extras(mut body: Div, row: &Conversation, info: Option<&protocol
             let show_app = !tab.app.is_empty() && !tab.app.eq_ignore_ascii_case(&tab.name);
             let mut row = div()
                 .id(("details-tab", ix))
-                .h(px(theme::ROW_ONE))
+                .h(px(theme::row_one()))
                 .mx(px(-8.))
                 .px(px(8.))
                 .rounded(px(theme::R_CONTROL))
@@ -1334,13 +1469,13 @@ fn conversation_extras(mut body: Div, row: &Conversation, info: Option<&protocol
             }
             rows = rows.child(row);
         }
-        body = body.child(draw::rule().mt(px(16.))).child(
+        body = body.child(
             div()
                 .px(px(theme::PANE_PAD))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(draw::label("Tabs", true))
+                .child(draw::label("Tabs"))
                 .child(div().type_small().text_color(theme::text_faint()).child("Tabs open in your browser or Teams."))
                 .child(rows),
         );
@@ -1353,7 +1488,7 @@ fn conversation_extras(mut body: Div, row: &Conversation, info: Option<&protocol
 fn invite_link_row(row: &Conversation, ix: usize, url: &str, can_revoke: bool, cx: &mut Context<InfoPane>) -> Div {
     let copy = url.to_owned();
     let mut line = div()
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .flex()
         .items_center()
         .gap(px(8.))
@@ -1386,7 +1521,7 @@ fn invite_link_row(row: &Conversation, ix: usize, url: &str, can_revoke: bool, c
 /// Approve and Deny, as a Signal group's requester has.
 fn join_request_row(ix: usize, request: &protocol::JoinRequest, conversation: &Key, cx: &mut Context<InfoPane>) -> Div {
     let mut line = div()
-        .min_h(px(theme::ROW_ONE))
+        .min_h(px(theme::row_one()))
         .flex()
         .items_center()
         .gap(px(8.))
@@ -1412,70 +1547,39 @@ fn join_request_row(ix: usize, request: &protocol::JoinRequest, conversation: &K
     })
 }
 
-/// Details' Call (a group DM's, a voice channel's Join) and its "…", each when it has one.
-/// Channels and Telegram chats have "…" only: the design keeps calls to people and voice.
-fn actions(
-    pane: &InfoPane,
-    row: &Conversation,
-    link: Option<String>,
-    online: bool,
-    _: &Window,
-    cx: &mut Context<InfoPane>,
-) -> (Option<gpui::AnyElement>, Option<gpui::AnyElement>) {
+/// Details' Call (a group DM's, a voice channel's Join), when it has one. Channels and Telegram
+/// chats have none: the design keeps calls to people and voice.
+fn call_button(pane: &InfoPane, row: &Conversation, online: bool, _: &Window, cx: &mut Context<InfoPane>) -> Option<gpui::Stateful<Div>> {
     let network = row.key.network;
     // One place per action: the open conversation's header carries its Call, so Details does
     // not say it again for that one.
     let (_, scene, ..) = pane.parts();
     let in_header = scene.open.as_ref() == Some(&row.key);
-    let calls = !in_header && network != Network::Telegram && matches!(row.kind, ConversationKind::Group | ConversationKind::Direct | ConversationKind::Voice);
-    let call = match row.call {
-        _ if !calls => None,
-        CallSupport::Native => {
-            let words = if row.kind == ConversationKind::Voice { "Join voice" } else { "Call" };
-            Some(button_with_icon("details-call", ButtonKind::Secondary, "icons/phone.svg", words))
-        }
-        CallSupport::Handoff => {
-            let icon = if network == Network::Slack { "icons/headphones.svg" } else { "icons/phone.svg" };
-            Some(
-                button_with_icon("details-call", ButtonKind::Secondary, icon, facts::handoff_words(network))
-                    .child(glyph("icons/external-link.svg", 14., theme::text_soft())),
-            )
-        }
-        CallSupport::None | CallSupport::Restricted => None,
+    if in_header || network == Network::Telegram || !matches!(row.kind, ConversationKind::Group | ConversationKind::Direct | ConversationKind::Voice) {
+        return None;
+    }
+    let (icon, words) = match row.call {
+        CallSupport::Native => ("icons/phone.svg", (if row.kind == ConversationKind::Voice { "Join voice" } else { "Call" }).to_owned()),
+        CallSupport::Handoff => (if network == Network::Slack { "icons/headphones.svg" } else { "icons/phone.svg" }, facts::handoff_words(network)),
+        CallSupport::None | CallSupport::Restricted => return None,
     };
     let key = row.key.clone();
     let handoff = row.call == CallSupport::Handoff;
-    let call = call.map(|call| {
-        if online {
-            call.flex_1()
-                .on_click(cx.listener(move |pane, _, _, cx| {
-                    let key = key.clone();
-                    pane.shell_do(cx, move |shell, cx| {
-                        if handoff {
-                            shell.call_handoff(key, cx);
-                        } else if !crate::gui::people::only_draws() {
-                            shell.call_start(key, cx);
-                        }
-                    });
-                }))
-                .into_any_element()
-        } else {
-            call.flex_1().opacity(0.4).cursor_default().tooltip(tip(format!("{} is offline", network.label()), None)).into_any_element()
-        }
-    });
-    let menu = facts::conversation_menu(row, link.as_deref(), false);
-    let more = (!menu.is_empty()).then(|| {
-        let (row, link, shell) = (row.clone(), link, pane.shell_weak());
-        icon_button("details-more", "icons/ellipsis.svg", false)
-            .tooltip(tip("More", None))
-            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                cx.stop_propagation();
-                let float = Float::Conversation { conversation: row.clone(), link: link.clone(), alt: window.modifiers().alt };
-                let _ = shell.update(cx, |shell, cx| shell.open_float(float, event.position, cx));
-            })
-            .into_any_element()
-    });
-    (call, more)
+    let call = wide_button("details-call", icon, words).when(handoff, |call| call.child(glyph("icons/external-link.svg", 14., theme::text_soft())));
+    Some(if online {
+        call.on_click(cx.listener(move |pane, _, _, cx| {
+            let key = key.clone();
+            pane.shell_do(cx, move |shell, cx| {
+                if handoff {
+                    shell.call_handoff(key, cx);
+                } else if !crate::gui::people::only_draws() {
+                    shell.call_start(key, cx);
+                }
+            });
+        }))
+    } else {
+        call.opacity(0.4).cursor_default().tooltip(tip(format!("{} is offline", network.label()), None))
+    })
 }
 
 /// A Space's Details: icon, name, counts, about, our nickname and roles there, Open in.
@@ -1792,11 +1896,11 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
     if let Some(info) = &info {
         if !info.description.trim().is_empty() {
             any = true;
-            sections = sections.child(draw::label("About", true)).child(div().type_ui().line_clamp(6).child(info.description.trim().to_owned()));
+            sections = sections.child(draw::label("About")).child(div().type_ui().line_clamp(6).child(info.description.trim().to_owned()));
         }
         let show_role = !info.nickname.is_empty() || !info.roles.is_empty() || info.can_change_nickname;
         if show_role {
-            sections = sections.child(draw::label("Role", !any));
+            sections = sections.child(draw::label("Role"));
             any = true;
             if !info.nickname.is_empty() || !info.roles.is_empty() {
                 let shown = info.roles.len().min(facts::ROLES_SHOWN);
@@ -1852,7 +1956,7 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
             }
         }
         if !info.tags.is_empty() {
-            sections = sections.child(draw::label("Tags", !any));
+            sections = sections.child(draw::label("Tags"));
             any = true;
             let mut list = div().flex().flex_col().gap(px(6.));
             for (tix, tag) in info.tags.iter().enumerate() {
@@ -1911,11 +2015,11 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
         }
     }
     if any {
-        body = body.child(draw::rule().mt(px(16.))).child(sections.pt(px(4.)));
+        body = body.child(sections);
     } else if failed {
-        body = body.child(draw::rule().mt(px(16.))).child(pane.failed_of(cx));
+        body = body.child(pane.failed_of(cx));
     } else if waiting && late {
-        body = body.child(draw::rule().mt(px(16.))).child(div().px(px(theme::PANE_PAD)).pt(px(16.)).child(draw::skeleton()));
+        body = body.child(div().px(px(theme::PANE_PAD)).pt(px(16.)).child(draw::skeleton()));
     }
     let link = match (key.network, info.as_ref()) {
         (Network::Slack, Some(info)) if !info.url.is_empty() => Some(info.url.clone()),
@@ -1937,7 +2041,7 @@ pub fn space(pane: &InfoPane, key: &Key, window: &Window, cx: &mut Context<InfoP
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(draw::label("Workspace settings · Opens in your browser", true));
+            .child(draw::label("Workspace settings · Opens in your browser"));
         for (ix, &(label, rel)) in facts::SLACK_WORKSPACE_LINKS.iter().enumerate() {
             let url = facts::slack_workspace_url(domain_or_url, &key.id, rel);
             let shell = pane.shell_weak();

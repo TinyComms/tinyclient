@@ -3948,7 +3948,8 @@ impl Chat {
         match self.hub.store().delete_message(&conversation, client_id) {
             Ok(_) => {
                 crate::blobs::upload::discard(&outgoing_files(message));
-                self.hub.changed(Change::Messages { conversation });
+                self.hub.changed(Change::Messages { conversation: conversation.clone() });
+                self.hub.changed(Change::Conversation { conversation });
                 Response::Ok
             }
             Err(err) => internal(err),
@@ -6796,7 +6797,13 @@ impl Chat {
             }
             Request::SignOut { account, erase } => self.sign_out(account, erase),
             Request::TinyLocalServers => adapters::tiny::local_servers(),
-            Request::TinyCommunity { account } => {
+            Request::TinyCommunity { account, cached: true } => {
+                if !self.shows(&account) {
+                    return error(ErrorCode::NotFound, "signed out");
+                }
+                adapters::tiny::cached_community(&self.hub, &account)
+            }
+            Request::TinyCommunity { account, cached: false } => {
                 // Opening the server is the user asking: a socket another device replaced connects again.
                 self.command(&account, Command::Tiny(adapters::tiny::live::Ask::Look));
                 adapters::tiny::community(&self.hub, account)

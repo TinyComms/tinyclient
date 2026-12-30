@@ -65,14 +65,13 @@ window_id() {  # the app's window: owned by its pid, or titled for it
     wmctrl -lp 2>/dev/null | awk -v pid="$GUI_PID" '$3 == pid || tolower($0) ~ /tinyclient/ {print $1; exit}'
 }
 have_window() { [ -n "$(window_id)" ]; }
-unread_cleared() { [ -z "$(unread_of showcase)" ]; }
+unread_titles() { rows | awk 'substr($0, 35, 3) + 0 > 0 { print substr($0, 1, 33) }' | sort; }
+opened_row() { comm -23 <(printf '%s\n' "$unread_before") <(unread_titles) | head -1; }  # had unread, has none now
+unread_cleared() { [ -n "$(opened_row)" ]; }
 inbox_has_demo() {
     local r
     r=$(rows)
     [ "$(printf '%s\n' "$r" | grep -c .)" -ge 5 ] && printf '%s\n' "$r" | grep -q 'Yusuf Demirci'
-}
-unread_of() {  # the unread count of the conversation titled $1, from `tinyclient --text` (title is columns 10-33, count 35-37)
-    rows | grep -m1 "^[A-Za-z]* *$1 " | cut -c35-37 | tr -d ' '
 }
 frame_hash() { ffmpeg -nostdin -loglevel error -f x11grab -video_size 1280x800 -i "$DISPLAY" -frames:v 1 -f md5 - 2>/dev/null; }
 
@@ -133,19 +132,19 @@ fi
 # 4. a conversation opens: the keyboard does what a person does (down to a row, Enter).
 if [ -z "${INBOX_FAILED:-}" ]; then
     wmctrl -i -a "$WIN" 2>/dev/null
-    # Pinned #showcase is the first row and arrives with one unread; opening it reads it, which
+    # The newest conversation is the first row and arrives unread; opening it reads it, which
     # chatd reports in its inbox. The picture has to change too.
-    unread_before=$(unread_of showcase)
+    unread_before=$(unread_titles)
     before=$(frame_hash)
     python3 "$HERE/x11input.py" key Down Return
     wait_for 5 unread_cleared
     sleep 1
     after=$(frame_hash)
-    unread_after=$(unread_of showcase)
-    if [ -n "$unread_before" ] && [ -z "$unread_after" ] && [ "$before" != "$after" ] && alive "$GUI_PID"; then
-        step true "a conversation opens (showcase: $unread_before unread, then read)" conversation
+    opened=$(opened_row | tr -s ' ')
+    if [ -n "$unread_before" ] && [ -n "$opened" ] && [ "$before" != "$after" ] && alive "$GUI_PID"; then
+        step true "a conversation opens ($opened, unread, then read)" conversation
     else
-        step false "a conversation did not open (showcase unread: '$unread_before' then '$unread_after')" conversation
+        step false "a conversation did not open: nothing that was unread is read" conversation
     fi
     # Then a person's walk down the list (Alt+Down opens the next row), so the camera sees the
     # app move; it asserts nothing the step above did not. Under a second apart on purpose: the

@@ -27,6 +27,17 @@ pub(super) fn note_panel_bounds(bounds: Bounds<Pixels>) {
     PANEL_BOUNDS.with(|cell| cell.set(Some(bounds)));
 }
 
+/// What a person's hover card is about to be drawn by, so that it never lies under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::gui) enum Near {
+    /// A row of the People drawer, this far down the window: beside the drawer.
+    Member(f32),
+    /// A seat in the server's column: beside the column.
+    Seat(f32),
+    /// A name in a line of text: under the line.
+    Name(gpui::Point<Pixels>),
+}
+
 pub(super) fn note_members_bounds(bounds: Bounds<Pixels>) {
     MEMBERS_BOUNDS.with(|cell| cell.set(Some(bounds)));
 }
@@ -81,18 +92,24 @@ impl Shell {
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.call_slide_end(cx))),
             );
             layer = layer.children(self.tiny_float(&page, &float, window, cx));
-        } else if let Some((user_id, y)) = state.card.clone().filter(|_| state.modal.is_none() && state.settings.is_none()) {
+        } else if let Some((user_id, near)) = state.card.clone().filter(|_| state.modal.is_none() && state.settings.is_none()) {
             if let Some(member) = page.community.member(&user_id) {
                 let wide = f32::from(window.viewport_size().width);
-                let (col_x, col_w) = MEMBERS_BOUNDS
-                    .with(|cell| cell.get())
-                    .map(|b| (f32::from(b.origin.x), f32::from(b.size.width)))
-                    .filter(|(_, w)| *w > 0.)
-                    .unwrap_or((wide - MEMBERS_WIDTH, MEMBERS_WIDTH));
-                let at = anchor(col_x + 8., y - 22., (col_w - 16.).max(40.), 44.);
+                let place = match near {
+                    Near::Member(y) => {
+                        let (x, width) = MEMBERS_BOUNDS
+                            .with(|cell| cell.get())
+                            .map(|b| (f32::from(b.origin.x), f32::from(b.size.width)))
+                            .filter(|(_, w)| *w > 0.)
+                            .unwrap_or((wide - MEMBERS_WIDTH, MEMBERS_WIDTH));
+                        Place::Beside(anchor(x + 8., y - 22., (width - 16.).max(40.), 44.))
+                    }
+                    Near::Seat(y) => Place::Beside(anchor(0., y - 14., RAIL_WIDTH + self.sidebar_state.width.get(), 28.)),
+                    Near::Name(at) => Place::Below(anchor(f32::from(at.x) - 16., f32::from(at.y) - 14., 32., 28.)),
+                };
                 let card_max_w = (wide - 16.).max(200.);
                 let card = fade_in("tiny-card", 120, popover().max_w(px(card_max_w)).p(px(16.)).child(self.tiny_person_card(&page, member, false)));
-                layer = layer.child(placed("tiny-card-at", Place::Beside(at), Layer::Popover, window, card));
+                layer = layer.child(placed("tiny-card-at", place, Layer::Popover, window, card));
             }
         }
         // Passkey links are asked for from the first-run screen, so they are drawn over it.

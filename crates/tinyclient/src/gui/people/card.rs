@@ -964,14 +964,12 @@ impl Floating {
 
     /// The full desired set, including roles we cannot change, so the server does not treat them as removed.
     fn toggle_member_role(&mut self, person: Key, role_id: String, cx: &mut Context<Self>) {
+        // Nothing to change until both answers are here; the card says the roles are loading, and
+        // that is no error to show in red.
         if !self.roles_loaded {
-            self.roles_error = Some("Loading roles…".to_owned());
-            cx.notify();
             return;
         }
         let Some(held) = self.profile.as_ref().filter(|profile| profile.person.key == person).map(|profile| profile.role_ids.clone()) else {
-            self.roles_error = Some("Loading roles…".to_owned());
-            cx.notify();
             return;
         };
         let Some(space) = self.place.as_ref().map(|(key, _)| key.clone()) else {

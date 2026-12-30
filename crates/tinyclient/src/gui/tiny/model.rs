@@ -207,11 +207,11 @@ pub fn seat_of<'a>(community: &'a TinyCommunity, user_id: &str) -> Option<(&'a T
     community.rooms.iter().find_map(|room| room.participants.iter().find(|seat| seat.user_id == user_id).map(|seat| (room, seat)))
 }
 
-/// `3 / 12`, or `3` where the room has no limit of its own.
+/// `3 of 12`, or `3` where the room has no limit of its own.
 pub fn occupancy(room: &TinyRoom) -> String {
     match room.user_limit {
         0 => room.participants.len().to_string(),
-        limit => format!("{} / {limit}", room.participants.len()),
+        limit => format!("{} of {limit}", room.participants.len()),
     }
 }
 
@@ -378,6 +378,44 @@ pub fn lines_with_expanded(
     directory_lines(community, folded, expanded, mine, unread, false)
 }
 
+/// A room, then who is in it.
+fn room_lines(room: &TinyRoom, expanded: &HashSet<String>, mine: Option<&str>, out: &mut Vec<Line>) {
+    out.push(Line::Room { id: room.id.clone() });
+    if room.participants.len() <= SIDEBAR_SEAT_CAP {
+        for seat in &room.participants {
+            out.push(Line::Seat { room: room.id.clone(), user: seat.user_id.clone() });
+        }
+    } else if expanded.contains(&room.id) {
+        for seat in &room.participants {
+            out.push(Line::Seat { room: room.id.clone(), user: seat.user_id.clone() });
+        }
+        out.push(Line::MoreSeats {
+            room: room.id.clone(),
+            hidden: room.participants.len() - SIDEBAR_SEAT_CAP,
+            expanded: true,
+        });
+    } else {
+        // Prioritize `mine` and active speakers in the collapsed preview.
+        let mut priority: Vec<&TinySeat> = Vec::new();
+        let mut others: Vec<&TinySeat> = Vec::new();
+        for seat in &room.participants {
+            if mine == Some(seat.user_id.as_str()) || seat.speaking {
+                priority.push(seat);
+            } else {
+                others.push(seat);
+            }
+        }
+        for seat in priority.into_iter().chain(others).take(SIDEBAR_SEAT_CAP) {
+            out.push(Line::Seat { room: room.id.clone(), user: seat.user_id.clone() });
+        }
+        out.push(Line::MoreSeats {
+            room: room.id.clone(),
+            hidden: room.participants.len() - SIDEBAR_SEAT_CAP,
+            expanded: false,
+        });
+    }
+}
+
 pub(super) fn directory_lines(
     community: &TinyCommunity,
     folded: &HashSet<String>,
@@ -387,11 +425,14 @@ pub(super) fn directory_lines(
     phone: bool,
 ) -> Vec<Line> {
     let mixed = community.has(TINY_FEATURE_CHANNEL_LAYOUT);
+    // On a phone the rooms with someone in them stand first, over every section: a list that
+    // scrolls would keep them under the screen's edge.
+    let lifted = |room: &TinyRoom| phone && !room.participants.is_empty();
     let mut entries: Vec<Entry<'_>> = community
         .channels
         .iter()
         .map(Entry::Channel)
-        .chain(community.rooms.iter().map(Entry::Room))
+        .chain(community.rooms.iter().filter(|room| !lifted(room)).map(Entry::Room))
         .collect();
     entries.sort_by(|a, b| {
         if mixed {
@@ -410,6 +451,9 @@ pub(super) fn directory_lines(
     categories.sort_by_key(|category| category.position);
     let known = |id: &Option<String>| id.as_ref().is_some_and(|id| categories.iter().any(|category| &category.id == id));
     let mut out = Vec::new();
+    for room in community.rooms.iter().filter(|room| lifted(room)) {
+        room_lines(room, expanded, mine, &mut out);
+    }
     let mut group = |id: Option<String>, name: String, members: &[&Entry<'_>], local: Option<&str>| {
         let key = id.clone().unwrap_or_else(|| local.unwrap_or(LOOSE).to_owned());
         let is_folded = folded.contains(&key);
@@ -429,40 +473,7 @@ pub(super) fn directory_lines(
                     if is_folded && !ours {
                         continue;
                     }
-                    out.push(Line::Room { id: room.id.clone() });
-                    if room.participants.len() <= SIDEBAR_SEAT_CAP {
-                        for seat in &room.participants {
-                            out.push(Line::Seat { room: room.id.clone(), user: seat.user_id.clone() });
-                        }
-                    } else if expanded.contains(&room.id) {
-                        for seat in &room.participants {
-                            out.push(Line::Seat { room: room.id.clone(), user: seat.user_id.clone() });
-                        }
-                        out.push(Line::MoreSeats {
-                            room: room.id.clone(),
-                            hidden: room.participants.len() - SIDEBAR_SEAT_CAP,
-                            expanded: true,
-                        });
-                    } else {
-                        // Prioritize `mine` and active speakers in the collapsed preview.
-                        let mut priority: Vec<&TinySeat> = Vec::new();
-                        let mut others: Vec<&TinySeat> = Vec::new();
-                        for seat in &room.participants {
-                            if mine == Some(seat.user_id.as_str()) || seat.speaking {
-                                priority.push(seat);
-                            } else {
-                                others.push(seat);
-                            }
-                        }
-                        for seat in priority.into_iter().chain(others).take(SIDEBAR_SEAT_CAP) {
-                            out.push(Line::Seat { room: room.id.clone(), user: seat.user_id.clone() });
-                        }
-                        out.push(Line::MoreSeats {
-                            room: room.id.clone(),
-                            hidden: room.participants.len() - SIDEBAR_SEAT_CAP,
-                            expanded: false,
-                        });
-                    }
+                    room_lines(room, expanded, mine, &mut out);
                 }
             }
         }
@@ -490,6 +501,10 @@ pub(super) fn directory_lines(
     }
     for category in categories {
         let inside: Vec<&Entry<'_>> = entries.iter().filter(|entry| entry.category_id().as_deref() == Some(category.id.as_str())).collect();
+        // All of it stands above: its name over nothing would read as an empty section.
+        if inside.is_empty() && community.rooms.iter().any(|room| lifted(room) && room.category_id.as_deref() == Some(category.id.as_str())) {
+            continue;
+        }
         group(Some(category.id.clone()), category.name.clone(), &inside, None);
     }
     out
@@ -786,7 +801,7 @@ pub fn person_menu(community: &TinyCommunity, user_id: &str) -> PersonMenu {
     }
     if above {
         menu.timeout = community.has(TINY_FEATURE_TIMEOUTS) && can("community.members.timeout");
-        menu.timed_out = target.timeout_until.is_some();
+        menu.timed_out = target.timeout_until.as_deref().and_then(protocol::tiny_unix).is_some_and(|until| until > crate::view::now());
         menu.kick = can("community.members.remove");
         menu.ban = community.has(TINY_FEATURE_BANS) && can("community.members.ban");
         if community.has(TINY_FEATURE_ROLES) && can("community.members.role") {
@@ -923,6 +938,20 @@ mod tests {
         ]));
     }
     use protocol::{TinyAccess, TinyCapabilities, TinyCategory, TINY_ALL, TINY_EVERYONE_DEFAULT};
+
+    #[test]
+    fn a_phone_lists_the_live_rooms_first_and_only_there() {
+        let mut server = legacy("member");
+        let within = |room: TinyRoom, category: &str| TinyRoom { category_id: Some(category.into()), ..room };
+        server.categories = vec![TinyCategory { id: "a".into(), name: "A".into(), position: 0 }, TinyCategory { id: "b".into(), name: "B".into(), position: 1 }];
+        server.rooms = vec![within(TinyRoom::new("quiet", "quiet"), "a"), within(seated("live", &["u"]), "a"), within(seated("alone", &["v"]), "b")];
+        let shown = |phone| {
+            let lines = directory_lines(&server, &HashSet::from(["a".to_owned()]), &HashSet::new(), None, &HashSet::new(), phone);
+            lines.into_iter().map(|line| match line { Line::Category { name, .. } => name, Line::Room { id } => id, Line::Seat { user, .. } => user, _ => "?".into() }).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(true), ["live", "u", "alone", "v", "A"], "also out of a folded section, and a section left with nothing goes");
+        assert_eq!(shown(false), ["A", "B", "alone", "v"]);
+    }
 
     fn member(id: &str, name: &str, role: &str, roles: &[&str]) -> TinyMember {
         TinyMember {
@@ -1206,7 +1235,7 @@ mod tests {
         let mut room = seated("r", &["a", "b", "c"]);
         assert_eq!(occupancy(&room), "3");
         room.user_limit = 3;
-        assert_eq!(occupancy(&room), "3 / 3");
+        assert_eq!(occupancy(&room), "3 of 3");
         assert!(full(&room));
         let seat = TinySeat { muted: true, server_muted: true, priority: true, ..TinySeat::default() };
         assert_eq!(seat_states(&seat), ["Server muted", "Priority speaker"]);

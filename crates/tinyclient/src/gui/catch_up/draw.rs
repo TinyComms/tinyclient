@@ -5,7 +5,7 @@ use super::stack::Item;
 use super::Act;
 use crate::gui::app::prefs;
 use crate::gui::chrome::{self, End};
-use crate::gui::components::{banner_action, button, fade_in, glyph, icon_button, keycap, menu, menu_item, row_badge, scroll_frame, skeleton, spoken, tip, toast, ButtonKind, Layer};
+use crate::gui::components::{banner_action, button, fade_in, glyph, icon_button, keycap, menu, menu_item, row_badge, scroll_frame, skeleton, spoken, tint_of, tip, toast, ButtonKind, Layer};
 use crate::gui::conversation::rich::{self, Block, Inline};
 use crate::gui::conversation::text::{Look, Rich, TextEvent};
 use crate::gui::conversation::images::Picture;
@@ -178,7 +178,7 @@ impl Shell {
     }
 
     /// The first line of a row and of the open one: who, on which network, where, and when.
-    fn catch_up_head(&self, c: &Conversation, surface: gpui::Rgba, place: Option<String>, second: String, second_color: gpui::Rgba, cx: &mut Context<Self>) -> Div {
+    fn catch_up_head(&self, c: &Conversation, surface: gpui::Rgba, place: Option<String>, second: Div, cx: &mut Context<Self>) -> Div {
         let badge = row_badge(c);
         div()
             .flex()
@@ -197,11 +197,11 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .children(self.marks_shown().then(|| chat::mark(c.key.network, 14., theme::text_soft())))
                             .child(div().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(shown_title(c)))
+                            .children(self.marks_shown().then(|| chat::mark(c.key.network, 14., theme::text_faint())))
                             .child(div().flex_1().min_w_0().truncate().type_small().text_color(theme::text_faint()).children(place)),
                     )
-                    .child(div().min_w_0().truncate().type_small().text_color(second_color).child(second)),
+                    .child(second.type_small()),
             )
             .child(
                 div()
@@ -238,10 +238,18 @@ impl Shell {
                 this.catch_up_state.stack.focus_on(&key);
                 this.catch_up_moved(cx);
             }))
-            .child(self.catch_up_head(c, theme::canvas(), place, self.catch_up_preview(c), theme::text_soft(), cx))
+            .child(self.catch_up_head(c, theme::canvas(), place, self.catch_up_line(c, theme::text_soft()), cx))
     }
 
-    /// The one line under a conversation here and on the homes.
+    /// The one line under a conversation here and on the homes, as the Inbox writes it.
+    pub(in crate::gui) fn catch_up_line(&self, c: &Conversation, color: gpui::Rgba) -> Div {
+        if self.age_gated(c) || !prefs::choices().previews {
+            return div().min_w_0().truncate().text_color(color).child(self.catch_up_preview(c));
+        }
+        self.said_line(div().min_w_0().overflow_hidden().flex().items_center().gap(px(4.)), c, color)
+    }
+
+    /// The same as plain words.
     pub(in crate::gui) fn catch_up_preview(&self, c: &Conversation) -> String {
         if self.age_gated(c) {
             return chat::AGE_GATE_LINE.to_owned();
@@ -291,7 +299,7 @@ impl Shell {
             .p(px(CARD_PAD))
             .rounded(px(theme::R_CARD))
             .bg(theme::raised())
-            .child(self.catch_up_head(c, theme::raised(), None, switcher::context(c), theme::text_faint(), cx))
+            .child(self.catch_up_head(c, theme::raised(), None, div().min_w_0().truncate().text_color(theme::text_faint()).child(switcher::context(c)), cx))
             .child(said)
             .when(reply.is_none(), |card| card.child(self.catch_up_actions(c, cx).pl(px(indent - 8.)).pt(px(8.))));
         let Some(composer) = reply else {
@@ -312,11 +320,13 @@ impl Shell {
             let follows = before.is_some_and(|before| before.sender.id == message.sender.id && message.sent - before.sent < 420);
             // In a direct message the card's own header says who.
             let named = (c.kind != ConversationKind::Direct && !follows && message.kind == MessageKind::Normal).then(|| {
+                let role = message.sender.role_color.map(theme::role_color);
+                let ink = if message.outgoing { theme::text() } else { role.unwrap_or_else(|| theme::person_ink(tint_of(&message.sender.name))) };
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(message.sender.name.clone()))
+                    .child(div().min_w_0().truncate().type_ui().font_weight(theme::SEMIBOLD).text_color(ink).child(message.sender.name.clone()))
                     .child(div().flex_none().type_micro().text_color(theme::text_faint()).child(time::clock(message.sent)))
             });
             drawn.push(
@@ -395,7 +405,6 @@ impl Shell {
     /// One block of text. A link that needs no question opens; anything else a message can do
     /// (ask about a link, open a spoiler, show a person) is the open conversation's to do.
     fn catch_up_rich(&self, c: &Conversation, message: &Message, block: usize, inline: &Inline, color: gpui::Rgba, cx: &mut Context<Self>) -> Rich {
-        let me = self.snapshot.as_ref().and_then(|snapshot| snapshot.account(&c.key.account())).map(|account| account.me.clone()).unwrap_or_default();
         let hot: Vec<Option<String>> = inline.runs.iter().map(|run| run.link.clone()).collect();
         let this = cx.weak_entity();
         let (images, edge) = (&self.catch_up_state.emoji, self.catch_up_state.emoji_edge.get());
@@ -407,8 +416,6 @@ impl Shell {
             color: color.into_color(),
             hovered: None,
             revealed: &|_| false,
-            me: &me,
-            mentions_me: message.mentions_me,
             emoji: &mut emoji,
             selection: None,
             dragging: false,

@@ -96,13 +96,13 @@ const PEER_AWAY_TTL: Duration = Duration::from_secs(5 * 60);
 /// these are the ones newer than the rows the lists hold.
 const DRAFTS: usize = 64;
 /// The card and the bars that replace it are the same height, so the layout never moves.
-const CARD: f32 = 44.;
+const CARD: f32 = 52.;
 /// The narrowest the field gets beside the controls. Below it they take a line of their own.
 const FIELD_MIN: f32 = 140.;
 /// The same on a phone, where a second row costs more of the screen.
 const PHONE_FIELD_MIN: f32 = 120.;
 
-/// The card's height: 44 on the desktop, 48 on a phone, where a thumb needs the room.
+/// The card's height: 52 on the desktop, 48 on a phone, whose dock is closer to the edge.
 fn card_height() -> f32 {
     if crate::gui::phone::active() {
         48.
@@ -111,7 +111,16 @@ fn card_height() -> f32 {
     }
 }
 
-/// An icon button on the card: 28 on the desktop, 44 on a phone.
+/// A button on the card's own row, beside the field: 36 on the desktop, 44 on a phone.
+fn row_control() -> f32 {
+    if crate::gui::phone::active() {
+        44.
+    } else {
+        36.
+    }
+}
+
+/// A button on the bars over the field: 28 on the desktop, 44 on a phone.
 fn card_control() -> f32 {
     if crate::gui::phone::active() {
         44.
@@ -860,14 +869,10 @@ impl LeftActions {
     }
 }
 
-/// Border color and halo flag for the composer card (`docs/design/polish/06-composer.md` §1).
-/// Focused cards use `border_strong` with no accent border and no halo; the caret is the focus.
-pub(super) fn card_focus_style(armed: bool, focused: bool) -> (gpui::Rgba, bool) {
-    match (armed, focused) {
-        (true, _) => (theme::warning(), false),
-        (false, true) => (theme::border_strong(), false),
-        (false, false) => (theme::border(), false),
-    }
+/// The composer card's edge: none, as its fill sets it off the page and the caret is the focus.
+/// Only a send that waits for a second Return draws one.
+pub(super) fn card_edge(armed: bool) -> gpui::Rgba {
+    if armed { theme::warning() } else { gpui::rgba(0) }
 }
 
 /// Whether the bar above the composer card should render. At rest (default importance, no effect,
@@ -917,10 +922,10 @@ fn sender_label(network: Network, sender: &protocol::SendAs) -> String {
     sender.label.clone()
 }
 
-/// Whether the card's controls sit on the field's own row. `controls` counts the 28 pt buttons.
+/// Whether the card's controls sit on the field's own row. `controls` counts the 36 pt buttons.
 /// A card not measured yet takes the row it nearly always ends with.
 fn one_row(card_width: f32, controls: usize, send_as: bool) -> bool {
-    let taken = controls as f32 * (theme::CONTROL + 4.) + if send_as { SEND_AS_WIDTH + 4. } else { 0. } + 16.;
+    let taken = controls as f32 * (row_control() + 2.) + if send_as { SEND_AS_WIDTH + 4. } else { 0. } + 16.;
     card_width <= 0. || card_width - taken >= FIELD_MIN
 }
 
@@ -5507,10 +5512,8 @@ impl Composer {
                 .h(px(card_height()))
                 .pl(px(12.))
                 .pr(px(edge))
-                .rounded(px(theme::R_FLOAT))
+                .rounded(px(theme::R_SHEET))
                 .bg(theme::raised())
-                .border_1()
-                .border_color(theme::border())
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -5549,10 +5552,8 @@ impl Composer {
                 .h(px(card_height()))
                 .pl(px(12.))
                 .pr(px(edge))
-                .rounded(px(theme::R_FLOAT))
+                .rounded(px(theme::R_SHEET))
                 .bg(theme::raised())
-                .border_1()
-                .border_color(theme::border())
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -5580,10 +5581,8 @@ impl Composer {
                 .h(px(card_height()))
                 .pl(px(12.))
                 .pr(px(edge))
-                .rounded(px(theme::R_FLOAT))
+                .rounded(px(theme::R_SHEET))
                 .bg(theme::raised())
-                .border_1()
-                .border_color(theme::border())
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -5644,10 +5643,8 @@ impl Composer {
             .h(px(card_height()))
             .pl(px(12.))
             .pr(px(edge))
-            .rounded(px(theme::R_FLOAT))
+            .rounded(px(theme::R_SHEET))
             .bg(if expired { theme::danger_soft() } else { theme::raised() })
-            .border_1()
-            .border_color(if expired { theme::danger() } else { theme::border() })
             .flex()
             .items_center()
             .gap(px(8.))
@@ -5724,9 +5721,9 @@ impl Composer {
             .aria_expanded(open)
             .tab_index(0)
             .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
-            .size(px(card_control()))
+            .size(px(row_control()))
             .flex_none()
-            .rounded(px(theme::R_CONTROL))
+            .rounded(px(theme::R_FLOAT))
             .flex()
             .items_center()
             .justify_center()
@@ -5927,9 +5924,9 @@ impl Composer {
             .overflow_hidden()
             .h(px(if phone { (crate::gui::phone::tokens::scaled(18.) + 22.).max(45.) } else { 32. }))
             .flex_none()
-            .pl(px(12.))
+            .pl(px(18.))
             .pr(px(4.))
-            .rounded_t(px(theme::R_FLOAT - 1.))
+            .rounded_t(px(theme::R_SHEET - 1.))
             .bg(theme::hover())
             .border_b_1()
             .border_color(theme::hairline())
@@ -5943,7 +5940,8 @@ impl Composer {
             })
             .text_color(theme::text_soft())
             .cursor_default()
-            .child(div().absolute().top_0().bottom_0().left_0().w(px(2.)).bg(theme::accent()));
+            // Clear of the card's round corner.
+            .child(div().absolute().top(px(8.)).bottom(px(8.)).left(px(8.)).w(px(2.)).rounded(px(1.)).bg(theme::accent()));
         let strong = |words: String| div().flex_initial().min_w_0().max_w(px(if phone { 140. } else { 200. })).truncate().font_weight(theme::SEMIBOLD).text_color(theme::text()).child(words);
         let faint = |words: String| div().flex_1().min_w_0().truncate().text_color(theme::text_faint()).child(words);
         let close = div()
@@ -6071,13 +6069,13 @@ impl Composer {
             .as_ref()
             .and_then(|target| rec::blocked_reason(&target.voice_notes_forbidden))
         {
-            let size = if crate::gui::phone::active() { 18. } else { 16. };
+            let size = if crate::gui::phone::active() { 18. } else { 20. };
             return Some(
                 div()
                     .id("mic")
                     .relative()
                     .flex_none()
-                    .size(px(card_control()))
+                    .size(px(row_control()))
                     .rounded(px(theme::R_CONTROL))
                     .flex()
                     .items_center()
@@ -6292,7 +6290,7 @@ impl Composer {
 
     fn card_button(&self, id: &'static str, icon: &'static str, toggled: bool, slot: Option<Trigger>) -> gpui::Stateful<Div> {
         let anchors = self.anchors.clone();
-        let content = glyph(icon, if crate::gui::phone::active() { 18. } else { 16. }, if toggled { theme::text() } else { theme::text_soft() });
+        let content = glyph(icon, if crate::gui::phone::active() { 18. } else { 20. }, if toggled { theme::text() } else { theme::text_soft() });
         div()
             .id(id)
             .role(gpui::Role::Button)
@@ -6300,8 +6298,8 @@ impl Composer {
             .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
             .relative()
             .flex_none()
-            .size(px(card_control()))
-            .rounded(px(theme::R_CONTROL))
+            .size(px(row_control()))
+            .rounded(px(theme::R_FLOAT))
             .flex()
             .items_center()
             .justify_center()
@@ -6375,7 +6373,7 @@ impl Composer {
             .child(crate::gui::components::scroll::scroll_content("edit-attachments-scroll", row)))
     }
 
-    fn card(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let controls = self.controls();
         let editing_media = self.editing.as_ref().is_some_and(|e| e.has_media);
         let slowmode_wait = self.slowmode_wait();
@@ -6536,7 +6534,7 @@ impl Composer {
                 .child(format_countdown(slowmode_wait))
                 .into_any_element()
         } else {
-            glyph(send_icon, if crate::gui::phone::active() { 18. } else { 16. }, if ready { theme::on_accent() } else { theme::text_disabled() }).into_any_element()
+            glyph(send_icon, if phone { 18. } else { 20. }, if ready { theme::on_accent() } else { theme::text_soft() }).into_any_element()
         };
         let send = div()
             .id("send")
@@ -6553,10 +6551,10 @@ impl Composer {
             .when(ready, |send| send.tab_index(0))
             .focus_visible(|style| style.shadow(theme::focus_ring_gap(theme::canvas())))
             .relative()
-            .h(px(card_control()))
-            .min_w(px(card_control()))
+            .h(px(row_control()))
+            .min_w(px(row_control()))
             .flex_none()
-            .rounded(px(theme::R_CONTROL))
+            .rounded(px(theme::R_FLOAT))
             .flex()
             .items_center()
             .justify_center()
@@ -6592,7 +6590,7 @@ impl Composer {
             .items_center()
             // One line stands level with the controls beside it, which stay on the last.
             .when(phone, |field| field.min_h(px(card_control())).py(px(8.)).pl(px(2.)))
-            .when(!phone, |field| field.py(px(4.)))
+            .when(!phone, |field| field.min_h(px(row_control())).py(px(4.)))
             .type_body()
             // The phone's typing size follows its run, as the messages above it do.
             .when(phone, |field| {
@@ -6625,7 +6623,7 @@ impl Composer {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(2.))
                 .children(sim_btn)
                 .children(toggle)
                 .children(smile)
@@ -6639,12 +6637,12 @@ impl Composer {
                 .child(if one_row {
                     div()
                         .min_h(px(CARD - 2.))
-                        .pl(px(if has_leading { 7. } else { 13. }))
+                        .pl(px(if has_leading { 7. } else { 15. }))
                         .pr(px(7.))
                         .py(px(7.))
                         .flex()
                         .items_end()
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .on_scroll_wheel(wheel)
                         .children(leading)
                         .child(field)
@@ -6654,7 +6652,7 @@ impl Composer {
                         .flex()
                         .flex_col()
                         .on_scroll_wheel(wheel)
-                        .child(div().w_full().px(px(13.)).pt(px(5.)).child(field))
+                        .child(div().w_full().px(px(15.)).pt(px(5.)).child(field))
                         .child(div().w_full().px(px(7.)).pb(px(7.)).flex().items_center().children(leading).child(div().flex_1()).child(trailing))
                 })
         } else {
@@ -6705,16 +6703,14 @@ impl Composer {
                 })
         };
         let armed = self.armed.is_some();
-        let (border_color, has_halo) = card_focus_style(armed, focused);
         div()
             .min_h(px(card_height()))
-            .rounded(px(theme::R_FLOAT))
+            .rounded(px(theme::R_SHEET))
             .overflow_hidden()
             .bg(theme::over(theme::raised(), theme::canvas()))
+            // Its room is always kept, so arming a send moves nothing.
             .border_1()
-            .border_color(border_color)
-            .when(has_halo, |card| card.shadow(theme::field_halo()))
-            .when(!focused && !armed, |card| card.hover(|style| style.border_color(theme::border_strong())))
+            .border_color(card_edge(armed))
             .flex()
             .flex_col()
             .cursor_text()
@@ -8004,8 +8000,7 @@ impl Render for Composer {
             .aria_label("Composer")
             .flex_none()
             // A phone dock keeps the messages' 16 pt gutters; narrow thread panes tighten to 12 pt.
-            .pl(px(if phone { 16. } else if self.thread { 12. } else { 20. }))
-            .pr(px(if phone { 16. } else if self.thread { 12. } else { 20. }))
+            .px(px(if self.thread && !phone { 12. } else { 16. }))
             .pt(px(if phone { 4. } else { 0. }))
             .pb(px(if phone {
                 use crate::gui::phone::tokens;
@@ -8041,11 +8036,7 @@ impl Render for Composer {
         let show_typing = locked.is_none();
         let body = match locked {
             Some(locked) => self.bar(locked, target.key.network, cx),
-            None => self.card(
-                focus.is_focused(window) || self.subject.focus_handle(cx).is_focused(window),
-                window,
-                cx,
-            ),
+            None => self.card(window, cx),
         };
         let anchors = self.anchors.clone();
         let card_anchors = self.anchors.clone();
@@ -9127,13 +9118,9 @@ mod tests {
         assert_eq!(edit_only.leading_button_count(), 0);
         assert!(!edit_only.uses_menu());
 
-        // Focused composer card uses subtle border_strong with no halo.
-        let (focused_border, focused_halo) = card_focus_style(false, true);
-        assert_eq!(focused_border, theme::border_strong());
-        assert!(!focused_halo);
-        let (armed_border, armed_halo) = card_focus_style(true, true);
-        assert_eq!(armed_border, theme::warning());
-        assert!(!armed_halo);
+        // The card has no edge until a send waits for a second Return.
+        assert_eq!(card_edge(false).alpha, 0.);
+        assert_eq!(card_edge(true), theme::warning());
 
         // Teams subject row stays hidden at rest until toggled or populated.
         assert!(!subject_visible(true, false, ""));

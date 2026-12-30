@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 /// Stands in for a custom emoji whose image is on disk. Two spaces that together are a little
 /// wider than the 18 px image painted over them.
 pub const EMOJI_SLOT: &str = "\u{2003}\u{2004}";
-/// The room either side of inline code and mentions, inside their background.
+/// The room either side of inline code and times, inside their background.
 const PAD: &str = "\u{2005}";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +70,7 @@ impl Run {
 
     /// Drawn on a background that the padding belongs to.
     fn boxed(&self) -> bool {
-        self.code || self.mention.is_some() || self.time.is_some()
+        self.code || self.time.is_some()
     }
 }
 
@@ -196,7 +196,7 @@ fn inline(text: &str, spans: &[Span], range: Range<usize>, now: i64) -> Inline {
 
 impl Run {
     fn same_box(&self, other: &Run) -> bool {
-        self.code == other.code && self.mention == other.mention && self.time == other.time
+        self.code == other.code && self.time == other.time
     }
 }
 
@@ -513,16 +513,16 @@ mod tests {
     }
 
     #[test]
-    fn code_and_mentions_get_room_inside_their_background() {
+    fn code_gets_room_inside_its_background_and_a_mention_has_none() {
         let text = "ask @Zoë about `cfg`";
         let spans = [
             span(text, "@Zoë", Style::Mention { kind: MentionKind::User, id: "U1".into() }),
             span(text, "cfg", Style::Code),
         ];
         let inline = only(text, &spans);
-        assert_eq!(inline.text, format!("ask {PAD}@Zoë{PAD} about `{PAD}cfg{PAD}`"));
+        assert_eq!(inline.text, format!("ask @Zoë about `{PAD}cfg{PAD}`"));
         let boxed: Vec<&str> = runs(&inline).iter().filter(|(_, s)| !s.is_empty()).map(|(t, _)| *t).collect();
-        assert_eq!(boxed, [format!("{PAD}@Zoë{PAD}"), format!("{PAD}cfg{PAD}")]);
+        assert_eq!(boxed, ["@Zoë".to_owned(), format!("{PAD}cfg{PAD}")]);
     }
 
     #[test]

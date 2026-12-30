@@ -4,7 +4,7 @@
 //! slots the other slices fill.
 
 use super::components::{
-    brand_mark, brand_state, button, button_disabled, divider, fade_in, glyph, icon_button, menu, menu_item,
+    brand_mark, brand_state, button, button_disabled, divider, fade_in, glyph, icon_button, menu, menu_item, photo_button,
     menu_item_check, menu_item_danger, menu_label, menu_separator, network_icon, place, placed, popover, scrim, tip,
     toast, ButtonKind, Layer, Place,
 };
@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const RAIL_WIDTH: f32 = 72.;
+pub const RAIL_WIDTH: f32 = 64.;
 pub const SIDEBAR_WIDTH: f32 = 316.;
 pub const SIDEBAR_RANGE: (f32, f32) = (260., 420.);
 /// The right pane: one width for every kind, dragged within the range (`07` R6).
@@ -41,18 +41,6 @@ pub fn phone(window: f32) -> bool {
     window < PHONE
 }
 
-/// The rail on a phone: the desktop's buttons and badges, 8 pt narrower so a 360 pt screen
-/// keeps 296 for the sidebar.
-pub const RAIL_PHONE: f32 = 64.;
-
-/// The rail's width in this window's form.
-pub fn rail_width() -> f32 {
-    if super::phone::active() {
-        RAIL_PHONE
-    } else {
-        RAIL_WIDTH
-    }
-}
 /// Height of the strip that starts every region, level with the traffic lights.
 pub const TOP_BAR: f32 = 52.;
 /// Networks in the order the rail and first launch list them.
@@ -201,6 +189,9 @@ pub struct State {
     pub last_viewport: std::cell::Cell<Option<(f32, f32)>>,
     /// Measured top Y of `main_row` in window coordinates (nonzero when `live_location_bar` is shown).
     main_top: Rc<std::cell::Cell<f32>>,
+    /// The right pane is all the sheet holds and no navigation touches it, so the sheet's left
+    /// corners are its own to round.
+    pub right_alone: std::cell::Cell<bool>,
 }
 
 impl State {
@@ -228,6 +219,7 @@ impl State {
             link_ask: None,
             last_viewport: std::cell::Cell::new(None),
             main_top: Rc::new(std::cell::Cell::new(0.)),
+            right_alone: std::cell::Cell::new(false),
         }
     }
 }
@@ -302,7 +294,9 @@ fn narrow(window: f32, rail: f32, sidebar: f32, hidden: bool, right: f32) -> boo
 /// The conversation region's width as drawn, for what its strip can hold.
 fn center_width(window: f32, plan: &Plan, rail: f32) -> f32 {
     let beside = plan.right.filter(|(_, replaces)| !replaces).map_or(0., |(width, _)| width);
-    (window - rail - plan.sidebar.unwrap_or(0.) - beside).max(0.)
+    let nav = rail + plan.sidebar.unwrap_or(0.);
+    let ground = if phone(window) { 0. } else if nav > 0. { theme::SHEET_GAP } else { 2. * theme::SHEET_GAP };
+    (window - nav - beside - ground).max(0.)
 }
 
 /// Decides whether the Tiny right drawer (`People`: DMs + Members) sits beside the center pane,
@@ -378,21 +372,20 @@ impl Shell {
         plan(f32::from(window.viewport_size().width), state.sidebar_width, state.sidebar_hidden, right).sidebar.is_some()
     }
 
-    /// Keep the toggle in the same spot while the rest of the navigation folds away.
+    /// The sidebar's toggle for a pane's strip, where the sidebar is out of the row. While it is in
+    /// the row its toggle stands on the rail.
     pub(super) fn panel_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let docked = self.sidebar_docked(window);
-        let open = docked || self.layout_state.floating;
-        let label = if open { "Hide sidebar" } else { "Show sidebar" };
-        (!super::phone::active() && (!docked || self.snapshot.as_ref().is_some_and(|s| s.open.is_some()))).then(|| {
-            icon_button("panel", "icons/panel-left.svg", !docked && open)
-                .aria_label(label)
-                .aria_expanded(open)
-                .size(px(28.))
-                .tooltip(tip("Toggle sidebar", Some("⌘\\")))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
-                .into_any_element()
-        })
+        (!super::phone::active() && !self.sidebar_docked(window))
+            .then(|| self.sidebar_toggle(self.layout_state.floating, cx).size(px(28.)).into_any_element())
+    }
+
+    pub(super) fn sidebar_toggle(&self, open: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        icon_button("panel", "icons/panel-left.svg", false)
+            .aria_label(if open { "Hide sidebar" } else { "Show sidebar" })
+            .aria_expanded(open)
+            .tooltip(tip("Toggle sidebar", Some("⌘\\")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
     }
 
     /// The sidebar button starts the conversation strip. Back/forward uses
@@ -695,12 +688,13 @@ impl Shell {
     fn right_pane(&self, width: f32, replaces: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let pane = self.layout_state.right.as_ref()?;
         let back_to = self.snapshot.as_ref().and_then(|s| s.open.as_ref()).map(|open| open.title.clone());
+        let pictured = pane.kind == RightKind::Info && !super::phone::active() && self.info_pictured(cx);
         // The window's own buttons end this strip at the window's right edge, on Windows and a
         // client-drawn Linux frame. The close dismisses the pane, which is an app action, so it
         // leads the strip, at the other end from that cluster, and never trails the title: there
         // it would sit beside minimize and read as another window button.
         let close_words = if pane.kind == RightKind::Thread { "Close thread" } else { "Close" };
-        let close = icon_button("right-close", "icons/x.svg", false)
+        let close = if pictured { photo_button("right-close", "icons/x.svg") } else { icon_button("right-close", "icons/x.svg", false) }
             .tooltip(tip(close_words, Some("⌘.")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.close_right(Some(window), cx)));
@@ -758,31 +752,27 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.pop_out_open_thread(cx))),
                 )
             })
-            .child(title)
-            .children(heading);
+            .when(!pictured, |row| row.child(title).children(heading));
         let strip = drags_window(div())
             .relative()
             .h(px(TOP_BAR))
             .flex_none()
             .overflow_hidden()
-            .border_b_1()
-            .border_color(theme::hairline())
             .child(row);
         let resizable = !replaces;
+        // No fill of its own: it lies on the sheet, whose rounded corners a fill would cover (GPUI
+        // clips to rectangles). Beside the conversation, a line is all that parts the two.
+        let page = div().size_full().flex().flex_col();
+        let body = div().flex_1().min_h_0().child((pane.body)(self, window, cx));
+        // Over a picture the strip is only its buttons: the picture says whose pane it is.
+        let page = if pictured { page.relative().child(body).child(strip.absolute().top_0().left_0().right_0()) } else { page.child(strip).child(body) };
         Some(
             div()
                 .relative()
-                .w(px(width))
                 .h_full()
-                .flex_none()
-                .flex()
-                .flex_col()
-                // No fill of its own: it sits on the content layer, whose rounded corner a fill
-                // would cover (GPUI clips to rectangles).
-                .when(!replaces, |pane| pane.border_l_1().border_color(theme::hairline()))
-                .child(strip)
-                .child(div().flex_1().min_h_0().child((pane.body)(self, window, cx)))
-                .when(resizable, |pane| pane.child(self.resize_handle(Edge::Right, cx))),
+                .map(|pane| if replaces && !super::phone::active() { pane.flex_1().min_w_0() } else { pane.w(px(width)).flex_none() })
+                .child(page)
+                .when(resizable, |pane| pane.child(side_line()).child(self.resize_handle(Edge::Right, cx))),
         )
     }
 
@@ -2427,7 +2417,7 @@ impl Render for Shell {
                 .on_action(|_: &super::AddAccount, _, _| {})
                 .on_key_down(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                 .child(cover);
-            return if phone_form && super::phone::HANDHELD { locked_root } else { locked_root.children(window_chrome(window)) };
+            return if phone_form && super::phone::HANDHELD { locked_root } else { locked_root.children(window_chrome(window, 0., theme::text_soft())) };
         }
         let root = self
             .keys(div(), cx)
@@ -2507,7 +2497,7 @@ impl Render for Shell {
                 return if super::phone::HANDHELD {
                     first
                 } else {
-                    first.children(window_chrome(window))
+                    first.children(window_chrome(window, 0., theme::text_soft()))
                 };
             }
             chrome::clear_end();
@@ -2532,7 +2522,7 @@ impl Render for Shell {
                 .children(self.streamer_mark(window, cx));
         }
         if self.snapshot.is_some() && snapshot.signed_in().is_empty() && settled {
-            return root.child(self.first_run(snapshot, cx)).children(window_chrome(window)).children(self.streamer_mark(window, cx));
+            return root.child(self.first_run(snapshot, cx)).children(window_chrome(window, 0., theme::text_soft())).children(self.streamer_mark(window, cx));
         }
 
         let state = &self.layout_state;
@@ -2602,14 +2592,17 @@ impl Render for Shell {
         } else {
             plan.sidebar.unwrap_or(state.sidebar_width)
         };
-        // The content layer: one sheet over the navigation surface, under the conversation and
-        // whatever stands beside it, its top-left corner rounded where navigation is beside it.
-        // The sheet and its edge are drawn behind and over the panes instead of around them, so
-        // they take no room: the strips stay level with the sidebar's and the window's buttons.
+        // Navigation sits on the ground; the conversation and whatever stands beside it are one
+        // sheet lying on it. Navigation starts where the sheet does, so every strip is level.
         let nav = rail + overview + plan.sidebar.unwrap_or(0.);
-        let sheet = || {
-            div().absolute().top_0().right_0().bottom_0().left(px(nav)).when(nav > 0., |sheet| sheet.rounded_tl(px(theme::R_FLOAT)))
-        };
+        let pictured = plan.right.is_some() && self.tiny_state.settings.is_none() && self.right_kind() == Some(RightKind::Info) && self.info_pictured(cx);
+        let over_picture = if pictured { theme::text() } else { theme::text_soft() };
+        self.layout_state.right_alone.set(nav == 0. && replaced);
+        // A narrow window's list is on the ground. Tiny draws its people in its page, since the
+        // sidebar is not there, so that is a page like any other.
+        let tiny_page = matches!(self.sidebar_state.mode, super::sidebar::Mode::Network(Network::Tiny)) && self.tiny_open();
+        let list_only = list_alone && !tiny_page;
+        let drop = if list_only { 0. } else { theme::SHEET_GAP };
         let main_row = div()
             .relative()
             .flex_1()
@@ -2617,7 +2610,6 @@ impl Render for Shell {
             .w_full()
             .flex()
             .bg(theme::sidebar())
-            .when(!list_alone, |row| row.child(sheet().bg(theme::canvas())))
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -2628,34 +2620,29 @@ impl Render for Shell {
                 .absolute()
                 .inset_0(),
             )
-            .when(rail > 0., |row| row.child(self.rail(snapshot, window, cx)))
-            .when(overview > 0., |row| row.child(self.discord_overview(snapshot, overview, window, cx)))
+            .when(rail > 0., |row| row.child(self.rail(snapshot, window, cx).pt(px(drop))))
+            .when(overview > 0., |row| row.child(self.discord_overview(snapshot, overview, window, cx).pt(px(drop))))
             .children(plan.sidebar.map(|width| {
-                self.sidebar(snapshot, width, window, cx).child(self.resize_handle(Edge::Sidebar, cx))
+                self.sidebar(snapshot, width, window, cx).pt(px(drop)).child(self.resize_handle(Edge::Sidebar, cx))
             }))
-            .when(list_alone, |row| {
-                // A narrow window has no pane beside the list. Tiny draws its people in the
-                // page, since the sidebar is not there.
-                if matches!(self.sidebar_state.mode, super::sidebar::Mode::Network(Network::Tiny)) && self.tiny_open() {
-                    row.child(div().flex_1().min_w_0().h_full().child(self.tiny_page(false, window, cx)))
-                } else {
-                    row.child(self.sidebar(snapshot, width - RAIL_WIDTH, window, cx))
-                }
-            })
-            .when(!replaced && !list_alone, |row| {
-                let pane = match (&snapshot.open, self.keychain_state(window, cx)) {
+            .when(list_only, |row| row.child(self.sidebar(snapshot, width - RAIL_WIDTH, window, cx)))
+            .when(!list_only, |row| {
+                let pane = (!replaced).then(|| match (&snapshot.open, self.keychain_state(window, cx)) {
                     (_, Some(waiting)) => waiting,
                     (_, None) if call_view => self.call_view_pane(snapshot, window, cx),
                     (Some(_), None) => self.conversation(snapshot, window, cx),
                     (None, None) if self.tiny_open() => self.tiny_page(plan.sidebar.is_some() || floating, window, cx),
                     (None, None) if self.sidebar_state.mode.network().is_some() => self.network_home(snapshot, window, cx),
                     (None, None) => self.nothing_open(window, cx),
-                };
-                row.child(div().flex_1().min_w_0().h_full().child(pane))
+                });
+                let panes = div()
+                    .size_full()
+                    .flex()
+                    .children(pane.map(|pane| div().flex_1().min_w_0().h_full().child(pane)))
+                    .children(plan.right.and_then(|(width, replaces)| self.right_pane(width, replaces, window, cx)))
+                    .children(tiny_drawer.and_then(|(width, replaces)| self.tiny_members_drawer(width, replaces, window, cx)));
+                row.child(div().flex_1().min_w_0().h_full().child(sheet(panes, nav > 0.)))
             })
-            .children(plan.right.and_then(|(width, replaces)| self.right_pane(width, replaces, window, cx)))
-            .children(tiny_drawer.and_then(|(width, replaces)| self.tiny_members_drawer(width, replaces, window, cx)))
-            .when(!list_alone && nav > 0., |row| row.child(sheet().border_t_1().border_l_1().border_color(theme::hairline())))
             .when(floating, |row| {
                 row.child(
                     deferred(
@@ -2720,13 +2707,36 @@ impl Render for Shell {
             .children(self.meeting_layer(window, cx))
             .children(self.story_viewer_layer(window, cx))
             .children(self.toast_layer(width, cx))
-            .children(window_chrome(window))
+            // Level with the sheet's strip, or with a page that covers the window.
+            .children(window_chrome(window, if list_only || self.tiny_state.settings.is_some() { 0. } else { theme::SHEET_GAP }, over_picture))
             .children(self.floating(cx))
             .children(self.streamer_mark(window, cx));
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let desktop = desktop.children(self.phone_share_layer(window, cx));
         desktop
     }
+}
+
+/// The one sheet on the window's ground: the conversation, and what stands beside it. Its left
+/// edge is a straight line where it meets navigation; every other corner is round. The edge is drawn over what the sheet holds, so it takes no room.
+fn sheet(content: impl IntoElement, beside_navigation: bool) -> Div {
+    let gap = px(theme::SHEET_GAP);
+    let shaped = |sheet: Div| {
+        let sheet = sheet.rounded_r(px(theme::R_SHEET));
+        if beside_navigation { sheet } else { sheet.rounded_l(px(theme::R_SHEET)) }
+    };
+    div().size_full().py(gap).pr(gap).when(!beside_navigation, |place| place.pl(gap)).child(
+        shaped(div().relative().size_full())
+            .bg(theme::canvas())
+            .shadow(theme::shadow_sheet())
+            .child(content)
+            .child(shaped(div().absolute().inset_0()).border_1().border_color(theme::hairline())),
+    )
+}
+
+/// The line between the conversation and what stands beside it, on the latter's left edge.
+pub(super) fn side_line() -> Div {
+    div().absolute().left_0().top_0().h_full().w(px(1.)).bg(theme::hairline())
 }
 
 impl Shell {
@@ -2968,13 +2978,13 @@ pub(in crate::gui) fn locked_window(window: &Window) -> AnyElement {
                 .child(div().type_title().child("tinyclient is locked"))
                 .child(div().type_small().text_color(theme::text_soft()).child("Unlock it in the main window.")),
         )
-        .children(chrome::buttons(window, |_, window, _| window.remove_window()))
+        .children(chrome::buttons(window, 0., theme::text_soft(), |_, window, _| window.remove_window()))
         .into_any_element()
 }
 
-fn window_chrome(window: &Window) -> impl Iterator<Item = AnyElement> {
+fn window_chrome(window: &Window, drop: f32, ink: gpui::Rgba) -> impl Iterator<Item = AnyElement> {
     let edges = chrome::edges(window).map(IntoElement::into_any_element);
-    let buttons = chrome::buttons(window, |_, _, cx: &mut App| super::app::menubar::close_window(cx));
+    let buttons = chrome::buttons(window, drop, ink, |_, _, cx: &mut App| super::app::menubar::close_window(cx));
     edges.into_iter().chain(buttons)
 }
 
@@ -3183,8 +3193,10 @@ impl Shell {
         if crash.is_none() && toast.is_none() && update.is_none() {
             return None;
         }
-        // On a phone the toast clears the home indicator, or the keyboard while it is up.
-        let bottom = 16. + if super::phone::active() { super::phone::tokens::safe_bottom().max(super::phone::tokens::keyboard()) } else { 0. };
+        // It stands clear of the composer, and on a phone of the home indicator, or the keyboard
+        // while it is up.
+        let composer = if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.open.is_some()) { 72. } else { 0. };
+        let bottom = 16. + composer + if super::phone::active() { super::phone::tokens::safe_bottom().max(super::phone::tokens::keyboard()) } else { 0. };
         let stack = div()
             .absolute()
             .right(px(16.))
@@ -3219,19 +3231,19 @@ mod tests {
 
     #[test]
     fn a_compact_chat_folds_both_lists_and_keeps_room_for_the_window_controls() {
-        for width in [600., 640., 700., 723.] {
+        for width in [600., 640., 700., 715.] {
             let rail = docked_rail(width, true, false, false);
             let layout = plan_with_rail(width, SIDEBAR_RANGE.0, false, None, rail);
             assert_eq!(layout.sidebar, None);
-            assert_eq!(center_width(width, &layout, rail), width);
+            assert_eq!(center_width(width, &layout, rail), width - 2. * theme::SHEET_GAP);
             assert_eq!(docked_rail(width, false, false, false), RAIL_WIDTH);
             assert_eq!(docked_rail(width, true, false, true), RAIL_WIDTH);
         }
-        assert_eq!(docked_rail(724., true, false, false), RAIL_WIDTH);
+        assert_eq!(docked_rail(716., true, false, false), RAIL_WIDTH);
         assert_eq!(docked_rail(1440., true, true, false), 0.);
         let layout = plan_with_rail(700., SIDEBAR_WIDTH, true, Some(300.), 0.);
         assert_eq!(layout.right, Some((300., false)));
-        assert_eq!(center_width(700., &layout, 0.), 400.);
+        assert_eq!(center_width(700., &layout, 0.), 400. - 2. * theme::SHEET_GAP);
     }
 
     #[test]
@@ -3260,7 +3272,7 @@ mod tests {
         let overview = discord_overview_width(window, SIDEBAR_WIDTH, false, Some(RIGHT_WIDTH), true);
         let planned = plan(window - overview, SIDEBAR_WIDTH, false, Some(RIGHT_WIDTH));
         assert_eq!(planned.right, Some((RIGHT_WIDTH, false)));
-        assert_eq!(conversation_width(window - overview, &planned), OVERVIEW_CHAT);
+        assert_eq!(conversation_width(window - overview, &planned), OVERVIEW_CHAT - theme::SHEET_GAP);
     }
 
     #[test]
@@ -3268,16 +3280,16 @@ mod tests {
         // Room for everything.
         assert_eq!(plan(1240., 316., false, Some(340.)), Plan { sidebar: Some(316.), right: Some((340., false)) });
         // Give up a little sidebar space before moving the list into a drawer.
-        assert_eq!(plan(1120., 316., false, Some(340.)).right, Some((340., false)));
-        assert_eq!(plan(1119., 316., false, Some(340.)).sidebar, Some(315.));
+        assert_eq!(plan(1112., 316., false, Some(340.)).right, Some((340., false)));
+        assert_eq!(plan(1111., 316., false, Some(340.)).sidebar, Some(315.));
         assert_eq!(plan(1000., 316., false, Some(340.)), Plan { sidebar: None, right: Some((340., false)) });
-        assert_eq!(plan(804., 316., false, Some(340.)), Plan { sidebar: None, right: Some((340., false)) });
-        assert_eq!(plan(803., 316., false, Some(340.)), Plan { sidebar: None, right: Some((731., true)) });
+        assert_eq!(plan(796., 316., false, Some(340.)), Plan { sidebar: None, right: Some((340., false)) });
+        assert_eq!(plan(795., 316., false, Some(340.)), Plan { sidebar: None, right: Some((731., true)) });
         // The members list is narrower, so it holds on longer.
         assert_eq!(plan(1020., 316., false, Some(240.)).right, Some((240., false)));
-        // 780 keeps the sidebar; one point less and it leaves the row.
-        assert_eq!(plan(780., 316., false, None).sidebar, Some(316.));
-        assert_eq!(plan(779., 316., false, None).sidebar, None);
+        // 772 keeps the sidebar; one point less and it leaves the row.
+        assert_eq!(plan(772., 316., false, None).sidebar, Some(316.));
+        assert_eq!(plan(771., 316., false, None).sidebar, None);
         // Below the phone boundary the right pane takes the whole window: there is no rail
         // beside it to keep.
         assert_eq!(plan(540., 316., false, Some(340.)), Plan { sidebar: None, right: Some((540., true)) });
@@ -3317,7 +3329,7 @@ mod tests {
         assert_eq!(plan(390., 316., true, None).sidebar, None);
         // The first width that is not a phone is unchanged by the phone rule.
         assert_eq!(plan(600., 316., false, None).sidebar, None);
-        assert_eq!(plan(780., 316., false, None).sidebar, Some(316.));
+        assert_eq!(plan(772., 316., false, None).sidebar, Some(316.));
     }
 
     #[test]
@@ -3339,7 +3351,7 @@ mod tests {
         assert_eq!(drawn(640., true), (None, "conversation alone"));
         assert_eq!(drawn(640., false), (None, "pane replaces"));
         assert_eq!(conversation_width(640., &plan(640., 316., false, None)), 568.);
-        // 1080 is the narrowest window that holds it beside.
-        assert!(narrow(1079., RAIL_WIDTH, 316., false, 300.) && !narrow(1080., RAIL_WIDTH, 316., false, 300.));
+        // 1072 is the narrowest window that holds it beside.
+        assert!(narrow(1071., RAIL_WIDTH, 316., false, 300.) && !narrow(1072., RAIL_WIDTH, 316., false, 300.));
     }
 }

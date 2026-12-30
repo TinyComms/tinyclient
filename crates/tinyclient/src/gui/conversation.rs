@@ -82,6 +82,8 @@ pub struct State {
     header_overflow_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The Tiny channel whose header line was last logged, so it is logged once per channel.
     tiny_line_logged: std::cell::RefCell<Option<Key>>,
+    /// Members and those online of the groups whose strip was drawn, and when that was asked.
+    head_counts: RefCell<HashMap<Key, (Instant, Option<(u32, Option<u32>)>)>>,
     /// Live top/bounds of the main conversation body (below header & any live location bar).
     body_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
@@ -4806,7 +4808,18 @@ impl Shell {
                 .when(focused, reading_column)
                 .child(match (board, pane) {
                     (Some(board), _) => div().size_full().child(board),
-                    (_, Some(pane)) => div().size_full().child(pane),
+                    // No line under the strip: the messages fade out as they reach it.
+                    (_, Some(pane)) => div().size_full().child(pane).when(!phone, |body| {
+                        let sheet = theme::canvas();
+                        let clear = gpui::Rgba { alpha: 0., ..sheet };
+                        body.child(
+                            div().absolute().top_0().left_0().right_0().h(px(20.)).bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(sheet, 0.),
+                                gpui::linear_color_stop(clear, 1.),
+                            )),
+                        )
+                    }),
                     _ => div().size_full(),
                 })
                 .child(
@@ -4839,8 +4852,6 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .border_t_1()
-            .border_color(theme::hairline())
             .type_ui()
             .text_color(theme::text_faint())
             .child(format!("Only {network} posts here."))

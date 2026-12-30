@@ -100,6 +100,14 @@ impl WindowsDisplay {
         self.scale_factor
     }
 
+    /// The monitor the center point of these bounds is on.
+    pub(crate) fn containing(bounds: Bounds<Pixels>) -> Option<Self> {
+        available_monitors()
+            .into_iter()
+            .filter_map(|handle| Self::new(Self::display_id_for_monitor(handle)))
+            .find(|display| display.check_given_bounds(bounds))
+    }
+
     /// Check if the center point of given bounds is inside this monitor
     pub fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
         let center = bounds.center();

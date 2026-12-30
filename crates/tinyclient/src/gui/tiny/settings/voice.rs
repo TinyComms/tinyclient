@@ -3,7 +3,7 @@
 //! connect (UDP or TCP 50000), and, while this account is in a call here, the connection's own
 //! numbers.
 
-use super::kit::{self, card, cell, table_head, table_row};
+use super::kit::{self, card, cell, columns, table_head, table_row};
 use super::{page_head, section};
 use crate::gui::components::glyph;
 use crate::gui::state::Shell;
@@ -48,7 +48,7 @@ fn fact(label: &'static str, value: impl Into<SharedString>) -> Div {
 pub(in crate::gui::tiny) fn voice(shell: &Shell, facts: &Facts, window: &mut Window, cx: &mut Context<Shell>) -> AnyElement {
     let _ = window;
     let community = facts.community;
-    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head("Voice & media", "How this server's audio is doing, and what it asks of a connection."));
+    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head("How this server's audio is doing, and what it asks of a connection."));
 
     let (title, words, tone) = health(&community.media);
     let host = protocol::join_host(&community.origin);
@@ -136,10 +136,8 @@ pub(in crate::gui::tiny) fn voice(shell: &Shell, facts: &Facts, window: &mut Win
     let room_count = ordered.len();
     for (ix, room) in ordered.into_iter().enumerate() {
         rows = rows.child(
-            table_row(SharedString::from(format!("tiny-voice-room-{}", room.id)), false)
-                .when(ix + 1 == room_count, |row| row.border_b_0())
-                .min_h(px(40.))
-                .child(
+            columns(
+                table_row(SharedString::from(format!("tiny-voice-room-{}", room.id)), false).when(ix + 1 == room_count, |row| row.border_b_0()).min_h(px(40.)),
                     div()
                         .flex_1()
                         .min_w_0()
@@ -148,10 +146,13 @@ pub(in crate::gui::tiny) fn voice(shell: &Shell, facts: &Facts, window: &mut Win
                         .gap(px(8.))
                         .child(glyph("icons/volume-2.svg", 14., theme::text_faint()))
                         .child(div().min_w_0().truncate().type_ui().text_color(theme::text()).child(room.name.clone())),
-                )
-                .child(cell(80., if room.user_limit == 0 { "No limit".to_owned() } else { format!("Up to {}", room.user_limit) }, theme::text_soft()))
-                .child(cell(80., format!("{} kb/s", room.bitrate()), theme::text_soft()))
-                .child(cell(110., if room.ptt_only { "Push to talk" } else { "Voice activity" }, theme::text_soft())),
+                vec![
+                cell(80., if room.user_limit == 0 { "No limit".to_owned() } else { format!("Up to {}", room.user_limit) }, theme::text_soft()),
+                cell(80., format!("{} kb/s", room.bitrate()), theme::text_soft()),
+                cell(110., if room.ptt_only { "Push to talk" } else { "Voice activity" }, theme::text_soft()),
+                ],
+                None,
+            ),
         );
     }
     page = page.child(

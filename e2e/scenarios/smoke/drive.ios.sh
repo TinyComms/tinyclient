@@ -66,14 +66,14 @@ else
 fi
 
 # 3. The inbox: the demo's own conversation titles are on screen.
-if wait_for inbox "Foray carpool" 30 && grep -qi "Jump to" "$E2E_OUT/inbox.txt" && grep -qiE "Yusuf Demirci|Priya Raman" "$E2E_OUT/inbox.txt"; then
+if wait_for inbox "Foray carpool" 30 && grep -qi "Mentions" "$E2E_OUT/inbox.txt" && grep -qiE "Yusuf Demirci|Priya Raman" "$E2E_OUT/inbox.txt"; then
     step "inbox lists the demo conversations" true
 else
     step "inbox lists the demo conversations" false
 fi
 sleep 1.5
 
-# 4. Open the first conversation (Foray carpool, the top row under "Today").
+# 4. Open the first conversation (Foray carpool, the top row).
 rm -f "$E2E_OUT/actions.log"
 OPENED=false
 if [ "${E2E_SABOTAGE:-0}" != 1 ]; then
@@ -83,7 +83,7 @@ if [ "${E2E_SABOTAGE:-0}" != 1 ]; then
         -only-testing:TinyLabUITests/LabActions/testActions >"$E2E_OUT/runner.log" 2>&1
     TAP=$(awk -F'\t' '/\ttap /{print $1; exit}' "$E2E_OUT/actions.log" 2>/dev/null)
     if [ -n "$TAP" ] && wait_for conversation "Message Foray|Foray carpool.*|Tomasz Brandt|Ines Marchetti" 10 \
-        && grep -qi "Message" "$E2E_OUT/conversation.txt" && ! grep -qi "Jump to" "$E2E_OUT/conversation.txt"; then
+        && grep -qi "Message" "$E2E_OUT/conversation.txt" && ! grep -qi "Mentions" "$E2E_OUT/conversation.txt"; then
         OPENED=true
     fi
 fi

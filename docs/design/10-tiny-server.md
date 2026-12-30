@@ -46,21 +46,20 @@ or move; Kick removes, Roles is Owner / Admin / Member.
   dot, name, unread badge. Clicking a row, or choosing Message in a person menu, opens the
   conversation in the ordinary pane without leaving the server. The same conversations stay in
   People and the Inbox.
-- **Categories** fold, under the text channels. Header 34 (24 for the first): a 12 chevron and the name as it was typed,
-  11/500 `text_faint`, `text_soft` on hover; folded, the room count follows. A `+` on hover
-  creates a channel in it. A server without categories has one header, "Voice channels", for its rooms.
-- **Voice channel row,** 28: volume glyph 16 (`positive` when I am in it), name 13
-  (`text_soft` when empty, 500 when mine), a 12 radio glyph when push to talk is required, and
-  occupancy as `3 / 12` (or `3`) in a chip that turns `warning` when full. Click shows the
-  channel, double-click joins, right-click: Join (or Leave call) · Edit channel (Server
-  Settings › Channels, at this channel; on an older server, Rename…) · Copy channel link ·
-  Delete channel… (asks first).
-- **Seats** under their channel, 28, indented 24: avatar 20 in its speaking ring, name
-  (`text` while speaking), `You` on mine, then seat glyphs, each with a tooltip, in this order: priority speaker
-  (megaphone, `accent_text`), server deafened / deafened (headphones off, `danger` /
-  `text_faint`), server muted (mic off, `danger`), can't speak here (mic off, `warning`), muted
-  (mic off, `text_faint`), then "Sharing their screen" (`monitor-up`, accent) and "Camera on"
-  (`video`, accent) when the seat says so. Right-click is the person menu.
+- **Categories** fold, under the text channels. The name as it was typed, 11/600 `text_faint`; its
+  chevron comes on hover, and stays while folded, with the room count. A `+` on hover creates a
+  channel in it. A server without categories has one header, "Voice channels", for its rooms.
+- **Voice channel row,** 30: volume glyph 16 (`positive` when I am in it), name 13, a 12 radio glyph
+  when push to talk is required, and occupancy as plain words, `3 of 12` (or `3`), `warning` when
+  full. Click shows the channel, double-click joins, right-click: Join (or Leave call) · Edit
+  channel (Server Settings › Channels, at this channel; on an older server, Rename…) · Copy
+  channel link · Delete channel… (asks first).
+- **Seats** under their channel, 28: a 24 face under the room's name, a green ring around it while
+  they speak, the name in the role's colour, a faint `you` on mine, then seat glyphs, each with a
+  tooltip, in this order: priority speaker (megaphone, `accent_text`), server deafened / deafened
+  (headphones off, `danger` / `text_faint`), server muted (mic off, `danger`), can't speak here
+  (mic off, `warning`), muted (mic off, `text_faint`), then "Sharing their screen" (`monitor-up`,
+  accent) and "Camera on" (`video`, accent) when the seat says so. Right-click is the person menu.
 - **Drag:** a seat onto another channel moves them (`TinyCallMove`, only where the person menu
   would offer Move to that channel); a channel onto a channel puts it above, onto a category
   header to that category's end; a category onto a category puts it above. Drop targets light
@@ -84,7 +83,7 @@ or move; Kick removes, Roles is Owner / Admin / Member.
 ## 2. The pane
 
 - **Top bar** 52 with a hairline under it, across the pane and the member list: back and
-  forward, then for the home the server glyph, its name 16/600 and `Home`; for a channel a
+  forward, then a
   crumb to the server name, a chevron, the volume glyph and the channel name, then a hairline
   and its topic (`text_soft`, truncating), and chips: `3 of 12` (or `3 in call`, `warning`
   when full), `Push to talk` (`accent_soft`), `96 kb/s`. At the right, the member list toggle
@@ -93,15 +92,16 @@ or move; Kick removes, Roles is Owner / Admin / Member.
   56, `Tiny server` 20/600, and one line, "Getting this server's channels, people and rooms.",
   with the mark breathing while it waits. In a window too narrow for the sidebar the column's
   shapes sit above it, as the list sits above the home or the channel once it loads.
-- **Home,** the network home's column, tabs and rows (`02-layout-navigation.md`). Above them: icon
-  48 squared, name, `Owner · 9 members · 6 online · 3 in voice`, Join <default channel>, Invite and
-  settings, all quiet; then the description, and the welcome behind a 2 px rule. Tabs `All ·
-  Channels · People · Moderation · Admin`, those my role can see. **All** has **Happening now** (a
-  row per occupied voice channel and group call: name, `1 / 4` where there is a limit, faces and
-  names, then Join, `Full` or `You're here`), **Needs you** (mentions, unread direct messages and
-  what a moderator has to act on), then the timeline by day. A conversation under Needs you is not
-  in the timeline. The other tabs are the timeline alone. On a phone the facts wrap, Invite and
-  settings are 44 icons, and the tabs scroll sideways.
+- **Home** has no top bar: the server's name 28/600 stands over the page, with Invite raised, settings
+  and People beside it (and Join <default channel> while that one is empty); the description under
+  it, and the welcome for who joined lately, never the owner. Then the live rooms and group calls,
+  as many beside each other as fit: faces 56 with a green ring around who talks, Join (or `Full`,
+  `You're here`), the name with `1 of 4` where there is a limit, and who is heard, "Halvard is
+  talking". Tabs `All · Channels · People · Moderation · Admin`, those my role can see. **All** has
+  **For you** (mentions, unread direct messages and what a moderator has to act on), then the
+  timeline by day: a conversation has a 40 face, its name, and who said what; a log row has the
+  actor's face with the subject's over it, 28 each. A timeout or ban still running says until
+  when. A conversation under For you is not in the timeline. The other tabs are the timeline alone.
 - **Channel:** the room stage carries the call's video (`07-calls.md` §6): one received H.264 picture (a watched share, or the active speaker's camera) plus local self-view. Direct calls on a Tiny server draw their picture in the conversation's call view (and a compact preview above the dock while away). The stage holds a tile per person, 196 × 148, radius 12, `raised`, centred and
   wrapping: avatar 64, name 13/600 in the role colour, `You` chip, then the most serious state
   as a chip (`Server muted` and `Can't speak here` in `danger`, `Priority speaker` in
@@ -304,11 +304,20 @@ server is the only place the answer is kept. It shows, in this order:
 
 Under the sign-in choice sits a checklist of what switching to passkeys needs: the provider is
 named, the owner's own passkey is ticked or not, and members without one are counted from the
-total. Each line with something to do has its button. "Make passkey links" asks chatd for a link
-per member; they come back in a modal with a copy button each, to be handed out by hand. The
+total. Switching to passwords is the same, by who has a password (or either). Each line with
+something to do has its button. "Send links…" asks chatd for a link per member; they come back in a
+modal with a copy button each, to be handed out by hand. The Privacy page has "Make a sign-in
+link…" at any time, for one member who is locked out. The
 Sign-in page in Settings has a Passkeys section for the signed-in member: list, add, rename and
-remove their own passkeys (`settings/passkeys.rs`), and make new recovery codes. Removing the last
-one is refused, in words, while no recovery code is left.
+remove their own passkeys (`settings/passkeys.rs`), and make new recovery codes. Where the server
+takes passwords it also has their username and "Change password", or "Set a password". Removing the
+last passkey is refused, in words, while no recovery code or password is left.
+
+Where the sign-in choice takes passwords and the server says its `password_rules`, "Password rules"
+sits under the choices: the shortest password (8 to 64 characters, by Shorter and Longer) and a
+check box each for upper and lower case letters, a number and a symbol. They go in the same Save, and
+only when changed. The Privacy page says what is in force as "A new password needs", and so does the
+Sign-in page, to every member.
 
 The foot holds Later, Keep what I have (an empty answer, `{}`, and a complete one) and Apply
 (or "Use Privacy" with a preset picked). What it shows and sends is `tiny_setup.rs`, tested
@@ -328,21 +337,23 @@ the Sign-in page with its Passkeys section. The demo's Night Shift has data for 
 ## 6. On a phone
 
 The rail stays beside the list, and the server is one column under its header: icon, name and
-chevron (the menu), then People. Under it, three segments, each as wide as its word: **Channels**,
-**Messages**, **Home**. Messages carries the unread direct messages as the house badge, right of
-the word; all three fit at the largest text step in 326. The tab is kept while a conversation is
-open. Back clears the find field first, then goes from Messages or Home to Channels. Labels are in
-sentence case with no count after them.
+chevron (the menu), then compose and People, one of each. Under it, three words: **Channels**,
+**Messages**, **Home**, 44 high; Messages has the unread direct messages as a plain number after it.
+Everything on the page starts at 16 and ends at 16. The lists run behind the system's bar at the
+foot, with its height as padding inside them. The tab is kept while a conversation is open. Back
+clears the find field first, then goes from Messages or Home to Channels. Labels are in sentence
+case with no count after them.
 
-- **Find,** on Channels and Messages: the Inbox's field and its compose button, 44 each, "Find in
-  Premier". It filters in place, as you type, over text channels, voice rooms, direct messages
+- **Find,** on Channels and Messages: one raised field, 44, "Find in Premier". It filters in place, as you type, over text channels, voice rooms, direct messages
   and members. Results stay in groups of those names; the group holding the best match leads, and
   the best match leads its group. A member who already has a direct message is found under
   Messages only. An address matches by the part before the `@` until one is typed. Clear is the
   field's cross; nothing found reads "Nothing here called “zebra”".
-- **Channels:** an unread text channel is `text` 600 with a dot. A voice room lists its people under
-  it, so it has a number only where it has a limit. **Join** is 34 high on `quiet_fill` inside 44,
-  and is absent when the room is full; the room I am in reads "You're here" in `positive` instead.
+- **Channels:** rooms with people in them are first and only there, each with **Join** (absent when
+  the room is full; the room I am in reads "You're here" instead) and its people under the name:
+  28 faces, rows of 40, names in the role's colour. An empty room is a quiet row and is joined from
+  its page. A text channel with something new is `text` 600 with a dot, and its last line under it,
+  who said it in their colour. `+` on a category is there for who may create.
 - **Messages:** the Inbox's own row, with presence, preview, time, badge, and the live pill (people
   in the call) after the name; newest first, muted as the Inbox shows it. Resting on a row opens
   the Inbox's sheet. **People** follows: members with no direct message yet, online first. A tap

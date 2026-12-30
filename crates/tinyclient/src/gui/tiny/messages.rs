@@ -2,8 +2,8 @@
 //! the server's tabs and what it finds, the Messages tab, and the page that starts a new message.
 //! The desktop has the People drawer (`members`) and a dialog (`modals`) for the same.
 
-use super::{members, model, Float, Modal, Page};
-use crate::gui::components::{badge_look, button, field_on, glyph, icon_button, list_row, pane_title, section_header, Avatar, BadgeLook, ButtonKind};
+use super::{look, members, model, Float, Modal, Page};
+use crate::gui::components::{badge_look, button, icon_button, list_row, pane_title, section_header, Avatar, BadgeLook, ButtonKind};
 use crate::gui::input::TextInput;
 use crate::gui::phone::{self, tokens};
 use crate::gui::sidebar::{chat::Look, rank};
@@ -153,36 +153,24 @@ impl Shell {
         let focused = input.focus_handle(cx).is_focused(window);
         let typed = !input.read(cx).text().is_empty();
         let clear = input.clone();
-        field_on(focused, theme::sidebar())
-            .flex_1()
-            .min_w_0()
-            .h(px(field_height()))
-            .child(glyph("icons/search.svg", 14., theme::text_faint()))
+        look::field(focused)
             .child(div().flex_1().min_w_0().child(input.clone()))
             .when(typed, |field| {
-                field.child(icon_button(id, "icons/x.svg", false).size(px(tokens::TOUCH)).mr(px(-8.)).aria_label("Clear").on_click(cx.listener(move |_, _, _, cx| {
+                field.child(icon_button(id, "icons/x.svg", false).size(px(tokens::TOUCH)).mr(px(-12.)).aria_label("Clear").on_click(cx.listener(move |_, _, _, cx| {
                     clear.update(cx, |input, cx| input.set_text("", cx));
                     cx.notify();
                 })))
             })
     }
 
-    /// Under the tabs on Channels and Messages: find anything on this server, and write to someone.
+    /// Under the tabs on Channels and Messages: find anything on this server.
     pub(super) fn tiny_phone_find(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex_none()
-            .px(px(theme::PANE_PAD))
-            .pb(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(self.tiny_phone_field("tiny-find-clear", &self.tiny_state.find_input, window, cx))
-            .child(
-                icon_button("tiny-compose", "icons/square-pen.svg", false)
-                    .size(px(field_height()))
-                    .aria_label("New message")
-                    .on_click(cx.listener(|this, _, window, cx| this.tiny_open_modal(Modal::NewDirect, window, cx))),
-            )
+        div().flex_none().px(px(tokens::GUTTER)).pt(px(2.)).pb(px(8.)).child(self.tiny_phone_field("tiny-find-clear", &self.tiny_state.find_input, window, cx))
+    }
+
+    /// Write to someone: the one such button of the page, at its top.
+    pub(super) fn tiny_phone_compose(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        look::icon_button("tiny-compose", "icons/square-pen.svg", "New message", false).on_click(cx.listener(|this, _, window, cx| this.tiny_open_modal(Modal::NewDirect, window, cx)))
     }
 
     /// What the find field found, in place of the tab under it. `None` while it is empty.
@@ -263,7 +251,7 @@ impl Shell {
             .child(Self::tiny_face(page, member, theme::sidebar()))
             .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(model::name_of(member)));
         let (id, held) = (member.user_id.clone(), member.user_id.clone());
-        let row = list_row(SharedString::from(format!("tiny-person-{id}")), theme::row_height(theme::ROW_MID), false, false, content)
+        let row = list_row(SharedString::from(format!("tiny-person-{id}")), theme::row_height(theme::ROW_TWO), false, false, content)
             .flex_none()
             .role(gpui::Role::ListItem)
             .aria_label(format!("Message {}", model::name_of(member)))
@@ -323,7 +311,7 @@ impl Shell {
                             .child(super::settings::check_box(SharedString::from(format!("tiny-new-message-box-{id}")), Some(picked), true).aria_label(format!("Add {name}"))),
                     )
                 });
-            let row = list_row(SharedString::from(format!("tiny-new-message-{id}")), theme::row_height(theme::ROW_MID), false, false, content).flex_none();
+            let row = list_row(SharedString::from(format!("tiny-new-message-{id}")), theme::row_height(theme::ROW_TWO), false, false, content).flex_none();
             let token = phone::token(&["tiny-new-message", &page.account.account, &id]);
             list = list.child(self.tap(
                 row,
@@ -407,7 +395,7 @@ impl Shell {
 }
 
 fn phone_list(id: &'static str) -> Stateful<Div> {
-    div().id(id).size_full().overflow_y_scroll().pt(px(4.)).pb(px(12.)).flex().flex_col()
+    div().id(id).size_full().overflow_y_scroll().pt(px(4.)).pb(px(super::column::list_end())).flex().flex_col()
 }
 
 fn quiet_line(words: impl Into<SharedString>) -> Div {

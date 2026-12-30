@@ -165,8 +165,8 @@ fn stage_scroll(id: &'static str, body: Div) -> Stateful<Div> {
 }
 
 /// The person's color, faint, as a tile's ground: each tile reads as its person.
-fn wash(key: &Key) -> gpui::Hsla {
-    let (fill, _) = theme::tint(tint_of(key));
+fn wash(name: &str) -> gpui::Hsla {
+    let (fill, _) = theme::tint(tint_of(name));
     gpui::Hsla { alpha: 0.22, ..fill }
 }
 
@@ -607,7 +607,7 @@ impl Shell {
             .h(px(tall))
             .rounded(px(RADIUS))
             .bg(theme::raised())
-            .child(div().absolute().top_0().left_0().size_full().rounded(px(RADIUS)).bg(wash(&tile.key)))
+            .child(div().absolute().top_0().left_0().size_full().rounded(px(RADIUS)).bg(wash(&tile.name)))
             .child(div().absolute().top_0().left_0().size_full().p(px(2.)).child(div().relative().size_full().child(body)))
             .child(div().absolute().left(px(10.)).bottom(px(10.)).child(label))
             .child(marks)
@@ -760,7 +760,7 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .gap(px(8.))
-                .bg(wash(&key))
+                .bg(wash(&name))
                 .child(Avatar::new(&key, &name, 48.).image_at(face).build())
                 .child(div().phone_stamp().text_color(theme::text_soft()).child("Camera on")),
         };

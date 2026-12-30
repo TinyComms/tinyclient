@@ -3,26 +3,56 @@
 
 use crate::gui::pane::Layer;
 use crate::gui::components::place::{placed, Layer as OverlayLayer, Place};
-use crate::gui::components::{glyph, icon_button, menu, menu_item, menu_separator, network_icon, spoken, tip, Avatar, Shape};
+use crate::gui::components::{glyph, icon_button, menu, menu_item, menu_separator, network_mark, spoken, tip, Avatar, Shape};
 use super::tokens::{Metrics, MEASURE};
 use crate::gui::chrome::{self, End};
-use crate::gui::layout::{drags_window, TOP_BAR};
+use crate::gui::layout::drags_window;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{canvas, div, prelude::*, px, AnyElement, Context, Div, MouseButton, Window};
-use protocol::{Conversation, ConversationKind, Key, Link, Mark, MediaFile, Network};
+use protocol::{Conversation, ConversationKind, Key, Link, Mark, MediaFile, Network, Request, Response};
+use std::time::{Duration, Instant};
+
+/// How long a group's head count stands before it is asked for again.
+const COUNT_EVERY: Duration = Duration::from_secs(60);
+
+/// The strip's height: room for a picture with a name and a line beside it.
+const STRIP: f32 = 68.;
+const FACE: f32 = 42.;
+/// The strip's own buttons, larger and quieter than a toolbar's, and what stands between two.
+const ACTION: f32 = 36.;
+const ACTION_GAP: f32 = 8.;
+
+/// A button of the strip: a bare glyph until its pane is open, then on a raised square.
+fn strip_button(id: &'static str, icon: &'static str, lit: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .flex_none()
+        .size(px(ACTION))
+        .rounded(px(theme::R_FLOAT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .tab_index(0)
+        .when(lit, |button| button.bg(theme::raised()))
+        .hover(|style| style.bg(theme::hover()))
+        .active(|style| style.bg(theme::pressed()))
+        .focus_visible(|style| style.bg(theme::over(theme::hover(), theme::canvas())).shadow(theme::focus_ring()))
+        .child(glyph(icon, 19., if lit { theme::text() } else { theme::text_soft() }))
+}
 
 // Space between the avatar and the window controls. No history buttons live here.
 fn header_room(width: f32, end_pad: f32, has_toggle: bool) -> f32 {
-    let panel = if has_toggle { theme::CONTROL + 8. } else { 0. };
-    let divider = if end_pad > 12. { 9. } else { 0. };
-    (width - theme::PANE_PAD - panel - 24. - 8. - end_pad - divider).max(0.)
+    let panel = if has_toggle { theme::CONTROL + 12. } else { 0. };
+    (width - Metrics::FULL.inset - panel - FACE - 12. - end_pad).max(0.)
 }
 
 /// Reserve the title and More first. Search has priority over Members.
 fn inline_actions(room: f32, reserved: f32) -> (bool, bool) {
-    let free = room - reserved - 96. - (8. + theme::CONTROL);
-    let action = theme::CONTROL + 4.;
+    let free = room - reserved - 96. - (8. + ACTION);
+    let action = ACTION + ACTION_GAP;
     (free >= action, free >= 2. * action)
 }
 
@@ -35,7 +65,7 @@ fn header_action(
     lit: bool,
 ) -> gpui::Stateful<Div> {
     if inline {
-        icon_button(id, icon, lit).aria_label(label).tooltip(tip(label, shortcut))
+        strip_button(id, icon, lit).aria_label(label).tooltip(tip(label, shortcut))
     } else {
         menu_item(id, Some(icon), label, shortcut).when(lit, |row| row.bg(theme::selected()))
     }
@@ -81,24 +111,24 @@ impl Shell {
         let teams_channel = open.key.network == protocol::Network::Teams && open.kind == ConversationKind::Channel;
         let saved = open.special == protocol::Special::Saved && open.key.network == protocol::Network::Telegram;
         let picture = match open.kind {
-            ConversationKind::Direct | ConversationKind::Group => Avatar::new(&open.key, &open.title, 24.),
-            ConversationKind::Voice => Avatar::channel("icons/volume-2.svg", 24.),
-            ConversationKind::Announcement => Avatar::channel("icons/megaphone.svg", 24.),
-            ConversationKind::Thread | ConversationKind::Forum => Avatar::channel("icons/messages-square.svg", 24.),
-            ConversationKind::Channel if open.private => Avatar::channel("icons/lock.svg", 24.),
-            ConversationKind::Channel => Avatar::channel("icons/hash.svg", 24.),
+            ConversationKind::Direct | ConversationKind::Group => Avatar::new(&open.key, &open.title, FACE),
+            ConversationKind::Voice => Avatar::channel("icons/volume-2.svg", FACE),
+            ConversationKind::Announcement => Avatar::channel("icons/megaphone.svg", FACE),
+            ConversationKind::Thread | ConversationKind::Forum => Avatar::channel("icons/messages-square.svg", FACE),
+            ConversationKind::Channel if open.private => Avatar::channel("icons/lock.svg", FACE),
+            ConversationKind::Channel => Avatar::channel("icons/hash.svg", FACE),
         };
         let shape = if open.kind.is_direct() { Shape::Person } else { Shape::Place };
         let picture = picture.shape(shape).image_at(self.conversation_face(open, cx));
         // A direct conversation and a group share one face with their row: the picture, and
         // for a person the presence dot.
         let face = if direct || open.kind == ConversationKind::Group || teams_channel {
-            let base = self.conversation_avatar(open, 24., theme::canvas(), cx);
+            let base = self.conversation_avatar(open, FACE, theme::canvas(), cx);
             let story_peer = direct
                 .then(|| open.peer.as_ref().map(|peer| Key { id: peer.clone(), ..open.key.clone() }))
                 .flatten();
             if let Some((peer_key, ring)) = story_peer.and_then(|k| self.story_ring_for(&k).map(|r| (k, r.clone()))) {
-                let wrapped = crate::gui::stories::wrap_avatar_ring(base, 24., ring.has_unseen(), ring.close_friends);
+                let wrapped = crate::gui::stories::wrap_avatar_ring(base, FACE, ring.has_unseen(), ring.close_friends);
                 div()
                     .id("header-story-avatar")
                     .cursor_pointer()
@@ -112,7 +142,7 @@ impl Shell {
                 base.into_any_element()
             }
         } else if saved {
-            Avatar::channel("icons/bookmark.svg", 24.).build().into_any_element()
+            Avatar::channel("icons/bookmark.svg", FACE).build().into_any_element()
         } else {
             picture.build().into_any_element()
         };
@@ -122,22 +152,20 @@ impl Shell {
             Link::Expired => Some("Signed out by the network"),
             Link::SignedOut => Some("Signed out"),
         };
-        // The network's icon leads a title only where networks are mixed: a conversation in
-        // no Space was reached from the Inbox, which lists every network together. One with a
-        // Space says where it is in words.
-        let mixed = open.space.is_none() && self.snapshot.as_ref().is_some_and(|s| s.signed_in().len() >= 2);
+        // The network's mark follows a title only where there is more than one to tell apart.
+        let mixed = self.snapshot.as_ref().is_some_and(|s| s.signed_in().len() >= 2);
         let panel = self.panel_button(window, cx);
         let sidebar_shown = self.sidebar_docked(window);
         let has_toggle = panel.is_some();
         let raw_room = self.conversation_room();
         let room = if raw_room > 0. { raw_room } else { f32::from(window.viewport_size().width) };
-        let end_pad = chrome::end_pad(End::Conversation, 12.);
+        let end_pad = chrome::end_pad(End::Conversation, theme::PANE_PAD);
         let usable = header_room(room, end_pad, has_toggle);
-        // Two breakpoints. Below `compact` the call pill is an icon and the line after the title
-        // goes; below `tiny` the passive lock and clock glyphs go too.
+        // Two breakpoints. Below `compact` the call pill is an icon; below `tiny` the passive
+        // lock and clock glyphs go too.
         let compact = usable < 480.;
         let tiny = usable < 380.;
-        let beside = (!compact).then(|| self.beside(open)).flatten();
+        let beside = self.beside(open, cx);
         // When the sidebar is visible, the call dock already shows the active call; only show the
         // top-bar live-call hint when the sidebar is collapsed/hidden.
         let live_hint = self.snapshot.as_ref().filter(|_| !sidebar_shown).and_then(|snapshot| {
@@ -175,8 +203,6 @@ impl Shell {
                 call
             }
         });
-        // The window's own buttons sit over the strip's right end: a hairline keeps the actions off them.
-        let window_buttons = end_pad > 12.;
         let mark = mark(open);
         let warning = !open.encryption.is_unknown() && !open.encryption.is_sealed();
         let reserved = if primary.is_some() { 36. } else { 0. }
@@ -209,19 +235,25 @@ impl Shell {
             )
         } else {
             (!direct && !teams_channel).then(|| {
-                let lit = self.pane_shows(|layer| matches!(layer, Layer::Members(_)));
-                header_action(members_inline, "members", "icons/users.svg", "Members", None, lit)
+                // A small group's Details lists all its people, so there the button is Details'.
+                let whole = open.kind == ConversationKind::Group && self.head_count(open, cx).is_none_or(|(count, _)| count <= crate::gui::people::INLINE_MEMBERS);
+                let lit = self.pane_shows(if whole { |layer| matches!(layer, Layer::Details(_)) } else { |layer| matches!(layer, Layer::Members(_)) });
+                header_action(members_inline, "members", "icons/users.svg", if whole { "People" } else { "Members" }, None, lit)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_header_overflow();
-                        this.toggle_member_list(cx);
+                        if whole {
+                            this.toggle_details(cx);
+                        } else {
+                            this.toggle_member_list(cx);
+                        }
                     }))
             })
         };
         // A quiet icon that opens the network's own app stands 4 from its neighbours, as they do;
         // a labelled Call keeps 8.
         let quiet_call = open.call == protocol::CallSupport::Handoff && primary.is_some() && open.key.network != Network::Teams && crate::gui::call::running_huddle(open).is_none();
-        let mut actions = div().flex_none().ml(px(if quiet_call { 4. } else { 8. })).flex().gap(px(4.));
+        let mut actions = div().flex_none().ml(px(if quiet_call { 4. } else { 8. })).flex().gap(px(ACTION_GAP));
         let mut secondary = Vec::new();
         for (inline, button) in [(search_inline, Some(search)), (members_inline, members)] {
             if let Some(button) = button {
@@ -240,7 +272,7 @@ impl Shell {
         let overflow_open = self.conversation_state.header_overflow.get();
         let overflow_btn = {
             let anchor = self.conversation_state.header_overflow_anchor.clone();
-            icon_button("header-overflow", "icons/ellipsis.svg", overflow_open)
+            strip_button("header-overflow", "icons/ellipsis.svg", overflow_open)
                 .relative()
                 .aria_label("More conversation actions")
                 .aria_expanded(overflow_open)
@@ -263,7 +295,7 @@ impl Shell {
             .then(|| self.header_overflow_menu(open, secondary, window, cx))
             .flatten();
         // The title keeps 96 (48 when narrow), or its whole width when shorter, so a short name is
-        // not padded away from what follows. The line after it truncates first, then the title.
+        // not padded away from its marks.
         let account = self.discord_account_label(&open.key);
         let title_tip = if direct { format!("Open profile for {}", open.title) } else { open.title.clone() };
         let title_cap = if compact { 48. } else { 96. };
@@ -274,7 +306,9 @@ impl Shell {
             .flex_initial()
             .min_w(title_floor(&open.title, window, title_cap))
             .truncate()
-            .type_title()
+            .text_size(theme::sized(18.))
+            .line_height(theme::sized(23.))
+            .font_weight(theme::SEMIBOLD)
             .tooltip(tip(title_tip, direct.then_some("⌘.")))
             .child(open.title.clone());
         let title = if direct {
@@ -291,39 +325,19 @@ impl Shell {
         } else {
             title
         };
-        // A second line fits in the existing strip. Keep connection trouble and account
-        // identity visible even when they would take the entire title's width beside it.
-        let title = if tiny && (account.is_some() || trouble.is_some()) {
-            let context = [trouble, account.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-            div()
-                .flex_initial()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(title)
-                .child(div().truncate().type_micro().text_color(theme::text_soft()).child(context))
-                .into_any_element()
-        } else {
-            title.into_any_element()
-        };
         let space = open.space.clone().map(|id| Key { id, ..open.key.clone() });
         let line = beside.map(|beside| match beside {
             Beside::Activity(words) => div()
-                .flex_1()
                 .min_w_0()
                 .truncate()
-                .type_ui()
                 .text_color(theme::accent_text())
                 .child(words)
                 .into_any_element(),
-            Beside::Person(line) => person_line(&line).into_any_element(),
+            Beside::Plain(words) => div().min_w_0().truncate().child(words).into_any_element(),
             Beside::Path(subtitle) => div()
                 .id("reveal")
-                .flex_1()
                 .min_w_0()
                 .truncate()
-                .type_ui()
-                .text_color(theme::text_faint())
                 .hover(|style| style.text_color(theme::text_soft()))
                 .cursor_pointer()
                 .tooltip(tip("Reveal in sidebar", None))
@@ -336,23 +350,25 @@ impl Shell {
                 .child(subtitle)
                 .into_any_element(),
         });
+        // Under the title, faint: what is wrong with the connection, whose account this is, then
+        // who is typing, how they are, how many are here or where this is.
+        let aside = |words: String| div().flex_none().max_w(px(160.)).truncate().child(words).into_any_element();
+        let under: Vec<AnyElement> = trouble.map(|words| aside(words.to_owned())).into_iter().chain(account.map(aside)).chain(line).collect();
         drags_window(div())
-            .h(px(TOP_BAR))
+            .h(px(STRIP))
             .flex_none()
             .overflow_hidden()
-            .pl(px(theme::PANE_PAD))
+            .pl(px(Metrics::FULL.inset))
             .pr(px(end_pad))
             .flex()
             .items_center()
-            .border_b_1()
-            .border_color(theme::hairline())
             .children(panel)
             .child(
                 div()
                     .id("conversation-face")
                     .flex_none()
-                    .when(has_toggle, |face| face.ml(px(8.)))
-                    .mr(px(8.))
+                    .when(has_toggle, |face| face.ml(px(12.)))
+                    .mr(px(12.))
                     .when_some(self.presence_words(open), |face, words| face.tooltip(tip(words, None)))
                     .child(face),
             )
@@ -360,30 +376,42 @@ impl Shell {
                 div()
                     .flex_1()
                     .min_w_0()
-                    // Nothing in this row draws over the call or the buttons, however narrow.
+                    // Nothing in this block draws over the call or the buttons, however narrow.
                     .overflow_hidden()
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .children((mixed && !tiny).then(|| div().flex_none().self_center().mr(px(-2.)).child(network_icon(open.key.network, 14.))))
-                    .child(title)
-                    .children(self.encryption_chip(open, compact, tiny, cx))
-                    .children(mark)
-                    .children(account.filter(|_| !tiny).map(|name| {
-                        div().min_w_0().max_w(px(120.)).truncate().type_small().text_color(theme::text_faint()).child(name)
-                    }))
-                    .children(self.disappearing_chip(open, tiny, cx))
-                    .children(meeting)
-                    .children(line)
-                    .children(trouble.filter(|_| !tiny).map(|words| {
-                        div().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(words)
-                    })),
+                    .flex_col()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(title)
+                            .children((mixed && !tiny).then(|| network_mark(open.key.network, 15., theme::text_faint())))
+                            .children(self.encryption_chip(open, compact, tiny, cx))
+                            .children(mark)
+                            .children(self.disappearing_chip(open, tiny, cx))
+                            .children(meeting),
+                    )
+                    .when(!under.is_empty(), |block| {
+                        let mut row = div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(theme::sized(11.))
+                            .line_height(theme::sized(15.))
+                            .text_color(theme::text_faint());
+                        for (at, part) in under.into_iter().enumerate() {
+                            row = row.children((at > 0).then(|| div().flex_none().child("·"))).child(part);
+                        }
+                        block.child(row)
+                    }),
             )
             .children(live_hint.map(|hint| div().flex_none().ml(px(8.)).child(hint)))
             .children(primary)
             .child(actions.child(overflow_btn))
             .children(overflow_menu)
-            .when(window_buttons, |bar| bar.child(div().flex_none().ml(px(8.)).w(px(1.)).h(px(16.)).bg(theme::hairline())))
     }
 
     /// The phone strip's line under the title, and whether it is said of this moment: who is
@@ -720,36 +748,59 @@ impl Shell {
         )
     }
 
-    /// The line after the title (07 §1): active typing/recording status first, then beside a direct
-    /// conversation the person's status or presence; elsewhere where it is (`Space › group`) and its topic.
-    fn beside(&self, open: &Conversation) -> Option<Beside> {
+    /// How many are in a conversation and how many of them are here now, asked for when its strip
+    /// is first drawn and again once a minute while it stays. `None` until the network has said.
+    fn head_count(&self, open: &Conversation, cx: &mut Context<Self>) -> Option<(u32, Option<u32>)> {
+        let counts = &self.conversation_state.head_counts;
+        let held = counts.borrow().get(&open.key).copied();
+        if held.is_none_or(|(asked, _)| asked.elapsed() >= COUNT_EVERY) {
+            counts.borrow_mut().insert(open.key.clone(), (Instant::now(), held.and_then(|(_, count)| count)));
+            let (key, this) = (open.key.clone(), cx.weak_entity());
+            crate::gui::people::ask_later(cx, Request::ConversationInfo { conversation: key.clone() }, move |answer, cx| {
+                let Ok(Response::ConversationInfo { info }) = answer else { return };
+                let Some(members) = info.members else { return };
+                let _ = this.update(cx, |this, cx| {
+                    this.conversation_state.head_counts.borrow_mut().insert(key, (Instant::now(), Some((members, info.online))));
+                    cx.notify();
+                });
+            });
+        }
+        held.and_then(|(_, count)| count)
+    }
+
+    /// The line under the title (07 §1): active typing/recording status first, then of a direct
+    /// conversation the person's presence and status; of a group how many are in it; elsewhere
+    /// where it is (`Space › group`) and its topic.
+    fn beside(&self, open: &Conversation, cx: &mut Context<Self>) -> Option<Beside> {
         let typists = self.people_state.hub().typists_in(&open.key);
         if let Some(words) = crate::gui::composer::typing_preview_for(&typists, open.kind != ConversationKind::Direct) {
             return Some(Beside::Activity(words));
         }
         if open.kind == ConversationKind::Direct {
             if let Some(mut line) = self.peer_line(&open.key) {
-                // The avatar's dot says it; the word is its tooltip. A call and Telegram's
-                // "last seen" have no dot of their own here, so they keep their words — unless
-                // the header's own Join-call pill or our active call already shows it.
+                // A call the strip's own Join pill or our active call already shows is not said twice.
                 let call_already_shown = (open.call == protocol::CallSupport::Native
                     && open.occupants.as_ref().is_some_and(|o| o.total > 0 || o.live))
                     || self.snapshot.as_ref().and_then(|s| s.call.as_ref()).is_some_and(|c| {
                         c.state == protocol::CallState::Joined
                             && open.peer.as_deref().is_some_and(|p| c.participants.iter().any(|u| u.id == p))
                     });
-                if self.presence_dot(open).is_some_and(|shape| shape != crate::gui::people::presence::Shape::InCall)
-                    || (call_already_shown && line.word == "In a call")
-                {
+                if call_already_shown && line.word == "In a call" {
                     line.word = "";
                 }
-                return (!line.word.is_empty() || !line.extra.is_empty()).then_some(Beside::Person(line));
+                let words = [line.word, line.extra.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                return (!words.is_empty()).then_some(Beside::Plain(words));
             }
         }
         // A Tiny group sits with the direct messages, which is no place to name: it says how many
         // people are in it (its topic, as the adapter writes it).
         if open.kind == ConversationKind::Group && open.key.network == Network::Tiny && !open.topic.is_empty() {
-            return Some(Beside::Path(open.topic.clone()));
+            return Some(Beside::Plain(open.topic.clone()));
+        }
+        // A group is in no place either.
+        if open.kind == ConversationKind::Group {
+            let (members, online) = self.head_count(open, cx)?;
+            return Some(Beside::Plain(people_line(members, online)));
         }
         let path = if open.key.network == Network::Tiny && matches!(open.kind, ConversationKind::Channel | ConversationKind::Voice) {
             let mut logged = self.conversation_state.tiny_line_logged.borrow_mut();
@@ -831,30 +882,25 @@ fn title_floor(title: &str, window: &Window, cap: f32) -> gpui::Pixels {
     let mut style = window.text_style();
     style.font_weight = theme::SEMIBOLD;
     let run = style.to_run(title.len());
-    let width = window.text_system().shape_line(title.to_owned().into(), theme::sized(16.), &[run]).width;
+    let width = window.text_system().shape_line(title.to_owned().into(), theme::sized(18.), &[run]).width;
     width.ceil().min(px(cap))
 }
 
-/// What follows the title. A person's presence is not a place, so it does not reveal the sidebar.
+/// What stands under the title. Only a place reveals the sidebar.
 enum Beside {
     Activity(String),
-    Person(crate::gui::people::PeerLine),
+    Plain(String),
     Path(String),
 }
 
-/// The presence word in its color, then what they say. Online is green.
-fn person_line(line: &crate::gui::people::PeerLine) -> Div {
-    let mut row = div().flex_1().min_w_0().flex().items_center().gap(px(6.)).overflow_hidden();
-    if !line.word.is_empty() {
-        row = row.child(div().min_w_0().truncate().type_ui().text_color(line.tone).child(line.word));
+/// "4 people, 3 online".
+fn people_line(members: u32, online: Option<u32>) -> String {
+    let noun = if members == 1 { "person" } else { "people" };
+    let members = crate::gui::people::thousands(members);
+    match online.filter(|online| *online > 0) {
+        Some(online) => format!("{members} {noun}, {} online", crate::gui::people::thousands(online)),
+        None => format!("{members} {noun}"),
     }
-    if !line.extra.is_empty() {
-        if !line.word.is_empty() {
-            row = row.child(div().flex_none().type_ui().text_color(theme::text_faint()).child("·"));
-        }
-        row = row.child(div().min_w_0().truncate().type_ui().text_color(theme::text_faint()).child(line.extra.clone()));
-    }
-    row
 }
 
 /// A Tiny channel's line: its server and topic. chatd files every channel under one "Rooms"
@@ -903,7 +949,7 @@ fn mark(c: &Conversation) -> Option<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{header_room, inline_actions, path_line, start_facts, tiny_channel_line};
+    use super::{header_room, inline_actions, path_line, people_line, start_facts, tiny_channel_line};
     use protocol::{ConversationKind, Network};
 
     #[test]
@@ -911,24 +957,28 @@ mod tests {
         // Three 46 pt caption buttons and their 8 pt clearance. A 392 pt
         // conversation occurs both beside the sidebar and in Discord's split view.
         let room = header_room(392., 146., false);
-        assert_eq!(room, 189.);
-        let (search, members) = inline_actions(room, 0.);
-        assert!(search && !members);
-        let (search, members) = inline_actions(room, 36. + 28.); // Call and plaintext warning.
-        assert!(!search && !members);
-        assert!(room - 36. - 28. - 36. >= 80.); // Call, warning and More.
+        assert_eq!(room, 168.);
+        assert_eq!(inline_actions(room, 0.), (false, false)); // Both are in More.
+        assert!(room - 36. - 28. - 44. >= 48.); // Call, warning and More leave the title its floor.
     }
 
     #[test]
     fn the_header_spends_only_the_space_taken_by_visible_controls() {
         // No caption buttons when the right pane is beside the conversation.
-        let room = header_room(392., 12., false);
-        assert_eq!(room, 332.);
+        let room = header_room(392., 16., false);
+        assert_eq!(room, 298.);
         assert_eq!(inline_actions(room, 36. + 28.), (true, true));
-        assert_eq!(header_room(392., 12., true), room - 36.); // Sidebar button and gap.
-        assert_eq!(inline_actions(196., 0.), (true, true));
-        assert_eq!(inline_actions(195., 0.), (true, false));
-        assert_eq!(inline_actions(163., 0.), (false, false));
+        assert_eq!(header_room(392., 16., true), room - 40.); // Sidebar button and gap.
+        assert_eq!(inline_actions(228., 0.), (true, true));
+        assert_eq!(inline_actions(227., 0.), (true, false));
+        assert_eq!(inline_actions(183., 0.), (false, false));
+    }
+
+    #[test]
+    fn a_groups_line_counts_its_people_and_only_a_known_number_online() {
+        assert_eq!(people_line(4, Some(3)), "4 people, 3 online");
+        assert_eq!(people_line(1_204, None), "1,204 people");
+        assert_eq!(people_line(1, Some(0)), "1 person");
     }
 
     #[test]

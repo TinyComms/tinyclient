@@ -3,7 +3,7 @@
 //! one the name, its context and the time, line two what happened last and one badge.
 
 use super::row_id;
-use crate::gui::components::{badge_look, glyph, list_row, mute_mark, pair_or, row_badge, row_tone, tint_from, topic_fill, Avatar, Shape};
+use crate::gui::components::{badge_look, glyph, list_row, mute_mark, pair_or, row_badge, row_tone, tint_from, tint_of, topic_fill, Avatar, Shape};
 use crate::gui::layout::Menu;
 use crate::gui::people::presence;
 use crate::gui::state::Shell;
@@ -11,6 +11,7 @@ use crate::gui::theme::{self, Type};
 use crate::gui::time;
 use crate::view::now;
 use gpui::{div, prelude::*, px, Context, Div, MouseButton, Rgba, SharedString, Stateful};
+use palette::IntoColor;
 use protocol::{Badge, Conversation, ConversationKind, Key, Mark, Network, Receipt, Special};
 use std::rc::Rc;
 
@@ -61,26 +62,24 @@ pub(in crate::gui) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// A preview that starts by naming me says it to me, so the name is dropped (C12).
-pub fn strip_me<'a>(preview: &'a str, me: &str) -> &'a str {
-    if me.is_empty() {
-        return preview;
+/// Where a preview names me, as `@name`. Looking a name up reads a person from the hub, and a
+/// preview that names nobody never needs one.
+fn names_me(preview: &str, names: impl Iterator<Item = String>) -> Option<std::ops::Range<usize>> {
+    if !preview.contains('@') {
+        return None;
     }
-    let rest = preview.strip_prefix('@').and_then(|rest| rest.strip_prefix(me));
-    match rest {
-        Some(rest) if rest.is_empty() || rest.starts_with([' ', ',', ':']) => rest.trim_start_matches([',', ':']).trim_start(),
-        _ => preview,
-    }
+    names.filter(|name| !name.is_empty()).find_map(|name| {
+        preview.match_indices('@').map(|(at, _)| at..at + 1 + name.len()).find(|span| {
+            preview.get(span.start + 1..span.end) == Some(name.as_str()) && !preview[span.end..].starts_with(|c: char| c.is_alphanumeric())
+        })
+    })
 }
 
-/// Resolving a name reads a person from the hub. Ordinary previews never need those reads.
-fn strip_my_mention(preview: &str, names: impl Iterator<Item = String>) -> &str {
-    if !preview.starts_with('@') {
-        return preview;
-    }
-    names.map(|name| strip_me(preview, &name))
-        .find(|stripped| stripped.len() != preview.len())
-        .unwrap_or(preview)
+/// A conversation's name as a list writes it: a channel's with its hash.
+pub(super) fn row_title(c: &Conversation) -> String {
+    let hashed = matches!(c.kind, ConversationKind::Channel | ConversationKind::Announcement | ConversationKind::Voice | ConversationKind::Forum)
+        && !matches!(c.key.network, Network::Telegram | Network::Teams);
+    if hashed { format!("#{}", c.title.trim_start_matches('#')) } else { c.title.clone() }
 }
 
 /// The words a stored preview uses for an attachment, and the glyph that goes before them.
@@ -196,12 +195,11 @@ impl Shell {
         self.snapshot.as_ref().is_some_and(|snapshot| snapshot.signed_in().len() >= 2)
     }
 
-    /// Try the current account first. A workspace can be named for the workspace itself,
-    /// so only Discord and Telegram fall back to their account names.
-    fn preview_text<'a>(&self, c: &'a Conversation) -> &'a str {
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            return &c.preview;
-        };
+    /// Where a conversation's preview names me. The current account is tried first. A workspace
+    /// can be named for the workspace itself, so only Discord and Telegram fall back to their
+    /// account names.
+    fn mention_in(&self, c: &Conversation, preview: &str) -> Option<std::ops::Range<usize>> {
+        let snapshot = self.snapshot.as_ref()?;
         let hub = self.people_state.hub();
         let current = |a: &protocol::AccountStatus| a.key.network == c.key.network && a.key.account == c.key.account;
         let ordered = snapshot.accounts.iter().filter(|a| current(a)).chain(snapshot.accounts.iter().filter(|a| !current(a)));
@@ -210,7 +208,12 @@ impl Shell {
             hub.person(&me).map(|person| person.name)
                 .or_else(|| matches!(account.key.network, Network::Discord | Network::Telegram).then(|| account.name.clone()))
         });
-        strip_my_mention(&c.preview, names)
+        // A first name alone is me only where the network says I was named.
+        let first = |name: String| {
+            let short = name.split_whitespace().next().filter(|short| c.mentions > 0 && *short != name).map(str::to_owned);
+            [Some(name), short].into_iter().flatten()
+        };
+        names_me(preview, names.flat_map(first))
     }
 
     /// The picture of a conversation: a person round with their presence, a group as two of its
@@ -297,7 +300,7 @@ impl Shell {
                     // not a pair of initials.
                     match topic_fill(c.topic_icon) {
                         Some(color) => Avatar::new(&c.key, &c.title, size).shape(Shape::Place).fill(color).letters(1).build(),
-                        None => Avatar::new(&c.key, &c.title, size).tint(tint_from(&c.key, c.topic_icon)).shape(Shape::Place).build(),
+                        None => Avatar::new(&c.key, &c.title, size).tint(tint_from(&c.title, c.topic_icon)).shape(Shape::Place).build(),
                     }
                 }
                 None => Avatar::channel(super::kind_glyph(kind, c.private, c.call), size).build(),
@@ -308,7 +311,7 @@ impl Shell {
 
     /// Line two, first match wins: not sent, typing, a draft when nothing is unread, then the
     /// preview with its sender and my ticks.
-    pub(super) fn line_two(&self, c: &Conversation, look: Look, color: Rgba) -> Div {
+    pub(in crate::gui) fn line_two(&self, c: &Conversation, look: Look, color: Rgba) -> Div {
         let line = div().flex_1().min_w_0().h(theme::line(16.)).overflow_hidden().flex().items_center().gap(px(4.)).type_small();
         // A4 off: no words of any message, for screen sharing. Typing and Not sent still say so.
         let previews = crate::gui::app::prefs::choices().previews;
@@ -345,24 +348,41 @@ impl Shell {
         if self.age_gated(c) {
             return line.text_color(color).child(AGE_GATE_LINE);
         }
-        let preview = self.preview_text(c);
+        let preview = c.preview.as_str();
         if preview.starts_with("Missed call") {
             let tone = quiet(theme::danger());
             return line
                 .child(glyph("icons/phone-missed.svg", 12., tone))
                 .child(div().min_w_0().truncate().text_color(tone).child("Missed call"));
         }
+        self.said_line(line, c, color)
+    }
+
+    /// The newest message on `line`: who spoke, in the color they have everywhere, then the words,
+    /// with a mention of me lit. My own shows its ticks where the network has them.
+    pub(in crate::gui) fn said_line(&self, line: Div, c: &Conversation, color: Rgba) -> Div {
+        let quiet = |lit: Rgba| if c.muted { color } else { lit };
+        let preview = c.preview.as_str();
         let ticks = c.receipt().filter(|_| matches!(c.kind, ConversationKind::Direct | ConversationKind::Group) && c.special == Special::None).map(|receipt| {
             let (icon, size, color) = tick(receipt);
             glyph(icon, size, quiet(color))
         });
-        let who = sender(c).map(|name| div().flex_none().child(format!("{name}:")));
+        // My own ticks already say it was me.
+        let who = sender(c).filter(|_| ticks.is_none()).map(|name| {
+            let ink = if c.preview_mine { color } else { quiet(theme::person_ink(tint_of(&c.preview_from))) };
+            div().flex_none().font_weight(if c.preview_mine { theme::REGULAR } else { theme::SEMIBOLD }).text_color(ink).child(if c.preview_mine { format!("{name}:") } else { name })
+        });
         let attached = attachment_glyph(preview).map(|icon| glyph(icon, 12., quiet(theme::text_faint())));
+        let words = one_line(preview);
+        let me = self.mention_in(c, &words).filter(|_| !c.muted).map(|span| {
+            (span, gpui::HighlightStyle { color: Some(theme::accent_text().into_color()), font_weight: Some(theme::SEMIBOLD), ..Default::default() })
+        });
+        let words = gpui::StyledText::new(gpui::SharedString::from(words.into_owned())).with_highlights(me);
         line.text_color(color)
             .children(ticks)
             .children(who)
             .children(attached)
-            .child(div().min_w_0().truncate().child(one_line(preview).into_owned()))
+            .child(div().min_w_0().truncate().child(words))
     }
 
     /// What the other side of a DM is doing, for a home that shows it over the last message:
@@ -421,14 +441,7 @@ impl Shell {
         let context = (!labeled.is_empty()).then_some(labeled);
         let stamp = if look.time { row_time(now(), c.updated) } else { String::new() };
         let faint = if selected { theme::text_soft() } else { theme::text_faint() };
-        let title = match c.kind {
-            ConversationKind::Channel | ConversationKind::Announcement | ConversationKind::Voice | ConversationKind::Forum
-                if c.key.network != Network::Telegram && c.key.network != Network::Teams =>
-            {
-                format!("#{}", c.title.trim_start_matches('#'))
-            }
-            _ => c.title.clone(),
-        };
+        let title = row_title(c);
         // The Space gives way first and goes when fewer than six letters of it would show (C11).
         let avatar_size = theme::row_avatar();
         let badge = look.live.map(crate::gui::tiny::members::live_pill).or_else(|| name_mark(c));
@@ -449,7 +462,18 @@ impl Shell {
             .type_ui()
             .font_weight(tone.weight)
             .text_color(tone.title)
-            .child(one_line(&title).into_owned());
+            .map(|name| match title.strip_prefix('#') {
+                Some(rest) => {
+                    let hash = gpui::HighlightStyle { color: Some(faint.into_color()), font_weight: Some(theme::REGULAR), ..Default::default() };
+                    name.child(gpui::StyledText::new(gpui::SharedString::from(format!("#{}", one_line(rest)))).with_highlights([(0..1, hash)]))
+                }
+                None => name.child(one_line(&title).into_owned()),
+            });
+        // The network after the name: the eye goes down the names, which start on one line.
+        let after = || {
+            look.mark.then(|| mark(c.key.network, 14., faint)).into_iter()
+                .chain((look.pin && c.pin.is_some()).then(|| glyph("icons/pin.svg", 12., faint).into_any_element()))
+        };
         let stamp_id = gpui::SharedString::from(format!("{id}-stamp-{}/{}/{}", c.key.network.label(), c.key.account, c.key.id));
         let stamp_tip = crate::gui::time::tooltip(c.updated);
         let line_one = div()
@@ -459,13 +483,12 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(6.))
-            .children(look.mark.then(|| mark(c.key.network, 14., faint)))
-            .children((look.pin && c.pin.is_some()).then(|| glyph("icons/pin.svg", 12., faint)))
             .map(|line| match context {
                 Some(context) => line
                     .child(title_el)
+                    .children(after())
                     .children(badge)
-                    .child(div().flex_1().min_w_0().truncate().type_small().text_color(faint).child(format!("· {}", one_line(&context)))),
+                    .child(div().flex_1().min_w_0().truncate().type_small().text_color(faint).child(one_line(&context).into_owned())),
                 None => line.child(
                     div()
                         .flex_1()
@@ -475,6 +498,7 @@ impl Shell {
                         .items_center()
                         .gap(px(6.))
                         .child(title_el)
+                        .children(after())
                         .children(badge),
                 ),
             })
@@ -484,7 +508,8 @@ impl Shell {
                         .id(stamp_id)
                         .flex_none()
                         .type_micro()
-                        .text_color(faint)
+                        .font_weight(theme::REGULAR)
+                        .text_color(tone.time)
                         .when(!crate::gui::phone::active(), |s| s.tooltip(crate::gui::components::tip(stamp_tip, None)))
                         .child(stamp),
                 )
@@ -494,7 +519,7 @@ impl Shell {
         let known = self.presence_dot(c).is_some();
         let dot = look.presence.filter(|_| !known).and_then(presence::Shape::of).and_then(|shape| presence::dot(shape, avatar_size, &ring));
         let content = div()
-            .gap(px(10.))
+            .gap(px(12.))
             .child(self.conversation_avatar_with_ring(c, avatar_size, surface, &ring, cx).children(dot))
             .child(
                 div()
@@ -675,7 +700,7 @@ pub(in crate::gui) fn mutes(network: Network) -> bool {
     matches!(network, Network::Discord | Network::Slack | Network::Teams | Network::Telegram | Network::Tiny)
 }
 
-fn conversation_label(conversation: &Conversation) -> String {
+pub(super) fn conversation_label(conversation: &Conversation) -> String {
     let mut label = conversation.title.clone();
     match conversation.unread {
         0 => {}
@@ -763,24 +788,20 @@ mod tests {
     }
 
     #[test]
-    fn preview_looks_up_names_only_for_leading_mentions_and_stops_at_the_first_match() {
-        let names = || ["Someone", "Robin", "Robin Vale"].into_iter().map(str::to_owned);
-        for text in ["", "Photo", "hello @Robin", "Meeting tomorrow"] {
-            assert_eq!(strip_my_mention(text, names().inspect(|_| panic!("unnecessary lookup"))), text);
+    fn a_preview_marks_where_it_names_me_and_looks_no_one_up_when_it_names_nobody() {
+        let names = || ["", "Robin Vale", "Robin"].into_iter().map(str::to_owned);
+        for text in ["", "Photo", "hello Robin", "Meeting tomorrow"] {
+            assert_eq!(names_me(text, names().inspect(|_| panic!("unnecessary lookup"))), None);
         }
-        let mut reads = 0;
-        let stripped = strip_my_mention("@Robin Vale hi", names().inspect(|_| reads += 1));
-        assert_eq!(stripped, "Vale hi");
-        assert_eq!(reads, 2, "the current account's name takes precedence");
-        assert_eq!(strip_my_mention("@other hi", names()), "@other hi");
+        let named = |text: &str| names_me(text, names()).map(|span| text[span].to_owned());
+        assert_eq!(named("hi @Robin Vale, are you in?").as_deref(), Some("@Robin Vale"));
+        assert_eq!(named("@other and @Robin").as_deref(), Some("@Robin"));
+        assert_eq!(named("@Robinson hi"), None);
+        assert_eq!(named("é@Ro"), None);
     }
 
     #[test]
-    fn a_preview_drops_my_name_and_names_its_attachment() {
-        assert_eq!(strip_me("@Robin Vale need a yes or no", "Robin Vale"), "need a yes or no");
-        assert_eq!(strip_me("@Robin Vale, are you in?", "Robin Vale"), "are you in?");
-        assert_eq!(strip_me("@Robin Valencia hi", "Robin Vale"), "@Robin Valencia hi");
-        assert_eq!(strip_me("hi @Robin Vale", "Robin Vale"), "hi @Robin Vale");
+    fn a_preview_names_its_attachment() {
         assert_eq!(attachment_glyph("2 photos"), Some("icons/image.svg"));
         assert_eq!(attachment_glyph("Photo"), Some("icons/image.svg"));
         assert_eq!(attachment_glyph("Voice message"), Some("icons/mic.svg"));

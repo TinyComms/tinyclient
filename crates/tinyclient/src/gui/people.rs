@@ -43,6 +43,7 @@ pub mod presence;
 pub(super) mod shot;
 mod status;
 
+pub(in crate::gui) use info::profile::facts::{thousands, INLINE_MEMBERS};
 pub use hub::{ask_later, Hub};
 
 use super::anim::Play;
@@ -327,6 +328,11 @@ impl Shell {
                 cx.new(|_| InfoPane::new(weak, hub))
             })
             .clone()
+    }
+
+    /// The Info pane opens with a picture across its top, which the pane's strip lies over.
+    pub(super) fn info_pictured(&self, cx: &gpui::App) -> bool {
+        self.people_state.info.get().is_some_and(|info| info.read(cx).hero().is_some())
     }
 
     /// Puts a person in the right pane: who they are, what the network says of them, and what

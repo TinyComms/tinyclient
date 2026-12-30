@@ -11,10 +11,11 @@ use super::kit::{self, card};
 use super::page_head;
 use crate::client::ask;
 use crate::gui::components::place::{anchor, placed, Layer, Place};
-use crate::gui::components::{button, button_disabled, glyph, menu, menu_item_check, ButtonKind};
+use crate::gui::components::{button, button_disabled, menu, menu_item_check, ButtonKind};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
-use crate::gui::tiny::model;
+use crate::gui::time;
+use crate::gui::tiny::{model, said};
 use crate::gui::tiny::Page as Facts;
 use gpui::{canvas, div, prelude::*, px, AnyElement, Bounds, Context, Pixels, SharedString, Window};
 use protocol::{Request, Response, TinyAudit, TinyAuditFilter, TinyCommunity, TINY_FEATURE_AUDIT_QUERY};
@@ -77,26 +78,26 @@ pub(in crate::gui) fn collapse(rows: &[TinyAudit]) -> Vec<(&TinyAudit, usize)> {
 }
 
 /// Who did it: the name the server sent, else theirs on the page, else the server itself.
-pub(in crate::gui) fn actor(community: &TinyCommunity, row: &TinyAudit) -> String {
-    if !row.actor_name.trim().is_empty() {
-        return row.actor_name.clone();
-    }
-    match row.actor_id.as_deref().filter(|id| !id.is_empty()) {
-        Some(id) => model::name_by_id(community, id),
-        None => "Server setup".to_owned(),
+fn actor(community: &TinyCommunity, row: &TinyAudit) -> String {
+    let id = row.actor_id.as_deref().filter(|id| !id.is_empty());
+    match (row.actor_name.trim(), id) {
+        ("", None) => "Server setup".to_owned(),
+        ("", Some(id)) => said::person(id, &model::name_by_id(community, id)),
+        (name, id) => said::person(id.unwrap_or_default(), name),
     }
 }
 
 /// To whom: the name the server sent, else theirs on the page, else from the detail.
-fn subject(community: &TinyCommunity, row: &TinyAudit, detail: &Value) -> String {
+fn subject_id<'a>(row: &'a TinyAudit, detail: &'a Value) -> &'a str {
+    row.subject_user_id.as_deref().or_else(|| detail.get("user_id").and_then(Value::as_str)).unwrap_or_default()
+}
+
+fn subject(community: &TinyCommunity, row: &TinyAudit, detail: &Value) -> Option<String> {
+    let id = subject_id(row, detail);
     if !row.subject_name.trim().is_empty() {
-        return row.subject_name.clone();
+        return Some(said::person(id, row.subject_name.trim()));
     }
-    let id = row.subject_user_id.clone().or_else(|| detail.get("user_id").and_then(Value::as_str).map(str::to_owned));
-    match id {
-        Some(id) if community.member(&id).is_some() => model::name_by_id(community, &id),
-        _ => "someone".to_owned(),
-    }
+    community.member(id).map(|member| said::person(id, &model::name_of(member)))
 }
 
 fn place(role: &str) -> &'static str {
@@ -107,32 +108,111 @@ fn place(role: &str) -> &'static str {
     }
 }
 
-/// What one row says, as a sentence. `count` is how many setup rows it stands for.
+/// "A", "A and B", "A, B and C".
+fn list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [most @ .., last] => format!("{} and {last}", most.join(", ")),
+    }
+}
+
+/// " until 11:42 AM" while it is still `on`, else " for 10 minutes": how long after the row was
+/// written `until` is. Nothing without both times.
+fn lasting(row: &TinyAudit, until: Option<&str>, on: bool, now: i64) -> String {
+    if let Some(ends) = until.filter(|_| on).and_then(protocol::tiny_unix).filter(|ends| *ends > now) {
+        return format!(" until {}", if time::same_day(now, ends) { time::clock(ends) } else { time::date(ends) });
+    }
+    let Some(minutes) = until.and_then(protocol::tiny_unix).zip(protocol::tiny_unix(&row.created_at)).map(|(until, from)| (until - from + 30) / 60).filter(|minutes| *minutes > 0) else {
+        return String::new();
+    };
+    let (count, unit) = match minutes {
+        ..60 => (minutes, "minute"),
+        60..1_440 => ((minutes + 30) / 60, "hour"),
+        _ => ((minutes + 720) / 1_440, "day"),
+    };
+    format!(" for {count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+/// What one row says, as plain words.
 pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count: usize) -> String {
+    said::plain(&marked(community, row, count))
+}
+
+/// What one row says, as a sentence whose names are marked (`tiny::said`). `count` is how many
+/// setup rows it stands for.
+pub(in crate::gui::tiny) fn marked(community: &TinyCommunity, row: &TinyAudit, count: usize) -> String {
     let detail: Value = serde_json::from_str(&row.detail).unwrap_or(Value::Null);
-    let text = |key: &str| detail.get(key).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_owned);
+    let text = |key: &str| detail.get(key).and_then(Value::as_str).map(said::clean).filter(|text| !text.is_empty());
     let flag = |key: &str| detail.get(key).and_then(Value::as_bool);
+    let now = kit::now();
+    let target = subject_id(row, &detail);
     let who = actor(community, row);
-    let whom = subject(community, row, &detail);
+    let about = subject(community, row, &detail);
+    let whom = about.clone().unwrap_or_else(|| "someone".to_owned());
     let named = |what: &str| text("name").map_or_else(|| format!("a {what}"), |name| format!("the {what} {name}"));
-    let room_name =
-        || text("room_name").or_else(|| text("room_id").and_then(|id| community.rooms.iter().find(|room| room.id == id).map(|room| room.name.clone()))).unwrap_or_else(|| "another channel".to_owned());
-    let in_channel = || {
-        text("channel_id").and_then(|id| community.channels.iter().find(|channel| channel.id == id).map(|channel| format!(" in #{}", channel.name))).unwrap_or_default()
+    // The log keeps ids, and a name only for some acts; the page knows the name of what is still here.
+    let role_by = |id: &str| community.roles.iter().find(|role| role.id == id).map(|role| if role.default { "everyone".to_owned() } else { said::role(id, &role.name) });
+    let role = || match (text("id"), text("name")) {
+        (id, Some(name)) => format!("the role {}", said::role(&id.unwrap_or_default(), &name)),
+        (Some(id), None) => role_by(&id).map_or_else(|| "a role".to_owned(), |role| format!("the role {role}")),
+        _ => "a role".to_owned(),
+    };
+    let room_by = |id: &str| community.rooms.iter().find(|room| room.id == id).map(|room| said::room(id, &room.name));
+    let room = || text("name").map(|name| said::room(&text("id").unwrap_or_default(), &name)).or_else(|| text("id").and_then(|id| room_by(&id))).unwrap_or_else(|| "a voice channel".to_owned());
+    let chat_by = |id: &str| community.channels.iter().find(|channel| channel.id == id).map(|channel| said::chat(id, &channel.name));
+    let chat = || text("name").map(|name| said::chat(&text("id").unwrap_or_default(), &name)).or_else(|| text("id").and_then(|id| chat_by(&id))).unwrap_or_else(|| "a text channel".to_owned());
+    let in_chat = || text("channel_id").and_then(|id| chat_by(&id)).map(|chat| format!(" in {chat}")).unwrap_or_default();
+    let in_room = || text("room_id").and_then(|id| room_by(&id)).map(|room| format!(" in {room}")).unwrap_or_default();
+    let access = |place: String| match text("role_id").and_then(|id| role_by(&id)) {
+        Some(role) => format!("{who} changed what {role} can do in {place}."),
+        None => format!("{who} changed who may do what in {place}."),
+    };
+    // The one thing a change was of, when it was one.
+    let only = |changes: Option<&Value>| {
+        let mut keys = changes.and_then(Value::as_object)?.keys().map(String::as_str);
+        keys.next().filter(|_| keys.next().is_none()).map(str::to_owned)
     };
     match row.action.as_str() {
         "bootstrap" if count > 1 => {
             format!("The server was set up, and {count} owner invites were printed.")
         }
         "bootstrap" => "The server was set up, and an owner invite was printed.".to_owned(),
-        "server.update" => format!("{who} changed the server's settings."),
+        "server.update" => match only(Some(&detail)).as_deref() {
+            Some("name") => format!("{who} renamed the server to {}.", text("name").unwrap_or_else(|| "a new name".to_owned())),
+            Some("description") => format!("{who} changed the server's description."),
+            Some("welcome") => format!("{who} changed the server's welcome message."),
+            Some("image_max_bytes" | "file_max_bytes") => format!("{who} changed how large a file may be."),
+            _ => format!("{who} changed the server's settings."),
+        },
         "server.icon" => format!("{who} changed the server's icon."),
         "account.avatar" => format!("{who} changed their picture."),
-        "role.create" => format!("{who} created {}.", named("role")),
-        "role.update" => format!("{who} changed {}.", named("role")),
-        "role.delete" => format!("{who} deleted {}.", named("role")),
+        "role.create" => format!("{who} created {}.", role()),
+        "role.update" => {
+            let now = said::role(&text("id").unwrap_or_default(), &text("name").unwrap_or_default());
+            let was = detail.get("was").and_then(Value::as_object).filter(|_| text("name").is_some());
+            let changed: Vec<&str> = was.map(|was| was.iter().filter(|(key, old)| detail.get(key.as_str()) != Some(*old)).map(|(key, _)| key.as_str()).collect()).unwrap_or_default();
+            match changed[..] {
+                ["name"] => format!("{who} renamed the role {} to {now}.", said::clean(was.and_then(|was| was.get("name")).and_then(Value::as_str).unwrap_or_default())),
+                ["color"] => format!("{who} changed the colour of {now}."),
+                ["permissions"] => format!("{who} changed what {now} can do."),
+                _ => format!("{who} changed {}.", role()),
+            }
+        }
+        "role.delete" => format!("{who} deleted {}.", role()),
         "role.order" => format!("{who} reordered the roles."),
-        "member.roles" => format!("{who} changed {whom}'s roles."),
+        "member.roles" => {
+            let roles = |key: &str| -> Vec<String> {
+                let ids = detail.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                ids.iter().filter_map(Value::as_str).filter_map(role_by).collect()
+            };
+            match (list(&roles("added")), list(&roles("removed"))) {
+                (added, removed) if added.is_empty() && removed.is_empty() => format!("{who} changed {whom}'s roles."),
+                (added, removed) if removed.is_empty() => format!("{who} gave {whom} {added}."),
+                (added, removed) if added.is_empty() => format!("{who} took {removed} from {whom}."),
+                (added, removed) => format!("{who} gave {whom} {added} and took {removed}."),
+            }
+        }
         "member.role" => match text("role") {
             Some(role) => format!("{who} made {whom} {}.", place(&role)),
             None => format!("{who} changed {whom}'s role."),
@@ -143,9 +223,9 @@ pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count
         },
         "member.timeout" => match detail.get("until") {
             Some(Value::Null) => format!("{who} ended {whom}'s timeout."),
-            _ => format!("{who} timed out {whom}."),
+            until => format!("{who} timed out {whom}{}.", lasting(row, until.and_then(Value::as_str), community.member(target).is_some_and(|member| member.timeout_until.is_some()), now)),
         },
-        "member.ban" => format!("{who} banned {whom}."),
+        "member.ban" => format!("{who} banned {whom}{}.", lasting(row, text("expires_at").as_deref(), community.bans.iter().any(|ban| ban.user_id == target), now)),
         "member.unban" => format!("{who} unbanned {whom}."),
         "member.remove" | "member.kick" => format!("{who} kicked {whom}."),
         "invite.create" => match text("label") {
@@ -161,29 +241,39 @@ pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count
         "category.update" | "category.rename" => format!("{who} renamed {}.", named("category")),
         "category.delete" => format!("{who} deleted {}.", named("category")),
         "layout.update" => format!("{who} rearranged the channels."),
-        "room.create" => format!("{who} created {}.", named("channel")),
-        "room.update" | "room.rename" => format!("{who} changed {}.", named("channel")),
-        "room.delete" => format!("{who} deleted {}.", named("channel")),
-        "room.override" => format!("{who} changed who may do what in {}.", named("channel")),
-        "channel.create" => format!("{who} created {}.", text("name").map_or_else(|| "a text channel".to_owned(), |name| format!("#{name}"))),
-        "channel.update" => format!("{who} changed {}.", text("name").map_or_else(|| "a text channel".to_owned(), |name| format!("#{name}"))),
-        "channel.delete" => format!("{who} deleted {}.", text("name").map_or_else(|| "a text channel".to_owned(), |name| format!("#{name}"))),
-        "channel.override" => format!("{who} changed who may do what in {}.", text("name").map_or_else(|| "a text channel".to_owned(), |name| format!("#{name}"))),
+        "room.create" => format!("{who} created {}.", room()),
+        "room.rename" => format!("{who} renamed a voice channel to {}.", room()),
+        "room.update" => match only(detail.get("changes")).as_deref() {
+            Some("name") => format!("{who} renamed a voice channel to {}.", room()),
+            Some("topic") => format!("{who} changed the topic of {}.", room()),
+            Some("user_limit") => format!("{who} changed how many can join {}.", room()),
+            Some("bitrate_kbps") => format!("{who} changed the sound quality of {}.", room()),
+            Some("category_id" | "position") => format!("{who} moved {}.", room()),
+            _ => format!("{who} changed {}.", room()),
+        },
+        "room.delete" => format!("{who} deleted {}.", room()),
+        "room.override" => access(room()),
+        "channel.create" => format!("{who} created {}.", chat()),
+        "channel.update" => format!("{who} changed {}.", chat()),
+        "channel.delete" => format!("{who} deleted {}.", chat()),
+        "channel.override" => access(chat()),
         // The server writes deafening as `call.server_mute` with only `server_deafened` set.
         "call.server_mute" if flag("server_muted").is_none() && flag("server_deafened").is_some() => match flag("server_deafened") {
-            Some(false) => format!("{who} let {whom} hear again."),
-            _ => format!("{who} server-deafened {whom}."),
+            Some(false) => format!("{who} let {whom} hear again{}.", in_room()),
+            _ => format!("{who} server-deafened {whom}{}.", in_room()),
         },
         "call.server_mute" => match flag("server_muted") {
-            Some(false) => format!("{who} let {whom} speak again."),
-            _ => format!("{who} server-muted {whom}."),
+            Some(false) => format!("{who} let {whom} speak again{}.", in_room()),
+            _ => format!("{who} server-muted {whom}{}.", in_room()),
         },
         "call.server_deafen" => match flag("server_deafened") {
-            Some(false) => format!("{who} let {whom} hear again."),
-            _ => format!("{who} server-deafened {whom}."),
+            Some(false) => format!("{who} let {whom} hear again{}.", in_room()),
+            _ => format!("{who} server-deafened {whom}{}.", in_room()),
         },
-        "call.move" => format!("{who} moved {whom} to {}.", room_name()),
-        "call.kick" | "call.disconnect" => format!("{who} disconnected {whom} from a call."),
+        // `room_id` is where they were, `to_room_id` where they are.
+        "call.move" => format!("{who} moved {whom} to {}.", text("to_room_id").and_then(|id| room_by(&id)).unwrap_or_else(|| "another voice channel".to_owned())),
+        "call.kick" | "call.disconnect" => format!("{who} disconnected {whom} from {}.", text("room_id").and_then(|id| room_by(&id)).unwrap_or_else(|| "a call".to_owned())),
+        "call.share_end" => format!("{who} stopped {whom}'s screen share{}.", in_room()),
         "member.join" => format!("{who} joined."),
         "account.rename" => match text("display_name") {
             Some(name) => format!("{who} changed their name to {name}."),
@@ -192,8 +282,10 @@ pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count
         "account.delete" => format!("{who} deleted their account."),
         "passkey.add" => format!("{who} added a passkey."),
         "passkey.claim" => format!("{who} claimed their passkey."),
-        "passkey.claim_link" if whom != "someone" && whom != who => format!("{who} created a passkey link for {whom}."),
-        "passkey.claim_link" => format!("{who} created a passkey link."),
+        "passkey.claim_link" if about.is_some() && whom != who => format!("{who} created a sign-in link for {whom}."),
+        "passkey.claim_link" => format!("{who} created a sign-in link."),
+        "password.add" => format!("{who} set a password."),
+        "password.change" => format!("{who} changed their password."),
         "passkey.link" => format!("{who} created a link to add a passkey."),
         "passkey.remove" => format!("{who} removed a passkey."),
         "passkey.flag" => format!("{who}'s passkey was flagged: it may have been copied."),
@@ -209,6 +301,7 @@ pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count
             None => format!("{who} added a device."),
         },
         "setup.apply" => format!("{who} changed the server's privacy settings."),
+        "setup.password_rules" => format!("{who} changed the rules for new passwords."),
         "setup.device_handoff" => match flag("device_handoff") {
             Some(false) => format!("{who} turned off adding devices with a code."),
             _ => format!("{who} turned on adding devices with a code."),
@@ -221,9 +314,9 @@ pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count
             _ => format!("{who} changed an emoji."),
         },
         "emoji.delete" => format!("{who} removed {}.", text("name").map_or_else(|| "an emoji".to_owned(), |name| format!(":{name}:"))),
-        "message.delete" => format!("{who} deleted a message by {whom}{}.", in_channel()),
-        "message.pin" => format!("{who} pinned a message{}.", in_channel()),
-        "message.unpin" => format!("{who} unpinned a message{}.", in_channel()),
+        "message.delete" => format!("{who} deleted a message by {whom}{}.", in_chat()),
+        "message.pin" => format!("{who} pinned a message{}.", in_chat()),
+        "message.unpin" => format!("{who} unpinned a message{}.", in_chat()),
         "group.create" => format!("{who} started a group conversation."),
         "group.rename" => match text("name") {
             Some(name) => format!("{who} renamed a group conversation to {name}."),
@@ -251,7 +344,7 @@ pub(in crate::gui) fn sentence(community: &TinyCommunity, row: &TinyAudit, count
 /// "Mara changed the widget settings.", never the raw action.
 fn fallback(who: &str, action: &str) -> String {
     let (noun, verb) = action.split_once('.').unwrap_or((action, ""));
-    let noun = noun.replace('_', " ");
+    let noun = said::clean(noun).replace('_', " ");
     let past = match verb {
         "create" | "add" => Some("added"),
         "update" | "change" | "edit" => Some("changed"),
@@ -285,10 +378,11 @@ pub(in crate::gui) fn icon(action: &str) -> (&'static str, gpui::Rgba) {
         "passkey.recover" | "recovery.regenerate" => ("icons/lock.svg", theme::text_soft()),
         "account.delete" => ("icons/user-x.svg", theme::text_soft()),
         "account.rename" | "account.avatar" | "group.rename" => ("icons/pencil.svg", theme::text_soft()),
+        "call.share_end" => ("icons/monitor-off.svg", theme::warning()),
         "message.delete" => ("icons/trash-2.svg", theme::warning()),
         "message.pin" | "message.unpin" => ("icons/pin.svg", theme::text_soft()),
         "report.create" => ("icons/triangle-alert.svg", theme::warning()),
-        "setup.apply" => ("icons/lock.svg", theme::accent_text()),
+        "setup.apply" | "setup.password_rules" => ("icons/lock.svg", theme::accent_text()),
         _ if action.starts_with("passkey.") || action.starts_with("identity.") => ("icons/key.svg", theme::text_soft()),
         _ if action.starts_with("session.handoff") || action == "setup.device_handoff" => ("icons/smartphone.svg", theme::text_soft()),
         _ if action.starts_with("session.") => ("icons/log-out.svg", theme::text_soft()),
@@ -301,7 +395,8 @@ pub(in crate::gui) fn icon(action: &str) -> (&'static str, gpui::Rgba) {
         _ if action.starts_with("role.") => ("icons/shield.svg", theme::accent_text()),
         _ if action.starts_with("invite.") => ("icons/user-plus.svg", theme::positive()),
         _ if action.starts_with("channel.") => ("icons/hash.svg", theme::text_soft()),
-        _ if action.starts_with("room.") || action.starts_with("category.") || action.starts_with("layout.") => ("icons/volume-2.svg", theme::text_soft()),
+        _ if action.starts_with("room.") => ("icons/volume-2.svg", theme::text_soft()),
+        _ if action.starts_with("category.") || action.starts_with("layout.") => ("icons/list-ordered.svg", theme::text_soft()),
         _ if action.starts_with("server.") => ("icons/server.svg", theme::text_soft()),
         _ => ("icons/list.svg", theme::text_faint()),
     }
@@ -416,7 +511,7 @@ pub(in crate::gui::tiny) fn audit(shell: &Shell, facts: &Facts, window: &mut Win
     };
     let draft = &overlay.audit;
     let queries = community.has(TINY_FEATURE_AUDIT_QUERY);
-    let mut page = div().flex().flex_col().gap(px(20.)).child(page_head("Audit log", "What was done on this server, by whom, and why."));
+    let mut page = div().flex().flex_col().gap(px(20.)).child(page_head("What was done on this server, by whom, and why."));
     if queries {
         let person = draft.actor.as_ref().map_or("Anyone".to_owned(), |id| model::name_by_id(community, id));
         let kind = KINDS.iter().find(|(_, prefix)| *prefix == draft.kind).map_or("Everything", |(words, _)| *words);
@@ -496,7 +591,7 @@ pub(in crate::gui::tiny) fn audit(shell: &Shell, facts: &Facts, window: &mut Win
     let mut list = card();
     let last = rows.len();
     for (ix, (row, count)) in rows.into_iter().enumerate() {
-        let (glyph_name, tone) = icon(&row.action);
+        let said = marked(community, row, count);
         let at = protocol::tiny_unix(&row.created_at);
         let when = at.map(|at| ago(now, at)).unwrap_or_default();
         let exact = at.map(|at| format!("{} at {}", crate::gui::time::date(at), crate::gui::time::clock(at))).unwrap_or_else(|| row.created_at.clone());
@@ -509,7 +604,7 @@ pub(in crate::gui::tiny) fn audit(shell: &Shell, facts: &Facts, window: &mut Win
                 .items_start()
                 .gap(px(12.))
                 .when(ix + 1 < last, |row| row.border_b_1().border_color(theme::hairline()))
-                .child(div().flex_none().size(px(32.)).rounded_full().bg(theme::hover()).flex().items_center().justify_center().child(glyph(glyph_name, 16., tone)))
+                .child(said::lead(facts, &said, icon(&row.action), theme::raised()))
                 .child(
                     div()
                         .flex_1()
@@ -517,7 +612,7 @@ pub(in crate::gui::tiny) fn audit(shell: &Shell, facts: &Facts, window: &mut Win
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().whitespace_normal().type_ui().text_color(theme::text()).child(sentence(community, row, count)))
+                        .child(shell.tiny_said(SharedString::from(format!("tiny-audit-said-{}", row.id)), facts, &said, theme::raised(), cx))
                         .when(!row.reason.trim().is_empty(), |column| {
                             column.child(
                                 div()
@@ -573,7 +668,7 @@ mod tests {
         assert_eq!(sentence(&community, &with("member.owner", r#"{"owner":false}"#), 1), "Mara took ownership from Leila.");
         assert_eq!(sentence(&community, &with("member.timeout", r#"{"until":null}"#), 1), "Mara ended Leila's timeout.");
         assert_eq!(sentence(&community, &with("role.create", r#"{"name":"Raid crew"}"#), 1), "Mara created the role Raid crew.");
-        assert_eq!(sentence(&community, &with("room.delete", ""), 1), "Mara deleted a channel.");
+        assert_eq!(sentence(&community, &with("room.delete", ""), 1), "Mara deleted a voice channel.");
         assert_eq!(sentence(&community, &with("member.role", r#"{"role":"admin"}"#), 1), "Mara made Leila an admin.");
         let named = TinyAudit { actor_name: "Robin Vale".into(), subject_name: "Pavel Orlov".into(), ..with("member.ban", "") };
         assert_eq!(sentence(&community, &named, 1), "Robin Vale banned Pavel Orlov.");
@@ -588,7 +683,7 @@ mod tests {
 
     /// Every action tinyserver writes to its audit log (its migrations and `db` crate), as of 2026-12.
     const SERVER_ACTIONS: &[&str] = &[
-        "account.avatar", "account.delete", "account.rename", "bootstrap", "bot.create", "bot.revoke", "call.kick", "call.move", "call.server_mute",
+        "account.avatar", "account.delete", "account.rename", "bootstrap", "bot.create", "bot.revoke", "call.kick", "call.move", "call.server_mute", "call.share_end",
         "category.create", "category.delete", "category.update", "channel.create", "channel.delete", "channel.override", "channel.update",
         "emoji.create", "emoji.delete", "emoji.update", "group.add", "group.create", "group.delete", "group.leave", "group.rename",
         "identity.relink", "identity.retire", "invite.accept", "invite.create", "invite.revoke", "layout.update", "member.ban", "member.join",
@@ -597,7 +692,7 @@ mod tests {
         "recovery.regenerate", "report.annotate", "report.create", "report.expire", "report.link", "report.preserve", "report.triage",
         "report.unpreserve", "role.create", "role.delete", "role.order", "role.update", "room.create", "room.delete", "room.override",
         "room.rename", "room.update", "server.icon", "server.update", "session.close_all", "session.handoff_issued", "session.handoff_redeemed",
-        "session.logout", "setup.apply", "setup.device_handoff",
+        "session.logout", "setup.apply", "setup.device_handoff", "setup.password_rules",
     ];
 
     #[test]
@@ -618,8 +713,8 @@ mod tests {
         let with = |actor: Option<&str>, action: &str, detail: &str| TinyAudit { actor_id: actor.map(str::to_owned), subject_user_id: Some("l".into()), action: action.into(), detail: detail.into(), ..TinyAudit::default() };
         assert_eq!(sentence(&community, &with(Some("m"), "passkey.add", ""), 1), "Mara added a passkey.");
         assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim", ""), 1), "Leila claimed their passkey.");
-        assert_eq!(sentence(&community, &with(None, "passkey.claim_link", r#"{"days":7}"#), 1), "Server setup created a passkey link for Leila.");
-        assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim_link", ""), 1), "Leila created a passkey link.");
+        assert_eq!(sentence(&community, &with(None, "passkey.claim_link", r#"{"days":7}"#), 1), "Server setup created a sign-in link for Leila.");
+        assert_eq!(sentence(&community, &with(Some("l"), "passkey.claim_link", ""), 1), "Leila created a sign-in link.");
         assert_eq!(sentence(&community, &with(Some("m"), "session.handoff_redeemed", r#"{"device_label":"Pixel 9"}"#), 1), "Mara added a device: Pixel 9.");
         assert_eq!(sentence(&community, &with(Some("m"), "call.server_mute", r#"{"server_muted":null,"server_deafened":true}"#), 1), "Mara server-deafened Leila.");
         assert_eq!(sentence(&community, &with(Some("m"), "call.server_mute", r#"{"server_muted":false,"server_deafened":null}"#), 1), "Mara let Leila speak again.");
@@ -644,6 +739,42 @@ mod tests {
         assert!(KINDS.contains(&("Voice channels", "room.")));
         assert!(KINDS.contains(&("Text channels", "channel.")));
         assert!(!KINDS.iter().any(|(label, _)| *label == "Channels"));
+    }
+
+    /// The details are what tinyserver writes: ids, and a name only for some acts.
+    #[test]
+    fn a_row_says_which_role_which_channel_and_how_long() {
+        let mut community = community();
+        community.roles = serde_json::from_value(serde_json::json!([{"id":"e","name":"@everyone","default":true},{"id":"r1","name":"Moderator"},{"id":"r2","name":"Raid crew"}])).unwrap();
+        community.rooms = serde_json::from_value(serde_json::json!([{"id":"v1","name":"Lounge"},{"id":"v2","name":"Raid night"}])).unwrap();
+        community.channels = serde_json::from_value(serde_json::json!([{"id":"c1","name":"general"}])).unwrap();
+        let says = |action: &str, detail: &str| {
+            let row = TinyAudit { actor_id: Some("m".into()), subject_user_id: Some("l".into()), action: action.into(), detail: detail.into(), created_at: "2026-12-01T12:00:00Z".into(), ..TinyAudit::default() };
+            sentence(&community, &row, 1)
+        };
+        assert_eq!(says("member.roles", r#"{"user_id":"l","added":["r1","r2"],"removed":[]}"#), "Mara gave Leila Moderator and Raid crew.");
+        assert_eq!(says("member.roles", r#"{"user_id":"l","added":[],"removed":["r2"]}"#), "Mara took Raid crew from Leila.");
+        assert_eq!(says("member.roles", r#"{"user_id":"l","added":["r1"],"removed":["r2"]}"#), "Mara gave Leila Moderator and took Raid crew.");
+        assert_eq!(says("member.roles", r#"{"user_id":"l","added":["gone"],"removed":[]}"#), "Mara changed Leila's roles.", "a role since deleted has no name");
+        assert_eq!(says("channel.override", r#"{"id":"c1","role_id":"r1","allow":4,"deny":0}"#), "Mara changed what Moderator can do in #general.");
+        assert_eq!(says("room.override", r#"{"id":"v1","role_id":"e","allow":4,"deny":0}"#), "Mara changed what everyone can do in Lounge.");
+        assert_eq!(says("channel.update", r#"{"id":"c1"}"#), "Mara changed #general.");
+        assert_eq!(says("room.update", r#"{"id":"v1","name":"Lounge","changes":{"user_limit":8}}"#), "Mara changed how many can join Lounge.");
+        assert_eq!(says("call.move", r#"{"to_room_id":"v2","room_id":"v1","user_id":"l"}"#), "Mara moved Leila to Raid night.", "where to, not where from");
+        assert_eq!(says("call.kick", r#"{"room_id":"v1","user_id":"l"}"#), "Mara disconnected Leila from Lounge.");
+        assert_eq!(says("call.share_end", r#"{"room_id":"v1","user_id":"l"}"#), "Mara stopped Leila's screen share in Lounge.");
+        assert_eq!(says("member.timeout", r#"{"user_id":"l","until":"2026-12-01T13:00:00Z"}"#), "Mara timed out Leila for 1 hour.");
+        assert_eq!(says("member.ban", r#"{"user_id":"l","expires_at":"2026-12-08T12:00:00Z"}"#), "Mara banned Leila for 7 days.");
+        // While it runs, when it ends is what matters; ended early, it is how long it was for.
+        let row = TinyAudit { created_at: "2026-12-01T12:00:00Z".into(), ..TinyAudit::default() };
+        let (now, ends) = (protocol::tiny_unix("2026-12-01T12:10:00Z").unwrap(), "2026-12-01T12:20:00Z");
+        assert_eq!(lasting(&row, Some(ends), true, now), format!(" until {}", time::clock(protocol::tiny_unix(ends).unwrap())));
+        assert_eq!(lasting(&row, Some(ends), false, now), " for 20 minutes");
+        assert_eq!(lasting(&row, Some(ends), true, now + 3_600), " for 20 minutes");
+        assert_eq!(says("member.ban", r#"{"user_id":"l","expires_at":null}"#), "Mara banned Leila.");
+        assert_eq!(says("role.update", r#"{"id":"r1","name":"Moderator","color":null,"permissions":5,"hoist":true,"mentionable":false,"was":{"name":"Moderator","color":null,"permissions":4,"hoist":true,"mentionable":false}}"#), "Mara changed what Moderator can do.");
+        assert_eq!(says("role.update", r#"{"id":"r1","name":"Moderator","was":{"name":"Mod"}}"#), "Mara renamed the role Mod to Moderator.");
+        assert_eq!(says("server.update", r#"{"welcome":true}"#), "Mara changed the server's welcome message.");
     }
 
     #[test]

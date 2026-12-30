@@ -1626,6 +1626,8 @@ impl Render for SettingsWindow {
         let strip = super::layout::drags_window(div().absolute().top_0().left_0().w_full().h(px(theme::STRIP)));
         let close = super::chrome::buttons(
             window,
+            0.,
+            theme::text_soft(),
             cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
                 this.stop_test(cx);
                 this.stop_recording(cx);

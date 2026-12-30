@@ -3,7 +3,8 @@
 use super::chat::{row_time, Look};
 use super::inbox::{self, Item};
 use super::{on_screen, respliced, Mode};
-use crate::gui::components::{badge_dot, badge_mention, button, empty_state, empty_state_with, glyph, list_row, list_row_fit, section_header, sensitive_cover, skeleton, Avatar, ButtonKind, Shape};
+use crate::gui::components::{badge_dot, badge_look, badge_mention, badge_pill, button, empty_state, empty_state_with, glyph, list_row, list_row_fit, section_header, sensitive_cover, skeleton, Avatar, BadgeLook, ButtonKind, Shape};
+use crate::gui::layout::Menu;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use crate::view::now;
@@ -44,7 +45,7 @@ impl Shell {
     /// visible row's key.
     pub(in crate::gui) fn rebuild_inbox(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.sidebar_state;
-        let items = inbox::items(state.inbox.all(), state.filter, now(), state.apps_open, state.apps_all);
+        let items = inbox::items(state.inbox.all(), state.filter, state.apps_open, state.apps_all);
         if *state.inbox_items != items {
             let anchor = |item: &Item| item.anchor().map(|key| format!("{}/{}/{}", key.network.label(), key.account, key.id));
             respliced(&state.inbox_list, &state.inbox_items, &items, anchor, |item| item.height());
@@ -61,11 +62,14 @@ impl Shell {
         if epoch != self.sidebar_state.inbox.epoch() {
             return;
         }
-        let fresh: Vec<Rc<Conversation>> = rows.into_iter().map(Rc::new).collect();
+        let mut fresh: Vec<Rc<Conversation>> = rows.into_iter().map(Rc::new).collect();
+        if self.sidebar_state.filter == InboxFilter::All {
+            inbox::newest_first(&mut fresh);
+        }
         let before = self.sidebar_state.inbox.all().to_vec();
         let state = &mut self.sidebar_state;
         if state.filter == InboxFilter::All {
-            state.last_seen = fresh.iter().find(|c| !c.starred && !c.bot).map(|c| (c.title.clone(), c.updated));
+            state.last_seen = fresh.iter().find(|c| !c.bot).map(|c| (c.title.clone(), c.updated));
             // A muted mention is already in Unread; the rest wait behind the empty state's button.
             state.muted_news = fresh.iter().filter(|c| c.muted && c.unread > 0 && c.mentions == 0 && !c.bot).cloned().collect();
         }
@@ -132,7 +136,7 @@ impl Shell {
             return;
         };
         match item {
-            Item::Row { conversation, .. } | Item::App(conversation) => self.pick_row(&conversation, cx),
+            Item::Row(conversation) | Item::App(conversation) => self.pick_row(&conversation, cx),
             Item::Apps(_) => {
                 self.sidebar_state.apps_open = !self.sidebar_state.apps_open;
                 self.rebuild_inbox(cx);
@@ -141,7 +145,7 @@ impl Shell {
                 self.sidebar_state.apps_all = true;
                 self.rebuild_inbox(cx);
             }
-            Item::Header { .. } | Item::End => {}
+            Item::Pins(_) | Item::End => {}
         }
     }
 
@@ -152,8 +156,8 @@ impl Shell {
         let focused = self.sidebar_state.cursor == Some(ix) && (self.sidebar_state.focus.is_focused(window) || self.focus.is_focused(window));
         let look = Look { mark: self.marks_shown(), context: true, time: true, ..Look::default() };
         match item {
-            Item::Header { day, first } => section_header(day.label(), first).into_any_element(),
-            Item::Row { conversation, .. } => self.chat_row("inbox", &conversation, look, focused, cx).into_any_element(),
+            Item::Pins(pins) => self.pinned(&pins, cx).into_any_element(),
+            Item::Row(conversation) => self.chat_row("inbox", &conversation, look, focused, cx).into_any_element(),
             Item::Apps(apps) => self.apps_row(ix, &apps, focused, cx).into_any_element(),
             Item::App(app) => self.app_row(ix, &app, look.mark, focused, cx).into_any_element(),
             Item::AppsMore(more) => self
@@ -162,6 +166,66 @@ impl Shell {
                 .into_any_element(),
             Item::End => self.end_line(cx).into_any_element(),
         }
+    }
+
+    /// What I pinned, four faces across: who it is, whether they are here, what is new.
+    fn pinned(&self, pins: &[Rc<Conversation>], cx: &mut Context<Self>) -> Div {
+        let phone = crate::gui::phone::active();
+        let face = if phone { 58. } else { 52. };
+        let ground = theme::sidebar();
+        let tile = |c: &Rc<Conversation>, cx: &mut Context<Self>| {
+            let badge = match badge_look(c) {
+                BadgeLook::None | BadgeLook::Quiet(_) => None,
+                BadgeLook::Count(count) => Some(badge_pill(count).bg(theme::text()).text_color(ground)),
+                BadgeLook::Mention(count) => Some(badge_mention(count)),
+                BadgeLook::Dot => Some(badge_dot(10., theme::unread()).size(px(10.))),
+            };
+            let name = super::chat::row_title(c);
+            let short = if c.kind.is_direct() { name.split_whitespace().next().unwrap_or(&name).to_owned() } else { name };
+            let lit = badge.is_some() || self.open.as_ref() == Some(&c.key);
+            let (picked, menu_row) = (c.clone(), c.clone());
+            let tile = div()
+                .id(super::row_id("pin", &c.key))
+                .role(gpui::Role::Button)
+                .aria_label(super::chat::conversation_label(c))
+                .tab_index(0)
+                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                .w(gpui::relative(1. / inbox::PINS_ACROSS as f32))
+                .flex_none()
+                .h(px(inbox::PIN_LINE).max(px(face + 18.) + theme::line(16.)))
+                .pt(px(6.))
+                .px(px(2.))
+                .rounded(px(theme::R_MODAL))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .map(|tile| if phone { tile.active(|style| style.bg(theme::pressed())) } else { tile.hover(|style| style.bg(theme::hover())) })
+                .child(
+                    div().relative().flex_none().child(self.conversation_avatar(c, face, ground, cx)).children(
+                        badge.map(|badge| div().absolute().top(px(-6.)).right(px(-7.)).rounded_full().bg(ground).p(px(2.)).child(badge)),
+                    ),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .type_small()
+                        .font_weight(if lit { theme::SEMIBOLD } else { theme::REGULAR })
+                        .text_color(if lit { theme::text() } else { theme::text_soft() })
+                        .child(super::chat::one_line(&short).into_owned()),
+                );
+            let token = crate::gui::phone::token(&["pin", c.key.network.label(), &c.key.account, &c.key.id]);
+            self.tap(tile, token, Some(c.clone()), move |this, window, cx| this.click_chat(&picked, window, cx), cx).on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_menu(Menu::Row(menu_row.clone(), event.position), cx);
+                }),
+            )
+        };
+        div().w_full().px(px(theme::INSET)).pb(px(4.)).flex().flex_wrap().children(pins.iter().map(|c| tile(c, cx)))
     }
 
     /// The one Apps row: the two newest apps' faces, "Apps", who is in it, a dot, never a count.
@@ -312,6 +376,7 @@ impl Shell {
         let rows: Vec<Rc<Conversation>> = self.sidebar_state.muted_news.clone();
         div()
             .id("muted-news-list")
+            .pb(px(crate::gui::phone::tokens::safe_bottom()))
             .size_full()
             .overflow_y_scroll()
             .child(section_header("Muted", true))
@@ -342,7 +407,7 @@ impl Shell {
         }
         let items = state.inbox_items.clone();
         let visible = on_screen(&state.inbox_list, items.len(), |ix| items[ix].height());
-        self.watch_rows(items[visible].iter().filter_map(Item::conversation), cx);
+        self.watch_rows(items[visible].iter().flat_map(Item::drawn), cx);
         let _ = window;
         let pill = (state.pill > 0).then(|| {
             div()
@@ -389,7 +454,7 @@ impl Shell {
                     }
                 }
             }))
-            .child(crate::gui::components::scroll_frame("inbox-scroll-frame", state.inbox_list.clone(), list(state.inbox_list.clone(), cx.processor(|this: &mut Shell, ix: usize, window, cx| this.inbox_item(ix, window, cx))).size_full()).keyboard(false))
+            .child(crate::gui::components::scroll_frame("inbox-scroll-frame", state.inbox_list.clone(), list(state.inbox_list.clone(), cx.processor(|this: &mut Shell, ix: usize, window, cx| this.inbox_item(ix, window, cx))).pb(px(crate::gui::phone::tokens::safe_bottom())).size_full()).keyboard(false))
             .children(pill)
             .into_any_element()
     }
@@ -475,7 +540,7 @@ impl Shell {
         } else if view == MentionsView::Empty {
             self.inbox_empty(cx)
         } else {
-            let mut list_box = div().id("mentions-history-list").size_full().overflow_y_scroll().flex().flex_col();
+            let mut list_box = div().id("mentions-history-list").pb(px(crate::gui::phone::tokens::safe_bottom())).size_full().overflow_y_scroll().flex().flex_col();
             if !state.inbox_items.is_empty() {
                 let look = Look { mark: self.marks_shown(), context: true, time: true, ..Look::default() };
                 for item in state.inbox_items.iter() {
@@ -620,7 +685,7 @@ impl Shell {
             self.inbox_empty(cx)
         } else {
             let revealed = state.activity_revealed.clone();
-            let mut list_box = div().id("activity-feed-list").size_full().overflow_y_scroll().flex().flex_col();
+            let mut list_box = div().id("activity-feed-list").pb(px(crate::gui::phone::tokens::safe_bottom())).size_full().overflow_y_scroll().flex().flex_col();
             if state.activity_items.is_empty() {
                 list_box = list_box.child(
                     div()

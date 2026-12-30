@@ -471,12 +471,17 @@ pub(crate) struct Extras {
 pub(crate) fn extras(saved: &Saved, account: &AccountKey, was: &Known) -> Extras {
     let has = |feature| was.capabilities.has(feature);
     let may = |id| tiny_allowed(was.access.as_ref(), &saved.role, id);
-    Extras {
-        server: has(TINY_FEATURE_SERVER).then(|| server_of(saved, account)).flatten(),
-        roles: if has(TINY_FEATURE_ROLES) { roles_of(saved) } else { Vec::new() },
-        categories: if has(TINY_FEATURE_CATEGORIES) { categories_of(saved) } else { Vec::new() },
-        bans: if has(TINY_FEATURE_BANS) && may("community.bans.read") { bans_of(saved) } else { Vec::new() },
-    }
+    // Three streams at most, as `community` bounds its own.
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| has(TINY_FEATURE_SERVER).then(|| server_of(saved, account)).flatten());
+        let roles = scope.spawn(|| if has(TINY_FEATURE_ROLES) { roles_of(saved) } else { Vec::new() });
+        Extras {
+            categories: if has(TINY_FEATURE_CATEGORIES) { categories_of(saved) } else { Vec::new() },
+            bans: if has(TINY_FEATURE_BANS) && may("community.bans.read") { bans_of(saved) } else { Vec::new() },
+            server: server.join().expect("server read"),
+            roles: roles.join().expect("roles read"),
+        }
+    })
 }
 
 // Server.
@@ -735,6 +740,12 @@ fn setup_body(apply: &TinySetupApply) -> Result<Value, Response> {
     if let Some(on) = apply.device_handoff {
         body.insert("device_handoff".into(), json!(on));
     }
+    if let Some(rules) = apply.password_rules {
+        if !protocol::TINY_PASSWORD_LENGTHS.contains(&rules.min_length) {
+            return Err(refused(CHECK));
+        }
+        body.insert("password_rules".into(), json!(rules));
+    }
     Ok(Value::Object(body))
 }
 
@@ -745,9 +756,14 @@ fn setup_refusal(body: &Value) -> Option<TinySetupRefusal> {
         "passkeys_unavailable" => Some(TinySetupRefusal::PasskeysUnavailable),
         "owner_needs_passkey" => Some(TinySetupRefusal::OwnerNeedsPasskey),
         "owner_needs_provider" => Some(TinySetupRefusal::OwnerNeedsProvider),
-        "members_without_passkey" | "members_without_provider" => {
+        "owner_needs_password" => Some(TinySetupRefusal::OwnerNeedsPassword),
+        "members_without_passkey" | "members_without_provider" | "members_without_password" => {
             let count = body.get("count").and_then(Value::as_u64).map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX));
-            Some(if error == "members_without_passkey" { TinySetupRefusal::MembersWithoutPasskey { count } } else { TinySetupRefusal::MembersWithoutProvider { count } })
+            Some(match error {
+                "members_without_passkey" => TinySetupRefusal::MembersWithoutPasskey { count },
+                "members_without_password" => TinySetupRefusal::MembersWithoutPassword { count },
+                _ => TinySetupRefusal::MembersWithoutProvider { count },
+            })
         }
         _ => None,
     }

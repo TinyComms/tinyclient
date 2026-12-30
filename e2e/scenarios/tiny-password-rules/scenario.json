@@ -1,0 +1,14 @@
+{
+  "id": "tiny-password-rules",
+  "title": "The owner of a Tiny server sets how long a new password is and that it needs a number",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The page is the same view and handler on every desktop. The driver finds it through Windows UI Automation.",
+    "linux": "The page is the same view and handler on every desktop. The driver finds it through Windows UI Automation.",
+    "android": "The page is the same shared view. The driver finds it through Windows UI Automation.",
+    "ios": "The page is the same shared view. The driver finds it through Windows UI Automation."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

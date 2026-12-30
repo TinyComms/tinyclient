@@ -101,7 +101,7 @@ impl ScrollTarget {
     }
 }
 
-const TRACK_WIDTH: f32 = 14.;
+const TRACK_WIDTH: f32 = 12.;
 
 /// Keep the viewport stable as rows load or filters change. The track owns
 /// its whole hit area, including the space around the painted thumb.
@@ -157,6 +157,8 @@ fn reverse_from_end_offset(live_limit: f32, applied: f32, value: f32) -> f32 {
 struct Pointer {
     drag: Option<Drag>,
     hovered: bool,
+    /// The pointer is over the frame: the thumb shows only then, so a list at rest is its words.
+    over: bool,
     drag_target: Option<ScrollTarget>,
 }
 
@@ -390,8 +392,9 @@ impl RenderOnce for ScrollFrame {
                 let tracks = compute_tracks(bounds, thumb, length_from, viewport);
                 let hovered = pointer.read(cx).hovered;
                 let active = hovered || drag.is_some();
-                for track in &tracks {
-                    let width = if active { 8. } else { 6. };
+                let over = active || bounds.contains(&window.mouse_position());
+                for track in tracks.iter().filter(|_| over) {
+                    let width = if active { 8. } else { 4. };
                     let painted = if track.horizontal {
                         Bounds::new(
                             point(
@@ -521,8 +524,9 @@ impl RenderOnce for ScrollFrame {
                             .iter()
                             .any(|track| track.track.contains(&event.position))
                     };
-                    if move_pointer.read(cx).hovered != hovered {
-                        move_pointer.update(cx, |state, _| state.hovered = hovered);
+                    let over = bounds.contains(&event.position);
+                    if (move_pointer.read(cx).hovered, move_pointer.read(cx).over) != (hovered, over) {
+                        move_pointer.update(cx, |state, _| (state.hovered, state.over) = (hovered, over));
                         window.refresh();
                     }
                     if let Some(drag) = drag {

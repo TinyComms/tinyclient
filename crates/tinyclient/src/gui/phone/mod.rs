@@ -1,5 +1,5 @@
 //! The mobile layout. Its home is the desktop's own rail and
-//! sidebar side by side (the rail at `layout::rail_width`), and whatever the sidebar opens is
+//! sidebar side by side (the rail at `layout::RAIL_WIDTH`), and whatever the sidebar opens is
 //! pushed over it full-screen: a conversation, then the right pane's page (Details, members, a
 //! thread, a profile). Menus open as bottom sheets, the switcher full-screen.
 
@@ -9,7 +9,7 @@ pub mod tokens;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod sharing;
 
-use crate::gui::components::{fade_in, icon_button, scrim};
+use crate::gui::components::{fade_in, icon_button, photo_button, scrim};
 use crate::gui::state::{Shell, Snapshot};
 use crate::gui::theme;
 use crate::gui::phone::tokens::PhoneType;
@@ -254,6 +254,18 @@ pub fn sheet(id: &'static str, tall: f32, body: impl IntoElement, close: impl Fn
         )
 }
 
+/// What the platform draws over every screen, in a picture of one: the clock, the battery and the
+/// home indicator. Without them their room reads as the app stopping short of the glass.
+fn platform_chrome() -> Div {
+    let ink = theme::text();
+    let bar = div().absolute().top_0().left_0().right_0().h(px(tokens::status_bar())).px(px(28.)).flex().items_center().justify_between()
+        .child(div().text_size(px(16.)).font_weight(theme::SEMIBOLD).text_color(ink).child("9:41"))
+        .child(div().w(px(25.)).h(px(12.)).p(px(2.)).rounded(px(4.)).border_1().border_color(ink).child(div().size_full().rounded(px(2.)).bg(ink)));
+    let home = div().absolute().bottom(px(8.)).left_0().right_0().flex().justify_center()
+        .child(div().w(px(134.)).h(px(5.)).rounded_full().bg(ink));
+    div().absolute().top_0().left_0().size_full().child(bar).child(home)
+}
+
 /// A sheet's heading: what the sheet is about, 44 tall, under the grabber.
 pub fn sheet_title(words: impl Into<gpui::SharedString>) -> Div {
     div().flex_none().h(px(44.)).px(px(8.)).flex().items_center().child(div().min_w_0().truncate().phone_title().child(words.into()))
@@ -339,6 +351,7 @@ impl Shell {
             .children(self.phone_slack_sheet(window, cx))
             .children(self.phone_more_sheet(window, cx))
             .children(self.phone_menu(snapshot, window, cx))
+            .children((cfg!(feature = "gui-shot") && !HANDHELD && !tokens::landscape() && tokens::status_bar() > 0.).then(platform_chrome))
     }
 
     pub(in crate::gui) fn phone_rail_button(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -358,7 +371,7 @@ impl Shell {
     /// The network rail shares the screen with the list, or Tiny's Channels and Home tabs.
     fn phone_home(&self, snapshot: &Snapshot, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let hidden = self.phone_state.rail_hidden;
-        let rest = if hidden { width } else { width - crate::gui::layout::rail_width() };
+        let rest = if hidden { width } else { width - crate::gui::layout::RAIL_WIDTH };
         let tiny = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(protocol::Network::Tiny)) && self.tiny_open();
         let list: AnyElement = if tiny {
             div()
@@ -366,7 +379,8 @@ impl Shell {
                 .min_w_0()
                 .h_full()
                 .pt(px(tokens::safe_top()))
-                .pb(px(tokens::safe_bottom()))
+                // The server's lists scroll behind the system's bar; a room's controls stand over it.
+                .when(self.tiny_state.channel.is_some(), |page| page.pb(px(tokens::safe_bottom())))
                 .bg(theme::sidebar())
                 .child(self.tiny_page(false, window, cx))
                 .into_any_element()
@@ -406,15 +420,16 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(theme::canvas())
-            .child(div().flex_none().w_full().h(px(tokens::safe_top())).bg(theme::canvas()))
+            .child(div().flex_none().w_full().h(px(tokens::safe_top())))
             .child(div().flex_1().min_h_0().child(page))
     }
 
     /// A Tiny server's People as a page of its own: the drawer at the full width, with its way back.
     fn phone_tiny_drawer_page(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let drawer = self.tiny_members_drawer(width, true, window, cx).unwrap_or_else(|| div().into_any_element());
-        // As the right pane's page: the edge swipes back, and the home indicator keeps its room.
+        // As the right pane's page: the edge swipes back.
         self.phone_page(drawer)
+            .bg(theme::pane())
             .relative()
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
@@ -422,7 +437,6 @@ impl Shell {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.phone_release_edge()))
-            .child(div().flex_none().h(px(tokens::safe_bottom())))
             .child(self.phone_edge(cx))
     }
 
@@ -432,6 +446,8 @@ impl Shell {
         let Some(pane) = self.layout_state.right.as_ref() else {
             return div();
         };
+        // A picture runs under the status bar, with only the way back over it.
+        let pictured = pane.kind == crate::gui::layout::RightKind::Info && self.info_pictured(cx);
         let strip = div()
             .flex_none()
             .h(px(tokens::NAV))
@@ -440,10 +456,9 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(4.))
-            .border_b_1()
-            .border_color(theme::hairline())
+            .when(!pictured, |strip| strip.border_b_1().border_color(theme::hairline()))
             .child(
-                icon_button("phone-right-back", "icons/chevron-left.svg", false)
+                if pictured { photo_button("phone-right-back", "icons/chevron-left.svg") } else { icon_button("phone-right-back", "icons/chevron-left.svg", false) }
                     .size(px(tokens::TOUCH))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -452,7 +467,7 @@ impl Shell {
                         }
                     })),
             )
-            .child(
+            .when(!pictured, |strip| strip.child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -461,7 +476,7 @@ impl Shell {
                     .gap(px(8.))
                     .child(div().min_w_0().truncate().phone_title().child(pane.title.clone()))
                     .children(pane.count.map(|count| div().flex_none().phone_preview().text_color(theme::text_faint()).child(count.to_string()))),
-            );
+            ));
         let body = (pane.body)(self, window, cx);
         // A thread is messages, on the conversation's page color; the rest are the sidebar's.
         let surface = if pane.kind == crate::gui::layout::RightKind::Thread { theme::canvas() } else { theme::sidebar() };
@@ -477,11 +492,16 @@ impl Shell {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.phone_release_edge()))
-            .child(div().flex_none().w_full().h(px(tokens::safe_top())))
-            .child(strip)
-            .child(div().flex_1().min_h_0().child(body))
-            // A thread ends in its composer, which keeps the home indicator's room itself.
-            .when(pane.kind != crate::gui::layout::RightKind::Thread, |page| page.child(div().flex_none().h(px(tokens::safe_bottom()))))
+            // Each body keeps the home indicator's room at its own end, so its list runs under it.
+            .map(|page| {
+                let top = px(tokens::safe_top());
+                let body = div().flex_1().min_h_0().child(body);
+                if pictured {
+                    page.child(body).child(strip.absolute().top(top).left_0())
+                } else {
+                    page.child(div().flex_none().w_full().h(top)).child(strip).child(body)
+                }
+            })
             .child(self.phone_edge(cx))
     }
 

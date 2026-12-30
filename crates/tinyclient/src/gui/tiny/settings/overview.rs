@@ -360,7 +360,7 @@ pub(in crate::gui::tiny) fn overview(shell: &Shell, facts: &Facts, window: &mut 
     } else {
         "How this server describes itself. Only those who manage the server can change it."
     };
-    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head("Overview", about));
+    let mut page = div().flex().flex_col().gap(px(28.)).child(page_head(about));
     if !known {
         return page.into_any_element();
     }

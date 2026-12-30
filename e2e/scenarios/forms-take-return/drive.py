@@ -85,7 +85,9 @@ def nodes(pid):
 
 
 def named(pid, name, role=None):
-    return next((node for node in nodes(pid) if node["name"].startswith(name) and role in (None, node["role"])), None)
+    # The very name first: "Change" is not "Change your picture".
+    found = [node for node in nodes(pid) if node["name"].startswith(name) and role in (None, node["role"])]
+    return min(found, key=lambda node: node["name"] != name, default=None)
 
 
 # Posted, so what is pressed and typed reaches this window whoever is in front.

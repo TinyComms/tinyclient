@@ -1092,6 +1092,53 @@ pub fn without_spoilers(text: &str, spans: &[protocol::Span]) -> String {
     out
 }
 
+/// Makes the newest stored message that still says something the row's preview, for a row whose
+/// own is gone. With none left the row says nothing; `blank` is then its time, or `None` to
+/// leave it where it is in the list.
+fn preview_newest(db: &Connection, conversation: &Key, blank: Option<i64>) -> rusqlite::Result<()> {
+    let newest = db
+        .query_row(
+            &format!(
+                "SELECT id, text, body FROM message
+                  WHERE network = ?1 AND account = ?2 AND conversation = ?3
+                    AND ifnull(json_extract(body, '$.deleted'), 0) != 1
+                  {NEWEST_FIRST} LIMIT 1"
+            ),
+            params![word(&conversation.network), conversation.account, conversation.id],
+            message_from,
+        )
+        .optional()?;
+    let (text, sender, mine, id, sent, expires) = match newest {
+        Some(message) => (
+            preview_of(&message),
+            if message.outgoing { String::new() } else { message.sender.name },
+            message.outgoing,
+            message.id,
+            Some(message.sent),
+            message.expires_at,
+        ),
+        None => (String::new(), String::new(), false, String::new(), blank, None),
+    };
+    db.execute(
+        "UPDATE conversation SET preview = ?4, preview_from = ?5, preview_mine = ?6,
+            preview_id = ?7, updated = ifnull(?8, updated), preview_expires = ?9
+          WHERE network = ?1 AND account = ?2 AND id = ?3",
+        params![word(&conversation.network), conversation.account, conversation.id, text, sender, mine, id, sent, expires],
+    )?;
+    Ok(())
+}
+
+/// The message `id` was deleted: a row that previews it shows the one before. True if it did.
+fn unpreview(db: &Connection, conversation: &Key, id: &str) -> rusqlite::Result<bool> {
+    let shown = db
+        .prepare_cached("SELECT 1 FROM conversation WHERE network = ?1 AND account = ?2 AND id = ?3 AND preview_id = ?4")?
+        .exists(params![word(&conversation.network), conversation.account, conversation.id, id])?;
+    if shown {
+        preview_newest(db, conversation, None)?;
+    }
+    Ok(shown)
+}
+
 fn preview_of(message: &Message) -> String {
     if !message.text.is_empty() {
         return without_spoilers(&message.text, &message.spans).chars().take(120).collect();
@@ -1290,6 +1337,17 @@ const OUTBOX_TABLE: &str = "
     ) WITHOUT ROWID;
 ";
 
+/// Each Tiny server's page as last read, as JSON, so it opens before the server answers. Kept
+/// through a schema change like `reminder`: a page that no longer reads counts as none.
+const TINY_PAGE_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS tiny_page (
+        network TEXT NOT NULL,
+        account TEXT NOT NULL,
+        page    TEXT NOT NULL,
+        PRIMARY KEY (network, account)
+    ) WITHOUT ROWID;
+";
+
 /// The shape of the settings rows. A migration from an older one runs in `migrate_settings`.
 const SETTINGS_VERSION: u32 = 1;
 
@@ -1433,7 +1491,7 @@ impl Store {
             // and the server no longer has the opened text to fill back in.
             if !keep_added_columns(&db, version)? {
                 let old: Vec<String> = db
-                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'settings' AND name != 'reminder'")?
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'settings' AND name != 'reminder' AND name != 'tiny_page'")?
                     .query_map([], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 for table in old {
@@ -1447,6 +1505,7 @@ impl Store {
         store.migrate_settings()?;
         store.migrate_reminders()?;
         store.db.execute_batch(OUTBOX_TABLE)?;
+        store.db.execute_batch(TINY_PAGE_TABLE)?;
         // The revision table is new and must not wipe a cache that is already at this schema.
         store.ensure_revisions()?;
         if !column(&store.db, "conversation", "rights")? {
@@ -1723,7 +1782,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let key = params![word(&account.network), account.account];
         tx.execute("DELETE FROM account WHERE network = ?1 AND id = ?2", key)?;
-        for table in ["message", "conversation", "section", "space", "folder", "person", "media", "media_variant", "name"] {
+        for table in ["message", "conversation", "section", "space", "folder", "person", "media", "media_variant", "name", "tiny_page"] {
             tx.execute(&format!("DELETE FROM {table} WHERE network = ?1 AND account = ?2"), key)?;
         }
         // No trace of a removed account stays in its settings either: its own and its
@@ -1735,6 +1794,24 @@ impl Store {
             params![own, conversations],
         )?;
         tx.commit()
+    }
+
+    /// A Tiny server's page as last read. An unchanged page writes nothing, and a read that ends
+    /// after its account signed out does not bring the row back. True when it was written.
+    pub fn keep_tiny_page(&mut self, account: &AccountKey, page: &str) -> rusqlite::Result<bool> {
+        let written = self.db.execute(
+            "INSERT INTO tiny_page (network, account, page)
+             SELECT network, id, ?3 FROM account WHERE network = ?1 AND id = ?2
+             ON CONFLICT (network, account) DO UPDATE SET page = excluded.page WHERE page != excluded.page",
+            params![word(&account.network), account.account, page],
+        )?;
+        Ok(written > 0)
+    }
+
+    pub fn tiny_page(&self, account: &AccountKey) -> rusqlite::Result<Option<String>> {
+        self.db
+            .query_row("SELECT page FROM tiny_page WHERE network = ?1 AND account = ?2", params![word(&account.network), account.account], |row| row.get(0))
+            .optional()
     }
 
     // Spaces and their trees.
@@ -2151,6 +2228,7 @@ impl Store {
         drop(stmt);
         let mut affected: Vec<String> = Vec::new();
         let mut files: Vec<(String, String, String)> = Vec::new();
+        let mut shown = Vec::new();
         for (conv, id) in to_delete {
             files.extend(attachment_files(
                 &tx,
@@ -2162,8 +2240,13 @@ impl Store {
                 params![net, conversation.account, conv, id],
             )?;
             if !affected.contains(&conv) {
-                affected.push(conv);
+                affected.push(conv.clone());
             }
+            shown.push((Key::new(&conversation.account(), conv), id));
+        }
+        // After the last of them went, so none stands in for another.
+        for (conversation, id) in shown {
+            unpreview(&tx, &conversation, &id)?;
         }
         let paths = unname_files(&tx, &files)?;
         tx.commit()?;
@@ -3089,7 +3172,7 @@ impl Store {
     // Previews.
 
     /// The newest message as a line, for a network that lists only that. Kept only when it is
-    /// not older than what the row already shows.
+    /// not older than what the row already shows, or the row shows nothing.
     pub fn set_preview(&mut self, conversation: &Key, line: &PreviewLine) -> rusqlite::Result<bool> {
         let mut text = line.text.clone();
         clip(&mut text, 120);
@@ -3098,8 +3181,8 @@ impl Store {
         let changed = self.db.execute(
             "UPDATE conversation SET preview = ?4, preview_from = ?5, preview_mine = ?6, preview_id = ?7,
                     updated = max(updated, ?8), preview_expires = ?9
-              WHERE network = ?1 AND account = ?2 AND id = ?3 AND ?8 >= updated
-                AND (preview != ?4 OR preview_from != ?5 OR preview_mine != ?6 OR preview_id != ?7 OR updated != ?8
+              WHERE network = ?1 AND account = ?2 AND id = ?3 AND (?8 >= updated OR preview_id = '')
+                AND (preview != ?4 OR preview_from != ?5 OR preview_mine != ?6 OR preview_id != ?7 OR updated < ?8
                      OR preview_expires IS NOT ?9)",
             params![
                 word(&conversation.network),
@@ -4695,9 +4778,6 @@ impl Store {
         Ok(out)
     }
 
-    /// True if it was there. A message with a thread hanging off it stays as a tombstone, and
-    /// every stored reply to the message says its original is gone. The preview is left to the
-    /// next message.
     /// Updates a stored message's `pinned` flag in place. Returns true if the message existed
     /// and its flag changed.
     pub fn set_pinned(&mut self, conversation: &Key, id: &str, pinned: bool) -> rusqlite::Result<bool> {
@@ -4791,9 +4871,12 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// True if it was there. A message with a thread hanging off it stays as a tombstone, and
+    /// every stored reply to the message says its original is gone. A row that previewed it
+    /// shows the one before, even when only the preview was ever stored.
     pub fn delete_message(&mut self, conversation: &Key, id: &str) -> rusqlite::Result<bool> {
         let Some(mut message) = self.message(conversation, id)? else {
-            return Ok(false);
+            return unpreview(&self.db, conversation, id);
         };
         // A deleted message takes its earlier wordings with it.
         self.forget_revisions(conversation, id)?;
@@ -4811,6 +4894,7 @@ impl Store {
                 params![word(&conversation.network), conversation.account, conversation.id, id],
             )?;
         }
+        unpreview(&self.db, conversation, id)?;
         delete_cached(unname_files(&self.db, &files)?, &protocol::support_dir().join("media"));
         // The body is the protocol's JSON, so a reply names its original in exactly this form.
         let naming = format!("\"reply_to\":{{\"id\":{}", serde_json::to_string(id).map_err(broken)?);
@@ -4836,10 +4920,11 @@ impl Store {
     }
 
     /// Marks a message as removed by a moderator: keeps a tombstone with `moderated = true`
-    /// and clears its text, attachments, reactions, and earlier revisions.
+    /// and clears its text, attachments, reactions, and earlier revisions. The row's preview
+    /// follows as in [`Store::delete_message`].
     pub fn delete_message_moderated(&mut self, conversation: &Key, id: &str) -> rusqlite::Result<bool> {
         let Some(mut message) = self.message(conversation, id)? else {
-            return Ok(false);
+            return unpreview(&self.db, conversation, id);
         };
         self.forget_revisions(conversation, id)?;
         if message.deleted && message.moderated {
@@ -4850,6 +4935,7 @@ impl Store {
         message.tombstone();
         message.moderated = true;
         self.ingest(conversation, &message, false)?;
+        unpreview(&self.db, conversation, id)?;
         delete_cached(unname_files(&self.db, &files)?, &protocol::support_dir().join("media"));
         let naming = format!("\"reply_to\":{{\"id\":{}", serde_json::to_string(id).map_err(broken)?);
         let replies: Vec<String> = self
@@ -6048,32 +6134,7 @@ impl Store {
         )?;
         let paths = unname_files(&tx, &files)?;
         for conversation in previews {
-            let newest = tx
-                .query_row(
-                    &format!("SELECT id, text, body FROM message
-                        WHERE network = ?1 AND account = ?2 AND conversation = ?3
-                        {NEWEST_FIRST} LIMIT 1"),
-                    params![word(&conversation.network), conversation.account, conversation.id],
-                    message_from,
-                )
-                .optional()?;
-            let (text, sender, mine, id, sent, expires) = match newest {
-                Some(message) => (
-                    preview_of(&message),
-                    if message.outgoing { String::new() } else { message.sender.name },
-                    message.outgoing,
-                    message.id,
-                    message.sent,
-                    message.expires_at,
-                ),
-                None => (String::new(), String::new(), false, String::new(), 0, None),
-            };
-            tx.execute(
-                "UPDATE conversation SET preview = ?4, preview_from = ?5, preview_mine = ?6,
-                    preview_id = ?7, updated = ?8, preview_expires = ?9
-                    WHERE network = ?1 AND account = ?2 AND id = ?3",
-                params![word(&conversation.network), conversation.account, conversation.id, text, sender, mine, id, sent, expires],
-            )?;
+            preview_newest(&tx, &conversation, Some(0))?;
         }
         tx.commit()?;
         delete_cached(paths, &protocol::support_dir().join("media"));
@@ -6094,6 +6155,7 @@ mod tests {
         store.db.execute_batch(SETTINGS).unwrap();
         store.db.execute_batch(REMINDERS_TABLE).unwrap();
         store.db.execute_batch(OUTBOX_TABLE).unwrap();
+        store.db.execute_batch(TINY_PAGE_TABLE).unwrap();
         let account = AccountKey { network: Network::Discord, account: "me".into() };
         let row = ConversationRow::new("general", ConversationKind::Channel, "#general");
         store.upsert_conversation(&account, &row).unwrap();
@@ -6469,6 +6531,46 @@ mod tests {
         assert_eq!(after.messages[1].text, "first, edited");
         assert_eq!(after.messages[1].seq, 1);
         assert_eq!(after.messages[1].id, first.id);
+    }
+
+    #[test]
+    fn deleting_the_previewed_message_previews_the_one_before_it() {
+        let (mut store, key) = store();
+        let shown = |store: &Store| {
+            let row = store.conversation(&key).unwrap().unwrap();
+            (row.preview, row.preview_from, row.preview_mine, row.updated)
+        };
+        for (id, text, sent, mine) in [("1", "still here", NOW - 30, false), ("2", "mine too", NOW - 20, true), ("3", "a slip", NOW - 10, false)] {
+            store.ingest(&key, &Message::plain(id, "mara", text, sent, mine), false).unwrap();
+        }
+        // One that is not on the row leaves it alone.
+        assert!(store.delete_message(&key, "1").unwrap());
+        assert_eq!(shown(&store), ("a slip".into(), "mara".into(), false, NOW - 10));
+        assert!(store.delete_message(&key, "3").unwrap());
+        assert_eq!(shown(&store), ("mine too".into(), "".into(), true, NOW - 20));
+        // The last one leaves no words, and the chat stays where it was in the list.
+        assert!(store.delete_message(&key, "2").unwrap());
+        assert_eq!(shown(&store), ("".into(), "".into(), false, NOW - 20));
+        assert_eq!(store.preview_id(&key).unwrap(), "");
+        // The network's own word of its newest message fills the row, though it is older.
+        let line = PreviewLine { id: "0".into(), text: "older".into(), sender: "mara".into(), mine: false, sent: NOW - 40, expires_at: None };
+        assert!(store.set_preview(&key, &line).unwrap());
+        assert_eq!(shown(&store).0, "older");
+        // Its message was never fetched, and is deleted all the same.
+        assert!(store.delete_message(&key, "0").unwrap());
+        assert_eq!(shown(&store).0, "");
+        assert!(!store.delete_message(&key, "0").unwrap());
+    }
+
+    #[test]
+    fn a_message_that_leaves_a_tombstone_leaves_the_preview() {
+        let (mut store, key) = store();
+        store.ingest(&key, &said("1", "still here", NOW - 20), false).unwrap();
+        store.ingest(&key, &said("2", "against the rules", NOW - 10), false).unwrap();
+        assert!(store.delete_message_moderated(&key, "2").unwrap());
+        assert!(store.message(&key, "2").unwrap().unwrap().deleted);
+        let row = store.conversation(&key).unwrap().unwrap();
+        assert_eq!((row.preview.as_str(), row.preview_from.as_str()), ("still here", "mara"));
     }
 
     #[test]
@@ -8191,6 +8293,35 @@ mod tests {
         assert!(!read(&store).iter().any(|(_, key, _)| key == "keep_days"), "reset to the default is no row");
         store.reset_settings().unwrap();
         assert_eq!(read(&store), [(String::new(), VERSION.to_owned(), "1".to_owned())]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_tiny_page_is_written_only_when_it_changed_outlives_a_schema_change_and_goes_at_sign_out() {
+        let path = scratch("tiny-page");
+        let mut store = Store::open(&path).unwrap();
+        let (ours, other) = (
+            AccountKey { network: Network::Tiny, account: "ada".into() },
+            AccountKey { network: Network::Tiny, account: "bea".into() },
+        );
+        store.set_account(&ours, "one", "ada").unwrap();
+        store.set_account(&other, "two", "bea").unwrap();
+        assert_eq!(store.tiny_page(&ours).unwrap(), None);
+        assert!(store.keep_tiny_page(&ours, "first").unwrap());
+        assert!(!store.keep_tiny_page(&ours, "first").unwrap(), "an unchanged page is not written again");
+        assert!(store.keep_tiny_page(&ours, "second").unwrap());
+        assert!(store.keep_tiny_page(&other, "theirs").unwrap());
+
+        store.db.execute_batch("PRAGMA user_version = 1;").unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.tiny_page(&ours).unwrap().as_deref(), Some("second"));
+
+        store.forget(&ours).unwrap();
+        assert_eq!(store.tiny_page(&ours).unwrap(), None);
+        assert!(!store.keep_tiny_page(&ours, "late").unwrap(), "a read that ends after sign-out keeps nothing");
+        assert_eq!(store.tiny_page(&ours).unwrap(), None);
+        assert_eq!(store.tiny_page(&other).unwrap().as_deref(), Some("theirs"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

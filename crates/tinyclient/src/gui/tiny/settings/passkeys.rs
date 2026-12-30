@@ -14,13 +14,14 @@ use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use crate::gui::tiny::channel::chip;
 use crate::gui::tiny::{model, Modal, Page};
+use crate::tiny_setup::takes_password;
 use gpui::{div, prelude::*, px, Context, Div, Entity, Focusable, Window};
 use protocol::tiny_words::{LAST_PASSKEY, OLDER};
 use protocol::{Request, Response, TinyPasskey, TinyPasskeys};
 use std::io;
 
 /// Said once a link to add a passkey has opened in the browser.
-const LINK_OPENED: &str = "A page to add a passkey opened in your browser. When you have added one, come back and check again.";
+const LINK_OPENED: &str = "A page to set up your sign-in opened in your browser. When you are done, come back and check again.";
 
 /// What the Passkeys section holds, on the server page's state.
 #[derive(Default)]
@@ -100,10 +101,10 @@ fn refused(answer: io::Result<Response>) -> Option<String> {
     }
 }
 
-/// Removing this one is refused before it is asked: it is the only passkey and no recovery code
-/// is left to sign in with instead.
-fn keeps_last(passkeys: &TinyPasskeys) -> bool {
-    passkeys.passkeys.len() <= 1 && passkeys.recovery_codes_left == 0
+/// Removing this one is refused before it is asked: it is the only passkey, and there is no
+/// recovery code and no password the server takes to sign in with instead.
+fn keeps_last(passkeys: &TinyPasskeys, methods: &str) -> bool {
+    passkeys.passkeys.len() <= 1 && passkeys.recovery_codes_left == 0 && !(passkeys.username.is_some() && takes_password(methods))
 }
 
 /// The name to send for a rename: what was typed, trimmed; `None` when that is nothing or the
@@ -154,13 +155,17 @@ pub(in crate::gui::tiny) enum LinkFrom {
     Banner,
 }
 
-/// True when the signed-in member has no built-in passkey yet on a server that accepts or
-/// requires passkeys, and has not dismissed the banner for this visit.
+/// True when the signed-in member has nothing of the server's own to sign in with yet, on a server
+/// that takes it, and has not dismissed the banner for this visit.
 pub(in crate::gui::tiny) fn should_prompt_passkey(sign_in_methods: &str, held: &Held) -> bool {
-    matches!(sign_in_methods, "any" | "passkey")
-        && !held.older
+    !held.older
         && !held.banner_dismissed
-        && held.list.as_ref().is_some_and(|list| list.passkeys.is_empty())
+        && held.list.as_ref().is_some_and(|list| match sign_in_methods {
+            "any" | "passkey" => list.passkeys.is_empty(),
+            "passkey_or_password" => list.passkeys.is_empty() && list.username.is_none(),
+            "password" => list.username.is_none(),
+            _ => false,
+        })
 }
 
 /// One-click migration banner shown at the top of a Tiny server when the member is signed in
@@ -175,6 +180,10 @@ pub(in crate::gui::tiny) fn migration_banner(shell: &Shell, page: &Page, cx: &mu
         detail.clone()
     } else if let Some(words) = &held.note {
         words.clone()
+    } else if mode == "password" {
+        "This server uses a username and password. Set yours up now so you can sign in when this session ends.".to_owned()
+    } else if mode == "passkey_or_password" {
+        "Set up a passkey, or a username and password, so you can sign in when this session ends.".to_owned()
     } else if mode == "passkey" {
         "This server uses built-in passkeys. Set yours up now so you stay signed in when this session ends.".to_owned()
     } else {
@@ -193,7 +202,7 @@ pub(in crate::gui::tiny) fn migration_banner(shell: &Shell, page: &Page, cx: &mu
             )
             .child(button("tiny-passkey-banner-open", ButtonKind::Secondary, "Open again").on_click(cx.listener(|this, _, _, cx| this.tiny_passkey_link(LinkFrom::Banner, cx))));
     } else {
-        actions = actions.child(button("tiny-passkey-banner-setup", ButtonKind::Primary, "Set up passkey").on_click(cx.listener(|this, _, _, cx| this.tiny_passkey_link(LinkFrom::Banner, cx))));
+        actions = actions.child(button("tiny-passkey-banner-setup", ButtonKind::Primary, if takes_password(mode) { "Set up sign-in" } else { "Set up passkey" }).on_click(cx.listener(|this, _, _, cx| this.tiny_passkey_link(LinkFrom::Banner, cx))));
     }
     actions = actions.child(
         button("tiny-passkey-banner-dismiss", ButtonKind::Ghost, "Dismiss").on_click(cx.listener(|this, _, _, cx| {
@@ -221,9 +230,9 @@ pub(in crate::gui::tiny) fn migration_banner(shell: &Shell, page: &Page, cx: &mu
 
 /// The Passkeys section, between Provider and Sessions; `None` until the first read answers, and
 /// on a server older than a member's own passkeys.
-pub(super) fn passkeys(shell: &Shell, provider: &str, window: &mut Window, cx: &mut Context<Shell>) -> Option<Div> {
+pub(super) fn passkeys(shell: &Shell, provider: &str, methods: &str, window: &mut Window, cx: &mut Context<Shell>) -> Option<Div> {
     let held = &shell.tiny_state.passkeys;
-    let mut section = section("Passkeys");
+    let mut section = section(if takes_password(methods) { "Passkeys and password" } else { "Passkeys" });
     let list = match (held.drawn(), held.list.as_ref()) {
         (Drawn::List, Some(list)) => list,
         (Drawn::Failed, _) => {
@@ -235,14 +244,20 @@ pub(super) fn passkeys(shell: &Shell, provider: &str, window: &mut Window, cx: &
         _ => return None,
     };
     if list.passkeys.is_empty() {
-        section = section.child(empty("icons/key.svg", none_yet(provider)));
+        // Not offered where the server takes only passwords.
+        if methods != "password" {
+            section = section.child(empty("icons/key.svg", none_yet(provider)));
+        }
     } else {
         let now = now();
         let mut rows = card();
         for (ix, passkey) in list.passkeys.iter().enumerate() {
-            rows = rows.child(passkey_row(held, list, passkey, ix, now, window, cx));
+            rows = rows.child(passkey_row(held, list, methods, passkey, ix, now, window, cx));
         }
         section = section.child(rows);
+    }
+    if takes_password(methods) {
+        section = section.child(password_row(held, list.username.as_deref(), cx));
     }
     if let Some(detail) = &held.error {
         section = section.child(note("icons/circle-alert.svg", theme::danger(), detail.clone()));
@@ -255,9 +270,17 @@ pub(super) fn passkeys(shell: &Shell, provider: &str, window: &mut Window, cx: &
             button("tiny-signin-codes", ButtonKind::Secondary, "New recovery codes").on_click(cx.listener(|this, _, _, cx| this.tiny_recovery_codes(cx))).into_any_element(),
         )
     };
+    let phone = crate::gui::phone::active();
     let left = if list.recovery_codes_left == 0 { theme::warning() } else { theme::text_soft() };
     section = section.child(
-        div().flex().items_center().gap(px(8.)).child(add).child(codes).child(div().flex_1().min_w_0().text_right().type_small().text_color(left).child(codes_left(list.recovery_codes_left))),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when(phone, |row| row.flex_wrap())
+            .when(methods != "password", |row| row.child(add))
+            .child(codes)
+            .child(div().min_w_0().type_small().text_color(left).map(|line| if phone { line.w_full() } else { line.flex_1().text_right() }).child(codes_left(list.recovery_codes_left))),
     );
     if let Some(words) = &held.note {
         section = section.child(
@@ -272,9 +295,45 @@ pub(super) fn passkeys(shell: &Shell, provider: &str, window: &mut Window, cx: &
     Some(section)
 }
 
+/// The password this account signs in with, by its username, or that there is none. Setting or
+/// changing it happens on the server's own page, so nothing typed there passes through here.
+fn password_row(held: &Held, username: Option<&str>, cx: &mut Context<Shell>) -> Div {
+    let (title, about, label) = match username {
+        Some(name) => (format!("Username: {name}"), "Changing your password signs you out everywhere.", "Change password"),
+        None => ("No password yet".to_owned(), "Set a username and password to sign in where a passkey won't work.", "Set a password"),
+    };
+    let act = if held.busy {
+        button_disabled(label).into_any_element()
+    } else {
+        button("tiny-signin-password", ButtonKind::Secondary, label).on_click(cx.listener(|this, _, _, cx| this.tiny_passkey_link(LinkFrom::SignIn, cx))).into_any_element()
+    };
+    let phone = crate::gui::phone::active();
+    card().child(
+        div()
+            .px(px(14.))
+            .py(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .when(phone, |row| row.flex_col().items_start().gap(px(6.)))
+            .child(
+                div()
+                    .map(|words| if phone { words.w_full() } else { words.flex_1() })
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().truncate().type_ui().font_weight(theme::MEDIUM).text_color(theme::text()).child(title))
+                    .child(div().whitespace_normal().type_small().text_color(theme::text_faint()).child(about)),
+            )
+            .child(act),
+    )
+}
+
 /// One passkey: its name (or the field to rename it in), when it was made and last used, whether
 /// it is synced or flagged, and Rename and Remove.
-fn passkey_row(held: &Held, list: &TinyPasskeys, passkey: &TinyPasskey, ix: usize, now: i64, window: &mut Window, cx: &mut Context<Shell>) -> Div {
+#[allow(clippy::too_many_arguments)]
+fn passkey_row(held: &Held, list: &TinyPasskeys, methods: &str, passkey: &TinyPasskey, ix: usize, now: i64, window: &mut Window, cx: &mut Context<Shell>) -> Div {
     let editing = held.renaming.as_ref().filter(|(id, _)| *id == passkey.id).map(|(_, field)| field.clone());
     let name = passkey_name(&passkey.label);
     let title = match &editing {
@@ -300,7 +359,7 @@ fn passkey_row(held: &Held, list: &TinyPasskeys, passkey: &TinyPasskey, ix: usiz
     } else {
         let (id, label) = (passkey.id.clone(), passkey.label.clone());
         actions = actions.child(button(("tiny-signin-passkey-rename", ix), ButtonKind::Ghost, "Rename").on_click(cx.listener(move |this, _, window, cx| this.tiny_passkey_rename_start(id.clone(), &label, window, cx))));
-        actions = actions.child(if keeps_last(list) {
+        actions = actions.child(if keeps_last(list, methods) {
             button_disabled("Remove").id(("tiny-signin-passkey-kept", ix)).tooltip(tip(LAST_PASSKEY, None)).into_any_element()
         } else {
             let (id, label) = (passkey.id.clone(), name.clone());
@@ -315,8 +374,10 @@ fn passkey_row(held: &Held, list: &TinyPasskeys, passkey: &TinyPasskey, ix: usiz
         .flex()
         .items_center()
         .gap(px(12.))
+        // A phone gives the name the row's whole width, and the buttons the line under it.
+        .when(crate::gui::phone::active(), |row| row.flex_col().items_start().gap(px(6.)))
         .when(ix > 0, |row| row.border_t_1().border_color(theme::hairline()))
-        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(title).child(div().truncate().type_small().text_color(theme::text_faint()).child(made_and_used(passkey, now))))
+        .child(div().map(|words| if crate::gui::phone::active() { words.w_full() } else { words.flex_1() }).min_w_0().flex().flex_col().gap(px(2.)).child(title).child(div().truncate().type_small().text_color(theme::text_faint()).child(made_and_used(passkey, now))))
         .child(actions)
 }
 
@@ -558,7 +619,7 @@ mod tests {
         assert_eq!(held.drawn(), Drawn::Failed);
         assert_eq!(held.error.as_deref(), Some("Couldn't reach the server."));
 
-        held.take_read(Ok(Response::TinyPasskeys { passkeys: TinyPasskeys { passkeys: vec![passkey("a")], recovery_codes_left: 3 } }));
+        held.take_read(Ok(Response::TinyPasskeys { passkeys: TinyPasskeys { passkeys: vec![passkey("a")], recovery_codes_left: 3, username: None } }));
         assert_eq!(held.drawn(), Drawn::List);
         assert!(held.error.is_none(), "a read that answers clears the last read's trouble");
         held.take_read(Ok(Response::Ok));
@@ -584,10 +645,14 @@ mod tests {
 
     #[test]
     fn the_last_passkey_stays_only_while_no_recovery_code_is_left() {
-        let one = TinyPasskeys { passkeys: vec![passkey("a")], recovery_codes_left: 0 };
-        assert!(keeps_last(&one));
-        assert!(!keeps_last(&TinyPasskeys { recovery_codes_left: 1, ..one.clone() }));
-        assert!(!keeps_last(&TinyPasskeys { passkeys: vec![passkey("a"), passkey("b")], recovery_codes_left: 0 }));
+        let one = TinyPasskeys { passkeys: vec![passkey("a")], ..TinyPasskeys::default() };
+        assert!(keeps_last(&one, "passkey"));
+        assert!(!keeps_last(&TinyPasskeys { recovery_codes_left: 1, ..one.clone() }, "passkey"));
+        assert!(!keeps_last(&TinyPasskeys { passkeys: vec![passkey("a"), passkey("b")], ..one.clone() }, "passkey"));
+        // A password is another way in, while the server takes it.
+        let both = TinyPasskeys { username: Some("ada".into()), ..one };
+        assert!(keeps_last(&both, "passkey"));
+        assert!(!keeps_last(&both, "passkey_or_password"));
     }
 
     #[test]
@@ -609,16 +674,24 @@ mod tests {
         let mut held = Held::default();
         // Before passkeys have been read, do not flash the banner.
         assert!(!should_prompt_passkey("any", &held));
-        held.take_read(Ok(Response::TinyPasskeys { passkeys: TinyPasskeys { passkeys: vec![], recovery_codes_left: 0 } }));
+        held.take_read(Ok(Response::TinyPasskeys { passkeys: TinyPasskeys::default() }));
         assert!(should_prompt_passkey("any", &held));
         assert!(should_prompt_passkey("passkey", &held));
         assert!(!should_prompt_passkey("provider", &held));
         assert!(!should_prompt_passkey("", &held));
+        assert!(should_prompt_passkey("passkey_or_password", &held));
+        assert!(should_prompt_passkey("password", &held));
         held.banner_dismissed = true;
         assert!(!should_prompt_passkey("any", &held));
         held.banner_dismissed = false;
-        held.take_read(Ok(Response::TinyPasskeys { passkeys: TinyPasskeys { passkeys: vec![passkey("a")], recovery_codes_left: 10 } }));
+        held.take_read(Ok(Response::TinyPasskeys { passkeys: TinyPasskeys { passkeys: vec![passkey("a")], recovery_codes_left: 10, username: None } }));
         assert!(!should_prompt_passkey("any", &held));
         assert!(!should_prompt_passkey("passkey", &held));
+        assert!(!should_prompt_passkey("passkey_or_password", &held));
+        assert!(should_prompt_passkey("password", &held), "a passkey does not get in there");
+        held.take_read(Ok(Response::TinyPasskeys { passkeys: TinyPasskeys { username: Some("ada".into()), ..TinyPasskeys::default() } }));
+        assert!(!should_prompt_passkey("password", &held));
+        assert!(!should_prompt_passkey("passkey_or_password", &held));
+        assert!(should_prompt_passkey("passkey", &held), "nor does a password here");
     }
 }

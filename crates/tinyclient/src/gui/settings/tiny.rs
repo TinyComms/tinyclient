@@ -225,7 +225,7 @@ impl SettingsWindow {
     }
 
     fn read_tiny_name(&mut self, account: AccountKey, cx: &mut Context<Self>) {
-        let request = Request::TinyCommunity { account: account.clone() };
+        let request = Request::TinyCommunity { account: account.clone(), cached: false };
         self.off_thread(cx, move || crate::client::ask(&request), move |this, answer, cx| {
             let info = match answer {
                 Ok(Response::TinyCommunity { community }) => {

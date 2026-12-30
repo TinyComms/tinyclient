@@ -1,6 +1,6 @@
-//! The Inbox as the rows of one list (`design/polish/04-unified.md` §2): Pinned, then day groups
-//! by `updated`, apps folded into one row, and an end line. Which conversations are in it, and
-//! their order, are chatd's; the groups, the fold and the held order are the shell's.
+//! The Inbox as the rows of one list (`design/polish/04-unified.md` §2): what I pinned as faces,
+//! then every conversation, newest first, apps folded into one row, and an end line. Which
+//! conversations are in it is chatd's; the faces, the fold and the held order are the shell's.
 
 use protocol::{Badge, Conversation, InboxFilter, Key};
 use std::collections::HashMap;
@@ -11,7 +11,6 @@ pub const APPS_SHOWN: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum Day {
-    Pinned,
     Today,
     Yesterday,
     /// The five days before yesterday.
@@ -22,7 +21,6 @@ pub enum Day {
 impl Day {
     pub fn label(self) -> &'static str {
         match self {
-            Day::Pinned => "Pinned",
             Day::Today => "Today",
             Day::Yesterday => "Yesterday",
             Day::Week => "This week",
@@ -79,9 +77,9 @@ impl Apps {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
-    /// A group's header. `first`: the top of the list, 24 tall instead of 28.
-    Header { day: Day, first: bool },
-    Row { conversation: Rc<Conversation>, day: Day },
+    /// What I pinned, as faces to press. Each is also a row, in its own place.
+    Pins(Vec<Rc<Conversation>>),
+    Row(Rc<Conversation>),
     Apps(Rc<Apps>),
     App(Rc<Conversation>),
     /// "Show 3 more" under the open Apps row.
@@ -90,86 +88,86 @@ pub enum Item {
     End,
 }
 
+/// Pinned faces in one line of the list, at any width a sidebar has.
+pub const PINS_ACROSS: usize = 4;
+
+/// One line of pinned faces, from its face to the gap under its name.
+pub const PIN_LINE: f32 = 92.;
+
 impl Item {
     pub fn height(&self) -> f32 {
         match self {
-            Item::Header { first: true, .. } => 24.,
-            Item::Header { .. } | Item::App(_) | Item::AppsMore(_) => 28.,
-            Item::Row { .. } | Item::Apps(_) => 48.,
+            Item::Pins(pins) => pins.len().div_ceil(PINS_ACROSS) as f32 * PIN_LINE,
+            Item::App(_) | Item::AppsMore(_) => 28.,
+            Item::Row(_) | Item::Apps(_) => 48.,
             Item::End => 56.,
         }
     }
 
     pub fn conversation(&self) -> Option<&Rc<Conversation>> {
         match self {
-            Item::Row { conversation, .. } | Item::App(conversation) => Some(conversation),
+            Item::Row(conversation) | Item::App(conversation) => Some(conversation),
             _ => None,
+        }
+    }
+
+    /// Every conversation it draws: what is watched while it is on screen.
+    pub fn drawn(&self) -> &[Rc<Conversation>] {
+        match self {
+            Item::Pins(pins) => pins,
+            Item::Row(conversation) | Item::App(conversation) => std::slice::from_ref(conversation),
+            _ => &[],
         }
     }
 
     /// What the list keeps its place by when the rows change under it.
     pub fn anchor(&self) -> Option<Key> {
         match self {
-            Item::Row { conversation, .. } | Item::App(conversation) => Some(conversation.key.clone()),
+            Item::Row(conversation) | Item::App(conversation) => Some(conversation.key.clone()),
             _ => None,
         }
     }
 }
 
-/// The Inbox's rows as drawn. `all`: the All chip, with groups; Unread and Mentions are triage
-/// lists in chatd's order, with no headers. `apps_open` and `apps_all` are the fold's state.
-pub fn items(rows: &[Rc<Conversation>], filter: InboxFilter, now: i64, apps_open: bool, apps_all: bool) -> Vec<Item> {
+/// chatd lists what I pinned first; the Inbox shows those as faces, and its rows by time alone.
+pub fn newest_first(rows: &mut [Rc<Conversation>]) {
+    rows.sort_by_key(|c| std::cmp::Reverse(c.updated));
+}
+
+/// The Inbox's rows as drawn, in the order given. Only All has the faces and the end line;
+/// Unread and Mentions are triage lists. `apps_open` and `apps_all` are the fold's state.
+pub fn items(rows: &[Rc<Conversation>], filter: InboxFilter, apps_open: bool, apps_all: bool) -> Vec<Item> {
     let all = matches!(filter, InboxFilter::All | InboxFilter::Directs);
     // An app that names me is a mention like any other, and is listed as one.
     let folded = |c: &Conversation| c.bot && !c.starred && !(c.mentions > 0 && filter == InboxFilter::Mentions);
-    let mut apps: Vec<Rc<Conversation>> = rows.iter().filter(|c| folded(c)).cloned().collect();
-    apps.sort_by_key(|app| std::cmp::Reverse(app.updated));
-    let apps = Apps { members: apps, open: apps_open };
-    let shown_apps = !apps.members.is_empty() && (apps.open || apps.unread());
-    let day_of = |c: &Conversation| if all && c.starred { Day::Pinned } else { Day::of(days_ago(now, c.updated)) };
-    let apps_day = shown_apps.then(|| Day::of(days_ago(now, apps.newest())));
+    let mut members: Vec<Rc<Conversation>> = rows.iter().filter(|c| folded(c)).cloned().collect();
+    members.sort_by_key(|app| std::cmp::Reverse(app.updated));
+    let mut apps = Some(Apps { members, open: apps_open }).filter(|apps| apps.open || apps.unread());
 
     let mut out = Vec::with_capacity(rows.len() + 8);
-    let mut current: Option<Day> = None;
-    let push_apps = |out: &mut Vec<Item>, apps: &Apps| {
-        let open = apps.open;
-        let members = apps.members.clone();
-        out.push(Item::Apps(Rc::new(apps.clone())));
-        if open {
-            let shown = if apps_all { members.len() } else { APPS_SHOWN.min(members.len()) };
-            out.extend(members.iter().take(shown).cloned().map(Item::App));
-            if members.len() > shown {
-                out.push(Item::AppsMore(members.len() - shown));
-            }
+    if all {
+        let mut pins: Vec<Rc<Conversation>> = rows.iter().filter(|c| c.starred).cloned().collect();
+        // By name, so a face stays where the hand knows it when a message arrives.
+        pins.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.key.id.cmp(&b.key.id)));
+        if !pins.is_empty() {
+            out.push(Item::Pins(pins));
         }
-    };
-    let mut apps_left = shown_apps.then_some(apps);
-    for row in rows.iter().filter(|c| !folded(c)) {
-        let day = day_of(row);
-        if all && current != Some(day) {
-            // The Apps row closes its own day group, after the people in it; with no group of
-            // its own day it gets one, in its place among the others.
-            if let (Some(apps), Some(wanted)) = (&apps_left, apps_day) {
-                let closing = current == Some(wanted);
-                let passed = day > wanted && current.is_none_or(|was| was < wanted);
-                if closing || passed {
-                    if passed {
-                        out.push(Item::Header { day: wanted, first: out.is_empty() });
-                    }
-                    push_apps(&mut out, apps);
-                    apps_left = None;
+    }
+    for row in rows {
+        if !folded(row) {
+            out.push(Item::Row(row.clone()));
+        } else if let Some(apps) = apps.take() {
+            // The one Apps row stands where the first of them would.
+            let members = apps.members.clone();
+            out.push(Item::Apps(Rc::new(apps)));
+            if apps_open {
+                let shown = if apps_all { members.len() } else { APPS_SHOWN.min(members.len()) };
+                out.extend(members.iter().take(shown).cloned().map(Item::App));
+                if members.len() > shown {
+                    out.push(Item::AppsMore(members.len() - shown));
                 }
             }
-            out.push(Item::Header { day, first: out.is_empty() });
-            current = Some(day);
         }
-        out.push(Item::Row { conversation: row.clone(), day });
-    }
-    if let Some(apps) = apps_left {
-        if let Some(wanted) = apps_day.filter(|wanted| all && current != Some(*wanted)) {
-            out.push(Item::Header { day: wanted, first: out.is_empty() });
-        }
-        push_apps(&mut out, &apps);
     }
     if all && !out.is_empty() {
         out.push(Item::End);
@@ -253,8 +251,8 @@ mod tests {
         items
             .iter()
             .map(|item| match item {
-                Item::Header { day, first } => format!("[{}{}]", day.label(), if *first { "^" } else { "" }),
-                Item::Row { conversation, .. } => conversation.key.id.clone(),
+                Item::Pins(pins) => format!("[{}]", pins.iter().map(|c| c.key.id.as_str()).collect::<Vec<_>>().join(" ")),
+                Item::Row(conversation) => conversation.key.id.clone(),
                 Item::Apps(apps) => format!("Apps({})", apps.names()),
                 Item::App(app) => format!(".{}", app.key.id),
                 Item::AppsMore(more) => format!("+{more}"),
@@ -273,54 +271,57 @@ mod tests {
     }
 
     #[test]
-    fn pinned_first_then_day_groups_with_no_empty_headers_and_an_end_line() {
-        let rows = [
-            with(&row("star", NOW - 20 * 86_400), |c| c.starred = true),
+    fn what_i_pinned_is_a_face_on_top_and_a_row_in_its_own_time() {
+        let mut rows = [
+            with(&row("star", NOW - 60), |c| (c.starred, c.title) = (true, "Yusuf".into())),
+            with(&row("old-star", NOW - 20 * 86_400), |c| (c.starred, c.title) = (true, "ana".into())),
             row("a", NOW),
-            row("b", NOW - 60),
             row("old", NOW - 9 * 86_400),
         ];
-        let got = shape(&items(&rows, InboxFilter::All, NOW, false, false));
-        assert_eq!(got, ["[Pinned^]", "star", "[Today]", "a", "b", "[Earlier]", "old", "end"]);
-        // Unread and Mentions are triage lists: no headers, no end line, chatd's order.
-        assert_eq!(shape(&items(&rows, InboxFilter::Unread, NOW, false, false)), ["star", "a", "b", "old"]);
+        newest_first(&mut rows);
+        assert_eq!(shape(&items(&rows, InboxFilter::All, false, false)), ["[old-star star]", "a", "star", "old", "old-star", "end"]);
+        // Unread and Mentions are triage lists: no faces, no end line, the order given.
+        assert_eq!(shape(&items(&rows, InboxFilter::Unread, false, false)), ["a", "star", "old", "old-star"]);
+        assert_eq!(shape(&items(&rows[..1], InboxFilter::All, false, false)), ["a", "end"], "no pins, no empty line for them");
+        let many = Item::Pins(vec![rows[0].clone(); PINS_ACROSS + 1]);
+        assert_eq!((many.height(), many.drawn().len()), (2. * PIN_LINE, 5));
     }
 
     #[test]
-    fn apps_fold_into_one_row_shown_only_while_unread_after_their_day_groups_people() {
+    fn apps_fold_into_one_row_shown_only_while_unread_where_the_newest_of_them_was() {
         let app = |id: &str, updated, unread| with(&row(id, updated), |c| (c.bot, c.unread) = (true, unread));
         let rows = [
             row("ines", NOW),
             app("deploybot", NOW - 30, 2),
+            row("mara", NOW - 35),
             app("ticketly", NOW - 40, 0),
-            row("mara", NOW - 86_400),
         ];
-        let got = shape(&items(&rows, InboxFilter::All, NOW, false, false));
-        assert_eq!(got, ["[Today^]", "ines", "Apps(deploybot, ticketly)", "[Yesterday]", "mara", "end"]);
+        let got = shape(&items(&rows, InboxFilter::All, false, false));
+        assert_eq!(got, ["ines", "Apps(deploybot, ticketly)", "mara", "end"]);
 
         // All read: no Apps row at all, unless the user opened it.
         let read: Vec<_> = rows.iter().map(|c| with(c, |c| c.unread = 0)).collect();
-        assert_eq!(shape(&items(&read, InboxFilter::All, NOW, false, false)), ["[Today^]", "ines", "[Yesterday]", "mara", "end"]);
-        let open = shape(&items(&read, InboxFilter::All, NOW, true, false));
-        assert_eq!(open, ["[Today^]", "ines", "Apps(deploybot, ticketly)", ".deploybot", ".ticketly", "[Yesterday]", "mara", "end"]);
+        assert_eq!(shape(&items(&read, InboxFilter::All, false, false)), ["ines", "mara", "end"]);
+        let open = shape(&items(&read, InboxFilter::All, true, false));
+        assert_eq!(open, ["ines", "Apps(deploybot, ticketly)", ".deploybot", ".ticketly", "mara", "end"]);
 
         // An app never raises a number; one that names me does, and Mentions lists it as a row.
-        let named = with(&rows[2], |c| (c.mentions, c.unread) = (1, 1));
+        let named = with(&rows[3], |c| (c.mentions, c.unread) = (1, 1));
         let apps = Apps { members: vec![rows[1].clone(), named.clone()], open: false };
         assert_eq!((apps.unread(), apps.mentions()), (true, 1));
-        assert_eq!(shape(&items(&[named], InboxFilter::Mentions, NOW, false, false)), ["ticketly"]);
+        assert_eq!(shape(&items(&[named], InboxFilter::Mentions, false, false)), ["ticketly"]);
     }
 
     #[test]
-    fn apps_older_than_every_row_get_their_own_group_and_open_shows_eight_then_more() {
+    fn open_apps_show_eight_then_more() {
         let apps: Vec<_> = (0..11).map(|n| with(&row(&format!("app{n}"), NOW - 3 * 86_400 - n), |c| (c.bot, c.unread) = (true, 1))).collect();
         let mut rows = vec![row("ines", NOW)];
         rows.extend(apps);
-        let got = shape(&items(&rows, InboxFilter::All, NOW, true, false));
-        assert_eq!(got[..4], ["[Today^]", "ines", "[This week]", "Apps(app0, app1, app2 +8)"]);
+        let got = shape(&items(&rows, InboxFilter::All, true, false));
+        assert_eq!(got[..2], ["ines", "Apps(app0, app1, app2 +8)"]);
         assert_eq!(got[got.len() - 2..], ["+3", "end"]);
-        assert_eq!(got.len(), 4 + 8 + 2);
-        assert_eq!(items(&rows, InboxFilter::All, NOW, true, true).len(), 4 + 11 + 1);
+        assert_eq!(got.len(), 2 + 8 + 2);
+        assert_eq!(items(&rows, InboxFilter::All, true, true).len(), 2 + 11 + 1);
     }
 
     #[test]
