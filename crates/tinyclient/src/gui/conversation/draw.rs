@@ -228,6 +228,12 @@ struct ReactionTip {
 
 impl Render for ReactionTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.view()
+    }
+}
+
+impl ReactionTip {
+    fn view(&self) -> Div {
         let face = match &self.image {
             Some(image) => div().size(px(18.)).flex_none().child(anim::picture(image.clone(), ObjectFit::Contain, 0., Play::Inline)).into_any_element(),
             None => div().flex_none().text_size(px(18.)).line_height(px(22.)).child(self.emoji.clone()).into_any_element(),
@@ -241,22 +247,28 @@ impl Render for ReactionTip {
             .border_1()
             .border_color(theme::border())
             .shadow(theme::shadow_tooltip())
-            .flex()
-            .flex_col()
-            .gap(px(4.))
             .font_family(theme::FONT)
             .type_small()
             .text_color(theme::text())
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .when(self.burst, |row| row.child(div().flex_none().type_micro().text_color(theme::accent()).child("✦")))
-                    .child(face)
-                    .children(self.who.clone().map(|who| div().flex_1().min_w_0().whitespace_normal().font_weight(theme::MEDIUM).child(who))),
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .when(self.burst, |row| row.child(div().flex_none().type_micro().text_color(theme::accent()).child("✦")))
+                            .child(face)
+                            .children(self.who.clone().map(|who| div().flex_1().min_w_0().whitespace_normal().font_weight(theme::MEDIUM).child(who))),
+                    )
+                    .when(!self.hint.is_empty(), |col| {
+                        col.child(div().type_micro().text_color(theme::text_faint()).whitespace_normal().child(self.hint.clone()))
+                    }),
             )
-            .when(!self.hint.is_empty(), |card| card.child(div().type_micro().text_color(theme::text_faint()).child(self.hint.clone())))
     }
 }
 
@@ -5674,6 +5686,8 @@ impl Pane {
             }
         }
         let total_chips = entries.len();
+        #[cfg(feature = "gui-shot")]
+        let mut shot_tip: Option<ReactionTip> = None;
         let hidden_tip: Option<String> = (total_chips > CHIPS).then(|| {
             entries[CHIPS..]
                 .iter()
@@ -5770,6 +5784,16 @@ impl Pane {
                 who,
                 hint: SharedString::from(hint),
             });
+            #[cfg(feature = "gui-shot")]
+            if shot_tip.is_none() {
+                if let (Some(card), Some(spec)) = (card.as_ref(), std::env::var("TINYCLIENT_SHOT_REACTION_TIP").ok()) {
+                    if let Some((id, emoji)) = spec.split_once(':') {
+                        if id == message.id && emoji == reaction.emoji {
+                            shot_tip = Some(card.clone());
+                        }
+                    }
+                }
+            }
             let clickable = joins || paid_allowed;
             let already_mine = reaction.mine;
             // Right-click names them in a list, where one was sent or the account can fetch them.
@@ -5806,7 +5830,11 @@ impl Pane {
             } else {
                 // Who reacted, as faces while every one of them is known and few; the count is
                 // for the rest.
-                let people = self.reactor_faces(&reaction.who, window, cx);
+                let people = if crate::gui::app::prefs::choices().reaction_icons {
+                    self.reactor_faces(&reaction.who, window, cx)
+                } else {
+                    Vec::new()
+                };
                 let all = people.len() as u32 == shown_count;
                 let has_faces = !people.is_empty();
                 let faces = div().flex_none().flex().items_center().children(people.into_iter().enumerate().map(|(at, face)| {
@@ -5873,6 +5901,19 @@ impl Pane {
                 .when(!phone, |el| el.when_some(hidden_tip, |el, words| el.tooltip(tip(words, None))))
                 .child(format!("+{hidden}"));
             row = row.child(more);
+        }
+        // `TINYCLIENT_SHOT_REACTION_TIP=<message id>:<emoji>` draws a reaction's tooltip for `--shot`,
+        // since the pointer is nowhere in a shot. It uses the same card the chip shows on hover.
+        #[cfg(feature = "gui-shot")]
+        if let Some(card) = shot_tip {
+            row = row.child(
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(gpui::point(px(380.), px(260.)))
+                        .child(div().id("shot-reaction-tip").child(card.view())),
+                )
+                .priority(1),
+            );
         }
         // Only lay out the hover-revealed add button when adding a reaction is actually allowed;
         // otherwise an invisible chip can wrap onto an empty ghost second line.
