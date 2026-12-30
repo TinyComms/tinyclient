@@ -1679,6 +1679,39 @@ fn a_forum_opens_on_the_newest_activity_post_and_its_posts_are_no_tree_rows() {
     assert_eq!((forum.unread, forum.mentions), (1, 0), "{forum:?}");
 }
 
+#[test]
+fn reading_a_forums_last_unread_post_clears_the_forum_badge() {
+    let world = World::start();
+    let newest = "1300000000000000950";
+    assert_eq!((world.conversation("4106").unread, world.conversation("4601").unread), (1, 1));
+    assert_eq!(
+        world.ask(Request::MarkRead { conversation: world.key("4601"), message_id: newest.into() }),
+        Response::Ok
+    );
+    assert_eq!(world.conversation("4601").unread, 0);
+    assert_eq!(
+        (world.conversation("4106").unread, world.conversation("4106").mentions),
+        (0, 0),
+        "the forum is read once its last unread post is"
+    );
+
+    // A live reply in a read post turns the post and its forum unread again.
+    let reply = world.incoming("4602", Some("4000"), "another look", json!({}));
+    wait("the forum unread again", || {
+        (world.conversation("4602").unread > 0 && world.conversation("4106").unread > 0).then_some(())
+    });
+    assert_eq!(
+        world.ask(Request::MarkRead { conversation: world.key("4602"), message_id: reply }),
+        Response::Ok
+    );
+    assert_eq!(world.conversation("4602").unread, 0);
+    assert_eq!(
+        (world.conversation("4106").unread, world.conversation("4106").mentions),
+        (0, 0),
+        "reading that reply clears the forum too"
+    );
+}
+
 fn forum_thread(id: &str, parent: &str, name: &str, tags: &[&str], flags: u64, last: &str, owner: &str, messages: u64, sent: u64) -> Value {
     json!({
         "id": id,

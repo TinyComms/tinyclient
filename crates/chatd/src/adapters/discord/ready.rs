@@ -571,6 +571,7 @@ impl Discord {
     fn tree(&self, guild: &Guild, info: &mut GuildInfo, me: &str, read: &HashMap<String, ReadState>) -> Tree {
         let mut rows = Vec::new();
         let mut counts = Vec::new();
+        let mut forum_post_counts: Vec<(String, usize)> = Vec::new();
         let mut placed: HashMap<&str, (Option<String>, i32, protocol::ConversationRights, u64, bool)> = HashMap::new();
         info.channels.clear();
         let standing = |channel: &Channel, joined: Option<i64>| {
@@ -664,6 +665,7 @@ impl Discord {
             // The server's own channels hold the tree places; a post takes none.
             counts.push(standing(thread, None));
             if forums.contains(thread.parent_id.as_deref().unwrap_or("")) {
+                forum_post_counts.push((thread.parent_id.clone().unwrap_or_default(), counts.len() - 1));
                 posts.push(row);
                 continue;
             }
@@ -675,6 +677,28 @@ impl Discord {
                 ..row
             });
             info.remember(&thread.id, thread.parent_id.as_deref());
+        }
+        // A forum row carries what its posts owe, not its own read marker: reading every
+        // post clears it, and a post's mention is the forum's. A forum with no listed post
+        // keeps the channel's own count.
+        for channel in guild.channels.iter().filter(|channel| matches!(channel.kind, model::FORUM | model::MEDIA_FORUM)) {
+            let posts: Vec<usize> = forum_post_counts
+                .iter()
+                .filter(|(parent, _)| parent == &channel.id)
+                .map(|(_, index)| *index)
+                .collect();
+            if posts.is_empty() {
+                continue;
+            }
+            let unread = posts.iter().any(|index| counts[*index].unread > 0 || counts[*index].mentions > 0);
+            let mentions = posts.iter().fold(0u32, |sum, index| sum.saturating_add(counts[*index].mentions));
+            let updated = posts.iter().map(|index| counts[*index].updated).max().unwrap_or(0);
+            if let Some(row) = counts.iter_mut().find(|row| row.id == channel.id) {
+                row.unread = u32::from(unread || mentions > 0);
+                row.mentions = mentions;
+                row.updated = row.updated.max(updated);
+                row.newest = None;
+            }
         }
         let used: HashSet<&str> = rows.iter().filter_map(|row| row.group.as_deref()).collect();
         let categories = guild.channels.iter().filter(|channel| channel.kind == model::CATEGORY);

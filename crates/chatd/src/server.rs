@@ -1526,6 +1526,11 @@ impl Chat {
                 if (is_tiny_channel || account.network == Network::Signal || self.hub.settings().receipts(&account)) && !marker.is_empty() {
                     self.command(&account, Command::MarkRead { conversation_id, message_id: marker });
                 }
+                if conversation.network == Network::Discord {
+                    if let Ok(Some(forum)) = self.hub.store().refresh_forum_badge(&conversation) {
+                        self.hub.changed(Change::Conversation { conversation: forum });
+                    }
+                }
                 self.hub.changed(Change::Conversation { conversation });
                 self.hub.changed(Change::Status);
                 Response::Ok
@@ -1602,6 +1607,25 @@ impl Chat {
             } else {
                 for (conversation_id, message_id) in reads {
                     self.command(&account, Command::MarkRead { conversation_id, message_id });
+                }
+            }
+        }
+        {
+            let store = self.hub.store();
+            let mut forums = Vec::new();
+            for conversation in &touched {
+                if conversation.network == Network::Discord {
+                    if let Ok(Some(forum)) = store.refresh_forum_badge(conversation) {
+                        if !forums.contains(&forum) {
+                            forums.push(forum);
+                        }
+                    }
+                }
+            }
+            drop(store);
+            for forum in forums {
+                if !touched.contains(&forum) {
+                    touched.push(forum);
                 }
             }
         }
