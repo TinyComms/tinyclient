@@ -3115,12 +3115,16 @@ impl Composer {
                 .get(&target.key)
                 .map_or(0, |draft| draft.files.len())
         };
+        let downsize = super::app::prefs::choices().downsize_images;
         let incoming: Vec<Staged> = found
             .into_iter()
             .map(|(path, found)| {
                 let id = next_chip_id();
                 let mut chip = Staged::new(id, path, found, &can, network);
                 chip.owned = owned;
+                if downsize && chip.refused.is_none() && attach::Kind::downsizeable(&chip.name) {
+                    chip.converting = true;
+                }
                 chip
             })
             .collect();
@@ -3195,15 +3199,16 @@ impl Composer {
         self.drafts.get_mut(key).is_some_and(|draft| finish_conversion(&mut draft.files, id, jpeg))
     }
 
-    fn convert(&mut self, key: Key, id: u64, heic: PathBuf, cx: &mut Context<Self>) {
+    fn convert(&mut self, key: Key, id: u64, attachment: PathBuf, cx: &mut Context<Self>) {
         let shell = self.shell.clone();
+        let downsize = super::app::prefs::choices().downsize_images;
         cx.spawn(async move |_, cx| {
-            let jpeg = cx.background_executor().spawn(async move { attach::heic_to_jpeg(&attach::outbox(), &heic) }).await;
+            let prepared = cx.background_executor().spawn(async move { attach::prepare(&attach::outbox(), &attachment, downsize) }).await;
             let mut applied = false;
             let _ = shell.update(cx, |shell, cx| {
                 for composer in shell.composers() {
                     composer.update(cx, |this, cx| {
-                        if this.finish_conversion(&key, id, &jpeg) {
+                        if this.finish_conversion(&key, id, &prepared) {
                             applied = true;
                             cx.notify();
                         }
@@ -3211,7 +3216,7 @@ impl Composer {
                 }
             });
             if !applied {
-                delete_later(jpeg.into_iter().collect());
+                delete_later(prepared.into_iter().collect());
             }
         })
         .detach();

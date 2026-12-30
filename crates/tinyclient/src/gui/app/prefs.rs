@@ -66,6 +66,8 @@ pub struct Choices {
     pub spell: bool,
     /// M7: fetch and attach a preview card for links sent on Tiny servers.
     pub send_link_previews: bool,
+    /// M11: scale images over 1600 px on their longest side down before sending.
+    pub downsize_images: bool,
     /// V26: automatically pop out a watched share when the main window loses focus.
     pub auto_popout_call: bool,
     /// Show user icons in reaction count: true shows little user icons below messages; false shows only the count number.
@@ -77,7 +79,7 @@ pub struct Choices {
 
 impl Default for Choices {
     fn default() -> Choices {
-        Choices { appearance: Appearance::System, dark_theme: ThemeId::Graphite, light_theme: ThemeId::Paper, accent: Accent::Auto, high_contrast: false, compact: false, previews: true, command_return: false, newest: false, typing: true, emoticons: false, images: true, text_previews: true, format_bar: false, updates: true, open_at_login: false, tray: false, confirm_links: true, strip_tracking: false, spell: true, send_link_previews: true, auto_popout_call: false, reaction_icons: true, section: Section::Accounts }
+        Choices { appearance: Appearance::System, dark_theme: ThemeId::Graphite, light_theme: ThemeId::Paper, accent: Accent::Auto, high_contrast: false, compact: false, previews: true, command_return: false, newest: false, typing: true, emoticons: false, images: true, text_previews: true, format_bar: false, updates: true, open_at_login: false, tray: false, confirm_links: true, strip_tracking: false, spell: true, send_link_previews: true, downsize_images: false, auto_popout_call: false, reaction_icons: true, section: Section::Accounts }
     }
 }
 
@@ -104,6 +106,7 @@ static CHOICES: Mutex<Choices> = Mutex::new(Choices {
     strip_tracking: false,
     spell: true,
     send_link_previews: true,
+    downsize_images: false,
     auto_popout_call: false,
     reaction_icons: true,
     section: Section::Accounts,
@@ -420,6 +423,7 @@ pub fn parse(text: &str) -> Prefs {
             "strip_tracking" => prefs.choices.strip_tracking = fields.next() == Some("on"),
             "spell" => prefs.choices.spell = fields.next() != Some("off"),
             "send_link_previews" => prefs.choices.send_link_previews = fields.next() != Some("off"),
+            "downsize_images" => prefs.choices.downsize_images = fields.next() == Some("on"),
             "auto_popout_call" => prefs.choices.auto_popout_call = fields.next() == Some("on"),
             "reaction_icons" => prefs.choices.reaction_icons = fields.next() != Some("off"),
             "link_ok" => {
@@ -488,7 +492,7 @@ pub fn write(prefs: &Prefs) -> String {
     text.push_str(&format!("details\t{}\t{}\n", word(prefs.details_channels), word(prefs.details_directs)));
     text.push_str(&format!("text\t{}\n", prefs.text_step));
     let (choices, default) = (prefs.choices, Choices::default());
-    let lines: [(&str, bool, &str); 24] = [
+    let lines: [(&str, bool, &str); 25] = [
         ("appearance", choices.appearance != default.appearance, choices.appearance.word()),
         ("dark_theme", choices.dark_theme != default.dark_theme, choices.dark_theme.word()),
         ("light_theme", choices.light_theme != default.light_theme, choices.light_theme.word()),
@@ -510,6 +514,7 @@ pub fn write(prefs: &Prefs) -> String {
         ("strip_tracking", choices.strip_tracking != default.strip_tracking, "on"),
         ("spell", choices.spell != default.spell, "off"),
         ("send_link_previews", choices.send_link_previews != default.send_link_previews, "off"),
+        ("downsize_images", choices.downsize_images != default.downsize_images, "on"),
         ("auto_popout_call", choices.auto_popout_call != default.auto_popout_call, "on"),
         ("reaction_icons", choices.reaction_icons != default.reaction_icons, "off"),
         ("settings_section", choices.section != default.section, ""),
@@ -623,7 +628,7 @@ mod tests {
             details_channels: true,
             details_directs: false,
             text_step: 2,
-            choices: Choices { appearance: Appearance::Light, dark_theme: ThemeId::Mocha, light_theme: ThemeId::Stone, accent: Accent::Emerald, high_contrast: true, compact: true, previews: false, send_link_previews: false, auto_popout_call: true, reaction_icons: false, command_return: true, newest: true, typing: false, emoticons: true, images: false, text_previews: false, format_bar: true, updates: false, open_at_login: true, tray: true, confirm_links: false, strip_tracking: true, spell: false, section: Section::Audio },
+            choices: Choices { appearance: Appearance::Light, dark_theme: ThemeId::Mocha, light_theme: ThemeId::Stone, accent: Accent::Emerald, high_contrast: true, compact: true, previews: false, send_link_previews: false, downsize_images: true, auto_popout_call: true, reaction_icons: false, command_return: true, newest: true, typing: false, emoticons: true, images: false, text_previews: false, format_bar: true, updates: false, open_at_login: true, tray: true, confirm_links: false, strip_tracking: true, spell: false, section: Section::Audio },
             kept: Vec::new(),
             autoplay: Autoplay::Hover,
             tiny_members: false,
@@ -671,7 +676,7 @@ mod tests {
     #[test]
     fn only_changed_choices_are_written_and_lines_from_a_newer_build_are_kept() {
         let text = write(&Prefs::default());
-        for name in ["dark_theme", "light_theme", "accent", "density", "previews", "send", "open_at", "typing", "emoticons", "images", "text_previews", "format_bar", "settings_section", "confirm_links", "strip_tracking", "link_ok", "spell", "login", "tray"] {
+        for name in ["dark_theme", "light_theme", "accent", "density", "previews", "send", "open_at", "typing", "emoticons", "images", "text_previews", "downsize_images", "format_bar", "settings_section", "confirm_links", "strip_tracking", "link_ok", "spell", "login", "tray"] {
             assert!(!text.contains(name), "{name} is at its default and not written");
         }
         assert!(write(&Prefs { choices: Choices { dark_theme: ThemeId::Nord, light_theme: ThemeId::Stone, accent: Accent::Rose, ..Choices::default() }, ..Prefs::default() }).contains("dark_theme\tnord\nlight_theme\tstone\naccent\trose\n"));
@@ -679,6 +684,9 @@ mod tests {
         assert!(write(&Prefs { choices: Choices { text_previews: false, ..Choices::default() }, ..Prefs::default() }).contains("text_previews\toff\n"));
         assert!(!parse("text_previews\toff\n").choices.text_previews);
         assert!(parse("text_previews\ton\n").choices.text_previews);
+        assert!(write(&Prefs { choices: Choices { downsize_images: true, ..Choices::default() }, ..Prefs::default() }).contains("downsize_images\ton\n"));
+        assert!(parse("downsize_images\ton\n").choices.downsize_images);
+        assert!(!parse("downsize_images\toff\n").choices.downsize_images);
         let newer = "sidebar\t300\ntheme\tlight\nbounce\tonce\n";
         let read = parse(newer);
         assert_eq!(read.kept, ["theme\tlight", "bounce\tonce"]);

@@ -749,6 +749,11 @@ fn uploads_to_for(account: Option<&AccountKey>, network: Network, url: &str) -> 
             return true;
         }
     }
+    // A Mattermost server is the user's own: its uploads go over https, or over plain http only
+    // when it is on this machine or a private network, as sign-in and file fetches allow.
+    if network == Network::Mattermost {
+        return secure || protocol::reach(url) != protocol::Reach::Open;
+    }
     if !secure {
         return false;
     }
@@ -770,7 +775,7 @@ fn uploads_to_for(account: Option<&AccountKey>, network: Network, url: &str) -> 
         Network::Messages => &[],
         // Handled above, before the https check, so a loopback server can take a file.
         Network::Tiny => return false,
-        // Files are not sent to Mattermost yet.
+        // Returned above, with Tiny.
         Network::Mattermost => return false,
     };
     hosts.iter().any(|name| super::fetch::under(&host, name))
@@ -904,6 +909,11 @@ mod tests {
         assert!(!uploads_to(Network::Telegram, "https://core.telegram.org/x"));
         assert!(uploads_to(Network::Tiny, "https://chat.example/v1/media"));
         assert!(!uploads_to(Network::Tiny, "https://chat.example@evil.example/v1/media"));
+        assert!(uploads_to(Network::Mattermost, "https://chat.example.com/api/v4/files"));
+        assert!(uploads_to(Network::Mattermost, "http://127.0.0.1:8065/api/v4/files"));
+        assert!(uploads_to(Network::Mattermost, "http://192.168.1.20:8065/api/v4/files"));
+        assert!(!uploads_to(Network::Mattermost, "http://chat.example.com/api/v4/files"));
+        assert!(!uploads_to(Network::Mattermost, "https://[EMAIL]/api/v4/files"));
         assert!(!uploads_to(Network::Teams, "https://agency.sharepoint.us/personal/x/_api/upload"));
         assert!(!uploads_to(Network::Teams, "https://cn.sharepoint.cn/personal/x/_api/upload"));
 

@@ -80,6 +80,7 @@ pub const ROWS: &[Row] = &[
     row("M5", Messages, "", "Play GIFs and animated stickers", &["Automatically", "On hover", "Never"], &["gif", "animated", "autoplay", "sticker", "motion", "animation"]),
     row("M6", Messages, "", "Check spelling", &[], &["spell", "spelling", "spellcheck", "dictionary", "underline"]),
     row("M10", Messages, "", "Show Mattermost people as", &["Full names", "Usernames"], &["mattermost", "username", "user name", "full name", "display name", "names", "profile", "nickname", "handle"]),
+    row("M11", Messages, "Media and links", "Downsize large images to 1600 px", &[], &["image", "images", "photo", "photos", "picture", "pictures", "resize", "shrink", "downsize", "1600", "attachment", "attachments"]),
     row("M7", Messages, "", "Show a preview for links I send", &[], &["link", "links", "preview", "previews", "card", "embed", "url", "tiny"]),
     row(
         "M8",
@@ -420,6 +421,8 @@ mod tests {
         assert_eq!(not_yet("reactions"), None);
         assert!(search("spell").iter().any(|row| row.id == "M6"), "spell finds Check spelling");
         assert!(search("username").iter().any(|row| row.id == "M10"), "username finds Show Mattermost people as");
+        assert!(search("downsize").iter().any(|row| row.id == "M11"), "downsize finds Downsize large images to 1600 px");
+        assert!(search("1600").iter().any(|row| row.id == "M11"), "1600 finds Downsize large images to 1600 px");
         assert_eq!(not_yet("spell"), None);
         // Sounds of your own are built now: the words reach the row that adds one.
         assert_eq!(not_yet("custom sound"), None);

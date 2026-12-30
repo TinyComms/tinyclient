@@ -1,0 +1,16 @@
+{
+  "id": "mattermost-attach-file",
+  "title": "A pasted picture is staged in the Mattermost composer, uploaded, and sent with the message",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "Phone drivers are a later pass; the desktop composer carries the proof.",
+    "ios": "Phone drivers are a later pass; the desktop composer carries the proof."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}
