@@ -1,0 +1,12 @@
+{
+  "id": "reaction-shortcut",
+  "title": "Typing +:emoji: opens the emoji picker and reacts to the previous message",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop composer shortcut or the mac/windows lab host.",
+    "ios": "The phone proof build does not run the desktop composer shortcut or the mac/windows lab host."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}
