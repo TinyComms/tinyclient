@@ -69,3 +69,9 @@ When Justin asked to ship or update the client, done includes the installed app 
 ### tinyserver
 
 tinyserver is not on the daily train. A client release does not wait for a server deploy, and a server deploy does not wait for a client release. The written compatibility rules are on the server side: tinyserver `docs/server.md` ("older clients keep working, and `GET /v1/capabilities` answers 404 on servers from before it"), the Compatibility table in tinyserver `docs/calls.md`, and tinyserver `docs/privacy/migration.md`.
+
+## Local preferences
+
+Local, untracked preferences for this checkout live in `AGENTS.local.md`. Read and follow it if it exists.
+
+@AGENTS.local.md
