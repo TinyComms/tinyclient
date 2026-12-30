@@ -46,11 +46,11 @@ impl Kind {
         lower.ends_with(".heic") || lower.ends_with(".heif")
     }
 
-    /// A still image the shell can shrink with the image crate. Animated GIFs, HEIC (which is
-    /// turned into a JPEG first) and formats it cannot encode are left as they are.
+    /// A still image the shell can shrink with the image crate. GIF and WebP, which may move, HEIC
+    /// (which is turned into a JPEG first) and formats it cannot encode are left as they are.
     pub fn downsizeable(name: &str) -> bool {
         let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
-        matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp")
+        matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "bmp")
     }
 }
 
@@ -359,7 +359,12 @@ pub fn bmp_as_png(bytes: &[u8]) -> Option<Vec<u8>> {
 pub fn prepare(dir: &Path, path: &Path, downsize: bool) -> Option<PathBuf> {
     let name = path.file_name()?.to_string_lossy();
     if Kind::is_heic(&name) {
-        return heic_to_jpeg(dir, path, downsize.then_some(MAX_IMAGE_EDGE));
+        let jpeg = heic_to_jpeg(dir, path)?;
+        let small = downsize.then(|| downsize_image(dir, &jpeg, MAX_IMAGE_EDGE)).flatten();
+        if small.is_some() {
+            delete_made(dir, std::slice::from_ref(&jpeg));
+        }
+        return Some(small.unwrap_or(jpeg));
     }
     if downsize {
         return downsize_image(dir, path, MAX_IMAGE_EDGE);
@@ -368,17 +373,13 @@ pub fn prepare(dir: &Path, path: &Path, downsize: bool) -> Option<PathBuf> {
 }
 
 /// Turns a HEIC into a JPEG beside the outbox, with the system's own converter (ImageIO, via
-/// `sips`), optionally scaling it down to fit `max_edge`. `None` when the system could not read it.
-pub fn heic_to_jpeg(dir: &Path, heic: &Path, max_edge: Option<u32>) -> Option<PathBuf> {
+/// `sips`). Called off the main thread. `None` when the system could not read it.
+pub fn heic_to_jpeg(dir: &Path, heic: &Path) -> Option<PathBuf> {
     std::fs::create_dir_all(dir).ok()?;
     let stem = heic.file_stem()?.to_string_lossy().into_owned();
     let out = free_path(dir, &format!("{stem}.jpg"));
-    let mut command = std::process::Command::new("/usr/bin/sips");
-    command.args(["-s", "format", "jpeg"]);
-    if let Some(max) = max_edge {
-        command.args(["-Z", &max.to_string()]);
-    }
-    let done = command
+    let done = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "jpeg"])
         .arg(heic)
         .arg("--out")
         .arg(&out)
@@ -390,7 +391,8 @@ pub fn heic_to_jpeg(dir: &Path, heic: &Path, max_edge: Option<u32>) -> Option<Pa
 }
 
 /// Shrinks an image whose longest side is over `max_edge` to that side, keeping its aspect ratio
-/// and format, and writing the copy into `dir`. `None` when it already fits or cannot be written.
+/// and format, and writing the copy into `dir`. `None` when it already fits, moves, or cannot be
+/// written.
 /// Called off the main thread.
 pub fn downsize_image(dir: &Path, path: &Path, max_edge: u32) -> Option<PathBuf> {
     let (width, height) = image::image_dimensions(path).ok()?;
@@ -401,10 +403,16 @@ pub fn downsize_image(dir: &Path, path: &Path, max_edge: u32) -> Option<PathBuf>
     let format = match extension.as_str() {
         "jpg" | "jpeg" => image::ImageFormat::Jpeg,
         "png" => image::ImageFormat::Png,
-        "webp" => image::ImageFormat::WebP,
         "bmp" => image::ImageFormat::Bmp,
         _ => return None,
     };
+    if format == image::ImageFormat::Png {
+        let png = image::codecs::png::PngDecoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?)).ok()?;
+        // One frame of an animated PNG is not the picture.
+        if png.is_apng().ok()? {
+            return None;
+        }
+    }
     use image::ImageDecoder as _;
     let mut decoder = image::ImageReader::open(path).ok()?.into_decoder().ok()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -592,7 +600,14 @@ mod tests {
         assert_eq!(resized.parent(), Some(out.as_path()));
         assert_eq!(image::image_dimensions(&resized).unwrap(), (1600, 800));
         assert_eq!(downsize_image(&out, &small_source, MAX_IMAGE_EDGE), None, "small images stay untouched");
-        assert!(Kind::downsizeable("photo.JPG") && Kind::downsizeable("clip.webp"));
+
+        // The same picture with an animation chunk after its header: signature 8, IHDR 25.
+        let mut moving = std::fs::read(&source).unwrap();
+        moving.splice(33..33, *b"\0\0\0\x08acTL\0\0\0\x01\0\0\0\0\xb4\x2d\xe9\xa0");
+        let animated = dir.join("moving.png");
+        std::fs::write(&animated, moving).unwrap();
+        assert_eq!(downsize_image(&out, &animated, MAX_IMAGE_EDGE), None, "an animated PNG keeps its frames");
+        assert!(Kind::downsizeable("photo.JPG") && !Kind::downsizeable("clip.webp"));
         assert!(!Kind::downsizeable("anim.gif") && !Kind::downsizeable("IMG_1.HEIC") && !Kind::downsizeable("notes.pdf"));
 
         let mut photo = chip(1, "wide.png", Found::File(3_000_000), &discord(), Network::Discord);
