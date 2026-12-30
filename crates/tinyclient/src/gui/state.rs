@@ -1162,6 +1162,10 @@ impl Shell {
         // opening one from anywhere puts it away.
         self.tiny_state.drawer_asked = false;
         let row = self.sidebar_state.find(&self.trees, &key);
+        let opened_forum = row
+            .as_ref()
+            .filter(|row| row.kind == protocol::ConversationKind::Forum && row.key.network == Network::Discord)
+            .map(|row| row.key.clone());
         let catch_up = row.as_ref().and_then(|row| {
             if row.unread == 0 && row.mentions == 0 {
                 return None;
@@ -1188,6 +1192,9 @@ impl Shell {
             &key,
         );
         self.open = Some(key.clone());
+        if let Some(forum) = opened_forum {
+            self.conversation_state.refresh_forum(&forum, cx);
+        }
         if keep_stage {
             self.call_state.view = Some(key);
         } else {

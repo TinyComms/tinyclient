@@ -1961,6 +1961,9 @@ fn a_forum_post_is_created_with_a_tag_and_a_file_and_a_media_channel_needs_one()
     assert_eq!(conversation.parent.as_deref(), Some("4106"));
     assert_eq!(conversation.root.as_deref(), Some(conversation.key.id.as_str()));
     assert!(conversation.space.is_none() && conversation.group.is_none());
+    assert_eq!(conversation.tags, ["9001"], "the new post's card knows its tags at once");
+    assert_eq!(conversation.owner, "1000", "and its author, for the menu that deletes it");
+    assert_eq!(conversation.message_count, 1);
     let (_, rows) = world.tree("4000");
     assert_eq!(ids(&rows), ["4105", "4101", "4500", "4102", "4104", "4106", "4201", "4202"]);
     assert!(!ids(&rows).contains(&conversation.key.id.as_str()));

@@ -89,6 +89,14 @@ pub struct State {
 }
 
 impl State {
+    /// A forum was opened again: its board, if it has one, asks for its first page quietly.
+    pub(super) fn refresh_forum(&self, forum: &Key, cx: &mut Context<Shell>) {
+        if let Some(board) = self.forum.get().cloned() {
+            let forum = forum.clone();
+            board.update(cx, |board, cx| board.refresh(&forum, cx));
+        }
+    }
+
     /// The message menu reads commands the shell just stored.
     pub(in crate::gui) fn wake_panes(&self, cx: &mut gpui::App) {
         if let Some(pane) = self.pane.get() {
@@ -4631,11 +4639,11 @@ impl Shell {
         self.composer_playback_redraw(cx);
     }
 
-    /// A forum post was created: the board on show asks for its first page again, so the new
-    /// post is there when the post just opened is left.
-    pub(super) fn refresh_forum_board(&mut self, cx: &mut Context<Self>) {
+    /// A forum post was created: put it in the board at once, before Discord's search catches up.
+    pub(super) fn forum_post_created(&mut self, post: &Conversation, cx: &mut Context<Self>) {
         if let Some(board) = self.conversation_state.forum.get().cloned() {
-            board.update(cx, |board, cx| board.reload(cx));
+            let post = post.clone();
+            board.update(cx, |board, cx| board.post_created(post, cx));
         }
     }
 

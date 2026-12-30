@@ -5891,8 +5891,9 @@ impl Shell {
             let _ = shell.update(cx, |this, cx| match answer {
                 Ok(Response::Conversation { conversation }) => {
                     this.sidebar_state.forum_post = None;
+                    let created = conversation.clone();
                     this.open_now(conversation.key, &conversation.title, cx);
-                    this.refresh_forum_board(cx);
+                    this.forum_post_created(&created, cx);
                 }
                 Ok(Response::Error { detail, .. }) => {
                     if let Some(modal) = this.sidebar_state.forum_post.as_mut() {

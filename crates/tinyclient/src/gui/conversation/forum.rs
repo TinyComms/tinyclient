@@ -18,6 +18,7 @@ use protocol::{Change, Conversation, ForumInfo, Key, MediaFile, Network, Request
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 const PAGE: u32 = 25;
 /// Longest side, in pixels, of a post thumbnail on a card or in the gallery.
@@ -31,6 +32,8 @@ pub(super) struct Board {
     forum_row: Option<Conversation>,
     info: Option<ForumInfo>,
     posts: Vec<Conversation>,
+    /// Posts created here that Discord's search has not returned yet; kept through an older page.
+    pending_posts: Vec<Conversation>,
     sort: TopicSort,
     tag: Option<String>,
     query: String,
@@ -50,6 +53,31 @@ pub(super) struct Board {
 impl Board {
     pub(super) fn new(shell: WeakEntity<Shell>, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| TextInput::new("Search posts", cx));
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(15)).await;
+            let alive = this.update(cx, |board, cx| {
+                if board.offset != 0 || board.loading {
+                    return;
+                }
+                let Some(forum) = board.forum.clone() else {
+                    return;
+                };
+                let Some(shell) = board.shell.upgrade() else {
+                    return;
+                };
+                let showing = {
+                    let shell = shell.read(cx);
+                    shell.open.as_ref() == Some(&forum) && shell.active
+                };
+                if showing {
+                    board.request_page(0, false, cx);
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
         Self {
             shell,
             search,
@@ -57,6 +85,7 @@ impl Board {
             forum_row: None,
             info: None,
             posts: Vec::new(),
+            pending_posts: Vec::new(),
             sort: TopicSort::Activity,
             tag: None,
             query: String::new(),
@@ -81,6 +110,7 @@ impl Board {
         self.forum = Some(open.key.clone());
         self.info = None;
         self.posts.clear();
+        self.pending_posts.clear();
         self.sort = TopicSort::Activity;
         self.tag = None;
         self.query.clear();
@@ -94,11 +124,37 @@ impl Board {
         self.load_at(0, cx);
     }
 
-    /// Asks for the first page again after a new post was created under this forum.
-    pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.forum.is_some() {
-            self.load_at(0, cx);
+    /// Asks for the first page again when this forum is opened again, keeping the posts shown.
+    pub(super) fn refresh(&mut self, forum: &Key, cx: &mut Context<Self>) {
+        if self.forum.as_ref() == Some(forum) {
+            self.request_page(0, false, cx);
         }
+    }
+
+    /// A post was just created here. Show it at once: Discord's search for the forum can lag
+    /// behind the thread it was made from.
+    pub(super) fn post_created(&mut self, post: Conversation, cx: &mut Context<Self>) {
+        let Some(forum) = self.forum.as_ref() else {
+            return;
+        };
+        if post.parent.as_deref() != Some(forum.id.as_str()) || self.offset != 0 || !self.matches(&post) {
+            return;
+        }
+        self.pending_posts.retain(|known| known.key.id != post.key.id);
+        self.pending_posts.push(post.clone());
+        self.posts.retain(|known| known.key.id != post.key.id);
+        self.posts.insert(0, post);
+        self.total = self.total.max(self.posts.len() as u32);
+        self.fetch_thumbs(cx);
+        cx.notify();
+    }
+
+    /// Whether a post belongs to the filter and search on screen.
+    fn matches(&self, post: &Conversation) -> bool {
+        let tag = self.tag.as_ref().is_none_or(|tag| post.tags.iter().any(|have| have == tag));
+        let query = self.query.trim().to_lowercase();
+        let words = query.is_empty() || post.title.to_lowercase().contains(&query);
+        tag && words
     }
 
     fn set_sort(&mut self, sort: TopicSort, cx: &mut Context<Self>) {
@@ -161,14 +217,22 @@ impl Board {
     /// Asks for the page at `offset`. The list and `self.offset` stay until the page arrives.
     /// A failure puts the offset back and leaves the posts that are already on screen.
     fn load_at(&mut self, offset: u32, cx: &mut Context<Self>) {
+        self.request_page(offset, true, cx);
+    }
+
+    /// `show_loading` is false for a quiet background refresh: the list stays and a failure is
+    /// not put over it.
+    fn request_page(&mut self, offset: u32, show_loading: bool, cx: &mut Context<Self>) {
         let Some(forum) = self.forum.clone() else {
             return;
         };
         let previous = self.offset;
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
-        self.loading = true;
-        self.error.clear();
+        if show_loading {
+            self.loading = true;
+            self.error.clear();
+        }
         let request = Request::Topics {
             forum,
             offset,
@@ -186,20 +250,40 @@ impl Board {
                 }
                 this.loading = false;
                 match answer {
-                    Ok(Response::Conversations { conversations, total, .. }) => {
-                        this.posts = conversations;
+                    Ok(Response::Conversations { conversations, total: page_total, .. }) => {
+                        let mut posts = conversations;
+                        let mut total = page_total;
+                        if offset == 0 {
+                            let mut keeping = Vec::new();
+                            for pending in &this.pending_posts {
+                                if posts.iter().any(|post| post.key.id == pending.key.id) {
+                                    continue;
+                                }
+                                if this.matches(pending) {
+                                    posts.insert(0, pending.clone());
+                                    total = total.max(posts.len() as u32);
+                                }
+                                keeping.push(pending.clone());
+                            }
+                            this.pending_posts = keeping;
+                        }
+                        this.posts = posts;
                         this.total = total;
                         this.offset = offset;
                         this.error.clear();
                         this.fetch_thumbs(cx);
                     }
                     Ok(Response::Error { detail, .. }) => {
-                        this.offset = previous;
-                        this.error = detail;
+                        if show_loading {
+                            this.offset = previous;
+                            this.error = detail;
+                        }
                     }
                     _ => {
-                        this.offset = previous;
-                        this.error = "Couldn't load posts.".to_owned();
+                        if show_loading {
+                            this.offset = previous;
+                            this.error = "Couldn't load posts.".to_owned();
+                        }
                     }
                 }
                 cx.notify();
@@ -317,6 +401,7 @@ impl Board {
                         }
                     }
                     Ok(Response::Error { code: protocol::ErrorCode::NotFound, .. }) => {
+                        this.pending_posts.retain(|post| post.key.id != id);
                         let before = this.posts.len();
                         this.posts.retain(|post| post.key.id != id);
                         if this.posts.len() != before {
