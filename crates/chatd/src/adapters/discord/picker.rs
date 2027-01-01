@@ -63,7 +63,7 @@ struct Gif {
     url: String,
     #[serde(default)]
     title: String,
-    /// The media in the format asked for: Tenor's `tinygif`, a small GIF the size of a cell.
+    /// The media in the format asked for: the provider's `tinygif`, a small GIF the size of a cell.
     #[serde(default)]
     src: String,
     /// A still of it.

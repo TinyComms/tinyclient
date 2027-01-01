@@ -857,12 +857,14 @@ impl Cache {
     /// Makes the directory and the store agree, once, at start. A file no row points to is
     /// removed, parts of interrupted downloads included; a row whose file is gone loses its path.
     fn reconcile(&self) {
-        // The cache's own refusal of an adapter-managed name was an older chatd trying to
-        // fetch it itself. Any other failure recorded there is the file's own and stands.
-        let refused = |why: &str, url: &str| kept_by_adapter(url) && why.ends_with("does not serve files from that address.");
+        // A recorded host refusal may be from an older chatd trying to fetch an adapter-managed
+        // name itself, or from a host list that has since grown (Discord's GIF picker moved to
+        // Klipy). Forgetting it costs one trust check; a file still refused is recorded again on
+        // the next ask. Any other failure recorded there is the file's own and stands.
+        let refused = |why: &str, _url: &str| why.ends_with("does not serve files from that address.");
         match self.hub.store().media_forgive(|why, url| fetch::passing(why) || refused(why, url)) {
             Ok(0) => {}
-            Ok(forgiven) => tracing::warn!("chatd: media: {forgiven} files that failed for a moment's trouble, or that only Telegram fetches, will be fetched again"),
+            Ok(forgiven) => tracing::warn!("chatd: media: {forgiven} files that failed for a moment's trouble, or were refused by an old host list, will be fetched again"),
             Err(err) => tracing::warn!("chatd: media: {err}"),
         }
         for network in Network::ALL {

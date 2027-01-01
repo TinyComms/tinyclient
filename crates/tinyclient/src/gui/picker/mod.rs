@@ -1856,18 +1856,19 @@ fn standin(glyph: &str, size: f32) -> AnyElement {
 }
 
 /// Who the GIF search goes through, named in the footer: from the results' own addresses, and
-/// on Discord (Tenor) or Slack (GIPHY) when they do not say.
+/// on Discord (Klipy) or Slack (GIPHY) when they do not say.
 fn gif_provider(items: &[CatalogItem], network: Option<Network>) -> Option<&'static str> {
     let named = items.iter().find_map(|item| {
         let host = item.id.split("://").nth(1)?.split('/').next()?.to_ascii_lowercase();
         match () {
+            _ if host == "klipy.com" || host.ends_with(".klipy.com") => Some("Klipy"),
             _ if host == "tenor.com" || host.ends_with(".tenor.com") => Some("Tenor"),
             _ if host == "giphy.com" || host.ends_with(".giphy.com") => Some("GIPHY"),
             _ => None,
         }
     });
     named.or(match network {
-        Some(Network::Discord) => Some("Tenor"),
+        Some(Network::Discord) => Some("Klipy"),
         Some(Network::Slack) => Some("GIPHY"),
         _ => None,
     })
@@ -2303,7 +2304,9 @@ mod tests {
         // A search is one flat grid.
         assert!(gif_lines(&items, 332., false, &["c".to_owned()]).iter().all(|line| line.label.is_none()));
         assert_eq!(gif_provider(&[CatalogItem { id: "https://media.giphy.com/x".into(), ..gif("x", 1, 1) }], Some(Network::Discord)), Some("GIPHY"));
-        assert_eq!(gif_provider(&items, Some(Network::Discord)), Some("Tenor"));
+        assert_eq!(gif_provider(&[CatalogItem { id: "https://klipy.com/gifs/x".into(), ..gif("x", 1, 1) }], Some(Network::Discord)), Some("Klipy"));
+        assert_eq!(gif_provider(&items, Some(Network::Discord)), Some("Klipy"));
+        assert_eq!(gif_provider(&[CatalogItem { id: "https://tenor.com/view/x".into(), ..gif("x", 1, 1) }], Some(Network::Slack)), Some("Tenor"));
         assert_eq!(gif_provider(&items, Some(Network::Slack)), Some("GIPHY"));
         assert_eq!(gif_provider(&items, Some(Network::Telegram)), None);
     }

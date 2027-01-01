@@ -1,0 +1,16 @@
+{
+  "id": "discord-gif-picker-media",
+  "title": "Discord GIF search downloads Klipy's media so the picker shows pictures",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop Discord picker or its media cache.",
+    "ios": "The phone proof build does not run the desktop Discord picker or its media cache."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}
