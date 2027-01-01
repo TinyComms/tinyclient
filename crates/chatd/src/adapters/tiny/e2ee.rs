@@ -1745,6 +1745,27 @@ pub(crate) fn resume(saved: &Saved) {
     }
 }
 
+/// Words for why an encrypted send is blocked on this device, or None while it is ready.
+/// A device waiting for approval is told so, and a failed device keeps its own reason, instead
+/// of both reading as "not set up yet". Nothing here changes trust or approves anything.
+pub(crate) fn send_blocked(saved: &Saved) -> Option<String> {
+    let shared = started(saved)?;
+    let device = lock(&shared);
+    (!device.ready()).then(|| blocked_words(&device.state))
+}
+
+fn blocked_words(state: &DeviceState) -> String {
+    match state {
+        DeviceState::AwaitingApproval { .. } => "This device is waiting for approval from one of your other devices. Open Encryption in the server's settings to approve it, or choose \"I don't have my other device\" to set it up here.".to_owned(),
+        DeviceState::Failed { why } => format!(
+            "This device isn't set up for encrypted messages yet: {why} Open Encryption in the server's settings."
+        ),
+        DeviceState::Off | DeviceState::Ready => {
+            "This device isn't set up for encrypted messages yet. Open Encryption in the server's settings.".to_owned()
+        }
+    }
+}
+
 /// Enrols again a device whose start failed, such as when the server was unreachable at launch.
 /// Without this it stays "not set up" until chatd restarts. True when it is ready now.
 pub(crate) fn retry_failed(saved: &Saved) -> bool {
@@ -4890,6 +4911,19 @@ mod receive_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_send_words_name_approval_and_failure_states() {
+        let awaiting = blocked_words(&DeviceState::AwaitingApproval { code: "tiny-device-x".into() });
+        assert!(awaiting.contains("waiting for approval from one of your other devices"), "{awaiting}");
+        assert!(awaiting.contains("I don't have my other device"), "{awaiting}");
+        let failed = blocked_words(&DeviceState::Failed { why: "This device was removed.".into() });
+        assert!(failed.contains("This device was removed."), "{failed}");
+        assert!(failed.contains("Open Encryption"), "{failed}");
+        let off = blocked_words(&DeviceState::Off);
+        assert!(off.contains("isn't set up for encrypted messages yet"), "{off}");
+        assert_eq!(blocked_words(&DeviceState::Ready), off);
+    }
 
     #[test]
     fn a_later_edit_is_newer_whatever_its_id_and_plaintext_never_comes_back() {

@@ -592,7 +592,8 @@ impl Shell {
             right: state.right_width,
             pins: self.sidebar_state.pins.clone(),
             frame: self.frame.get(),
-            call_popout_frame: self.call_state.popout_frame,
+            call_popout_share_frame: self.call_state.popout_frames.get(&protocol::PictureKind::Share).copied(),
+            call_popout_camera_frame: self.call_state.popout_frames.get(&protocol::PictureKind::Camera).copied(),
             call_picture_height: self.call_state.picture_height,
             conversation_windows: self.conversation_state.windows.frames(),
             // Until the first answer, the place of the last launch is still the one to keep.

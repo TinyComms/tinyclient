@@ -2789,6 +2789,12 @@ fn fetch_sealed_preview(saved: &Saved, conversation_id: &str, text: &str) -> Opt
 /// Words for an encrypted conversation this device cannot send to yet.
 const NOT_SET_UP: &str = "This device isn't set up for encrypted messages yet. Open Encryption in the server's settings.";
 
+/// The send block on this device in words: its waiting-for-approval or failed state when known,
+/// else the generic setup notice. Never approves, trusts or downgrades anything.
+fn not_set_up(saved: &Saved) -> String {
+    e2ee::send_blocked(saved).unwrap_or_else(|| NOT_SET_UP.to_owned())
+}
+
 /// Whether a send to this conversation must be end-to-end encrypted. An encrypted conversation is
 /// never sent plaintext, whatever state this device is in: it is an error instead.
 /// Uses the lock-free / `RwLock` fast cache so plaintext sends never contend on `Mutex<Device>`.
@@ -2810,7 +2816,7 @@ fn sealed_here(ctx: &Context, saved: &Saved, conversation_id: &str) -> Result<bo
                 return Ok(true);
             }
         }
-        return Err(NOT_SET_UP.to_owned());
+        return Err(not_set_up(saved));
     }
     let Some(device) = e2ee::started(saved) else {
         return Ok(false);
@@ -2818,7 +2824,8 @@ fn sealed_here(ctx: &Context, saved: &Saved, conversation_id: &str) -> Result<bo
     let mut device = device.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let encrypted = device.is_encrypted(conversation_id)?;
     if encrypted && !device.ready() {
-        return Err(NOT_SET_UP.to_owned());
+        drop(device);
+        return Err(not_set_up(saved));
     }
     Ok(encrypted)
 }
@@ -2855,7 +2862,7 @@ fn post_sealed(
         }
         None => (conversation_id, None),
     };
-    let device = e2ee::started(saved).ok_or(NOT_SET_UP)?;
+    let device = e2ee::started(saved).ok_or_else(|| not_set_up(saved))?;
     let mut all_ids = attachment_ids.to_vec();
     let mut previews = Vec::new();
     if !suppress_embeds && server_has_feature(saved, protocol::TINY_FEATURE_LINK_PREVIEWS) {
@@ -2980,7 +2987,7 @@ fn react_sealed(
     reply: crate::adapters::Reply<()>,
 ) {
     let result = e2ee::started(saved)
-        .ok_or_else(|| NOT_SET_UP.to_owned())
+        .ok_or_else(|| not_set_up(saved))
         .and_then(|shared| {
             let landed = shared
                 .lock()
@@ -3061,7 +3068,7 @@ fn react(ctx: &Context, saved: &Saved, conversation_id: &str, message_id: &str, 
             if ready {
                 react_sealed(ctx, saved, conversation_id, e2ee_conv, message_id, sealed_emoji, on, reply);
             } else {
-                let _ = reply.send(Err(Refusal::Refused(NOT_SET_UP.to_owned())));
+                let _ = reply.send(Err(Refusal::Refused(not_set_up(saved))));
             }
             return;
         }
@@ -3113,7 +3120,7 @@ fn edit(ctx: &Context, saved: &Saved, conversation_id: &str, message_id: &str, t
 /// An edit of an encrypted message: a ciphertext of kind `edit` that names it. It keeps the
 /// message's attachments; every member's device folds it in.
 fn edit_sealed(ctx: &Context, saved: &Saved, conversation_id: &str, e2ee_conv: &str, message_id: &str, text: &str, spans: &[protocol::Span]) -> Result<(), String> {
-    let device = e2ee::started(saved).ok_or(NOT_SET_UP)?;
+    let device = e2ee::started(saved).ok_or_else(|| not_set_up(saved))?;
     let mut device = device.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut envelope = e2ee_core::Envelope::message(text);
     envelope.attachments = device.editable_attachments(e2ee_conv, message_id)?;
@@ -5316,8 +5323,8 @@ fn new_conversation_sealed(saved: &Saved) -> Result<bool, Refusal> {
     });
     let sealed = match mode {
         Some((true, mode)) => mode != "off" && !mode.is_empty(),
-        Some((false, mode)) if mode == "new_required" || mode == "required" => return Err(Refusal::Refused(NOT_SET_UP.to_owned())),
-        Some((false, _)) if e2ee::community_encrypts_new(saved) => return Err(Refusal::Refused(NOT_SET_UP.to_owned())),
+        Some((false, mode)) if mode == "new_required" || mode == "required" => return Err(Refusal::Refused(not_set_up(saved))),
+        Some((false, _)) if e2ee::community_encrypts_new(saved) => return Err(Refusal::Refused(not_set_up(saved))),
         _ => false,
     };
     if !sealed && e2ee::community_encrypts_new(saved) {

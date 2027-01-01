@@ -440,7 +440,12 @@ impl Shell {
         shell.sidebar_state.remember_telegram_folder(prefs.telegram_folder.clone());
         // Opening a Tiny server always opens its right drawer by default.
         shell.tiny_state.set_members_open(true);
-        shell.call_state.popout_frame = prefs.call_popout_frame;
+        if let Some(frame) = prefs.call_popout_share_frame {
+            shell.call_state.popout_frames.insert(protocol::PictureKind::Share, frame);
+        }
+        if let Some(frame) = prefs.call_popout_camera_frame {
+            shell.call_state.popout_frames.insert(protocol::PictureKind::Camera, frame);
+        }
         shell.call_state.picture_height = prefs.call_picture_height;
         app::prefs::set_me(prefs.me.clone());
         // Before the first snapshot, so a conversation window is not forgotten on the first write.

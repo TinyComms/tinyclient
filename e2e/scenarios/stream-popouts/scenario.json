@@ -1,0 +1,13 @@
+{
+  "id": "stream-popouts",
+  "title": "Each call stream pops out independently, floats in full screen, and remembers its own frame",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run desktop call pop-out windows.",
+    "ios": "The phone proof build does not run desktop call pop-out windows."
+  },
+  "needs": [],
+  "release": false,
+  "build": "gui-shot",
+  "max_still_seconds": 60
+}

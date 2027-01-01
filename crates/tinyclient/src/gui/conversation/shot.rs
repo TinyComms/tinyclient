@@ -25,7 +25,10 @@
 //!   `details`, `search` (the header's buttons), `format` (the composer's "Aa"), `thread` (the first thread in the open conversation),
 //!   `back`, `forward`, `close` (the pane's ✕), `escape` (in the composer, with nothing of its
 //!   own up), `members-on` (the channel switch, as a wider window left it), `wait:ms` (let `--mode` and `--open` land first), `play:<message id>` (press play on its voice message or audio file),
-//!   `touch:x1,y1,x2,y2` (a finger down, moved and held there), `lift` (that finger up), `keyboard:<points>` (a phone keyboard that tall). Prints the pane after each.
+//!   `touch:x1,y1,x2,y2` (a finger down, moved and held there), `lift` (that finger up), `keyboard:<points>` (a phone keyboard that tall),
+//!   `popout:<user|me>:<share|camera>` (toggle that exact stream's mini-player), `resize-popout:<target>:<w>x<h>` (resize that mini-player),
+//!   `popout-full:<target>`, `popout-escape:<target>` (full screen and Escape in that mini-player), `full:<target>` and `unfull`
+//!   (full screen in the main call window). Prints the pane and the call's pop-out state after each.
 
 use super::media;
 use super::{Pane, PaneEvent};
@@ -320,6 +323,24 @@ fn stage(pane: &mut Pane, window: &mut Window, cx: &mut Context<Pane>) {
     cx.notify();
 }
 
+/// `<user>:share|camera`, or `me:share|camera`: the exact stream a shot step acts on.
+fn popout_target(spec: &str) -> Option<crate::gui::call::popout::PopoutTarget> {
+    use crate::gui::call::popout::PopoutTarget;
+    let (user, kind) = spec.rsplit_once(':')?;
+    let kind = match kind {
+        "share" => protocol::PictureKind::Share,
+        "camera" => protocol::PictureKind::Camera,
+        _ => return None,
+    };
+    Some(if user == "me" {
+        PopoutTarget::local(kind)
+    } else if !user.is_empty() {
+        PopoutTarget::remote(user, kind)
+    } else {
+        return None;
+    })
+}
+
 /// Runs `TINYCLIENT_SHOT_STEPS` once.
 pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
     let Some(steps) = std::env::var("TINYCLIENT_SHOT_STEPS").ok().filter(|steps| !steps.is_empty()) else {
@@ -404,7 +425,90 @@ pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
                 }
                 continue;
             }
-            let _ = this.update(cx, |shell, cx| {
+            // The stream steps act on real windows. They take the window handles first so no
+            // entity is updated while Shell or a pop-out is already being updated.
+            let main = cx.update(|cx| cx.windows().into_iter().find_map(|handle| handle.downcast::<crate::gui::state::Shell>()));
+            let popout_of = |target: &crate::gui::call::popout::PopoutTarget, cx: &mut gpui::AsyncApp| -> Option<gpui::WindowHandle<crate::gui::call::popout::CallPopout>> {
+                main.as_ref()?.update(cx, |shell, _, _| shell.call_state.popouts.get(target).copied()).ok().flatten()
+            };
+            let mut stream_handled = true;
+            match step.split_once(':') {
+                // The same call_toggle_popout_for a tile's "Pop out" button calls.
+                Some(("popout", spec)) => match popout_target(spec) {
+                    Some(target) => {
+                        if let Some(main) = &main {
+                            let _ = main.update(cx, |shell, _, cx| shell.call_toggle_popout_for(target, cx));
+                        }
+                    }
+                    None => tracing::warn!("shot: no such pop-out target {spec}"),
+                },
+                // Drag the mini-player's edge: the bounds observer saves that kind's frame.
+                Some(("resize-popout", rest)) => {
+                    let (spec, words) = rest.rsplit_once(':').unwrap_or(("", ""));
+                    let (w, h) = words.split_once('x')
+                        .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
+                        .unwrap_or((0., 0.));
+                    match (popout_target(spec), w > 0. && h > 0.) {
+                        (Some(target), true) => match popout_of(&target, cx) {
+                            Some(handle) => {
+                                let _ = handle.update(cx, |_, window, _| {
+                                    window.resize(gpui::size(gpui::px(w), gpui::px(h)));
+                                });
+                                // The bounds observer updates CallPopout and Shell, so it must
+                                // run outside CallPopout's own update (as an OS resize does).
+                                let _ = gpui::AppContext::update_window(cx, *handle, |_, window, cx| {
+                                    window.bounds_changed(cx);
+                                });
+                            }
+                            None => tracing::warn!("shot: no pop-out window for {spec}"),
+                        },
+                        _ => tracing::warn!("shot: resize-popout needs <target>:<w>x<h>"),
+                    }
+                }
+                // Full screen and Escape in one exact mini-player window.
+                Some(("popout-full" | "popout-escape", spec)) => match popout_target(spec) {
+                    Some(target) => match popout_of(&target, cx) {
+                        Some(handle) => {
+                            let escape = step.starts_with("popout-escape:");
+                            // Escape runs CallPopout's own key handler, so the window is updated
+                            // without leasing the pop-out entity first.
+                            let _ = gpui::AppContext::update_window(cx, *handle, |_, window, cx| {
+                                if escape {
+                                    window.dispatch_event(
+                                        gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                                            keystroke: gpui::Keystroke { key: "escape".into(), ..Default::default() },
+                                            is_held: false,
+                                            prefer_character_input: false,
+                                        }),
+                                        cx,
+                                    );
+                                } else {
+                                    window.toggle_fullscreen();
+                                }
+                            });
+                        }
+                        None => tracing::warn!("shot: no pop-out window for {spec}"),
+                    },
+                    None => tracing::warn!("shot: no such pop-out target {spec}"),
+                },
+                // Full screen for one exact stream in the main window, as its Full screen button does.
+                Some(("full", spec)) => match popout_target(spec) {
+                    Some(target) => {
+                        if let Some(main) = &main {
+                            let _ = main.update(cx, |shell, window, cx| shell.call_full_target(&target, window, cx));
+                        }
+                    }
+                    None => tracing::warn!("shot: no such full-screen target {spec}"),
+                },
+                _ => stream_handled = false,
+            }
+            if !stream_handled {
+                if step == "unfull" {
+                    if let Some(main) = &main {
+                        let _ = main.update(cx, |shell, window, cx| shell.call_unfull(window, cx));
+                    }
+                } else {
+                    let _ = this.update(cx, |shell, cx| {
                 match step.split_once(':') {
                     Some(("open", row)) => {
                         if let Ok(row) = row.parse() {
@@ -481,7 +585,9 @@ pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
                     },
                 }
                 cx.notify();
-            });
+                    });
+                }
+            }
             cx.background_executor().timer(Duration::from_millis(40)).await;
             // A window behind others gets no frames from macOS: draw what changed, so the
             // picture shows the last step.
@@ -498,6 +604,42 @@ pub fn steps(cx: &mut gpui::Context<crate::gui::state::Shell>) {
                     stack.base.as_ref().map(crate::gui::pane::Layer::title),
                     shell.right_kind(),
                     thread.map(|key| key.id),
+                );
+                let kind_word = |kind: protocol::PictureKind| match kind {
+                    protocol::PictureKind::Share => "share",
+                    protocol::PictureKind::Camera => "camera",
+                };
+                let targets: Vec<String> = shell.call_popped_targets().iter().map(|target| {
+                    format!("{}:{}:{}", if target.mine { "me" } else { &target.user_id }, kind_word(target.kind), target.mine)
+                }).collect();
+                let mut windows = Vec::new();
+                for handle in cx.windows() {
+                    let label = if handle.downcast::<crate::gui::state::Shell>().is_some() {
+                        "main"
+                    } else if handle.downcast::<crate::gui::call::popout::CallPopout>().is_some() {
+                        "popout"
+                    } else {
+                        "other"
+                    };
+                    let _ = gpui::AppContext::update_window(cx, handle, |_, window, _| {
+                        let vp = window.viewport_size();
+                        windows.push(format!("{}:full={}:{:.0}x{:.0}", label, window.is_fullscreen(), f32::from(vp.width), f32::from(vp.height)));
+                    });
+                }
+                windows.sort();
+                let share_frame = shell.call_state.popout_frames.get(&protocol::PictureKind::Share);
+                let camera_frame = shell.call_state.popout_frames.get(&protocol::PictureKind::Camera);
+                let full = shell.call_state.full;
+                let prefs = crate::gui::app::prefs::write(&shell.current_prefs());
+                let prefs_frames: Vec<String> = prefs.lines()
+                    .filter(|line| line.starts_with("call_popout_"))
+                    .map(|line| line.replace('\t', " "))
+                    .collect();
+                // The log clips a single message at 300 bytes, so the windows and the frames
+                // are two short lines with the same step name.
+                tracing::warn!("shot: stream-state after {step}: targets={targets:?} windows={windows:?}");
+                tracing::warn!(
+                    "shot: stream-frames after {step}: share_frame={share_frame:?} camera_frame={camera_frame:?} full={full:?} prefs={prefs_frames:?}"
                 );
             });
         }
