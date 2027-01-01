@@ -2523,7 +2523,7 @@ impl Shell {
             }
         }
         if let Some(ix) = flag("--tiny-card").and_then(|n| n.parse::<usize>().ok()) {
-            let groups = model::groups(&community, self.tiny_live(), "");
+            let groups = model::groups(&community, self.tiny_live(), "", self.tiny_channel_overrides());
             if let Some(user_id) = groups.iter().flat_map(|group| group.people.iter()).nth(ix).cloned() {
                 self.tiny_state.card = Some((user_id, layer::Near::Member(200.)));
             }

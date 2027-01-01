@@ -8,10 +8,11 @@
 
 use protocol::{
     AccountKey, Call, TinyChannel, TinyCommunity, TinyLayoutGroup, TinyLayoutItem, TinyLayoutItemKind,
-    TinyMember, TinyRole, TinyRoom, TinySeat, TINY_DEAFEN_MEMBERS, TINY_DISCONNECT_MEMBERS,
+    TinyMember, TinyOverride, TinyRole, TinyRoom, TinySeat, TINY_DEAFEN_MEMBERS, TINY_DISCONNECT_MEMBERS,
     TINY_FEATURE_BANS, TINY_FEATURE_CATEGORIES, TINY_FEATURE_CHANNEL_LAYOUT,
     TINY_FEATURE_DIRECT_CALLS, TINY_FEATURE_INVITE_OPTIONS, TINY_FEATURE_ROLES, TINY_FEATURE_SERVER,
     TINY_FEATURE_TIMEOUTS, TINY_FEATURE_VOICE_MODERATION, TINY_MOVE_MEMBERS, TINY_MUTE_MEMBERS,
+    TINY_VIEW_CHANNEL,
 };
 use std::collections::HashSet;
 
@@ -645,11 +646,21 @@ pub struct Group {
     pub offline: bool,
 }
 
+/// The role overrides of a text or voice channel. `None`: `id` is neither, as a direct
+/// conversation is, or the server has no roles to go by.
+pub fn overrides_of<'a>(community: &'a TinyCommunity, id: &str) -> Option<&'a [TinyOverride]> {
+    if community.roles.is_empty() {
+        return None;
+    }
+    let text = community.channels.iter().find(|channel| channel.id == id).map(|channel| channel.overrides.as_slice());
+    text.or_else(|| community.rooms.iter().find(|room| room.id == id).map(|room| room.overrides.as_slice()))
+}
+
 /// The member list: online people under their most senior role shown separately (in its
 /// colour), owners first, then everyone else online as Members, then Offline. Without a live
 /// socket nobody's presence is known, so everyone is listed as online would be. `query`
-/// narrows by name or email.
-pub fn groups(community: &TinyCommunity, live: bool, query: &str) -> Vec<Group> {
+/// narrows by name or email. `channel`, a channel's [`overrides_of`], leaves only who can see it.
+pub fn groups(community: &TinyCommunity, live: bool, query: &str, channel: Option<&[TinyOverride]>) -> Vec<Group> {
     let query = query.trim().to_lowercase();
     let online: HashSet<&str> = community.online.iter().map(String::as_str).collect();
     let mut hoisted: Vec<&TinyRole> = community.roles.iter().filter(|role| role.hoist && !role.default).collect();
@@ -664,6 +675,9 @@ pub fn groups(community: &TinyCommunity, live: bool, query: &str) -> Vec<Group> 
     members.sort_by_key(|member| name_of(member).to_lowercase());
     for member in members {
         if !query.is_empty() && !name_of(member).to_lowercase().contains(&query) && !member.email.to_lowercase().contains(&query) {
+            continue;
+        }
+        if channel.is_some_and(|overrides| protocol::tiny_room_permissions(&community.roles, &member.roles, is_owner(member), overrides) & TINY_VIEW_CHANNEL == 0) {
             continue;
         }
         let id = member.user_id.clone();
@@ -1153,20 +1167,39 @@ mod tests {
     #[test]
     fn members_group_under_hoisted_roles_then_online_then_offline() {
         let mut community = modern();
-        let groups = groups(&community, true, "");
+        let groups = groups(&community, true, "", None);
         let titles: Vec<&str> = groups.iter().map(|group| group.title.as_str()).collect();
         assert_eq!(titles, ["Owner", "Admin", "Moderator", "Online", "Offline"]);
         assert_eq!(groups[2].people, ["mod"]);
         assert_eq!(groups[4].people, ["peer"]);
         assert!(groups[4].offline);
         // Without presence, nobody is offline.
-        let titles: Vec<String> = super::groups(&community, false, "").into_iter().map(|group| group.title).collect();
+        let titles: Vec<String> = super::groups(&community, false, "", None).into_iter().map(|group| group.title).collect();
         assert_eq!(titles, ["Owner", "Admin", "Moderator", "Members"]);
         // Searching keeps only who matches.
         community.members[4].email = "mo@example.com".into();
-        let found = super::groups(&community, true, "EXAMPLE");
+        let found = super::groups(&community, true, "EXAMPLE", None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].people, ["mem"]);
+    }
+
+    #[test]
+    fn a_channels_members_are_the_ones_who_can_see_it() {
+        let mut community = modern();
+        let over = |role: &str, allow, deny| TinyOverride { role_id: role.into(), allow, deny };
+        let secret = vec![over("every", 0, TINY_VIEW_CHANNEL), over("crew", TINY_VIEW_CHANNEL, 0)];
+        community.channels = vec![TinyChannel { overrides: secret.clone(), ..TinyChannel::new("plans", "plans") }, TinyChannel::new("open", "open")];
+        community.rooms[0].overrides = secret;
+        // Offline, and allowed in: listed all the same.
+        community.members[2].roles.push("crew".into());
+        let seen = |id: &str| groups(&community, true, "", overrides_of(&community, id)).into_iter().flat_map(|group| group.people).collect::<Vec<_>>();
+        assert_eq!(seen("plans"), ["own", "mod", "peer"], "the owner and the crew");
+        assert_eq!(seen("lounge"), ["own", "mod", "peer"], "a voice channel too");
+        assert_eq!(seen("open").len(), 5);
+        assert_eq!(seen("a-direct").len(), 5, "no channel: the whole server");
+        // A server from before roles says nothing of who sees what.
+        community.roles.clear();
+        assert!(overrides_of(&community, "plans").is_none());
     }
 
     #[test]

@@ -1,0 +1,14 @@
+{
+  "id": "tiny-channel-people",
+  "title": "People beside a private Tiny channel lists only who can see that channel",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The drawer is the same view and list on every desktop. The driver reads it through Windows UI Automation.",
+    "linux": "The drawer is the same view and list on every desktop. The driver reads it through Windows UI Automation.",
+    "android": "The list is the same shared function. The driver reads it through Windows UI Automation.",
+    "ios": "The list is the same shared function. The driver reads it through Windows UI Automation."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}
