@@ -181,8 +181,10 @@ pub struct Prefs {
     pub pins: Vec<Key>,
     /// The window's frame in screen points: x, y, width, height.
     pub frame: Option<(f32, f32, f32, f32)>,
-    /// The call pop-out window's remembered frame in screen points: x, y, width, height (`#267`).
-    pub call_popout_frame: Option<(f32, f32, f32, f32)>,
+    /// The screen-share pop-out window's remembered frame in screen points: x, y, width, height.
+    pub call_popout_share_frame: Option<(f32, f32, f32, f32)>,
+    /// The webcam pop-out window's remembered frame in screen points: x, y, width, height.
+    pub call_popout_camera_frame: Option<(f32, f32, f32, f32)>,
     /// The in-chat call video pane's remembered height in screen points.
     pub call_picture_height: Option<f32>,
     /// Conversation windows left open, and where each sat (`#756`).
@@ -222,7 +224,8 @@ impl Default for Prefs {
             right: layout::RIGHT_WIDTH,
             pins: Vec::new(),
             frame: None,
-            call_popout_frame: None,
+            call_popout_share_frame: None,
+            call_popout_camera_frame: None,
             call_picture_height: None,
             conversation_windows: Vec::new(),
             open: None,
@@ -331,6 +334,7 @@ fn width(text: &str, range: (f32, f32), or: f32) -> f32 {
 
 pub fn parse(text: &str) -> Prefs {
     let mut prefs = Prefs::default();
+    let mut legacy_popout_frame = None;
     for line in text.lines() {
         let mut fields = line.split('\t');
         let Some(name) = fields.next() else { continue };
@@ -352,7 +356,19 @@ pub fn parse(text: &str) -> Prefs {
             "call_popout_frame" => {
                 let numbers: Vec<f32> = fields.filter_map(|n| n.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
                 if let [x, y, w, h] = numbers[..] {
-                    prefs.call_popout_frame = Some((x, y, w.max(240.), h.max(135.)));
+                    legacy_popout_frame = Some((x, y, w.max(240.), h.max(135.)));
+                }
+            }
+            "call_popout_share_frame" => {
+                let numbers: Vec<f32> = fields.filter_map(|n| n.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+                if let [x, y, w, h] = numbers[..] {
+                    prefs.call_popout_share_frame = Some((x, y, w.max(240.), h.max(135.)));
+                }
+            }
+            "call_popout_camera_frame" => {
+                let numbers: Vec<f32> = fields.filter_map(|n| n.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+                if let [x, y, w, h] = numbers[..] {
+                    prefs.call_popout_camera_frame = Some((x, y, w.max(240.), h.max(135.)));
                 }
             }
             "call_picture_height" => {
@@ -441,6 +457,14 @@ pub fn parse(text: &str) -> Prefs {
             _ => {}
         }
     }
+    if let Some(frame) = legacy_popout_frame {
+        if prefs.call_popout_share_frame.is_none() {
+            prefs.call_popout_share_frame = Some(frame);
+        }
+        if prefs.call_popout_camera_frame.is_none() {
+            prefs.call_popout_camera_frame = Some(frame);
+        }
+    }
     prefs
 }
 
@@ -459,8 +483,11 @@ pub fn write(prefs: &Prefs) -> String {
     if let Some((x, y, w, h)) = prefs.frame {
         text.push_str(&format!("frame\t{x}\t{y}\t{w}\t{h}\n"));
     }
-    if let Some((x, y, w, h)) = prefs.call_popout_frame {
-        text.push_str(&format!("call_popout_frame\t{x}\t{y}\t{w}\t{h}\n"));
+    if let Some((x, y, w, h)) = prefs.call_popout_share_frame {
+        text.push_str(&format!("call_popout_share_frame\t{x}\t{y}\t{w}\t{h}\n"));
+    }
+    if let Some((x, y, w, h)) = prefs.call_popout_camera_frame {
+        text.push_str(&format!("call_popout_camera_frame\t{x}\t{y}\t{w}\t{h}\n"));
     }
     if let Some(h) = prefs.call_picture_height {
         text.push_str(&format!("call_picture_height\t{h}\n"));
@@ -609,7 +636,8 @@ mod tests {
             right: 380.,
             pins: vec![key(Network::Slack, "T1"), key(Network::Discord, "9")],
             frame: Some((120., 80., 1300., 800.)),
-            call_popout_frame: Some((1400., 760., 368., 207.)),
+            call_popout_share_frame: Some((1400., 760., 480., 270.)),
+            call_popout_camera_frame: Some((900., 600., 368., 207.)),
             call_picture_height: Some(360.),
             conversation_windows: vec![(key(Network::Telegram, "dm"), (40., 40., 720., 640.))],
             open: Some((key(Network::Discord, "c1"), "#general\twith a tab".into())),
@@ -635,6 +663,24 @@ mod tests {
         for mode in [Mode::Inbox, Mode::People, Mode::Network(Network::Telegram)] {
             assert_eq!(parse(&write(&Prefs { mode: mode.clone(), ..Prefs::default() })).mode, mode);
         }
+    }
+
+    #[test]
+    fn a_single_old_popout_frame_seeds_each_kind_without_overriding_newer_keys() {
+        let legacy = parse("call_popout_frame\t1400\t760\t368\t207\n");
+        assert_eq!(legacy.call_popout_share_frame, Some((1400., 760., 368., 207.)));
+        assert_eq!(legacy.call_popout_camera_frame, Some((1400., 760., 368., 207.)));
+        let mixed = parse(
+            "call_popout_frame\t1400\t760\t368\t207\ncall_popout_share_frame\t100\t120\t480\t270\n",
+        );
+        assert_eq!(mixed.call_popout_share_frame, Some((100., 120., 480., 270.)));
+        assert_eq!(mixed.call_popout_camera_frame, Some((1400., 760., 368., 207.)));
+        let written = write(&mixed);
+        assert!(written.contains("call_popout_share_frame\t100\t120\t480\t270\n"));
+        assert!(written.contains("call_popout_camera_frame\t1400\t760\t368\t207\n"));
+        assert!(!written.contains("\ncall_popout_frame\t"));
+        assert_eq!(parse(&written).call_popout_share_frame, mixed.call_popout_share_frame);
+        assert_eq!(parse(&written).call_popout_camera_frame, mixed.call_popout_camera_frame);
     }
 
     #[test]

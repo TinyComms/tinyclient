@@ -1,9 +1,10 @@
-//! Always-on-top picture-in-picture window for an active call (`#267`).
+//! Always-on-top picture-in-picture windows for an active call (`#267`).
 //!
-//! Draws directly from `Shell`'s existing `call::State` feeds (`feed`, `self_feed`, `screen_feed`)
-//! without starting a second decoder or `Feed`. While this window is open, the main window's stage
-//! and call picture box show a placeholder ("Playing in a separate window · Bring back") so the
-//! same frame is never drawn twice.
+//! Each open window is keyed by [`PopoutTarget`] — one person's screen or camera, remote or my
+//! own — so a share and a webcam can float side by side. It draws directly from `Shell`'s
+//! existing `call::State` feeds without starting a second decoder or `Feed`. While a stream is
+//! popped out, only that exact stream's place in the main window shows a placeholder ("Playing
+//! in a separate window · Bring back") so the same frame is never drawn twice.
 
 use super::PopoutSnapshot;
 use crate::gui::app::prefs;
@@ -11,11 +12,48 @@ use crate::gui::components::{glyph, tip, Avatar};
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
 use gpui::{
-    div, point, prelude::*, px, size, AnyElement, App, Bounds, Context, FontWeight,
-    MouseButton, ObjectFit, Subscription, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions,
+    div, point, prelude::*, px, size, AnyElement, App, Bounds, Context, FocusHandle, FontWeight,
+    KeyDownEvent, MouseButton, ObjectFit, Subscription, WeakEntity, Window, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions,
 };
 use protocol::{Call, CallState, Content, Direction, MediaRequest, PictureKind, Request};
+
+/// Which stream a pop-out window belongs to: a person's screen or camera, remote or my own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::gui) struct PopoutTarget {
+    pub user_id: String,
+    pub kind: PictureKind,
+    pub mine: bool,
+}
+
+impl PopoutTarget {
+    pub(in crate::gui) fn remote(user_id: impl Into<String>, kind: PictureKind) -> Self {
+        Self { user_id: user_id.into(), kind, mine: false }
+    }
+
+    pub(in crate::gui) fn local(kind: PictureKind) -> Self {
+        Self { user_id: String::new(), kind, mine: true }
+    }
+
+    fn rank(&self) -> u8 {
+        match self.kind {
+            PictureKind::Share => 0,
+            PictureKind::Camera => 1,
+        }
+    }
+}
+
+impl PartialOrd for PopoutTarget {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PopoutTarget {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.mine, &self.user_id, self.rank()).cmp(&(other.mine, &other.user_id, other.rank()))
+    }
+}
 
 /// Default 16:9 pop-out window size.
 pub const DEFAULT_SIZE: (f32, f32) = (368., 207.);
@@ -72,79 +110,60 @@ pub fn popout_bounds(
     (100., 100., DEFAULT_SIZE.0, DEFAULT_SIZE.1)
 }
 
-/// Decides whether losing focus on the main window should automatically pop out the call video.
-pub fn should_auto_popout(
-    setting_on: bool,
-    main_window_active: bool,
-    already_open: bool,
+/// The stream that losing focus on the main window should float: only a screen share being
+/// watched. Cameras never auto-pop out.
+pub fn auto_popout_target(
     call: Option<&Call>,
     tiny_watched_share: Option<&str>,
-) -> bool {
-    if !setting_on || main_window_active || already_open {
-        return false;
-    }
-    let Some(call) = call.filter(|c| c.state == CallState::Joined) else {
-        return false;
-    };
+    focus: Option<&str>,
+) -> Option<PopoutTarget> {
+    let call = call.filter(|c| c.state == CallState::Joined)?;
     if call.conversation.network == protocol::Network::Tiny {
-        return !call.deafened && tiny_watched_share.is_some_and(|id| super::watching(call, id));
+        if call.deafened {
+            return None;
+        }
+        let id = tiny_watched_share?;
+        return super::watching(call, id)
+            .then(|| PopoutTarget::remote(id.to_owned(), PictureKind::Share));
     }
-    let watching_share = call
+    let has_share = |user_id: &str| {
+        call.pictures
+            .iter()
+            .chain(&call.picture)
+            .any(|p| !p.path.is_empty() && p.kind == PictureKind::Share && p.user_id == user_id)
+            || call.video.iter().any(|v| {
+                v.direction == Direction::Decode
+                    && v.content == Content::Share
+                    && v.source == user_id
+            })
+    };
+    if let Some(id) = focus.filter(|id| has_share(id)) {
+        return Some(PopoutTarget::remote(id, PictureKind::Share));
+    }
+    if let Some(picture) = call
         .pictures
         .iter()
-        .any(|p| !p.path.is_empty() && p.kind == PictureKind::Share)
-        || call
-            .picture
-            .as_ref()
-            .is_some_and(|p| !p.path.is_empty() && p.kind == PictureKind::Share)
-        || call
-            .video
-            .iter()
-            .any(|v| v.direction == Direction::Decode && v.content == Content::Share);
-    watching_share
+        .chain(&call.picture)
+        .find(|p| !p.path.is_empty() && p.kind == PictureKind::Share)
+    {
+        return Some(PopoutTarget::remote(picture.user_id.clone(), PictureKind::Share));
+    }
+    call.video
+        .iter()
+        .find(|v| v.direction == Direction::Decode && v.content == Content::Share)
+        .map(|v| PopoutTarget::remote(v.source.clone(), PictureKind::Share))
 }
 
-/// Picks which participant's picture or tile the pop-out window should show:
-/// 1. The focused stream if it matches an active decoded picture in `call.pictures`.
-/// 2. Otherwise the primary decoded picture's owner.
-/// 3. Otherwise the active speaking participant (or first participant).
-///
-/// Returns `(user_id, is_share)`.
-pub fn preferred_frame_owner(call: &Call, focused_stream: Option<&str>) -> Option<(String, bool)> {
-    if let Some(foc) = focused_stream {
-        if let Some(picture) = call
-            .pictures
-            .iter()
-            .filter(|p| !p.path.is_empty() && p.user_id == foc)
-            .max_by_key(|p| p.kind == PictureKind::Share)
-        {
-            return Some((picture.user_id.clone(), picture.kind == PictureKind::Share));
-        }
-    }
-    if let Some(picture) = call.picture.as_ref().filter(|p| !p.path.is_empty()) {
-        return Some((picture.user_id.clone(), picture.kind == PictureKind::Share));
-    }
-    if let Some(foc) = focused_stream {
-        if let Some(p) = call.participants.iter().find(|p| p.id == foc) {
-            return Some((p.id.clone(), p.sharing));
-        }
-    }
-    if let Some(speaker) = call.participants.iter().find(|p| p.speaking) {
-        return Some((speaker.id.clone(), speaker.sharing));
-    }
-    call.participants
-        .first()
-        .map(|p| (p.id.clone(), p.sharing))
-}
-
-/// ⌘W on the pop-out: what its close button does, then the window goes.
+/// ⌘W on a pop-out: what its close button does, then the window goes.
 pub(in crate::gui) fn close_popout(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
     let Some(window) = handle.downcast::<CallPopout>() else {
         return false;
     };
     let _ = window.update(cx, |this, window, cx| {
+        let target = this.target.clone();
         let _ = this.shell.update(cx, |shell, cx| {
-            shell.call_state.popout = None;
+            shell.call_state.popouts.remove(&target);
+            shell.call_sync_watch_now(cx);
             cx.notify();
         });
         window.remove_window();
@@ -154,14 +173,26 @@ pub(in crate::gui) fn close_popout(handle: gpui::AnyWindowHandle, cx: &mut gpui:
 
 pub struct CallPopout {
     shell: WeakEntity<Shell>,
+    target: PopoutTarget,
     hovered: bool,
+    focus: FocusHandle,
     _bounds: Subscription,
 }
 
 impl CallPopout {
-    fn new(shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        shell: WeakEntity<Shell>,
+        target: PopoutTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let save_shell = shell.clone();
+        let kind = target.kind;
         let bounds = cx.observe_window_bounds(window, move |_, window, cx| {
+            // Full screen uses the display's bounds; coming back out restores the floating frame.
+            if window.is_fullscreen() {
+                return;
+            }
             let b = window.bounds();
             let frame = (
                 f32::from(b.origin.x),
@@ -170,38 +201,46 @@ impl CallPopout {
                 f32::from(b.size.height).max(MIN_SIZE.1),
             );
             let _ = save_shell.update(cx, |shell, cx| {
-                shell.call_state.popout_frame = Some(frame);
+                shell.call_state.popout_frames.insert(kind, frame);
                 shell.save_prefs(cx);
             });
         });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         Self {
             shell,
+            target,
             hovered: false,
+            focus,
             _bounds: bounds,
         }
     }
 
-    fn close_back(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn forget(&self, cx: &mut Context<Self>) {
+        let target = self.target.clone();
         let _ = self.shell.update(cx, |shell, cx| {
-            shell.call_state.popout = None;
+            shell.call_state.popouts.remove(&target);
+            shell.call_sync_watch_now(cx);
             cx.notify();
         });
+    }
+
+    fn close_back(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget(cx);
         crate::gui::activate_main_window(cx);
         window.remove_window();
     }
 
     fn close_only(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.shell.update(cx, |shell, cx| {
-            shell.call_state.popout = None;
-            cx.notify();
-        });
+        self.forget(cx);
         window.remove_window();
     }
 }
 
-/// Opens the call pop-out window. Returns `None` if the platform could not open it.
+/// Opens the pop-out window for one stream. Returns `None` if the platform could not open it.
 pub fn open(
     shell: WeakEntity<Shell>,
+    target: PopoutTarget,
     saved: Option<(f32, f32, f32, f32)>,
     cx: &mut App,
 ) -> Option<WindowHandle<CallPopout>> {
@@ -237,15 +276,18 @@ pub fn open(
         ..Default::default()
     };
     let close_shell = shell.clone();
+    let close_target = target.clone();
     match cx.open_window(options, move |window, cx| {
         window.on_window_should_close(cx, move |_, cx| {
+            let target = close_target.clone();
             let _ = close_shell.update(cx, |shell, cx| {
-                shell.call_state.popout = None;
+                shell.call_state.popouts.remove(&target);
+                shell.call_sync_watch_now(cx);
                 cx.notify();
             });
             true
         });
-        cx.new(|cx| CallPopout::new(shell, window, cx))
+        cx.new(|cx| CallPopout::new(shell, target, window, cx))
     }) {
         Ok(handle) => Some(handle),
         Err(err) => {
@@ -289,10 +331,11 @@ impl Render for CallPopout {
         let data: Option<PopoutSnapshot> = self
             .shell
             .upgrade()
-            .and_then(|shell| shell.read(cx).call_popout_snapshot());
+            .and_then(|shell| shell.read(cx).call_popout_snapshot(&self.target));
 
         let Some(data) = data else {
-            // The call ended while the pop-out was still alive; dismiss cleanly.
+            // The stream ended (or the call did) while the pop-out was still alive; dismiss cleanly.
+            self.forget(cx);
             window.remove_window();
             return div().size_full().bg(theme::media_stage()).into_any_element();
         };
@@ -335,22 +378,8 @@ impl Render for CallPopout {
         };
 
         let show_chrome = self.hovered;
+        let is_full = window.is_fullscreen();
         let show_back_label = f32::from(window.viewport_size().width) >= 300.;
-        let pip = data.pip_frame.map(|frame| {
-            div()
-                .absolute()
-                .bottom(px(if show_chrome { 54. } else { 10. }))
-                .right(px(10.))
-                .w(px(72.))
-                .h(px(40.))
-                .rounded(px(6.))
-                .overflow_hidden()
-                .border_1()
-                .border_color(theme::border())
-                .bg(theme::media_stage())
-                .child(super::video_frame(frame, ObjectFit::Contain))
-        });
-
         let shell_mute = self.shell.clone();
         let shell_cam = self.shell.clone();
         let shell_share = self.shell.clone();
@@ -379,6 +408,38 @@ impl Render for CallPopout {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.close_only(window, cx)))
             .child(glyph("icons/x.svg", 13., theme::text()));
+
+        let full_btn = div()
+            .id("call-popout-fullscreen")
+            .role(gpui::Role::Button)
+            .aria_label(if is_full { "Exit full screen" } else { "Full screen" })
+            .flex_none()
+            .size(px(26.))
+            .rounded(px(6.))
+            .bg(theme::overlay())
+            .opacity(if show_chrome { 1. } else { 0.78 })
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| s.shadow(theme::focus_ring()))
+            .hover(|s| s.opacity(1.).bg(theme::pressed()))
+            .tooltip(tip(
+                if is_full { "Exit full screen (Esc)" } else { "Full screen" },
+                None,
+            ))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.toggle_fullscreen();
+                this.hovered = false;
+                cx.notify();
+            }))
+            .child(glyph(
+                if is_full { "icons/minimize.svg" } else { "icons/maximize.svg" },
+                13.,
+                theme::text(),
+            ));
 
         let title_badge = show_chrome.then(|| {
             div()
@@ -449,9 +510,18 @@ impl Render for CallPopout {
             .justify_between()
             .gap(px(6.))
             .child(div().min_w_0().flex().items_center().children(title_badge))
-            .child(div().flex_none().flex().items_center().gap(px(4.)).children(back_btn).child(close_btn));
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(back_btn)
+                    .child(full_btn)
+                    .child(close_btn),
+            );
 
-        let resize_grip = show_chrome.then(|| {
+        let resize_grip = (show_chrome && !is_full).then(|| {
             div()
                 .absolute()
                 .bottom(px(3.))
@@ -563,6 +633,19 @@ impl Render for CallPopout {
 
         div()
             .id("call-popout-root")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                cx.stop_propagation();
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                    cx.notify();
+                } else {
+                    this.close_only(window, cx);
+                }
+            }))
             .relative()
             .size_full()
             .bg(theme::media_stage())
@@ -575,15 +658,15 @@ impl Render for CallPopout {
                     cx.notify();
                 }
             }))
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus, cx);
                 window.start_window_move();
-            })
+            }))
             .child(body)
-            .children(pip)
             .child(top_bar)
             .children(controls)
             .children(resize_grip)
-            .children(crate::gui::chrome::borderless_resize_edges(window))
+            .when(!is_full, |el| el.children(crate::gui::chrome::borderless_resize_edges(window)))
             .into_any_element()
     }
 }
@@ -607,6 +690,17 @@ mod tests {
         call
     }
 
+    fn picture(user_id: &str, kind: PictureKind) -> CallPicture {
+        CallPicture {
+            path: format!("/tmp/{user_id}-{kind:?}.jpg"),
+            width: 1280,
+            height: 720,
+            generation: 1,
+            user_id: user_id.into(),
+            kind,
+        }
+    }
+
     #[test]
     fn popout_bounds_restores_visible_frame_and_clamps_minimum_size() {
         let displays = [(0., 0., 1920., 1080.)];
@@ -624,59 +718,64 @@ mod tests {
     }
 
     #[test]
-    fn auto_popout_triggers_only_when_enabled_blurred_and_watching_a_share() {
-        let mut call = sample_call();
-        assert!(!should_auto_popout(false, false, false, Some(&call), Some("u1")));
-        assert!(!should_auto_popout(true, true, false, Some(&call), Some("u1")));
-        assert!(!should_auto_popout(true, false, false, Some(&call), Some("u1")), "not watching a share yet");
-
-        call.video.push(VideoStream { direction: Direction::Decode, content: Content::Share, source: "u1".into() });
-        assert!(should_auto_popout(true, false, false, Some(&call), Some("u1")));
-        assert!(!should_auto_popout(true, false, true, Some(&call), Some("u1")), "already popped out");
-        assert!(!should_auto_popout(true, false, false, Some(&call), None), "stopped watching");
-        assert!(!should_auto_popout(true, false, false, Some(&call), Some("u2")), "old subscription");
-
-        call.video.clear();
-        call.picture = Some(CallPicture {
-            path: "/tmp/frame.jpg".into(),
-            width: 1280,
-            height: 720,
-            generation: 1,
-            user_id: "u1".into(),
-            kind: PictureKind::Share,
-        });
-        assert!(should_auto_popout(true, false, false, Some(&call), Some("u1")));
-        assert!(!should_auto_popout(true, false, false, Some(&call), None));
+    fn targets_distinguish_every_person_and_kind_and_normalize_local() {
+        let share = PopoutTarget::remote("u1", PictureKind::Share);
+        let camera = PopoutTarget::remote("u1", PictureKind::Camera);
+        let other = PopoutTarget::remote("u2", PictureKind::Share);
+        let local_share = PopoutTarget::local(PictureKind::Share);
+        let local_camera = PopoutTarget::local(PictureKind::Camera);
+        assert_ne!(share, camera, "screen and camera are separate windows");
+        assert_ne!(share, other, "each person is a separate window");
+        assert_ne!(local_share, local_camera);
+        assert_eq!(PopoutTarget::local(PictureKind::Share).user_id, "");
+        let mut all = vec![camera.clone(), other.clone(), local_camera.clone(), share.clone(), local_share.clone()];
+        all.sort();
+        assert_eq!(
+            all,
+            vec![share, camera, other, local_share, local_camera],
+            "remote targets order by user and share before camera, local targets last"
+        );
     }
 
     #[test]
-    fn preferred_frame_owner_prefers_active_picture_then_active_speaker() {
+    fn auto_popout_target_is_only_a_watched_share() {
         let mut call = sample_call();
-        assert_eq!(preferred_frame_owner(&call, None), Some(("u2".into(), false)), "active speaker when no picture");
-        call.picture = Some(CallPicture {
-            path: "/tmp/share.jpg".into(),
-            width: 1280,
-            height: 720,
-            generation: 2,
-            user_id: "u1".into(),
-            kind: PictureKind::Share,
-        });
-        assert_eq!(preferred_frame_owner(&call, None), Some(("u1".into(), true)));
-        call.pictures = vec![
-            call.picture.clone().unwrap(),
-            CallPicture {
-                path: "/tmp/share2.jpg".into(),
-                width: 1280,
-                height: 720,
-                generation: 3,
-                user_id: "u2".into(),
-                kind: PictureKind::Share,
-            },
-        ];
+        assert_eq!(auto_popout_target(Some(&call), None, None), None);
+        assert_eq!(auto_popout_target(Some(&call), Some("u1"), None), None, "not watching yet");
         assert_eq!(
-            preferred_frame_owner(&call, Some("u2")),
-            Some(("u2".into(), true)),
-            "focused stream wins over primary call.picture in multi-stream pop-out"
+            auto_popout_target(Some(&call), Some("u1"), None),
+            None,
+            "camera alone never auto-pops out"
         );
+
+        call.video.push(VideoStream { direction: Direction::Decode, content: Content::Share, source: "u1".into() });
+        assert_eq!(
+            auto_popout_target(Some(&call), Some("u1"), None),
+            Some(PopoutTarget::remote("u1", PictureKind::Share))
+        );
+        assert_eq!(auto_popout_target(Some(&call), Some("u2"), None), None, "old subscription");
+        call.deafened = true;
+        assert_eq!(auto_popout_target(Some(&call), Some("u1"), None), None, "deafened Tiny call is not watching");
+        call.deafened = false;
+
+        // Discord / legacy calls pick the focused share, then a listed share, then decoding video.
+        call.conversation.network = protocol::Network::Discord;
+        assert_eq!(
+            auto_popout_target(Some(&call), None, None),
+            Some(PopoutTarget::remote("u1", PictureKind::Share))
+        );
+        call.video.clear();
+        call.pictures = vec![picture("u1", PictureKind::Camera), picture("u2", PictureKind::Share)];
+        assert_eq!(
+            auto_popout_target(Some(&call), None, None),
+            Some(PopoutTarget::remote("u2", PictureKind::Share))
+        );
+        assert_eq!(
+            auto_popout_target(Some(&call), None, Some("u2")),
+            Some(PopoutTarget::remote("u2", PictureKind::Share))
+        );
+        // A camera-only call never auto-pops out.
+        call.pictures = vec![picture("u1", PictureKind::Camera)];
+        assert_eq!(auto_popout_target(Some(&call), None, Some("u1")), None);
     }
 }

@@ -25,6 +25,18 @@ use protocol::{
 };
 use std::collections::HashMap;
 
+/// `--shot`: record each exact stream whose main-window place showed the pop-out placeholder.
+#[cfg(feature = "gui-shot")]
+fn shot_note_placeholder(key: String) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    if seen.lock().unwrap_or_else(|err| err.into_inner()).insert(key.clone()) {
+        tracing::warn!("shot: stream placeholder for {key}");
+    }
+}
+
 const STAGE_PAD: f32 = 24.;
 const TILE_GAP: f32 = 12.;
 /// A focused tile: the one person drawn large.
@@ -632,12 +644,20 @@ impl Shell {
                     }
                 }))
         });
-        let popout = (!phone && super::in_call(&call) && call.conversation.network != Network::Tiny).then(|| {
-            let open = self.call_popout_open();
-            icon_button("call-view-popout", "icons/picture-in-picture-2.svg", open)
-                .tooltip(tip(if open { "Bring back to window" } else { "Pop out" }, Some("⇧⌘O")))
+        let primary_target = self.call_primary_target();
+        let popout_active = primary_target
+            .as_ref()
+            .is_some_and(|target| self.call_popout_target_open(target));
+        let popout = (!phone && super::in_call(&call)).then(|| {
+            let target = primary_target.clone();
+            icon_button("call-view-popout", "icons/picture-in-picture-2.svg", popout_active)
+                .tooltip(tip(if popout_active { "Bring back to window" } else { "Pop out" }, Some("⇧⌘O")))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| this.call_toggle_popout(cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(target) = target.clone() {
+                        this.call_toggle_popout_for(target, cx);
+                    }
+                }))
         });
         let bar = drags_window(div())
             .h(px(TOP_BAR))
@@ -1250,6 +1270,113 @@ impl Shell {
         tiles
     }
 
+    fn stream_target(stream: &Stream) -> super::popout::PopoutTarget {
+        let kind = if stream.share { PictureKind::Share } else { PictureKind::Camera };
+        if stream.mine {
+            super::popout::PopoutTarget::local(kind)
+        } else {
+            super::popout::PopoutTarget::remote(stream.user_id.clone(), kind)
+        }
+    }
+
+    /// Puts `target` on the main stage and enters full screen, changing focus to that exact stream.
+    pub(in crate::gui) fn call_full_target(
+        &mut self,
+        target: &super::popout::PopoutTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = self.snapshot.as_ref().and_then(|snapshot| {
+            let call = self.call_shown(snapshot).filter(super::in_call)?;
+            if !self.call_target_live(&call, target) {
+                return None;
+            }
+            let user_id = if target.mine {
+                self.call_me(snapshot, &call).0
+            } else {
+                target.user_id.clone()
+            };
+            let focus = match target.kind {
+                PictureKind::Share => Focus::Stream(user_id),
+                PictureKind::Camera => Focus::Person(user_id),
+            };
+            let watch_share = !target.mine
+                && target.kind == PictureKind::Share
+                && match call.conversation.network {
+                    Network::Tiny => self.call_state.tiny_watched_share.as_deref() != Some(target.user_id.as_str()),
+                    Network::Discord => !self.call_state.discord_watched_shares.contains(&target.user_id),
+                    _ => false,
+                };
+            Some((focus, watch_share.then(|| target.user_id.clone())))
+        });
+        let Some((focus, watch_share)) = resolved else {
+            return;
+        };
+        self.call_state.focus = Some(focus);
+        if let Some(user_id) = watch_share {
+            self.call_watch(user_id, cx);
+        }
+        self.call_sync_watch_now(cx);
+        self.call_full(window, cx);
+    }
+
+    fn call_stream_placeholder(
+        &self,
+        target: super::popout::PopoutTarget,
+        small: bool,
+        id: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        #[cfg(feature = "gui-shot")]
+        shot_note_placeholder(format!("{}:{:?}", target.user_id, target.kind));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(if small { 4. } else { 8. }))
+            .child(glyph(
+                "icons/picture-in-picture-2.svg",
+                if small { 14. } else { 18. },
+                theme::accent(),
+            ))
+            .when(!small, |body| {
+                body.child(
+                    div()
+                        .type_small()
+                        .text_color(theme::on_media_soft())
+                        .child("Playing in a separate window"),
+                )
+            })
+            .child(
+                div()
+                    .id(id)
+                    .role(gpui::Role::Button)
+                    .aria_label("Bring back")
+                    .h(px(if small { 22. } else { 30. }))
+                    .px(px(if small { 8. } else { 14. }))
+                    .rounded_full()
+                    .bg(if small { theme::selected() } else { theme::accent() })
+                    .text_color(if small { theme::text() } else { theme::on_accent() })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .hover(|style| style.opacity(0.88))
+                    .font_weight(theme::SEMIBOLD)
+                    .map(|btn| if small { btn.type_micro() } else { btn.type_small() })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.call_close_popout(&target, cx);
+                        this.call_sync_watch_now(cx);
+                    }))
+                    .child("Bring back"),
+            )
+            .into_any_element()
+    }
+
     /// What a stream shows: its picture; mine, the same small live view of it that I send, with
     /// Stop over it; anyone else's, "Watch stream" until its first picture arrives.
     fn call_stream_body(
@@ -1261,6 +1388,22 @@ impl Shell {
         lift_stop_for_strip: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let target = Self::stream_target(stream);
+        if self.call_popout_target_open(&target) {
+            let suffix = if stream.mine {
+                if stream.share { "local-share".to_owned() } else { "local-camera".to_owned() }
+            } else if stream.share {
+                format!("{}-share", stream.user_id)
+            } else {
+                format!("{}-camera", stream.user_id)
+            };
+            return self.call_stream_placeholder(
+                target,
+                size == Size::Strip,
+                SharedString::from(format!("tiny-stream-bring-back-{suffix}")),
+                cx,
+            );
+        }
         let kind = if stream.share { PictureKind::Share } else { PictureKind::Camera };
         let asked = call.is_some_and(|call| {
             if call.conversation.network == Network::Tiny {
@@ -1615,6 +1758,18 @@ impl Shell {
             && (live || self.call_state.tiny_watched_share.as_ref() == Some(&stream.user_id))
             && call.is_some_and(|c| matches!(c.conversation.network, Network::Discord | Network::Tiny));
         let mine = stream.mine;
+        let target = Self::stream_target(stream);
+        let popout_open = self.call_popout_target_open(&target);
+        let target_live = call.is_some_and(|c| self.call_target_live(c, &target));
+        let tile_suffix = if stream.mine {
+            if stream.share { "local-share".to_owned() } else { "local-camera".to_owned() }
+        } else if stream.share {
+            format!("{}-share", stream.user_id)
+        } else {
+            format!("{}-camera", stream.user_id)
+        };
+        let popout_target_click = target.clone();
+        let full_target_click = target.clone();
         div()
             .id(SharedString::from(format!("tiny-stream-{}", stream.user_id)))
             .relative()
@@ -1660,6 +1815,40 @@ impl Shell {
                 stream.share,
                 false,
             ))
+            .when(target_live && !small, |tile| {
+                tile.child(
+                    div()
+                        .absolute()
+                        .bottom(px(6.))
+                        .right(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            stream_button(
+                                SharedString::from(format!("tiny-stream-tile-popout-{tile_suffix}")),
+                                "icons/picture-in-picture-2.svg",
+                                if popout_open { "Bring back from pop-out" } else { "Pop out" },
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.call_toggle_popout_for(popout_target_click.clone(), cx);
+                            })),
+                        )
+                        .child(
+                            stream_button(
+                                SharedString::from(format!("tiny-stream-tile-full-{tile_suffix}")),
+                                "icons/maximize.svg",
+                                "Full screen",
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.call_full_target(&full_target_click, window, cx);
+                            })),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1681,6 +1870,11 @@ impl Shell {
         let what = if stream.share { "screen" } else { "camera" };
         let user_id = stream.user_id.clone();
         let mine = stream.mine;
+        let target = Self::stream_target(stream);
+        let popped_out = self.call_popout_target_open(&target);
+        let popout_target_click = target.clone();
+        let full_target_click = target.clone();
+        let bring_back_target = target.clone();
         // Tiny keeps the presenter and controls outside the picture so shared text at the
         // top and bottom edges remains readable. Full screen keeps its floating controls.
         let toolbar = stage.key.network == Network::Tiny && !full;
@@ -1724,27 +1918,27 @@ impl Shell {
                     });
             }
             tools = tools
-                .when(!toolbar, |tools| tools.child(
+                .child(
                     stream_button(
                         "tiny-stream-popout",
                         "icons/picture-in-picture-2.svg",
-                        if self.call_popout_open() { "Bring back from pop-out" } else { "Pop out" },
+                        if popped_out { "Bring back from pop-out" } else { "Pop out" },
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.call_toggle_popout(cx);
+                        this.call_toggle_popout_for(popout_target_click.clone(), cx);
                     })),
-                ))
+                )
                 .child(stream_button("tiny-stream-full", "icons/maximize.svg", "Full screen").on_click(
-                    cx.listener(|this, _, window: &mut Window, cx| {
+                    cx.listener(move |this, _, window: &mut Window, cx| {
                         cx.stop_propagation();
-                        this.call_full(window, cx);
+                        this.call_full_target(&full_target_click, window, cx);
                     }),
                 ));
         }
         let unwatch_id = user_id.clone();
         let can_zoom = stage.key.network == Network::Tiny && stream.share && !mine
-            && !self.call_popout_open() && self.call_frame(call, &user_id, PictureKind::Share).is_some();
+            && !popped_out && self.call_frame(call, &user_id, PictureKind::Share).is_some();
         let zoomed = can_zoom && self.call_state.zoom_share;
         if can_zoom {
             tools = tools.child(
@@ -1769,9 +1963,10 @@ impl Shell {
                 }),
             ));
         }
-        let popped_out = self.call_popout_open();
-        // The pop-out window has the frame: the stage never draws the same picture twice.
+        // The pop-out window has the frame: only this exact stream's place shows a placeholder.
         let body: AnyElement = if popped_out {
+            #[cfg(feature = "gui-shot")]
+            shot_note_placeholder(format!("{}:{}", user_id, if stream.share { "share" } else { "camera" }));
             div()
                 .size_full()
                 .flex()
@@ -1793,9 +1988,10 @@ impl Shell {
                     button("tiny-stream-bring-back", ButtonKind::Secondary, "Bring back")
                         .h(px(30.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.call_close_popout(cx);
+                            this.call_close_popout(&bring_back_target, cx);
+                            this.call_sync_watch_now(cx);
                         })),
                 )
                 .into_any_element()
@@ -2015,14 +2211,52 @@ impl Shell {
                 .tooltip(tip(words, None))
                 .child(glyph(icon, 14., theme::text()))
         };
+        let camera_target = if me {
+            super::popout::PopoutTarget::local(PictureKind::Camera)
+        } else {
+            super::popout::PopoutTarget::remote(seat.id.clone(), PictureKind::Camera)
+        };
+        let camera_live = call.is_some_and(|call| self.call_target_live(call, &camera_target));
+        let camera_popout_open = self.call_popout_target_open(&camera_target);
+        let camera_target_popout = camera_target.clone();
+        let camera_target_full = camera_target.clone();
         let actions = div()
             .absolute()
             .bottom(px(8.))
             .right(px(8.))
             .flex()
+            .items_center()
             .gap(px(4.))
             .opacity(if focused { 1. } else { 0. })
             .group_hover(group.clone(), |style| style.opacity(1.))
+            .when(camera_live, |row| {
+                row.child(
+                    hover_button(
+                        format!("tiny-tile-popout-{}", seat.id),
+                        "icons/picture-in-picture-2.svg",
+                        if camera_popout_open { "Bring back from pop-out" } else { "Pop out camera" },
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.call_toggle_popout_for(camera_target_popout.clone(), cx);
+                    })),
+                )
+            })
+            .when(camera_live, |row| {
+                row.child(
+                    hover_button(
+                        format!("tiny-tile-full-{}", seat.id),
+                        "icons/maximize.svg",
+                        "Full screen",
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.call_full_target(&camera_target_full, window, cx);
+                    })),
+                )
+            })
             .when(!me, |row| {
                 row.child(
                     hover_button(
@@ -2729,12 +2963,20 @@ impl Shell {
                 }))
             }
         });
-        let popout_open = self.call_popout_open();
+        let popout_target = self.call_primary_target();
+        let popout_open = popout_target
+            .as_ref()
+            .is_some_and(|target| self.call_popout_target_open(target));
         let popout = pictures.then(|| {
+            let target = popout_target.clone();
             bar_button("tiny-bar-popout", "icons/picture-in-picture-2.svg", if popout_open { BarLook::On } else { BarLook::Rest })
                 .aria_label(if popout_open { "Bring video back" } else { "Pop out video" })
                 .tooltip(tip(if popout_open { "Bring video back" } else { "Pop out video" }, Some("⇧⌘O")))
-                .on_click(cx.listener(|this, _, _, cx| this.call_toggle_popout(cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(target) = target.clone() {
+                        this.call_toggle_popout_for(target, cx);
+                    }
+                }))
         });
         let signal_group = joined
             && call.is_some_and(|c| c.conversation.network == Network::Signal && c.conversation.id.starts_with("g."));
@@ -3200,6 +3442,7 @@ impl Shell {
                 self.call_state.watch_asked = None;
                 self.call_state.watch_timer = None;
             }
+            self.call_close_share_popouts(Some(user_id), cx);
             self.call_sync_watch_now(cx);
             cx.notify();
             return;

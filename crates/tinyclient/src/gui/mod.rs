@@ -718,6 +718,12 @@ pub(crate) fn prove_call_video_preview_ux() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The lab's stream-popouts driver. Verifies independent per-stream targets, popped-stream
+/// subscription priority, watched-share-only auto pop-out, and per-kind frame prefs.
+pub(crate) fn prove_stream_popouts() -> Result<(), &'static str> {
+    call::prove_stream_popouts()
+}
+
 /// The lab's cross-messenger-video-playback driver. Verifies that videos across all messengers
 /// stay playable with or without thumbnails/MIME types, protocol volume/video fields round-trip
 /// cleanly, and the sibling `mediad --play` decodes real video frames, handles live volume and
@@ -2224,6 +2230,11 @@ mod tests {
     #[test]
     fn calls_tiny_discord_responsive_invariants_hold() {
         assert_eq!(prove_calls_tiny_responsive(), Ok(()));
+    }
+
+    #[test]
+    fn stream_popout_invariants_hold() {
+        assert_eq!(prove_stream_popouts(), Ok(()));
     }
 
 }

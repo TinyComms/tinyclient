@@ -42,8 +42,8 @@ use gpui::{
 };
 use protocol::settings::MUTED_TALK;
 use protocol::{
-    AccountKey, Call, CallFailure, CallState, CallSupport, Change, ConversationKind, Key,
-    MediaFile, Network, Occupants, Request, Response,
+    AccountKey, Call, CallFailure, CallState, CallSupport, Change, Content, ConversationKind,
+    Direction, Key, MediaFile, Network, Occupants, PictureKind, Request, Response,
 };
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -198,6 +198,159 @@ pub(in crate::gui) fn prove_call_device_ux() -> Result<(), &'static str> {
     let (cam_summary, cam_warn) = devices::active_camera_summary(&DeviceChoice::Auto, &cams, "cam-1");
     if cam_warn || cam_summary != "Lyra-CAM_36HW" {
         return Err("active camera summary did not resolve the default camera");
+    }
+    Ok(())
+}
+
+/// The lab's `stream-popouts` proof: each person's screen and camera is a separate pop-out
+/// target, popped streams keep their decoder subscriptions, only a watched share auto-pops out,
+/// and each kind remembers its own frame size and place.
+pub(in crate::gui) fn prove_stream_popouts() -> Result<(), &'static str> {
+    use protocol::{
+        Content, Direction, Participant, PictureKind, VideoStream, WatchSize, WatchSource,
+    };
+
+    // 1. Targets tell two people apart, and a person's share apart from their camera, remote
+    //    from local. Share sorts before camera; local targets sort after remote ones.
+    let ada_share = popout::PopoutTarget::remote("ada", PictureKind::Share);
+    let ada_camera = popout::PopoutTarget::remote("ada", PictureKind::Camera);
+    let bea_share = popout::PopoutTarget::remote("bea", PictureKind::Share);
+    let my_share = popout::PopoutTarget::local(PictureKind::Share);
+    let my_camera = popout::PopoutTarget::local(PictureKind::Camera);
+    if ada_share == ada_camera
+        || ada_share == bea_share
+        || my_share == my_camera
+        || my_share == ada_share
+    {
+        return Err("pop-out targets did not separate user, kind and local streams");
+    }
+    let mut targets = vec![my_camera.clone(), bea_share.clone(), ada_camera.clone(), my_share.clone(), ada_share.clone()];
+    targets.sort();
+    if targets != vec![ada_share.clone(), ada_camera.clone(), bea_share.clone(), my_share.clone(), my_camera.clone()] {
+        return Err("pop-out targets did not sort share before camera and locals last");
+    }
+
+    // 2. Only a watched share auto-pops out on blur; a camera never does.
+    let mut call = bare_call(
+        Key { network: Network::Tiny, account: "me".into(), id: "lounge".into() },
+        CallState::Joined,
+        false,
+        false,
+    );
+    call.participants = vec![
+        Participant { id: "ada".into(), name: "Ada".into(), sharing: true, camera: true, ..Default::default() },
+        Participant { id: "bea".into(), name: "Bea".into(), camera: true, ..Default::default() },
+    ];
+    if popout::auto_popout_target(Some(&call), None, None).is_some() {
+        return Err("a Tiny call with no watched share auto-popped out");
+    }
+    call.video.push(VideoStream { direction: Direction::Decode, content: Content::Share, source: "ada".into() });
+    if popout::auto_popout_target(Some(&call), Some("ada"), Some("bea")) != Some(ada_share.clone()) {
+        return Err("a watched Tiny share did not auto-pop out");
+    }
+    if popout::auto_popout_target(Some(&call), Some("bea"), None).is_some() {
+        return Err("a non-sharing participant auto-popped out");
+    }
+    call.deafened = true;
+    if popout::auto_popout_target(Some(&call), Some("ada"), None).is_some() {
+        return Err("a deafened Tiny call auto-popped out");
+    }
+    call.deafened = false;
+    call.conversation.network = Network::Discord;
+    call.video.clear();
+    call.pictures = vec![protocol::CallPicture {
+        path: "/tmp/ada.jpg".into(),
+        width: 1280,
+        height: 720,
+        generation: 1,
+        user_id: "ada".into(),
+        kind: PictureKind::Camera,
+    }];
+    if popout::auto_popout_target(Some(&call), None, Some("ada")).is_some() {
+        return Err("a camera-only Discord call auto-popped out");
+    }
+    call.pictures[0].kind = PictureKind::Share;
+    if popout::auto_popout_target(Some(&call), None, Some("ada")) != Some(ada_share.clone()) {
+        return Err("a Discord share did not auto-pop out");
+    }
+
+    // 3. Popped streams keep their subscriptions ahead of ordinary layout tiles, and stay
+    //    subscribed even when the user stopped explicitly watching the share.
+    call.conversation.network = Network::Tiny;
+    let popped = vec![
+        popout::PopoutTarget::remote("bea", PictureKind::Camera),
+        ada_share.clone(),
+        my_share.clone(),
+        popout::PopoutTarget::remote("nobody", PictureKind::Share),
+    ];
+    let tiny = desired_watch_sources(&call, None, None, &popped, 4);
+    let want_large = |source: &WatchSource, id: &str, kind: PictureKind| {
+        source.user_id == id && source.kind == kind && source.size == WatchSize::Large
+    };
+    if tiny.first().is_none_or(|s| !want_large(s, "ada", PictureKind::Share)) {
+        return Err("a popped Tiny share did not hold the first watch slot");
+    }
+    if !tiny.iter().any(|s| s.user_id == "bea" && s.kind == PictureKind::Camera && s.size == WatchSize::Small) {
+        return Err("a popped Tiny camera lost its subscription");
+    }
+    if tiny.iter().any(|s| s.user_id == "nobody") {
+        return Err("a popped Tiny stream subscribed to an inactive target");
+    }
+    call.participants[0].camera = false;
+    let no_camera = desired_watch_sources(&call, None, None, &[ada_share.clone()], 4);
+    if no_camera.iter().any(|s| s.user_id == "ada" && s.kind == PictureKind::Camera) {
+        return Err("a popped Tiny share watched a camera that is off");
+    }
+    call.participants[0].camera = true;
+
+    call.conversation.network = Network::Discord;
+    call.participants = vec![
+        Participant { id: "ada".into(), name: "Ada".into(), sharing: true, camera: true, ..Default::default() },
+        Participant { id: "bea".into(), name: "Bea".into(), sharing: true, camera: true, ..Default::default() },
+    ];
+    let popped_discord = vec![
+        popout::PopoutTarget::remote("ada", PictureKind::Share),
+        popout::PopoutTarget::remote("bea", PictureKind::Camera),
+    ];
+    let discord = desired_discord_watch_sources(&call, None, &[], &popped_discord, 4);
+    if discord.first().is_none_or(|s| !want_large(s, "ada", PictureKind::Share)) {
+        return Err("a popped Discord share did not take the Large slot");
+    }
+    if !discord.iter().any(|s| s.user_id == "bea" && s.kind == PictureKind::Camera) {
+        return Err("a popped Discord camera lost its subscription");
+    }
+    if discord.iter().any(|s| s.user_id == "bea" && s.kind == PictureKind::Share) {
+        return Err("a popped Discord camera kept an unwatched share alive");
+    }
+
+    // 4. Each kind remembers its own pop-out frame; a legacy frame seeds both kinds without
+    //    overriding a newer per-kind value.
+    let mut prefs = super::app::prefs::Prefs::default();
+    prefs.call_popout_share_frame = Some((1400., 760., 480., 270.));
+    prefs.call_popout_camera_frame = Some((900., 600., 368., 207.));
+    let parsed = super::app::prefs::parse(&super::app::prefs::write(&prefs));
+    if parsed.call_popout_share_frame != prefs.call_popout_share_frame
+        || parsed.call_popout_camera_frame != prefs.call_popout_camera_frame
+    {
+        return Err("per-kind pop-out frames did not survive a prefs round-trip");
+    }
+    let legacy = super::app::prefs::parse("call_popout_frame\t1400\t760\t368\t207\n");
+    if legacy.call_popout_share_frame != Some((1400., 760., 368., 207.))
+        || legacy.call_popout_camera_frame != Some((1400., 760., 368., 207.))
+    {
+        return Err("a legacy pop-out frame did not seed both stream kinds");
+    }
+    let mixed = super::app::prefs::parse(
+        "call_popout_frame\t1400\t760\t368\t207\ncall_popout_share_frame\t100\t120\t480\t270\n",
+    );
+    if mixed.call_popout_share_frame != Some((100., 120., 480., 270.))
+        || mixed.call_popout_camera_frame != Some((1400., 760., 368., 207.))
+    {
+        return Err("a legacy pop-out frame overrode a newer per-kind frame");
+    }
+    let written = super::app::prefs::write(&mixed);
+    if written.contains("\ncall_popout_frame\t") {
+        return Err("prefs still wrote the legacy single pop-out frame");
     }
     Ok(())
 }
@@ -480,12 +633,12 @@ pub struct State {
     watch_sent: bool,
     /// A refused list, and when the next picture frame may ask for it again. A click clears it.
     watch_again: Option<(Vec<protocol::WatchSource>, Instant)>,
-    /// Always-on-top pop-out window showing the call's video (`#267`). While `Some`, the main
-    /// stage renders a placeholder so the decoded `RenderImage` is never drawn twice.
     pub(super) telegram_noise_suppression: Option<bool>,
-    pub(in crate::gui) popout: Option<gpui::WindowHandle<popout::CallPopout>>,
-    /// Remembered `(x, y, width, height)` for the call pop-out window, persisted in `shell.prefs`.
-    pub(in crate::gui) popout_frame: Option<(f32, f32, f32, f32)>,
+    /// Always-on-top pop-out windows, one per stream (`#267`). While a target is present, only
+    /// that exact stream's place in the main window shows a placeholder.
+    pub(in crate::gui) popouts: HashMap<popout::PopoutTarget, gpui::WindowHandle<popout::CallPopout>>,
+    /// Remembered `(x, y, width, height)` per stream kind, persisted in `shell.prefs`.
+    pub(in crate::gui) popout_frames: HashMap<PictureKind, (f32, f32, f32, f32)>,
     /// Remembered height (in screen points) for the resizable in-chat call video pane.
     pub(in crate::gui) picture_height: Option<f32>,
     /// Whether the in-chat call video pane is collapsed to its compact bar.
@@ -517,7 +670,6 @@ pub(super) struct PopoutSnapshot {
     pub share_on: bool,
     pub can_pictures: bool,
     pub main_frame: Option<std::sync::Arc<gpui::RenderImage>>,
-    pub pip_frame: Option<std::sync::Arc<gpui::RenderImage>>,
     pub speaker_name: String,
     pub speaker_speaking: bool,
     pub speaker_avatar: Option<std::path::PathBuf>,
@@ -737,6 +889,7 @@ fn desired_watch_sources(
     call: &Call,
     focus: Option<&stage::Focus>,
     watched_share: Option<&str>,
+    popped: &[popout::PopoutTarget],
     budget_small: usize,
 ) -> Vec<protocol::WatchSource> {
     use protocol::{PictureKind, WatchSize, WatchSource};
@@ -744,7 +897,28 @@ fn desired_watch_sources(
         return Vec::new();
     }
     let live = call.participants.iter().filter(|p| !p.ringing);
-    let screen = live.clone().find(|p| p.sharing && Some(p.id.as_str()) == watched_share);
+    let popped_live: Vec<(&protocol::Participant, PictureKind)> = popped
+        .iter()
+        .filter(|target| !target.mine && target.kind == PictureKind::Share)
+        .chain(popped.iter().filter(|target| !target.mine && target.kind == PictureKind::Camera))
+        .filter_map(|target| {
+            let person = live.clone().find(|p| p.id == target.user_id)?;
+            let active = match target.kind {
+                PictureKind::Share => person.sharing,
+                PictureKind::Camera => person.camera,
+            };
+            active.then_some((person, target.kind))
+        })
+        .collect();
+    let popped_share = popped_live
+        .iter()
+        .find(|(_, kind)| *kind == PictureKind::Share)
+        .map(|(person, _)| person.id.clone());
+    let screen = live.clone().find(|p| {
+        p.sharing
+            && (Some(p.id.as_str()) == watched_share
+                || popped_share.as_deref() == Some(p.id.as_str()))
+    });
     let cameras = live.filter(|p| p.camera);
     let pin = match focus {
         Some(stage::Focus::Person(id)) => cameras.clone().find(|p| p.id == *id),
@@ -752,18 +926,25 @@ fn desired_watch_sources(
     };
     let mut sources = Vec::new();
     let mut push = |p: &protocol::Participant, kind| {
+        if sources.iter().any(|s: &WatchSource| s.user_id == p.id && s.kind == kind) {
+            return;
+        }
         if sources.len() <= budget_small {
             let size = if sources.is_empty() { WatchSize::Large } else { WatchSize::Small };
             sources.push(WatchSource { user_id: p.id.clone(), kind, size });
         }
     };
+    // A popped-out window must keep receiving its stream, ahead of layout-only tiles.
+    for (person, kind) in &popped_live {
+        push(person, *kind);
+    }
     if let Some(person) = pin {
         push(person, PictureKind::Camera);
     }
     if let Some(presenter) = screen {
         push(presenter, PictureKind::Share);
         // Keep the presenter in view even if they joined after the decoder budget was full.
-        if presenter.camera && pin.is_none_or(|p| p.id != presenter.id) {
+        if presenter.camera {
             push(presenter, PictureKind::Camera);
         }
     }
@@ -805,6 +986,7 @@ fn desired_discord_watch_sources(
     call: &Call,
     focus: Option<&stage::Focus>,
     watched_shares: &[String],
+    popped: &[popout::PopoutTarget],
     budget_small: usize,
 ) -> Vec<protocol::WatchSource> {
     use protocol::{PictureKind, WatchSize, WatchSource};
@@ -812,17 +994,22 @@ fn desired_discord_watch_sources(
         return Vec::new();
     }
     let mut out: Vec<WatchSource> = Vec::new();
+    let mut large_taken = false;
     let mut small = 0usize;
-    let push = |out: &mut Vec<WatchSource>, small: &mut usize, user_id: &str, kind: PictureKind, size: WatchSize| {
+    let push = |out: &mut Vec<WatchSource>, large_taken: &mut bool, small: &mut usize, user_id: &str, kind: PictureKind, prefer_large: bool| {
         if out.iter().any(|s| s.user_id == user_id && s.kind == kind) {
             return;
         }
-        if size == WatchSize::Small {
+        let size = if !*large_taken && prefer_large {
+            *large_taken = true;
+            WatchSize::Large
+        } else {
             if *small >= budget_small {
                 return;
             }
             *small += 1;
-        }
+            WatchSize::Small
+        };
         out.push(WatchSource { user_id: user_id.to_owned(), kind, size });
     };
     let is_watched_share = |uid: &str| {
@@ -830,18 +1017,37 @@ fn desired_discord_watch_sources(
             && call.participants.iter().any(|p| !p.ringing && p.id == uid && p.sharing)
     };
 
+    // 0. Popped-out streams stay subscribed and get the Large slot first.
+    for target in popped
+        .iter()
+        .filter(|target| !target.mine && target.kind == PictureKind::Share)
+        .chain(popped.iter().filter(|target| !target.mine && target.kind == PictureKind::Camera))
+    {
+        let active = call.participants.iter().any(|p| {
+            !p.ringing
+                && p.id == target.user_id
+                && match target.kind {
+                    PictureKind::Share => p.sharing,
+                    PictureKind::Camera => p.camera,
+                }
+        });
+        if active {
+            push(&mut out, &mut large_taken, &mut small, &target.user_id, target.kind, true);
+        }
+    }
+
     // 1. Focused tile claims the Large slot.
     match focus {
         Some(stage::Focus::Stream(uid)) => {
             if is_watched_share(uid) {
-                push(&mut out, &mut small, uid, PictureKind::Share, WatchSize::Large);
+                push(&mut out, &mut large_taken, &mut small, uid, PictureKind::Share, true);
             } else if call.participants.iter().any(|p| !p.ringing && p.id == *uid && p.camera) {
-                push(&mut out, &mut small, uid, PictureKind::Camera, WatchSize::Large);
+                push(&mut out, &mut large_taken, &mut small, uid, PictureKind::Camera, true);
             }
         }
         Some(stage::Focus::Person(uid)) => {
             if call.participants.iter().any(|p| !p.ringing && p.id == *uid && p.camera) {
-                push(&mut out, &mut small, uid, PictureKind::Camera, WatchSize::Large);
+                push(&mut out, &mut large_taken, &mut small, uid, PictureKind::Camera, true);
             }
         }
         None => {}
@@ -852,22 +1058,14 @@ fn desired_discord_watch_sources(
         if !is_watched_share(uid) {
             continue;
         }
-        let size = if out.iter().all(|s| s.size != WatchSize::Large) {
-            WatchSize::Large
-        } else {
-            WatchSize::Small
-        };
-        push(&mut out, &mut small, uid, PictureKind::Share, size);
+        push(&mut out, &mut large_taken, &mut small, uid, PictureKind::Share, true);
     }
 
     // 3. Every active remote camera stays visible alongside watched shares.
+    let lone_camera = out.is_empty() && call.participants.iter().filter(|q| !q.ringing && q.camera).count() == 1;
     for p in call.participants.iter().filter(|p| !p.ringing && p.camera) {
-        let size = if out.is_empty() && call.participants.iter().filter(|q| !q.ringing && q.camera).count() == 1 {
-            WatchSize::Large
-        } else {
-            WatchSize::Small
-        };
-        push(&mut out, &mut small, &p.id, PictureKind::Camera, size);
+        let prefer_large = lone_camera && out.is_empty();
+        push(&mut out, &mut large_taken, &mut small, &p.id, PictureKind::Camera, prefer_large);
     }
 
     out
@@ -1387,6 +1585,7 @@ impl Shell {
         if self.call_state.grid_choice_for.as_ref() != call.as_ref().map(|call| &call.conversation) {
             self.call_state.grid_choice_for = None;
         }
+        let previous_conversation = self.call_state.last.as_ref().map(|(k, _)| k.clone());
         let last = call.as_ref().map(|call| (call.conversation.clone(), discriminant(&call.state)));
         if self.call_state.last.as_ref().map(|(k, _)| k) != last.as_ref().map(|(k, _)| k) {
             self.reset_share_picker(cx);
@@ -1409,7 +1608,7 @@ impl Shell {
             None => {
                 self.call_state.picture_collapsed = false;
                 self.call_state.picture_swap = false;
-                self.call_close_popout(cx);
+                self.call_close_all_popouts(cx);
                 self.call_close_share_hud(cx);
                 self.call_state.share_hud_dismissed = false;
                 self.call_state.share_hud_viewers.clear();
@@ -1478,6 +1677,11 @@ impl Shell {
                 self.call_watch_muted_talk(call, cx);
                 self.call_cue_join(call, cx);
                 self.call_share_notice(call, cx);
+                if previous_conversation.as_ref() != Some(&call.conversation) {
+                    self.call_close_all_popouts(cx);
+                } else {
+                    self.call_reconcile_popouts(Some(call), cx);
+                }
                 self.call_sync_watch(call, cx);
                 self.call_discord_speaker(call, cx);
                 self.call_refresh_popout(cx);
@@ -2864,6 +3068,7 @@ impl Shell {
         self.call_state.zoom_share = false;
         self.call_state.watch_asked = None;
         self.call_state.watch_timer = None;
+        self.call_close_share_popouts(None, cx);
         if let Some(call) = self.call_now() {
             if call.conversation.network == Network::Tiny {
                 self.call_state.tiny_watched_share = None;
@@ -2910,6 +3115,7 @@ impl Shell {
             return;
         }
         let budget_small = if super::phone::active() { 2 } else { 4 };
+        let popped = self.call_popped_targets();
         let next = if call.conversation.network == Network::Discord {
             self.call_state
                 .discord_watched_shares
@@ -2918,10 +3124,17 @@ impl Shell {
                 call,
                 self.call_state.focus.as_ref(),
                 &self.call_state.discord_watched_shares,
+                &popped,
                 budget_small,
             )
         } else {
-            desired_watch_sources(call, self.call_state.focus.as_ref(), self.call_state.tiny_watched_share.as_deref(), budget_small)
+            desired_watch_sources(
+                call,
+                self.call_state.focus.as_ref(),
+                self.call_state.tiny_watched_share.as_deref(),
+                &popped,
+                budget_small,
+            )
         };
         // Serialize changes. In particular, A -> B -> A while B is in flight must restore A
         // after B is acknowledged. An initially empty list turns off the SFU's automatic slot.
@@ -2987,6 +3200,7 @@ impl Shell {
         let call = call?;
         if call.conversation.network == Network::Tiny && kind == protocol::PictureKind::Share
             && self.call_state.tiny_watched_share.as_deref() != Some(user_id)
+            && !self.call_popout_target_open(&popout::PopoutTarget::remote(user_id, kind))
         {
             return None;
         }
@@ -3038,7 +3252,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         if call.state != CallState::Joined || self.tiny_room(&call.conversation).is_some()
-            || self.call_view_active(snapshot) || self.call_popout_open()
+            || self.call_view_active(snapshot)
         {
             return None;
         }
@@ -3046,6 +3260,70 @@ impl Shell {
             return None;
         }
         self.call_picture_box(call, true, 0., cx)
+    }
+
+    /// The "Playing in a separate window" card for one exact popped-out stream.
+    fn call_picture_placeholder(
+        &self,
+        target: popout::PopoutTarget,
+        compact: bool,
+        fill: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        #[cfg(feature = "gui-shot")]
+        {
+            static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+            let key = format!("{}:{:?}", target.user_id, target.kind);
+            let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            if seen.lock().unwrap_or_else(|err| err.into_inner()).insert(key.clone()) {
+                tracing::warn!("shot: picture placeholder for {key}");
+            }
+        }
+        let card = div()
+            .when(fill, |card| card.size_full())
+            .when(!fill, |card| card.w_full().h(px(if compact { 64. } else { 84. })))
+            .flex_none()
+            .rounded(px(if compact { theme::R_CARD } else { 10. }))
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::hairline())
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .type_small()
+                    .text_color(theme::text_soft())
+                    .child(glyph("icons/picture-in-picture-2.svg", 14., theme::accent()))
+                    .child("Playing in a separate window"),
+            )
+            .child(
+                div()
+                    .id(if compact { "call-picture-bring-back-compact" } else { "call-picture-bring-back" })
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .bg(theme::selected())
+                    .text_color(theme::text())
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::pressed()))
+                    .type_micro()
+                    .font_weight(theme::SEMIBOLD)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.call_close_popout(&target, cx);
+                        this.call_sync_watch_now(cx);
+                    }))
+                    .child("Bring back"),
+            );
+        card
     }
 
     fn call_picture_box(&self, call: &Call, compact: bool, viewport_h: f32, cx: &mut Context<Self>) -> Option<Div> {
@@ -3083,6 +3361,7 @@ impl Shell {
         }
 
         // Determine main view and optional PiP view (swappable when two video streams exist).
+        #[derive(Clone, Copy)]
         enum Slot {
             Peer,
             SelfShare,
@@ -3113,13 +3392,24 @@ impl Shell {
             (Slot::SelfCamera, None)
         };
 
-        let slot_frame = |slot: &Slot| match slot {
+        let slot_frame = |slot: Slot| match slot {
             Slot::Peer => peer_frame.clone(),
             Slot::SelfShare => my_share.clone(),
             Slot::SelfCamera => my_camera.clone(),
         };
-        let main_frame = slot_frame(&main_slot);
-        let pip_frame = pip_slot.as_ref().and_then(slot_frame);
+        let slot_target = |slot: Slot| -> Option<popout::PopoutTarget> {
+            match slot {
+                Slot::Peer => peer_id.map(|id| popout::PopoutTarget::remote(id, peer_kind)),
+                Slot::SelfShare => Some(popout::PopoutTarget::local(PictureKind::Share)),
+                Slot::SelfCamera => Some(popout::PopoutTarget::local(PictureKind::Camera)),
+            }
+        };
+        let main_frame = slot_frame(main_slot);
+        let pip_frame = pip_slot.and_then(slot_frame);
+        let main_target = slot_target(main_slot);
+        let pip_target = pip_slot.and_then(slot_target);
+        let main_popped = main_target.as_ref().is_some_and(|target| self.call_popout_target_open(target));
+        let pip_popped = pip_target.as_ref().is_some_and(|target| self.call_popout_target_open(target));
         let main_is_peer = matches!(main_slot, Slot::Peer);
         let main_is_share = match main_slot {
             Slot::Peer => peer_is_share,
@@ -3146,58 +3436,7 @@ impl Shell {
         let can_pictures = call.state == CallState::Joined && protocol::call_pictures(call.conversation.network);
         let muted = call.muted || call.deafened;
         let deafened = call.deafened;
-
-        if self.call_popout_open() {
-            let placeholder = div()
-                .relative()
-                .w_full()
-                .h(px(if compact { 64. } else { 84. }))
-                .flex_none()
-                .rounded(px(if compact { theme::R_CARD } else { 10. }))
-                .bg(theme::raised())
-                .border_1()
-                .border_color(theme::hairline())
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .type_small()
-                        .text_color(theme::text_soft())
-                        .child(glyph("icons/picture-in-picture-2.svg", 14., theme::accent()))
-                        .child("Playing in a separate window"),
-                )
-                .child(
-                    div()
-                        .id(if compact { "call-picture-bring-back-compact" } else { "call-picture-bring-back" })
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .bg(theme::selected())
-                        .text_color(theme::text())
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::pressed()))
-                        .type_micro()
-                        .font_weight(theme::SEMIBOLD)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.call_close_popout(cx);
-                        }))
-                        .child("Bring back"),
-                );
-            return if compact {
-                Some(div().w_full().pb(px(6.)).child(placeholder))
-            } else {
-                Some(div().w_full().flex_none().px(px(16.)).pt(px(10.)).pb(px(4.)).child(placeholder))
-            };
-        }
+        let main_popout_open = main_popped;
 
         let badge = show_live_badge.then(|| {
             div()
@@ -3217,6 +3456,19 @@ impl Shell {
 
         // Collapsed compact bar for the in-chat video pane.
         if !compact && self.call_state.picture_collapsed {
+            if main_popped {
+                if let Some(target) = main_target.clone() {
+                    return Some(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .px(px(16.))
+                            .pt(px(10.))
+                            .pb(px(4.))
+                            .child(self.call_picture_placeholder(target, compact, false, cx)),
+                    );
+                }
+            }
             let call_key_open = call_key.clone();
             let call_cam = call.clone();
             let stop_share_collapsed = matches!(main_slot, Slot::SelfShare);
@@ -3310,20 +3562,25 @@ impl Shell {
                                 }
                             }))
                         }))
-                        .child(
+                        .child({
+                            let collapsed_target = main_target.clone();
                             picture_icon_btn(
                                 "call-picture-collapsed-popout",
                                 "icons/picture-in-picture-2.svg",
-                                theme::selected(),
-                                theme::text(),
-                                "Pop out video",
+                                if main_popout_open { theme::accent_soft() } else { theme::selected() },
+                                if main_popout_open { theme::accent() } else { theme::text() },
+                                if main_popout_open { "Bring back from pop-out" } else { "Pop out video" },
                                 Some("⇧⌘O"),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.call_toggle_popout(cx);
-                            })),
-                        )
+                                if let Some(target) = collapsed_target.clone() {
+                                    this.call_toggle_popout_for(target, cx);
+                                } else {
+                                    this.call_toggle_popout(cx);
+                                }
+                            }))
+                        })
                         .child(
                             picture_icon_btn(
                                 "call-picture-collapsed-full",
@@ -3404,7 +3661,12 @@ impl Shell {
             .and_then(|id| self.call_stream_volume(call, id, cx))
             .map(|controls| controls.absolute().bottom(px(10.)).left(px(10.)));
 
-        let main_body = if let Some(frame) = main_frame {
+        let main_body = if main_popped {
+            match main_target.clone() {
+                Some(target) => self.call_picture_placeholder(target, compact, true, cx).into_any_element(),
+                None => div().size_full().into_any_element(),
+            }
+        } else if let Some(frame) = main_frame {
             video_frame(frame, gpui::ObjectFit::Contain)
         } else {
             let id = peer_id.unwrap_or_default().to_owned();
@@ -3525,7 +3787,7 @@ impl Shell {
                 let h = (w * 9. / 16.).round();
                 (w, h, 10., 10., 8.)
             };
-            div()
+            let base = div()
                 .id(if compact { "call-picture-pip-compact" } else { "call-picture-pip" })
                 .absolute()
                 .bottom(px(bottom_inset))
@@ -3540,14 +3802,31 @@ impl Shell {
                 .shadow(theme::shadow_popover())
                 .cursor_pointer()
                 .hover(|s| s.border_color(theme::accent()))
-                .tooltip(tip("Click to swap view", None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.call_state.picture_swap = !this.call_state.picture_swap;
-                    cx.notify();
-                }))
-                .child(video_frame(frame, gpui::ObjectFit::Contain))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            if pip_popped {
+                let pip_target = pip_target.clone();
+                base.bg(theme::raised())
+                    .tooltip(tip("Playing in a separate window · Bring back", None))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(target) = pip_target.clone() {
+                            this.call_close_popout(&target, cx);
+                            this.call_sync_watch_now(cx);
+                        }
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(glyph("icons/picture-in-picture-2.svg", 16., theme::accent()))
+            } else {
+                base.tooltip(tip("Click to swap view", None))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.call_state.picture_swap = !this.call_state.picture_swap;
+                        cx.notify();
+                    }))
+                    .child(video_frame(frame, gpui::ObjectFit::Contain))
+            }
         });
 
         let call_key_full = call_key.clone();
@@ -3793,20 +4072,25 @@ impl Shell {
                     .items_center()
                     .gap(px(4.))
                     .children(full_btn)
-                    .child(
+                    .child({
+                        let box_target = main_target.clone();
                         picture_icon_btn(
                             if compact { "call-picture-popout-compact" } else { "call-picture-popout" },
                             "icons/picture-in-picture-2.svg",
-                            theme::overlay(),
-                            theme::text(),
-                            "Pop out video",
+                            if main_popout_open { theme::accent_soft() } else { theme::overlay() },
+                            if main_popout_open { theme::accent() } else { theme::text() },
+                            if main_popout_open { "Bring back from pop-out" } else { "Pop out video" },
                             Some("⇧⌘O"),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.call_toggle_popout(cx);
-                        })),
-                    )
+                            if let Some(target) = box_target.clone() {
+                                this.call_toggle_popout_for(target, cx);
+                            } else {
+                                this.call_toggle_popout(cx);
+                            }
+                        }))
+                    })
                     .children(collapse_btn)
                     .children(action_btn)
                     .child(close_btn),
@@ -3861,37 +4145,188 @@ impl Shell {
         }
     }
 
-    /// True while the call's video is playing in its own always-on-top pop-out window (`#267`).
+    /// True while any of the call's streams is playing in a pop-out window (`#267`).
     pub(in crate::gui) fn call_popout_open(&self) -> bool {
-        self.call_state.popout.is_some()
+        !self.call_state.popouts.is_empty()
     }
 
-    pub(in crate::gui) fn call_open_popout(&mut self, cx: &mut Context<Self>) {
-        if crate::gui::phone::active() || self.call_state.popout.is_some() {
+    pub(in crate::gui) fn call_popout_target_open(&self, target: &popout::PopoutTarget) -> bool {
+        self.call_state.popouts.contains_key(target)
+    }
+
+    pub(in crate::gui) fn call_popped_targets(&self) -> Vec<popout::PopoutTarget> {
+        let mut targets: Vec<popout::PopoutTarget> = self.call_state.popouts.keys().cloned().collect();
+        targets.sort();
+        targets
+    }
+
+    /// Whether `target` is still an active stream in `call` (the exact stream exists to draw).
+    pub(in crate::gui) fn call_target_live(&self, call: &Call, target: &popout::PopoutTarget) -> bool {
+        if target.mine {
+            match target.kind {
+                PictureKind::Share => call.share_view.is_some() || stage::sending(call, Content::Share),
+                PictureKind::Camera => call.self_view.is_some() || stage::sending(call, Content::Camera),
+            }
+        } else {
+            call.participants.iter().any(|p| {
+                !p.ringing
+                    && p.id == target.user_id
+                    && match target.kind {
+                        PictureKind::Share => p.sharing,
+                        PictureKind::Camera => p.camera,
+                    }
+            })
+        }
+    }
+
+    fn call_target_for_focus(&self, snapshot: &Snapshot, call: &Call) -> Option<popout::PopoutTarget> {
+        let (me_id, _) = self.call_me(snapshot, call);
+        match self.call_state.focus.as_ref()? {
+            stage::Focus::Stream(id) => {
+                if *id == me_id || id == "me" {
+                    Some(popout::PopoutTarget::local(PictureKind::Share))
+                } else {
+                    Some(popout::PopoutTarget::remote(id.clone(), PictureKind::Share))
+                }
+            }
+            stage::Focus::Person(id) => {
+                if *id == me_id || id == "me" {
+                    Some(popout::PopoutTarget::local(PictureKind::Camera))
+                } else {
+                    Some(popout::PopoutTarget::remote(id.clone(), PictureKind::Camera))
+                }
+            }
+        }
+    }
+
+    fn call_local_target(&self, call: &Call) -> Option<popout::PopoutTarget> {
+        let share = popout::PopoutTarget::local(PictureKind::Share);
+        if self.call_target_live(call, &share) {
+            return Some(share);
+        }
+        let camera = popout::PopoutTarget::local(PictureKind::Camera);
+        self.call_target_live(call, &camera).then_some(camera)
+    }
+
+    /// The stream the generic Pop out button / shortcut acts on: focused if live, else the
+    /// primary remote stream, else my own live camera or screen.
+    pub(in crate::gui) fn call_primary_target(&self) -> Option<popout::PopoutTarget> {
+        let snapshot = self.snapshot.as_ref()?;
+        let call = self.call_shown(snapshot).filter(|c| in_call(c))?;
+        if let Some(target) = self.call_target_for_focus(snapshot, &call) {
+            if self.call_target_live(&call, &target) {
+                return Some(target);
+            }
+        }
+        if call.conversation.network == Network::Tiny {
+            if let Some((id, share)) = tiny_primary(
+                &call,
+                self.call_state.focus.as_ref(),
+                self.call_state.tiny_watched_share.as_deref(),
+            ) {
+                let kind = if share { PictureKind::Share } else { PictureKind::Camera };
+                let target = popout::PopoutTarget::remote(id, kind);
+                if self.call_target_live(&call, &target) {
+                    return Some(target);
+                }
+            }
+            return self.call_local_target(&call);
+        }
+        if let Some(picture) = call.picture.as_ref().filter(|p| !p.path.is_empty()) {
+            return Some(popout::PopoutTarget::remote(picture.user_id.clone(), picture.kind));
+        }
+        if let Some(picture) = call.pictures.iter().find(|p| !p.path.is_empty()) {
+            return Some(popout::PopoutTarget::remote(picture.user_id.clone(), picture.kind));
+        }
+        if let Some(stream) = call.video.iter().find(|v| v.direction == Direction::Decode) {
+            let kind = if stream.content == Content::Share { PictureKind::Share } else { PictureKind::Camera };
+            return Some(popout::PopoutTarget::remote(stream.source.clone(), kind));
+        }
+        if let Some(person) = call.participants.iter().find(|p| !p.ringing && (p.sharing || p.camera)) {
+            let kind = if person.sharing { PictureKind::Share } else { PictureKind::Camera };
+            return Some(popout::PopoutTarget::remote(person.id.clone(), kind));
+        }
+        self.call_local_target(&call)
+    }
+
+    /// Opens one exact stream in its own pop-out window. A remote share is watched first so it
+    /// keeps decoding while its pop-out is open.
+    pub(in crate::gui) fn call_open_popout(
+        &mut self,
+        target: popout::PopoutTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::gui::phone::active() || self.call_state.popouts.contains_key(&target) {
             return;
         }
-        let active_call = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| self.call_shown(s))
-            .is_some_and(|c| in_call(&c));
-        if !active_call {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let Some(call) = self.call_shown(snapshot).filter(|c| in_call(c)) else {
+            return;
+        };
+        if !self.call_target_live(&call, &target) {
             return;
         }
+        let saved = self.call_state.popout_frames.get(&target.kind).copied();
         let shell = cx.weak_entity();
-        let saved = self.call_state.popout_frame;
+        let open_target = target;
         cx.defer(move |cx| {
-            if let Some(handle) = popout::open(shell.clone(), saved, cx) {
-                let _ = shell.update(cx, |this, cx| {
-                    this.call_state.popout = Some(handle);
-                    cx.notify();
-                });
+            if let Some(handle) = popout::open(shell.clone(), open_target.clone(), saved, cx) {
+                let still = shell
+                    .update(cx, |this, cx| {
+                        let Some(call) = this
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| this.call_shown(s))
+                            .filter(|c| in_call(c))
+                        else {
+                            cx.notify();
+                            return false;
+                        };
+                        if !this.call_target_live(&call, &open_target) {
+                            cx.notify();
+                            return false;
+                        }
+                        // Subscribe only once the window exists, so a failed open leaves no state behind.
+                        if !open_target.mine && open_target.kind == PictureKind::Share {
+                            match call.conversation.network {
+                                Network::Tiny => {
+                                    if this.call_state.tiny_watched_share.as_deref()
+                                        != Some(open_target.user_id.as_str())
+                                    {
+                                        this.call_watch(open_target.user_id.clone(), cx);
+                                    }
+                                }
+                                Network::Discord => {
+                                    if !this.call_state.discord_watched_shares.contains(&open_target.user_id) {
+                                        this.call_state
+                                            .discord_watched_shares
+                                            .push(open_target.user_id.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        this.call_state.popouts.insert(open_target.clone(), handle);
+                        this.call_sync_watch_now(cx);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
             }
         });
     }
 
-    pub(in crate::gui) fn call_close_popout(&mut self, cx: &mut Context<Self>) {
-        let Some(handle) = self.call_state.popout.take() else {
+    pub(in crate::gui) fn call_close_popout(
+        &mut self,
+        target: &popout::PopoutTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.call_state.popouts.remove(target) else {
             return;
         };
         cx.notify();
@@ -3900,94 +4335,157 @@ impl Shell {
         });
     }
 
-    pub(in crate::gui) fn call_toggle_popout(&mut self, cx: &mut Context<Self>) {
-        if self.call_state.popout.is_some() {
-            self.call_close_popout(cx);
-        } else {
-            self.call_open_popout(cx);
+    /// Closes remote screen-share pop-outs; `only_user` limits it to one presenter's share.
+    pub(in crate::gui) fn call_close_share_popouts(
+        &mut self,
+        only_user: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<popout::PopoutTarget> = self
+            .call_state
+            .popouts
+            .keys()
+            .filter(|target| !target.mine && target.kind == PictureKind::Share)
+            .filter(|target| only_user.is_none_or(|id| target.user_id == id))
+            .cloned()
+            .collect();
+        let mut closed = false;
+        for target in targets {
+            if self.call_state.popouts.contains_key(&target) {
+                self.call_close_popout(&target, cx);
+                closed = true;
+            }
         }
+        if closed {
+            self.call_sync_watch_now(cx);
+        }
+    }
+
+    pub(in crate::gui) fn call_close_all_popouts(&mut self, cx: &mut Context<Self>) {
+        let handles: Vec<_> = self.call_state.popouts.drain().map(|(_, handle)| handle).collect();
+        if handles.is_empty() {
+            return;
+        }
+        cx.notify();
+        cx.defer(move |cx| {
+            for handle in handles {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+    }
+
+    /// Closes pop-outs whose exact stream ended, or every pop-out when the call did.
+    pub(in crate::gui) fn call_reconcile_popouts(&mut self, call: Option<&Call>, cx: &mut Context<Self>) {
+        let invalid: Vec<popout::PopoutTarget> = self
+            .call_state
+            .popouts
+            .keys()
+            .filter(|target| match call {
+                Some(call) if in_call(call) => !self.call_target_live(call, target),
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        for target in invalid {
+            self.call_close_popout(&target, cx);
+        }
+    }
+
+    pub(in crate::gui) fn call_toggle_popout_for(
+        &mut self,
+        target: popout::PopoutTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.call_state.popouts.contains_key(&target) {
+            self.call_close_popout(&target, cx);
+            self.call_sync_watch_now(cx);
+        } else {
+            self.call_open_popout(target, cx);
+        }
+    }
+
+    pub(in crate::gui) fn call_toggle_popout(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.call_primary_target() else {
+            return;
+        };
+        self.call_toggle_popout_for(target, cx);
     }
 
     pub(in crate::gui) fn call_refresh_popout(&self, cx: &mut Context<Self>) {
-        let Some(handle) = self.call_state.popout else {
+        let handles: Vec<_> = self.call_state.popouts.values().copied().collect();
+        if handles.is_empty() {
             return;
-        };
+        }
         cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, _, cx| cx.notify());
+            for handle in handles {
+                let _ = handle.update(cx, |_, _, cx| cx.notify());
+            }
         });
     }
 
-    /// Optional setting (V26): automatically pop out the call video when the main window loses
-    /// focus while a remote screen share is being watched.
+    /// Optional setting (V26): automatically pop out a watched remote screen share when the main
+    /// window loses focus.
     pub(in crate::gui) fn call_auto_popout_on_blur(&mut self, main_active: bool, cx: &mut Context<Self>) {
-        if crate::gui::phone::active() {
+        if crate::gui::phone::active() || main_active || !super::app::prefs::choices().auto_popout_call {
             return;
         }
-        let call = self.snapshot.as_ref().and_then(|s| self.call_shown(s));
-        if popout::should_auto_popout(
-            super::app::prefs::choices().auto_popout_call,
-            main_active,
-            self.call_state.popout.is_some(),
-            call.as_ref(),
-            self.call_state.tiny_watched_share.as_deref(),
-        ) {
-            self.call_open_popout(cx);
-        }
-    }
-
-    /// Reads the current call and its already-decoded frames from `call_state` for `CallPopout`.
-    pub(super) fn call_popout_snapshot(&self) -> Option<PopoutSnapshot> {
-        let snapshot = self.snapshot.as_ref()?;
-        let call = self.call_shown(snapshot).filter(|c| in_call(c))?;
-        let subject = Subject::of(self, snapshot, &call);
-        let focused = match &self.call_state.focus {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let Some(call) = self.call_shown(snapshot) else {
+            return;
+        };
+        let focus = match &self.call_state.focus {
             Some(stage::Focus::Stream(id)) | Some(stage::Focus::Person(id)) => Some(id.as_str()),
             None => None,
         };
-        let owner = if call.conversation.network == Network::Tiny {
-            tiny_primary(&call, self.call_state.focus.as_ref(), self.call_state.tiny_watched_share.as_deref())
-                .map(|(id, share)| (id.to_owned(), share))
-        } else {
-            popout::preferred_frame_owner(&call, focused)
+        let Some(target) = popout::auto_popout_target(
+            Some(&call),
+            self.call_state.tiny_watched_share.as_deref(),
+            focus,
+        ) else {
+            return;
         };
-        let remote_frame = owner.as_ref().and_then(|(id, share)| {
-            let kind = if *share { protocol::PictureKind::Share } else { protocol::PictureKind::Camera };
-            self.call_frame(Some(&call), id, kind)
-        });
-        let my_share = self.call_self_frame(Some(&call), true);
-        let my_camera = self.call_self_frame(Some(&call), false);
-        let local_frame = my_share.clone().or(my_camera);
+        if self.call_state.popouts.contains_key(&target) {
+            return;
+        }
+        self.call_open_popout(target, cx);
+    }
 
-        let (main_frame, pip_frame, live_badge, title) = if let Some(frame) = remote_frame {
-            let (owner_id, is_share) = owner.as_ref().map(|(id, s)| (id.as_str(), *s)).unwrap_or(("", false));
-            let name = call
-                .participants
-                .iter()
-                .find(|p| p.id == owner_id)
+    /// Reads the current call and one exact stream's already-decoded frame for `CallPopout`.
+    pub(super) fn call_popout_snapshot(&self, target: &popout::PopoutTarget) -> Option<PopoutSnapshot> {
+        let snapshot = self.snapshot.as_ref()?;
+        let call = self.call_shown(snapshot).filter(|c| in_call(c))?;
+        if !self.call_target_live(&call, target) {
+            return None;
+        }
+        let subject = Subject::of(self, snapshot, &call);
+        let (main_frame, live_badge, title, speaker, speaker_name, speaker_speaking) = if target.mine {
+            let frame = self.call_self_frame(Some(&call), target.kind == PictureKind::Share);
+            let (me_id, me_name) = self.call_me(snapshot, &call);
+            let _ = me_id;
+            let (label, live) = match target.kind {
+                PictureKind::Share => ("Your screen".to_owned(), true),
+                PictureKind::Camera => ("Your camera".to_owned(), false),
+            };
+            (frame, live, label, None, me_name, call.speaking)
+        } else {
+            let speaker = call.participants.iter().find(|p| p.id == target.user_id);
+            let name = speaker
                 .map(|p| p.name.clone())
+                .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| subject.title.clone());
+            let is_share = target.kind == PictureKind::Share;
             let label = format!("{name}'s {}", if is_share { "screen" } else { "camera" });
-            (Some(frame), local_frame, is_share, label)
-        } else if let Some(frame) = local_frame {
-            let is_share = my_share.is_some();
-            let label = if is_share { "Your screen".to_owned() } else { "Your camera".to_owned() };
-            (Some(frame), None, is_share, label)
-        } else {
-            (None, None, false, subject.title.clone())
+            let frame = self.call_frame(Some(&call), &target.user_id, target.kind);
+            let speaking = speaker.is_some_and(|p| p.speaking);
+            (frame, is_share, label, speaker, name, speaking)
         };
-
-        let speaker = owner
-            .as_ref()
-            .and_then(|(id, _)| call.participants.iter().find(|p| p.id == *id));
-        let speaker_name = speaker
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| subject.title.clone());
-        let speaker_speaking = speaker.is_some_and(|p| p.speaking);
         let speaker_avatar = self.call_speaker_avatar(&call, speaker, subject.avatar.as_ref());
         let camera_on = call.self_view.is_some()
-            || call.video.iter().any(|v| v.direction == protocol::Direction::Encode && v.content == protocol::Content::Camera);
+            || call.video.iter().any(|v| v.direction == Direction::Encode && v.content == Content::Camera);
         let share_on = call.share_view.is_some()
-            || call.video.iter().any(|v| v.direction == protocol::Direction::Encode && v.content == protocol::Content::Share);
+            || call.video.iter().any(|v| v.direction == Direction::Encode && v.content == Content::Share);
         let can_pictures = call.state == CallState::Joined && protocol::call_pictures(call.conversation.network);
 
         Some(PopoutSnapshot {
@@ -3997,7 +4495,6 @@ impl Shell {
             share_on,
             can_pictures,
             main_frame,
-            pip_frame,
             speaker_name,
             speaker_speaking,
             speaker_avatar,
@@ -5266,20 +5763,20 @@ mod tests {
             id: "ada".into(), camera: true, sharing: true, ..Default::default()
         });
         for _ in 0..2 {
-            let grid = desired_watch_sources(&call, None, Some("ada"), 4);
+            let grid = desired_watch_sources(&call, None, Some("ada"), &[], 4);
             assert_eq!(tiny_primary(&call, None, Some("ada")), Some(("ada", true)));
             assert_eq!(tiny_primary(&call, Some(&stage::Focus::Person("ada".into())), Some("ada")), Some(("ada", false)));
             assert_eq!(tiny_primary(&call, None, None), Some(("ada", false)));
             assert_eq!(grid[0].kind, PictureKind::Share);
             assert_eq!(grid[1].kind, PictureKind::Camera);
             assert_eq!(grid[1].user_id, "ada");
-            let stopped = desired_watch_sources(&call, None, None, 4);
+            let stopped = desired_watch_sources(&call, None, None, &[], 4);
             assert_eq!(stopped[0].size, WatchSize::Large);
             assert!(stopped.iter().all(|s| s.kind == PictureKind::Camera));
             call.participants.push(Participant { id: "bea".into(), camera: true, ..Default::default() });
         }
         call.participants[0].sharing = false;
-        assert!(desired_watch_sources(&call, None, Some("ada"), 4).iter().all(|s| s.kind == PictureKind::Camera));
+        assert!(desired_watch_sources(&call, None, Some("ada"), &[], 4).iter().all(|s| s.kind == PictureKind::Camera));
         assert!(tiny_presenter(&call).is_none());
         call.participants[0].sharing = true;
         assert_eq!(tiny_presenter(&call).unwrap().id, "ada");
@@ -5295,13 +5792,13 @@ mod tests {
             id: id.into(), camera: true, sharing: id == "eva", ..Default::default()
         }).into();
         let pin = stage::Focus::Person("dan".into());
-        let sources = desired_watch_sources(&call, Some(&pin), Some("eva"), 2);
+        let sources = desired_watch_sources(&call, Some(&pin), Some("eva"), &[], 2);
         assert_eq!(sources.len(), 3);
         assert_eq!((&*sources[0].user_id, sources[0].kind, sources[0].size), ("dan", PictureKind::Camera, WatchSize::Large));
         assert_eq!((&*sources[1].user_id, sources[1].kind), ("eva", PictureKind::Share));
         assert_eq!((&*sources[2].user_id, sources[2].kind), ("eva", PictureKind::Camera));
         call.participants[4].ringing = true;
-        assert!(desired_watch_sources(&call, Some(&pin), Some("eva"), 2).iter().all(|s| s.user_id != "eva"));
+        assert!(desired_watch_sources(&call, Some(&pin), Some("eva"), &[], 2).iter().all(|s| s.user_id != "eva"));
     }
 
     #[test]
@@ -5443,17 +5940,61 @@ mod tests {
             protocol::Participant { id: "eli".into(), name: "Eli".into(), camera: true, ..Default::default() },
         ];
         // Focused on Ada's share -> Large share + 4 small cameras (Ada's camera + Bea, Cy, Dev).
-        let sources = desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), Some("ada"), 4);
+        let sources = desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), Some("ada"), &[], 4);
         assert_eq!(sources.len(), 5);
         assert_eq!(sources[0], protocol::WatchSource { user_id: "ada".into(), kind: protocol::PictureKind::Share, size: protocol::WatchSize::Large });
         assert_eq!(sources[1], protocol::WatchSource { user_id: "ada".into(), kind: protocol::PictureKind::Camera, size: protocol::WatchSize::Small });
         assert_eq!(sources[4].user_id, "dev");
         // Phone budget: 2 small cameras beside focused share.
-        let phone = desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), Some("ada"), 2);
+        let phone = desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), Some("ada"), &[], 2);
         assert_eq!(phone.len(), 3);
         // Deafened -> nothing watched.
         call.deafened = true;
-        assert!(desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), Some("ada"), 4).is_empty());
+        assert!(desired_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), Some("ada"), &[], 4).is_empty());
+    }
+
+    #[test]
+    fn popped_out_streams_keep_their_subscription_ahead_of_layout_tiles() {
+        use protocol::WatchSize;
+        let mut call = bare_call(key("lounge"), CallState::Joined, false, false);
+        call.participants = vec![
+            protocol::Participant { id: "ada".into(), name: "Ada".into(), sharing: true, camera: true, ..Default::default() },
+            protocol::Participant { id: "bea".into(), name: "Bea".into(), camera: true, ..Default::default() },
+            protocol::Participant { id: "cy".into(), name: "Cy".into(), camera: true, ..Default::default() },
+        ];
+        let popped = vec![
+            popout::PopoutTarget::remote("bea", PictureKind::Camera),
+            popout::PopoutTarget::remote("ada", PictureKind::Share),
+            popout::PopoutTarget::local(PictureKind::Share),
+            popout::PopoutTarget::remote("nobody", PictureKind::Share),
+        ];
+        let sources = desired_watch_sources(&call, None, None, &popped, 4);
+        assert_eq!(sources.len(), 4);
+        assert_eq!((&*sources[0].user_id, sources[0].kind, sources[0].size), ("ada", PictureKind::Share, WatchSize::Large));
+        assert_eq!((&*sources[1].user_id, sources[1].kind), ("bea", PictureKind::Camera));
+        assert_eq!((&*sources[2].user_id, sources[2].kind), ("ada", PictureKind::Camera));
+        assert_eq!((&*sources[3].user_id, sources[3].kind), ("cy", PictureKind::Camera));
+        assert!(sources.iter().all(|s| s.user_id != "nobody"));
+    }
+
+    #[test]
+    fn discord_popped_share_stays_subscribed_even_after_unwatch_and_popped_share_leads() {
+        use protocol::WatchSize;
+        let discord_key = Key { network: Network::Discord, account: "1".into(), id: "900".into() };
+        let mut call = bare_call(discord_key, CallState::Joined, false, false);
+        call.participants = vec![
+            protocol::Participant { id: "ada".into(), name: "Ada".into(), sharing: true, camera: true, ..Default::default() },
+            protocol::Participant { id: "bea".into(), name: "Bea".into(), sharing: true, camera: true, ..Default::default() },
+        ];
+        let popped = vec![
+            popout::PopoutTarget::remote("ada", PictureKind::Share),
+            popout::PopoutTarget::remote("bea", PictureKind::Camera),
+        ];
+        let sources = desired_discord_watch_sources(&call, None, &[], &popped, 4);
+        assert_eq!((&*sources[0].user_id, sources[0].kind, sources[0].size), ("ada", PictureKind::Share, WatchSize::Large));
+        assert_eq!((&*sources[1].user_id, sources[1].kind), ("bea", PictureKind::Camera));
+        assert!(sources.iter().any(|s| s.user_id == "ada" && s.kind == PictureKind::Share));
+        assert!(!sources.iter().any(|s| s.user_id == "bea" && s.kind == PictureKind::Share));
     }
 
     #[test]
@@ -5468,7 +6009,7 @@ mod tests {
         // Watching both Ada's and Bea's Go Live shares, with Ada focused: Ada Share=Large,
         // Bea Share=Small, plus both active cameras (Ada, Cy) at Small!
         let watched = vec!["ada".to_owned(), "bea".to_owned()];
-        let sources = desired_discord_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), &watched, 4);
+        let sources = desired_discord_watch_sources(&call, Some(&stage::Focus::Stream("ada".into())), &watched, &[], 4);
         assert_eq!(
             sources,
             vec![
@@ -5479,7 +6020,7 @@ mod tests {
             ]
         );
         // Unwatching Ada's share keeps Bea's share and all cameras active.
-        let after = desired_discord_watch_sources(&call, None, &["bea".to_owned()], 4);
+        let after = desired_discord_watch_sources(&call, None, &["bea".to_owned()], &[], 4);
         assert!(after.iter().any(|s| s.user_id == "bea" && s.kind == protocol::PictureKind::Share && s.size == protocol::WatchSize::Large));
         assert!(after.iter().any(|s| s.user_id == "ada" && s.kind == protocol::PictureKind::Camera));
         assert!(after.iter().any(|s| s.user_id == "cy" && s.kind == protocol::PictureKind::Camera));
