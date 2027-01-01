@@ -1,0 +1,14 @@
+{
+  "id": "speaking-rings",
+  "title": "People talking in neighbouring rows each keep their ring to their own face",
+  "platforms": ["windows"],
+  "not_applicable": {
+    "macos": "The ring is the same drawing on every platform. The driver reads its pixels through PrintWindow.",
+    "linux": "The ring is the same drawing on every platform. The driver reads its pixels through PrintWindow.",
+    "android": "The ring is the same drawing on every platform. The driver reads its pixels through PrintWindow.",
+    "ios": "The ring is the same drawing on every platform. The driver reads its pixels through PrintWindow."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 40
+}

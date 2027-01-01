@@ -648,7 +648,8 @@ impl Shell {
         let popout_active = primary_target
             .as_ref()
             .is_some_and(|target| self.call_popout_target_open(target));
-        let popout = (!phone && super::in_call(&call)).then(|| {
+        // Nothing is on show in a voice call, so there is nothing to pop out.
+        let popout = (!phone && super::in_call(&call) && primary_target.is_some()).then(|| {
             let target = primary_target.clone();
             icon_button("call-view-popout", "icons/picture-in-picture-2.svg", popout_active)
                 .tooltip(tip(if popout_active { "Bring back to window" } else { "Pop out" }, Some("⇧⌘O")))
@@ -2967,7 +2968,7 @@ impl Shell {
         let popout_open = popout_target
             .as_ref()
             .is_some_and(|target| self.call_popout_target_open(target));
-        let popout = pictures.then(|| {
+        let popout = (pictures && popout_target.is_some()).then(|| {
             let target = popout_target.clone();
             bar_button("tiny-bar-popout", "icons/picture-in-picture-2.svg", if popout_open { BarLook::On } else { BarLook::Rest })
                 .aria_label(if popout_open { "Bring video back" } else { "Pop out video" })

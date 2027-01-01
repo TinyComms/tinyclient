@@ -1756,7 +1756,7 @@ pub(crate) fn send_blocked(saved: &Saved) -> Option<String> {
 
 fn blocked_words(state: &DeviceState) -> String {
     match state {
-        DeviceState::AwaitingApproval { .. } => "This device is waiting for approval from one of your other devices. Open Encryption in the server's settings to approve it, or choose \"I don't have my other device\" to set it up here.".to_owned(),
+        DeviceState::AwaitingApproval { .. } => "This device is waiting for approval from one of your other devices. Approve it there. If you have no other device, open Encryption in the server's settings.".to_owned(),
         DeviceState::Failed { why } => format!(
             "This device isn't set up for encrypted messages yet: {why} Open Encryption in the server's settings."
         ),
@@ -4916,7 +4916,7 @@ mod tests {
     fn blocked_send_words_name_approval_and_failure_states() {
         let awaiting = blocked_words(&DeviceState::AwaitingApproval { code: "tiny-device-x".into() });
         assert!(awaiting.contains("waiting for approval from one of your other devices"), "{awaiting}");
-        assert!(awaiting.contains("I don't have my other device"), "{awaiting}");
+        assert!(awaiting.contains("If you have no other device, open Encryption"), "{awaiting}");
         let failed = blocked_words(&DeviceState::Failed { why: "This device was removed.".into() });
         assert!(failed.contains("This device was removed."), "{failed}");
         assert!(failed.contains("Open Encryption"), "{failed}");
