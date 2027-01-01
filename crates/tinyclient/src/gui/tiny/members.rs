@@ -2,9 +2,10 @@
 //! direct message), and the whole pane where there is no room beside it. Pinned at its top is one
 //! search over both lists. Under it, the direct messages of this server, newest first; then the
 //! members, grouped under the roles shown separately in the role's colour, then the rest online,
-//! then Offline. Hovering a member shows their card (roles, joined, last seen, and their email to
-//! those who manage people), a press opens the conversation with them, and right-clicking the
-//! person menu. I am marked "you".
+//! then Offline: on a channel only those who can see it, elsewhere the whole server. Hovering a
+//! member shows their card (roles, joined, last seen, and their email to those who manage
+//! people), a press opens the conversation with them, and right-clicking the person menu. I am
+//! marked "you".
 
 use super::layer::Near;
 use super::{look, model, Float, Modal, Page};
@@ -166,13 +167,22 @@ fn direct_live_words(count: u32, mine: bool) -> String {
 }
 
 impl Shell {
+    /// The overrides of the text or voice channel on show. `None` on the server's home and beside
+    /// a direct conversation, where the drawer lists everyone.
+    pub(super) fn tiny_channel_overrides(&self) -> Option<&[protocol::TinyOverride]> {
+        let state = &self.tiny_state;
+        let id = self.open.as_ref().map(|open| &open.id).or(state.channel.as_ref())?;
+        model::overrides_of(state.community.as_ref()?, id)
+    }
+
     /// The drawer, `width` wide, once the page has loaded. `replaces`: it is the whole pane, so it
     /// has a way back and no edge of its own.
     pub(in crate::gui) fn tiny_members_drawer(&self, width: f32, replaces: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let page = self.tiny_page_facts()?;
         let query = self.tiny_state.search_input.read(cx).text().to_owned();
         let searching = !query.trim().is_empty();
-        let groups = model::groups(page.community, page.live, &query);
+        let channel = self.tiny_channel_overrides();
+        let groups = model::groups(page.community, page.live, &query, channel);
         let directs = directs_in_server(&self.tiny_chats(), page.community, &query, self.tiny_state.directs_expanded);
         let focused = self.tiny_state.search_input.focus_handle(cx).is_focused(window);
         let phone = phone::active();
@@ -184,7 +194,8 @@ impl Shell {
             list = self.direct_section(list, &page, &directs, cx);
         }
         if groups.is_empty() && directs.rows.is_empty() && searching {
-            list = list.child(div().px(px(theme::PANE_PAD)).pt(px(12.)).whitespace_normal().type_ui().text_color(theme::text_soft()).child(format!("Nobody called “{}”", query.trim())));
+            let here = if channel.is_some() { " can see this channel" } else { "" };
+            list = list.child(div().px(px(theme::PANE_PAD)).pt(px(12.)).whitespace_normal().type_ui().text_color(theme::text_soft()).child(format!("Nobody called “{}”{here}", query.trim())));
         }
         for group in &groups {
             // One owner is who the server's people expect; a second is worth a number.
@@ -483,6 +494,8 @@ impl Shell {
         let (hover_id, menu_id, open_id) = (member.user_id.clone(), member.user_id.clone(), member.user_id.clone());
         div()
             .id(SharedString::from(format!("tiny-member-{}", member.user_id)))
+            .role(gpui::Role::ListItem)
+            .aria_label(name.clone())
             .flex_none()
             .w_full()
             .h(px(theme::row_height(PERSON_ROW)))

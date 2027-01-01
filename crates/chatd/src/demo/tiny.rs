@@ -695,6 +695,8 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
                 overrides: vec![
                     TinyOverride { role_id: EVERYONE.into(), allow: 0, deny: protocol::TINY_VIEW_CHANNEL },
                     TinyOverride { role_id: RAID.into(), allow: protocol::TINY_VIEW_CHANNEL, deny: 0 },
+                    // Robin reads it, as an admin.
+                    TinyOverride { role_id: ADMIN.into(), allow: protocol::TINY_VIEW_CHANNEL, deny: 0 },
                 ],
                 my_permissions: Some(TINY_ALL),
             },

@@ -4395,6 +4395,17 @@ fn directory(saved: &Saved) -> CachedDirectory {
     entry
 }
 
+impl CachedDirectory {
+    /// Who can see a channel: everyone on a server that has no roles to go by.
+    fn viewers(&self, channel_id: &str) -> impl Iterator<Item = &protocol::TinyMember> {
+        let overrides = self.overrides.get(channel_id).map(Vec::as_slice).unwrap_or_default();
+        self.members.iter().filter(move |member| {
+            let is_owner = member.owner || member.role.eq_ignore_ascii_case("owner");
+            self.roles.is_empty() || protocol::tiny_room_permissions(&self.roles, &member.roles, is_owner, overrides) & protocol::TINY_VIEW_CHANNEL != 0
+        })
+    }
+}
+
 fn member_display_name(member: &protocol::TinyMember) -> String {
     let trimmed = member.display_name.trim();
     if trimmed.is_empty() {
@@ -4413,25 +4424,7 @@ fn channel_members(
     reply: crate::adapters::Reply<Members>,
 ) {
     let dir = directory(saved);
-    let overrides = dir
-        .overrides
-        .get(conversation_id)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mut visible: Vec<&protocol::TinyMember> = dir
-        .members
-        .iter()
-        .filter(|member| {
-            let is_owner = member.owner || member.role.eq_ignore_ascii_case("owner");
-            if dir.roles.is_empty() {
-                true
-            } else {
-                protocol::tiny_room_permissions(&dir.roles, &member.roles, is_owner, overrides)
-                    & protocol::TINY_VIEW_CHANNEL
-                    != 0
-            }
-        })
-        .collect();
+    let mut visible: Vec<&protocol::TinyMember> = dir.viewers(conversation_id).collect();
     visible.sort_by_key(|member| member_display_name(member).to_lowercase());
 
     let mut hoisted: Vec<&protocol::TinyRole> = dir
@@ -4505,7 +4498,8 @@ fn conversation_info(
         // A group's topic is its people count, which the details say themselves.
         about.description = if row.kind == ConversationKind::Group { String::new() } else { row.topic };
         if row.kind == ConversationKind::Channel {
-            about.members = super::members_of(saved).ok().map(|members| members.len() as u32);
+            let dir = directory(saved);
+            about.members = (!dir.members.is_empty()).then(|| dir.viewers(conversation_id).count() as u32);
         }
         if row.kind == ConversationKind::Group {
             if let Some(kept) = kept_group(saved, conversation_id) {
@@ -7177,6 +7171,10 @@ mod tests {
         assert!(page2.members.is_empty(), "offset=1 skips the single member");
         assert_eq!(page2.sections, vec![protocol::MemberSection { name: "Mods".into(), count: 1 }]);
         assert_eq!(member_hits.load(Ordering::Relaxed), before, "recent directory copy is reused without another GET /v1/members");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        serve(&ctx, &saved, &live, Command::ConversationInfo { conversation_id: "channel-1".into(), reply: tx });
+        assert_eq!(rx.recv().unwrap().unwrap().members, Some(1), "Details counts who can see the channel, as the list does");
     }
 
     #[test]
