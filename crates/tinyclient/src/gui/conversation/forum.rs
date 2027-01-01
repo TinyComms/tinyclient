@@ -7,12 +7,18 @@
 use crate::client::ask;
 use crate::gui::components::{button, ButtonKind};
 use crate::gui::input::TextInput;
+use crate::gui::layout::Menu;
 use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
-use gpui::{div, img, prelude::*, px, AnyElement, ClickEvent, Context, Entity, Focusable, IntoElement, ObjectFit, SharedString, WeakEntity, Window};
-use protocol::{Change, Conversation, ForumInfo, Key, MediaFile, Request, Response, TopicSort};
-use std::collections::HashSet;
+use gpui::{
+    div, img, prelude::*, px, AnyElement, ClickEvent, Context, Entity, Focusable, IntoElement, MouseButton,
+    ObjectFit, Pixels, Point, SharedString, WeakEntity, Window,
+};
+use protocol::{Change, Conversation, ForumInfo, Key, MediaFile, Network, Request, Response, TopicSort};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
 const PAGE: u32 = 25;
 /// Longest side, in pixels, of a post thumbnail on a card or in the gallery.
@@ -22,8 +28,12 @@ pub(super) struct Board {
     shell: WeakEntity<Shell>,
     search: Entity<TextInput>,
     forum: Option<Key>,
+    /// The forum row as last shown: its Space for post links, and whether it takes new posts.
+    forum_row: Option<Conversation>,
     info: Option<ForumInfo>,
     posts: Vec<Conversation>,
+    /// Posts created here that Discord's search has not returned yet; kept through an older page.
+    pending_posts: Vec<Conversation>,
     sort: TopicSort,
     tag: Option<String>,
     query: String,
@@ -35,17 +45,47 @@ pub(super) struct Board {
     info_epoch: u64,
     /// Thumbnail ids already asked for. Cleared when the open forum changes.
     asked: HashSet<String>,
+    /// The latest read-state refresh asked for each post, so an older answer does not land over it.
+    post_epoch: u64,
+    post_epochs: HashMap<String, u64>,
 }
 
 impl Board {
     pub(super) fn new(shell: WeakEntity<Shell>, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| TextInput::new("Search posts", cx));
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(15)).await;
+            let alive = this.update(cx, |board, cx| {
+                if board.offset != 0 || board.loading {
+                    return;
+                }
+                let Some(forum) = board.forum.clone() else {
+                    return;
+                };
+                let Some(shell) = board.shell.upgrade() else {
+                    return;
+                };
+                let showing = {
+                    let shell = shell.read(cx);
+                    shell.open.as_ref() == Some(&forum) && shell.active
+                };
+                if showing {
+                    board.request_page(0, false, cx);
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
         Self {
             shell,
             search,
             forum: None,
+            forum_row: None,
             info: None,
             posts: Vec::new(),
+            pending_posts: Vec::new(),
             sort: TopicSort::Activity,
             tag: None,
             query: String::new(),
@@ -56,17 +96,21 @@ impl Board {
             epoch: 0,
             info_epoch: 0,
             asked: HashSet::new(),
+            post_epoch: 0,
+            post_epochs: HashMap::new(),
         }
     }
 
     /// Draws `open`. A later frame of the same forum does not fetch again.
     pub(super) fn show(&mut self, open: &Conversation, cx: &mut Context<Self>) {
+        self.forum_row = Some(open.clone());
         if self.forum.as_ref() == Some(&open.key) {
             return;
         }
         self.forum = Some(open.key.clone());
         self.info = None;
         self.posts.clear();
+        self.pending_posts.clear();
         self.sort = TopicSort::Activity;
         self.tag = None;
         self.query.clear();
@@ -74,9 +118,43 @@ impl Board {
         self.total = 0;
         self.error.clear();
         self.asked.clear();
+        self.post_epochs.clear();
         self.search.update(cx, |input, cx| input.clear(cx));
         self.load_info(cx);
         self.load_at(0, cx);
+    }
+
+    /// Asks for the first page again when this forum is opened again, keeping the posts shown.
+    pub(super) fn refresh(&mut self, forum: &Key, cx: &mut Context<Self>) {
+        if self.forum.as_ref() == Some(forum) {
+            self.request_page(0, false, cx);
+        }
+    }
+
+    /// A post was just created here. Show it at once: Discord's search for the forum can lag
+    /// behind the thread it was made from.
+    pub(super) fn post_created(&mut self, post: Conversation, cx: &mut Context<Self>) {
+        let Some(forum) = self.forum.as_ref() else {
+            return;
+        };
+        if post.parent.as_deref() != Some(forum.id.as_str()) || self.offset != 0 || !self.matches(&post) {
+            return;
+        }
+        self.pending_posts.retain(|known| known.key.id != post.key.id);
+        self.pending_posts.push(post.clone());
+        self.posts.retain(|known| known.key.id != post.key.id);
+        self.posts.insert(0, post);
+        self.total = self.total.max(self.posts.len() as u32);
+        self.fetch_thumbs(cx);
+        cx.notify();
+    }
+
+    /// Whether a post belongs to the filter and search on screen.
+    fn matches(&self, post: &Conversation) -> bool {
+        let tag = self.tag.as_ref().is_none_or(|tag| post.tags.iter().any(|have| have == tag));
+        let query = self.query.trim().to_lowercase();
+        let words = query.is_empty() || post.title.to_lowercase().contains(&query);
+        tag && words
     }
 
     fn set_sort(&mut self, sort: TopicSort, cx: &mut Context<Self>) {
@@ -139,14 +217,22 @@ impl Board {
     /// Asks for the page at `offset`. The list and `self.offset` stay until the page arrives.
     /// A failure puts the offset back and leaves the posts that are already on screen.
     fn load_at(&mut self, offset: u32, cx: &mut Context<Self>) {
+        self.request_page(offset, true, cx);
+    }
+
+    /// `show_loading` is false for a quiet background refresh: the list stays and a failure is
+    /// not put over it.
+    fn request_page(&mut self, offset: u32, show_loading: bool, cx: &mut Context<Self>) {
         let Some(forum) = self.forum.clone() else {
             return;
         };
         let previous = self.offset;
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
-        self.loading = true;
-        self.error.clear();
+        if show_loading {
+            self.loading = true;
+            self.error.clear();
+        }
         let request = Request::Topics {
             forum,
             offset,
@@ -164,20 +250,40 @@ impl Board {
                 }
                 this.loading = false;
                 match answer {
-                    Ok(Response::Conversations { conversations, total, .. }) => {
-                        this.posts = conversations;
+                    Ok(Response::Conversations { conversations, total: page_total, .. }) => {
+                        let mut posts = conversations;
+                        let mut total = page_total;
+                        if offset == 0 {
+                            let mut keeping = Vec::new();
+                            for pending in &this.pending_posts {
+                                if posts.iter().any(|post| post.key.id == pending.key.id) {
+                                    continue;
+                                }
+                                if this.matches(pending) {
+                                    posts.insert(0, pending.clone());
+                                    total = total.max(posts.len() as u32);
+                                }
+                                keeping.push(pending.clone());
+                            }
+                            this.pending_posts = keeping;
+                        }
+                        this.posts = posts;
                         this.total = total;
                         this.offset = offset;
                         this.error.clear();
                         this.fetch_thumbs(cx);
                     }
                     Ok(Response::Error { detail, .. }) => {
-                        this.offset = previous;
-                        this.error = detail;
+                        if show_loading {
+                            this.offset = previous;
+                            this.error = detail;
+                        }
                     }
                     _ => {
-                        this.offset = previous;
-                        this.error = "Couldn't load posts.".to_owned();
+                        if show_loading {
+                            this.offset = previous;
+                            this.error = "Couldn't load posts.".to_owned();
+                        }
                     }
                 }
                 cx.notify();
@@ -232,17 +338,92 @@ impl Board {
         .detach();
     }
 
-    /// A picture landed for a post on screen. The shell hears the same change and keeps its own copy.
-    pub(super) fn media_changed(&mut self, change: &Change, cx: &mut Context<Self>) {
-        let Change::Media { account, file } = change else {
-            return;
-        };
-        if self.forum.as_ref().map(Key::account) != Some(account.clone()) {
-            return;
+    /// A change that touches the open forum's posts: a thumbnail landed, or a post's read state
+    /// moved (a reply arrived, or it was read here or on another device).
+    pub(super) fn changed(&mut self, change: &Change, cx: &mut Context<Self>) {
+        match change {
+            Change::Media { account, file } => {
+                if self.forum.as_ref().map(Key::account) != Some(account.clone()) {
+                    return;
+                }
+                if self.take_paths(std::slice::from_ref(file)) {
+                    cx.notify();
+                }
+            }
+            Change::Conversation { conversation } => {
+                if self.forum.as_ref().map(Key::account) != Some(conversation.account()) {
+                    return;
+                }
+                if self.posts.iter().any(|post| &post.key == conversation) {
+                    self.refresh_post(conversation.clone(), cx);
+                }
+            }
+            _ => {}
         }
-        if self.take_paths(std::slice::from_ref(file)) {
-            cx.notify();
+    }
+
+    /// Asks chatd for one post's current state. An older answer for the same post is dropped.
+    fn refresh_post(&mut self, key: Key, cx: &mut Context<Self>) {
+        self.post_epoch = self.post_epoch.wrapping_add(1);
+        let epoch = self.post_epoch;
+        self.post_epochs.insert(key.id.clone(), epoch);
+        let id = key.id.clone();
+        let request = Request::Conversation { conversation: key };
+        cx.spawn(async move |this, cx| {
+            let answer = cx.background_executor().spawn(async move { ask(&request) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.post_epochs.get(&id).copied() != Some(epoch) {
+                    return;
+                }
+                match answer {
+                    Ok(Response::Conversation { conversation }) => {
+                        let Some(post) = this.posts.iter_mut().find(|post| post.key == conversation.key) else {
+                            return;
+                        };
+                        let changed = post.unread != conversation.unread
+                            || post.mentions != conversation.mentions
+                            || post.muted != conversation.muted
+                            || post.followed != conversation.followed
+                            || post.starred != conversation.starred
+                            || post.archived != conversation.archived
+                            || post.folders != conversation.folders
+                            || post.pin != conversation.pin;
+                        if changed {
+                            post.unread = conversation.unread;
+                            post.mentions = conversation.mentions;
+                            post.muted = conversation.muted;
+                            post.followed = conversation.followed;
+                            post.starred = conversation.starred;
+                            post.archived = conversation.archived;
+                            post.folders = conversation.folders;
+                            post.pin = conversation.pin;
+                            cx.notify();
+                        }
+                    }
+                    Ok(Response::Error { code: protocol::ErrorCode::NotFound, .. }) => {
+                        this.pending_posts.retain(|post| post.key.id != id);
+                        let before = this.posts.len();
+                        this.posts.retain(|post| post.key.id != id);
+                        if this.posts.len() != before {
+                            this.total = this.total.saturating_sub((before - this.posts.len()) as u32);
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the right-click menu for one post. The menu is drawn by the shell; the post carries
+    /// its forum's Space so its Discord link names the server.
+    fn open_post_menu(&mut self, mut post: Conversation, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if post.space.is_none() {
+            post.space = self.forum_row.as_ref().and_then(|forum| forum.space.clone());
         }
+        let shell = self.shell.clone();
+        let _ = shell.update(cx, |shell, cx| shell.open_menu(Menu::ForumPost(Rc::new(post), at), cx));
     }
 
     /// Copies a landed path onto the post that shows that file. Returns whether any card changed.
@@ -349,6 +530,8 @@ impl Board {
             meta.push_str(&post.owner);
         }
         body = body.child(div().min_w_0().truncate().type_small().text_color(theme::text_faint()).child(meta));
+        let unread = post.unread > 0 || post.mentions > 0;
+        let menu_post = post.clone();
         let card = div()
             .id(SharedString::from(format!("forum-post-{}", post.key.id)))
             .cursor_pointer()
@@ -357,9 +540,14 @@ impl Board {
             .bg(theme::raised())
             .border_1()
             .border_color(theme::hairline())
+            .when(unread, |card| card.border_2().border_color(theme::border()))
             .hover(|style| style.bg(theme::over(theme::hover(), theme::raised())).border_color(theme::border()))
             .gap(px(8.))
-            .flex();
+            .flex()
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_post_menu(menu_post.clone(), event.position, cx);
+            }));
         let card = if gallery { card.w(px(200.)).flex_col() } else { card.w_full() };
         card.children(tile).child(body).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
             let _ = shell.update(cx, |shell, cx| shell.select(key.clone(), &title, cx));
@@ -391,6 +579,17 @@ impl Render for Board {
             div().type_ui().text_color(theme::text_faint()).child(info.guidelines.clone())
         });
         let more = self.total > self.offset.saturating_add(self.posts.len() as u32);
+        let new_post = self
+            .forum_row
+            .as_ref()
+            .filter(|forum| !forum.read_only && forum.key.network == Network::Discord)
+            .map(|forum| {
+                let forum = forum.clone();
+                let shell = self.shell.clone();
+                button("forum-new-post", ButtonKind::Primary, "New Post").on_click(cx.listener(move |_, _, _, cx| {
+                    let _ = shell.update(cx, |shell, cx| shell.begin_forum_post(&forum, cx));
+                }))
+            });
         let posts = self.posts.clone();
         let cards: Vec<_> = posts.iter().map(|post| self.post_card(post, gallery, cx)).collect();
         let mut list = div().flex().gap(px(8.));
@@ -449,7 +648,8 @@ impl Render for Board {
                             .child(
                                 button("forum-search", ButtonKind::Secondary, "Search")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_search(cx))),
-                            ),
+                            )
+                            .children(new_post),
                     )
                     .children(guidelines),
             )

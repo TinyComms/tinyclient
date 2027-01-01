@@ -1,0 +1,12 @@
+{
+  "id": "discord-forum-new-post",
+  "title": "A new Discord forum post appears in the post list at once",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop Discord forum board or its New Post form.",
+    "ios": "The phone proof build does not run the desktop Discord forum board or its New Post form."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

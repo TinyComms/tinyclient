@@ -2993,6 +2993,17 @@ impl Context {
         Ok(())
     }
 
+    /// A Discord forum's badge follows its posts: recompute the forum after a post's read state
+    /// changed (a message landed, an acknowledgement arrived, or the last post was read here).
+    pub fn forum_badge(&self, post_id: &str) -> Stores {
+        let post = self.key(post_id);
+        if let Some(forum) = self.hub.store().refresh_forum_badge(&post)? {
+            self.hub.changed(Change::Conversation { conversation: forum });
+            self.hub.changed(Change::Status);
+        }
+        Ok(())
+    }
+
     pub fn unread_reactions(&self, conversation_id: &str, count: u32) -> Stores {
         let conversation = self.key(conversation_id);
         if self.hub.store().set_unread_reactions(&conversation, count)? {

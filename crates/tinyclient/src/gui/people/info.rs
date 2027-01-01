@@ -2741,6 +2741,11 @@ impl Shell {
         self.conversation_act(Request::CloseDirect { conversation }, "Can't close this conversation".to_owned(), cx);
     }
 
+    /// Deletes one Discord forum post or thread.
+    pub(in crate::gui) fn delete_thread(&mut self, conversation: Key, cx: &mut Context<Self>) {
+        self.conversation_act(Request::DeleteThread { conversation }, "Can't delete post".to_owned(), cx);
+    }
+
     /// Asks once before permanently clearing a chat's history or deleting the chat on the network.
     pub(in crate::gui) fn confirm_clear_history(&mut self, conversation: Conversation, delete_chat: bool, cx: &mut Context<Self>) {
         self.open_float(Float::ClearHistory { conversation, delete_chat, revoke: false }, gpui::Point::default(), cx);

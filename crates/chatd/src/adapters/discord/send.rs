@@ -653,6 +653,16 @@ impl Discord {
         }
         let title = thread.name.clone().filter(|title| !title.trim().is_empty()).unwrap_or(name);
         self.record_thread(&parent, &thread, Some(&thread.id), &title)?;
+        let _ = self.ctx.post_card(
+            &thread.id,
+            &crate::store::PostCard {
+                tags: tags.to_vec(),
+                message_count: 1,
+                total_message_sent: 1,
+                owner: self.me(),
+                ..Default::default()
+            },
+        );
         if let Some(posted) = value.get("message").cloned() {
             if let Ok(mut posted) = serde_json::from_value::<Posted>(posted) {
                 if !posted.id.is_empty() {

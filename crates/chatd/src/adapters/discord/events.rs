@@ -562,6 +562,9 @@ impl Discord {
             files.register(&self.ctx)?;
             self.thread_of(&posted, &conversation)?;
             self.ctx.message(&channel, &message)?;
+            if conversation.kind == ConversationKind::Thread {
+                self.ctx.forum_badge(&channel)?;
+            }
         } else {
             self.ctx.counts(&channel, conversation.unread.max(1), conversation.mentions, None, message.sent)?;
             self.ctx.typing_stopped(&channel, &message.sender.id);
@@ -677,6 +680,7 @@ impl Discord {
                 }
             }
             self.ctx.manual_ack(&acked.channel_id, &acked.message_id, acked.mention_count)?;
+            self.ctx.forum_badge(&acked.channel_id)?;
             return Ok(());
         }
         let Some(conversation) = self.ctx.known(&acked.channel_id)? else {
@@ -700,6 +704,9 @@ impl Discord {
             (false, false) => (1, mentions),
         };
         self.ctx.counts(&acked.channel_id, unread, mentions, Some(&acked.message_id), conversation.updated)?;
+        if conversation.kind == ConversationKind::Thread {
+            self.ctx.forum_badge(&acked.channel_id)?;
+        }
         Ok(())
     }
 
@@ -744,6 +751,9 @@ impl Discord {
             let read = conversation.last_read.as_deref().is_some_and(|read| number(read) >= number(last));
             if listed && !read && seconds(last) > conversation.updated {
                 self.ctx.counts(&newest.id, conversation.unread.max(1), conversation.mentions, None, seconds(last))?;
+                if conversation.kind == ConversationKind::Thread {
+                    self.ctx.forum_badge(&newest.id)?;
+                }
             }
         }
         if !passive.updated_voice_states.is_empty() || !passive.removed_voice_states.is_empty() {

@@ -5742,7 +5742,7 @@ impl Shell {
 
     /// Asks the forum's posting rules, then opens the shared New post form. A network that
     /// cannot describe a forum yet (Telegram, until it answers) still gets the empty form.
-    fn begin_forum_post(&mut self, forum: &Conversation, cx: &mut Context<Self>) {
+    pub(in crate::gui) fn begin_forum_post(&mut self, forum: &Conversation, cx: &mut Context<Self>) {
         if forum.read_only || !matches!(forum.key.network, Network::Discord | Network::Telegram) {
             return;
         }
@@ -5891,7 +5891,9 @@ impl Shell {
             let _ = shell.update(cx, |this, cx| match answer {
                 Ok(Response::Conversation { conversation }) => {
                     this.sidebar_state.forum_post = None;
+                    let created = conversation.clone();
                     this.open_now(conversation.key, &conversation.title, cx);
+                    this.forum_post_created(&created, cx);
                 }
                 Ok(Response::Error { detail, .. }) => {
                     if let Some(modal) = this.sidebar_state.forum_post.as_mut() {

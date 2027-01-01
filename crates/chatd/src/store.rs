@@ -3696,6 +3696,55 @@ impl Store {
         Ok(changes)
     }
 
+    /// A Discord forum holds no messages of its own: its badge is what its posts owe. Recompute
+    /// the parent forum row from its posts after one post's unread state moves. Returns the
+    /// forum's key when its badge or newest activity changed.
+    pub fn refresh_forum_badge(&self, post: &Key) -> rusqlite::Result<Option<Key>> {
+        let parent: Option<String> = self
+            .db
+            .prepare_cached(
+                "SELECT parent FROM conversation
+                  WHERE network = ?1 AND account = ?2 AND id = ?3 AND kind = 'thread' AND parent != ''",
+            )?
+            .query_row(params![word(&post.network), post.account, post.id], |row| row.get(0))
+            .optional()?;
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        let network = word(&post.network);
+        let forum = Key::new(&post.account(), &parent);
+        let is_forum: Option<bool> = self
+            .db
+            .prepare_cached(
+                "SELECT kind = 'forum' FROM conversation WHERE network = ?1 AND account = ?2 AND id = ?3",
+            )?
+            .query_row(params![network, post.account, parent], |row| row.get(0))
+            .optional()?;
+        if is_forum != Some(true) {
+            return Ok(None);
+        }
+        let (unread, mentions, updated): (i64, i64, i64) = self.db.query_row(
+            "SELECT COALESCE(MAX(CASE WHEN unread > 0 OR mentions > 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(mentions), 0),
+                    COALESCE(MAX(updated), 0)
+               FROM conversation
+              WHERE network = ?1 AND account = ?2 AND parent = ?3 AND kind = 'thread'",
+            params![network, post.account, forum.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let unread = u32::from(unread > 0 || mentions > 0);
+        let mentions = u32::try_from(mentions).unwrap_or(u32::MAX);
+        let changed = self.db.execute(
+            "UPDATE conversation SET
+                 noticed = CASE WHEN ?4 > mentions THEN CAST(strftime('%s', 'now') AS INTEGER) ELSE noticed END,
+                 unread = ?4, mentions = ?5, updated = max(updated, ?6)
+              WHERE network = ?1 AND account = ?2 AND id = ?3 AND kind = 'forum'
+                AND (unread != ?4 OR mentions != ?5 OR updated < ?6)",
+            params![network, post.account, forum.id, unread, mentions, updated],
+        )?;
+        Ok((changed == 1).then_some(forum))
+    }
+
     pub fn set_starred(&mut self, conversation: &Key, starred: bool) -> rusqlite::Result<bool> {
         self.set_flag(conversation, "starred", starred)
     }

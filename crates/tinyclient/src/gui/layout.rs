@@ -5,7 +5,7 @@
 
 use super::components::{
     brand_mark, brand_state, button, button_disabled, divider, fade_in, glyph, icon_button, menu, menu_item, photo_button,
-    menu_item_check, menu_item_danger, menu_label, menu_separator, network_icon, place, placed, popover, scrim, tip,
+    menu_item_check, menu_item_danger, menu_item_disabled, menu_item_more, menu_label, menu_separator, network_icon, place, placed, popover, scrim, tip,
     toast, ButtonKind, Layer, Place,
 };
 use super::chrome::{self, End};
@@ -121,6 +121,8 @@ pub enum Menu {
     Group { space: Key, id: String, name: String, muted: bool, at: Point<Pixels> },
     /// A conversation row's context menu, where the pointer was.
     Row(Rc<Conversation>, Point<Pixels>),
+    /// A forum post card's context menu, where the pointer was.
+    ForumPost(Rc<Conversation>, Point<Pixels>),
     VoiceOccupant(Rc<Conversation>, protocol::Occupant, Point<Pixels>),
 }
 
@@ -128,6 +130,10 @@ pub enum Menu {
 enum MuteTarget {
     Chat(Key),
     Space(Key, Option<String>),
+    /// The notification level choices of one forum post.
+    Notify(Key),
+    /// Confirmation before deleting a forum post.
+    DeletePost(Key),
 }
 
 // The three-hour preset belongs to conversations only.
@@ -993,7 +999,7 @@ impl Shell {
     fn menu_layer(&self, snapshot: &Snapshot, sidebar: f32, overview: f32, top_offset: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let open = self.layout_state.menu.as_ref()?;
         let popup = &self.layout_state.menu_popup;
-        if let Menu::Row(_, at) | Menu::VoiceOccupant(_, _, at) | Menu::Group { at, .. } | Menu::Folder(_, at) = open {
+        if let Menu::Row(_, at) | Menu::ForumPost(_, at) | Menu::VoiceOccupant(_, _, at) | Menu::Group { at, .. } | Menu::Folder(_, at) = open {
             if popup.show(*at, window, cx, |this, _, cx| {
                 let open = this.layout_state.menu.as_ref()?;
                 let width = if matches!(open, Menu::Folder(..)) { 240. } else { 260. };
@@ -1047,6 +1053,10 @@ impl Shell {
             Menu::Row(_, position) | Menu::VoiceOccupant(_, _, position) => {
                 let items = menu().w(px(260.)).children(self.menu_items(open, snapshot, cx));
                 popup.placed("menu-row-at", Place::Pointer(*position), Layer::Menu, window, fade_in("menu-row", 120, items))
+            }
+            Menu::ForumPost(_, position) => {
+                let items = menu().w(px(240.)).children(self.menu_items(open, snapshot, cx));
+                popup.placed("menu-forum-post-at", Place::Pointer(*position), Layer::Menu, window, fade_in("menu-forum-post", 120, items))
             }
             Menu::Folder(_, position) => {
                 let items = menu().w(px(240.)).children(self.menu_items(open, snapshot, cx));
@@ -1103,15 +1113,57 @@ impl Shell {
     }
 
     fn mute_choices(&self, target: &MuteTarget, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let back = menu_item("mute-back", Some("icons/chevron-left.svg"), "Back", None)
-            .on_click(cx.listener(|this, _, window, cx| {
-                if !super::phone::active() {
-                    window.focus(&this.focus, cx);
-                }
-                this.layout_state.mute_target = None;
-                cx.notify();
-            }));
-        let mut items = vec![back.into_any_element(), menu_separator().into_any_element(), menu_label("Mute for").into_any_element()];
+        let back = || {
+            menu_item("mute-back", Some("icons/chevron-left.svg"), "Back", None)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if !super::phone::active() {
+                        window.focus(&this.focus, cx);
+                    }
+                    this.layout_state.mute_target = None;
+                    cx.notify();
+                }))
+        };
+        if let MuteTarget::Notify(conversation) = target {
+            let mut items = vec![
+                back().into_any_element(),
+                menu_separator().into_any_element(),
+                menu_label("Notification Settings").into_any_element(),
+            ];
+            for (index, (label, notify)) in [
+                ("All Messages", Notify::All),
+                ("Only @mentions", Notify::Mentions),
+                ("Nothing", Notify::Nothing),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let conversation = conversation.clone();
+                items.push(
+                    menu_item(("notify-level", index), None, label, None)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_menu(cx);
+                            this.set_row_notify(conversation.clone(), notify, None, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+            return items;
+        }
+        if let MuteTarget::DeletePost(conversation) = target {
+            let conversation = conversation.clone();
+            return vec![
+                back().into_any_element(),
+                menu_separator().into_any_element(),
+                menu_label("Delete this post?").into_any_element(),
+                menu_item_danger("forum-post-delete-confirm", Some("icons/trash-2.svg"), "Delete Post")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_menu(cx);
+                        this.delete_thread(conversation.clone(), cx);
+                    }))
+                    .into_any_element(),
+            ];
+        }
+        let mut items = vec![back().into_any_element(), menu_separator().into_any_element(), menu_label("Mute for").into_any_element()];
         for (index, (label, seconds)) in mute_durations(matches!(target, MuteTarget::Chat(_))).enumerate() {
             let target = target.clone();
             items.push(menu_item(("mute-duration", index), None, label, None)
@@ -1121,6 +1173,7 @@ impl Shell {
                     match &target {
                         MuteTarget::Chat(key) => this.set_row_mute_until(key.clone(), true, until, cx),
                         MuteTarget::Space(space, group) => this.set_space_notify(space.clone(), Notify::Nothing, until, group.clone(), cx),
+                        MuteTarget::Notify(_) | MuteTarget::DeletePost(_) => {}
                     }
                 })).into_any_element());
         }
@@ -1546,6 +1599,113 @@ impl Shell {
                     }
                 }
             }
+            Menu::ForumPost(post, _) => {
+                let key = post.key.clone();
+                if post.unread > 0 || post.mentions > 0 {
+                    let read = key.clone();
+                    items.push(
+                        menu_item("forum-post-read", Some("icons/check.svg"), "Mark As Read", None)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_menu(cx);
+                                this.mark_conversation_read(read.clone(), cx);
+                            }))
+                            .into_any_element(),
+                    );
+                } else {
+                    items.push(
+                        menu_item_disabled("forum-post-read", Some("icons/check.svg"), "Mark As Read", None)
+                            .into_any_element(),
+                    );
+                }
+                let starred = post.starred;
+                let star = key.clone();
+                items.push(
+                    menu_item(
+                        "forum-post-star",
+                        Some("icons/star.svg"),
+                        if starred { "Unpin from Inbox" } else { "Pin to top of Inbox" },
+                        None,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_menu(cx);
+                        this.star(star.clone(), !starred, cx);
+                    }))
+                    .into_any_element(),
+                );
+                items.push(menu_separator().into_any_element());
+                let followed = post.followed;
+                let follow = key.clone();
+                items.push(
+                    menu_item(
+                        "forum-post-follow",
+                        Some(if followed { "icons/log-out.svg" } else { "icons/log-in.svg" }),
+                        if followed { "Unfollow Post" } else { "Follow Post" },
+                        None,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_menu(cx);
+                        this.toggle_follow_thread(follow.clone(), !followed, cx);
+                    }))
+                    .into_any_element(),
+                );
+                if let Some(link) = self.row_reach(post).0 {
+                    items.push(
+                        menu_item("forum-post-link", Some("icons/link.svg"), "Copy Link", None)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_menu(cx);
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+                                this.toast(Some(("icons/check.svg", theme::text_soft())), "Link copied".to_owned(), cx);
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                items.push(menu_separator().into_any_element());
+                let muted = post.muted;
+                let mute = key.clone();
+                items.push(
+                    menu_item(
+                        "forum-post-mute",
+                        Some(if muted { "icons/bell.svg" } else { "icons/bell-off.svg" }),
+                        if muted { "Unmute Post" } else { "Mute Post" },
+                        None,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_menu(cx);
+                        this.set_row_mute(mute.clone(), !muted, cx);
+                    }))
+                    .into_any_element(),
+                );
+                let notify = key.clone();
+                let notify_open = matches!(&self.layout_state.mute_target, Some(MuteTarget::Notify(open)) if open == &post.key);
+                items.push(
+                    menu_item_more("forum-post-notify", Some("icons/bell.svg"), "Notification Settings", notify_open)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !super::phone::active() {
+                                window.focus(&this.focus, cx);
+                            }
+                            this.layout_state.mute_target = Some(MuteTarget::Notify(notify.clone()));
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+                let me = snapshot.account(&post.key.account()).map(|account| account.me.as_str()).unwrap_or("");
+                let own = !post.owner.is_empty() && post.owner == me;
+                if own || post.rights.rename || post.rights.manage_threads {
+                    items.push(menu_separator().into_any_element());
+                    let delete = key.clone();
+                    items.push(
+                        menu_item_danger("forum-post-delete", Some("icons/trash-2.svg"), "Delete Post")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !super::phone::active() {
+                                    window.focus(&this.focus, cx);
+                                }
+                                this.layout_state.mute_target = Some(MuteTarget::DeletePost(delete.clone()));
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                }
+            }
             Menu::Row(conversation, _) => {
                 let (key, starred) = (conversation.key.clone(), conversation.starred);
                 let unpinned = conversation.clone();
@@ -1939,6 +2099,9 @@ impl Shell {
                 column().child(super::phone::sheet_title(name.clone())).children(self.menu_items(open, snapshot, cx)).into_any_element()
             }
             Menu::VoiceOccupant(_, _, _) => column().children(self.menu_items(open, snapshot, cx)).into_any_element(),
+            Menu::ForumPost(post, _) => {
+                column().child(super::phone::sheet_title(post.title.clone())).children(self.menu_items(open, snapshot, cx)).into_any_element()
+            }
             Menu::Row(conversation, _) => {
                 // What the sheet is about: the row's own face and title, and where it lives.
                 let place = conversation.space_title.trim();

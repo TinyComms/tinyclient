@@ -89,6 +89,14 @@ pub struct State {
 }
 
 impl State {
+    /// A forum was opened again: its board, if it has one, asks for its first page quietly.
+    pub(super) fn refresh_forum(&self, forum: &Key, cx: &mut Context<Shell>) {
+        if let Some(board) = self.forum.get().cloned() {
+            let forum = forum.clone();
+            board.update(cx, |board, cx| board.refresh(&forum, cx));
+        }
+    }
+
     /// The message menu reads commands the shell just stored.
     pub(in crate::gui) fn wake_panes(&self, cx: &mut gpui::App) {
         if let Some(pane) = self.pane.get() {
@@ -4631,13 +4639,21 @@ impl Shell {
         self.composer_playback_redraw(cx);
     }
 
+    /// A forum post was created: put it in the board at once, before Discord's search catches up.
+    pub(super) fn forum_post_created(&mut self, post: &Conversation, cx: &mut Context<Self>) {
+        if let Some(board) = self.conversation_state.forum.get().cloned() {
+            let post = post.clone();
+            board.update(cx, |board, cx| board.post_created(post, cx));
+        }
+    }
+
     /// Offered every change chatd reports, after `Shell` has applied its own part.
     pub(super) fn conversation_changed(&mut self, change: &Change, cx: &mut Context<Self>) {
         for pane in self.message_panes() {
             pane.update(cx, |pane, cx| pane.changed(change, cx));
         }
         if let Some(board) = self.conversation_state.forum.get().cloned() {
-            board.update(cx, |board, cx| board.media_changed(change, cx));
+            board.update(cx, |board, cx| board.changed(change, cx));
         }
     }
 
