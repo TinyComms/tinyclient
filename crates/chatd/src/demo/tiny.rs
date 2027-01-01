@@ -597,7 +597,9 @@ pub fn seed(s: &mut Seeder) -> Fallible<Who> {
             deny: 0,
         },
     ];
-    let squad = room("room-squad", "Squad 2", "cat-games", 1, "", 4, 64, false);
+    let mut squad = room("room-squad", "Squad 2", "cat-games", 1, "", 4, 64, false);
+    // Everyone at once, so neighbours' speaking rings are side by side.
+    squad.participants = [INES, PRIYA].map(|who| TinySeat { speaking: true, ..seat(who) }).into();
     let mut afk = room(
         "room-afk",
         "AFK",

@@ -5,27 +5,26 @@
 use super::in_call;
 use crate::gui::components::{glyph, Avatar};
 use crate::gui::theme;
-use gpui::{div, prelude::*, px, AnyElement, Div, FontWeight, Hsla};
-use palette::IntoColor;
+use gpui::{div, prelude::*, px, AnyElement, Div, FontWeight};
 use protocol::{Call, Content, Direction, Key, Participant};
 
 /// Rows drawn under a voice channel before "+ N more".
 const OCCUPANTS: usize = 12;
 
-/// An avatar in its speaking-ring slot: a 2 px gap and a 2 px border around it, always laid out
-/// and transparent when off, so a ring switching on moves nothing.
+/// An avatar and its speaking ring: a 2 px edge and the thin gap inside it, drawn over the
+/// avatar's own rim. Nothing leaves the avatar's box, so two people talking in neighbouring rows
+/// never touch at any size, and a ring switching on moves nothing.
 pub(in crate::gui) fn ringed(avatar: Div, size: f32, speaking: bool) -> Div {
-    let ring: Hsla = if speaking { theme::positive().into_color() } else { gpui::transparent_black() };
-    div().relative().size(px(size)).flex_none().child(avatar).child(
-        div()
-            .absolute()
-            .top(px(-4.))
-            .left(px(-4.))
-            .size(px(size + 8.))
-            .rounded(px(size / 2. + 4.))
-            .border_2()
-            .border_color(ring),
-    )
+    let gap = if size < 32. { 1. } else { 2. };
+    let rim = |width: f32, color: gpui::Rgba| {
+        div().absolute().top_0().left_0().size(px(size)).rounded_full().border(px(width)).border_color(color)
+    };
+    div()
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .child(avatar)
+        .when(speaking, |slot| slot.child(rim(2. + gap, theme::sidebar())).child(rim(2., theme::positive())))
 }
 
 fn person(call: &Call, who: &Participant, size: f32, picture: Option<std::path::PathBuf>) -> Div {
@@ -37,26 +36,16 @@ fn person(call: &Call, who: &Participant, size: f32, picture: Option<std::path::
     Avatar::new(&key, &who.name, size).image_at(picture).build()
 }
 
-/// Up to three 20 px avatars overlapping 6, then "+N". A speaker's edge turns `positive`.
+/// Up to three 20 px avatars side by side, then "+N". Each keeps its speaking ring whole.
 /// The box is sized outright and each avatar placed in it, so the title row measures it right.
 pub(super) fn stack(call: &Call, mut picture: impl FnMut(&Participant) -> Option<std::path::PathBuf>) -> Div {
+    const STEP: f32 = 22.;
     let active: Vec<&Participant> = call.participants.iter().filter(|p| !p.ringing).collect();
     let shown = active.len().min(3);
     let more = active.len() - shown;
-    let chip = if more > 9 { 32. } else { 26. };
-    let width = shown as f32 * 18. + if more > 0 { chip } else { 6. };
-    let slot = |ix: usize, speaking: bool, width: f32| {
-        div()
-            .absolute()
-            .top_0()
-            .left(px(ix as f32 * 18.))
-            .w(px(width))
-            .h(px(24.))
-            .rounded(px(12.))
-            .border_2()
-            .border_color(if speaking { theme::positive() } else { theme::raised() })
-            .bg(theme::raised())
-    };
+    let chip = if more > 9 { 28. } else { 22. };
+    let width = shown as f32 * STEP + if more > 0 { chip } else { 0. };
+    let slot = |ix: usize| div().absolute().top(px(2.)).left(px(ix as f32 * STEP));
     div()
         .relative()
         .flex_none()
@@ -67,24 +56,22 @@ pub(super) fn stack(call: &Call, mut picture: impl FnMut(&Participant) -> Option
                 .into_iter()
                 .take(3)
                 .enumerate()
-                .map(|(ix, who)| slot(ix, who.speaking, 24.).child(person(call, who, 20., picture(who)))),
+                .map(|(ix, who)| slot(ix).child(ringed(person(call, who, 20., picture(who)), 20., who.speaking))),
         )
         .when(more > 0, |stack| {
             stack.child(
-                slot(shown, false, chip).child(
-                    div()
-                        .h(px(20.))
-                        .w_full()
-                        .rounded(px(10.))
-                        .bg(theme::selected())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_soft())
-                        .child(format!("+{more}")),
-                ),
+                slot(shown)
+                    .w(px(chip))
+                    .h(px(20.))
+                    .rounded(px(10.))
+                    .bg(theme::selected())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_soft())
+                    .child(format!("+{more}")),
             )
         })
 }

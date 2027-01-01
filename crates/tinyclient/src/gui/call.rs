@@ -4168,14 +4168,17 @@ impl Shell {
                 PictureKind::Camera => call.self_view.is_some() || stage::sending(call, Content::Camera),
             }
         } else {
-            call.participants.iter().any(|p| {
+            let flagged = call.participants.iter().any(|p| {
                 !p.ringing
                     && p.id == target.user_id
                     && match target.kind {
                         PictureKind::Share => p.sharing,
                         PictureKind::Camera => p.camera,
                     }
-            })
+            });
+            // Off Tiny a picture can come from someone whose flags say nothing of it: a Telegram
+            // live stream is the chat's own, and a Signal voice call can turn to video.
+            flagged || (call.conversation.network != Network::Tiny && has_picture(call, &target.user_id, target.kind))
         }
     }
 
@@ -4269,10 +4272,16 @@ impl Shell {
             return;
         }
         let saved = self.call_state.popout_frames.get(&target.kind).copied();
+        let others: Vec<_> = self.call_state.popouts.values().copied().collect();
         let shell = cx.weak_entity();
         let open_target = target;
         cx.defer(move |cx| {
-            if let Some(handle) = popout::open(shell.clone(), open_target.clone(), saved, cx) {
+            let taken: Vec<(f32, f32)> = others
+                .iter()
+                .filter_map(|other| other.update(cx, |_, window, _| window.bounds().origin).ok())
+                .map(|at| (f32::from(at.x), f32::from(at.y)))
+                .collect();
+            if let Some(handle) = popout::open(shell.clone(), open_target.clone(), saved, &taken, cx) {
                 let still = shell
                     .update(cx, |this, cx| {
                         let Some(call) = this
@@ -4426,7 +4435,8 @@ impl Shell {
     /// Optional setting (V26): automatically pop out a watched remote screen share when the main
     /// window loses focus.
     pub(in crate::gui) fn call_auto_popout_on_blur(&mut self, main_active: bool, cx: &mut Context<Self>) {
-        if crate::gui::phone::active() || main_active || !super::app::prefs::choices().auto_popout_call {
+        // A pop-out of mine taking the focus is no reason for a second one.
+        if crate::gui::phone::active() || main_active || self.call_popout_open() || !super::app::prefs::choices().auto_popout_call {
             return;
         }
         let Some(snapshot) = self.snapshot.as_ref() else {
@@ -4446,9 +4456,6 @@ impl Shell {
         ) else {
             return;
         };
-        if self.call_state.popouts.contains_key(&target) {
-            return;
-        }
         self.call_open_popout(target, cx);
     }
 

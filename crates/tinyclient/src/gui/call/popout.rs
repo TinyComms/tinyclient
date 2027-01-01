@@ -110,6 +110,16 @@ pub fn popout_bounds(
     (100., 100., DEFAULT_SIZE.0, DEFAULT_SIZE.1)
 }
 
+/// `frame` moved up and left until it does not lie over a pop-out at one of `taken`.
+fn clear_of(mut frame: (f32, f32, f32, f32), taken: &[(f32, f32)]) -> (f32, f32, f32, f32) {
+    const STEP: f32 = 32.;
+    while taken.iter().any(|(x, y)| (x - frame.0).abs() < STEP / 2. && (y - frame.1).abs() < STEP / 2.) {
+        frame.0 -= STEP;
+        frame.1 -= STEP;
+    }
+    frame
+}
+
 /// The stream that losing focus on the main window should float: only a screen share being
 /// watched. Cameras never auto-pop out.
 pub fn auto_popout_target(
@@ -242,6 +252,7 @@ pub fn open(
     shell: WeakEntity<Shell>,
     target: PopoutTarget,
     saved: Option<(f32, f32, f32, f32)>,
+    taken: &[(f32, f32)],
     cx: &mut App,
 ) -> Option<WindowHandle<CallPopout>> {
     let displays: Vec<(f32, f32, f32, f32)> = cx
@@ -257,7 +268,7 @@ pub fn open(
             )
         })
         .collect();
-    let (x, y, w, h) = popout_bounds(saved, &displays);
+    let (x, y, w, h) = clear_of(popout_bounds(saved, &displays), taken);
     let bounds = Bounds {
         origin: point(px(x), px(y)),
         size: size(px(w), px(h)),
@@ -517,7 +528,8 @@ impl Render for CallPopout {
                     .items_center()
                     .gap(px(4.))
                     .children(back_btn)
-                    .child(full_btn)
+                    // A floating panel on macOS cannot take the system's full screen.
+                    .children((!cfg!(target_os = "macos")).then_some(full_btn))
                     .child(close_btn),
             );
 
@@ -709,6 +721,14 @@ mod tests {
         // Off-screen saved position falls back to primary display bottom-right.
         let fallback = popout_bounds(Some((5000., 5000., 368., 207.)), &displays);
         assert_eq!(fallback, (1920. - DEFAULT_SIZE.0 - EDGE_MARGIN, 1080. - DEFAULT_SIZE.1 - EDGE_MARGIN, DEFAULT_SIZE.0, DEFAULT_SIZE.1));
+    }
+
+    #[test]
+    fn a_second_popout_does_not_open_over_the_first() {
+        let frame = (100., 120., 368., 207.);
+        assert_eq!(clear_of(frame, &[]), frame);
+        assert_eq!(clear_of(frame, &[(600., 120.)]), frame, "another one elsewhere moves nothing");
+        assert_eq!(clear_of(frame, &[(100., 120.), (68., 88.)]), (36., 56., 368., 207.));
     }
 
     #[test]

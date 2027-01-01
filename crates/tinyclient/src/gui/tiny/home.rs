@@ -743,8 +743,7 @@ impl Shell {
     fn tiny_home_room(&self, page: &Page, room: Room, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let phone = phone::active();
         let Room { id, icon, name, of, faces, more, line, marks, end } = room;
-        let size = if phone { 38. } else if faces.len() > 2 { 44. } else { 56. };
-        let (over, ring) = if phone { (12., 2.) } else { (6., 3.) };
+        let size = if phone { 34. } else if faces.len() > 2 { 44. } else { 56. };
         let title = div()
             .min_w_0()
             .flex()
@@ -759,13 +758,12 @@ impl Shell {
         let who = self.tiny_said_in(words, SharedString::from(format!("{id}-line")), page, &line, theme::pane(), cx);
         if phone {
             // Two faces' room on every row, so the names start on one line.
-            let faces = look::faces(faces.into_iter().take(2), size, over, ring, theme::pane()).w(px(2. * size - over));
+            let faces = look::callers(faces.into_iter().take(2), size).w(px(2. * size + look::CALLERS_GAP));
             return parts::row(id, faces, div().child(title).child(who), end.map(|end| div().child(end))).aria_label(name);
         }
         // A number takes the third face's place, or it runs into what stands at the end.
         let (shown, more) = if more > 0 { (2, more + 1) } else { (faces.len(), 0) };
-        // The first face is on the page's edge; a talker's ring reaches past it.
-        let faces = look::faces(faces.into_iter().take(shown), size, over, ring, theme::pane())
+        let faces = look::callers(faces.into_iter().take(shown), size)
             .when(more > 0, |faces| faces.child(look::aside(div().pl(px(6.))).text_color(theme::text_faint()).child(format!("+{more}"))));
         div()
             .id(SharedString::from(id))

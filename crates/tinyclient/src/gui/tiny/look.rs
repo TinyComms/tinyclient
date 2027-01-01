@@ -3,6 +3,7 @@
 //! quiet field, and the sizes a name and what stands beside it have.
 
 use super::{model, Page};
+use crate::gui::call::ringed;
 use crate::gui::components::{badge_mention, glyph, Avatar, BadgeLook};
 use crate::gui::phone::{self, tokens};
 use crate::gui::theme::{self, Type};
@@ -78,19 +79,30 @@ pub(super) fn group(page: &Page, chat: &Conversation, size: f32, surface: Rgba) 
 }
 
 /// Faces in a line, each over the one before and clear of it by a ring of the surface.
-/// `true` beside a face is a green ring: they are talking.
-pub(super) fn faces(people: impl IntoIterator<Item = (Face, bool)>, size: f32, over: f32, ring: f32, surface: Rgba) -> Div {
-    div().flex_none().flex().items_center().children(people.into_iter().enumerate().map(|(ix, (who, talking))| {
-        let around = |out: f32| div().absolute().top(px(-out)).left(px(-out)).size(px(size + 2. * out)).rounded_full();
+pub(super) fn faces(people: impl IntoIterator<Item = Face>, size: f32, over: f32, ring: f32, surface: Rgba) -> Div {
+    div().flex_none().flex().items_center().children(people.into_iter().enumerate().map(|(ix, who)| {
         div()
             .relative()
             .size(px(size))
             .flex_none()
             .when(ix > 0, |face| face.ml(px(-over)))
-            .child(around(if talking { ring + 2. } else { ring }).bg(if talking { theme::positive() } else { surface }))
-            .when(talking, |face| face.child(around(ring).bg(surface)))
+            .child(div().absolute().top(px(-ring)).left(px(-ring)).size(px(size + 2. * ring)).rounded_full().bg(surface))
             .child(avatar(who, size))
     }))
+}
+
+/// Between two faces of a call.
+pub(super) const CALLERS_GAP: f32 = 4.;
+
+/// The people of a call, side by side: `true` beside a face is its speaking ring, and one face
+/// over another would cut it.
+pub(super) fn callers(people: impl IntoIterator<Item = (Face, bool)>, size: f32) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(CALLERS_GAP))
+        .children(people.into_iter().map(|(who, talking)| ringed(avatar(who, size), size, talking)))
 }
 
 /// What is unread. A number for me is only a bold number; a mention is the one thing filled; a

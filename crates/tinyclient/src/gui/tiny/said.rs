@@ -288,7 +288,7 @@ pub(super) fn lead(page: &Page, said: &str, (icon, tone): (&'static str, Rgba), 
     let faces = if people.is_empty() {
         div().size(px(face)).rounded_full().bg(theme::hover()).flex().items_center().justify_center().child(glyph(icon, 14., tone))
     } else {
-        look::faces(people.into_iter().map(|who| (who, false)), face, 2. * face - box_size, 2.5, surface)
+        look::faces(people, face, 2. * face - box_size, 2.5, surface)
     };
     div().w(px(box_size)).flex_none().flex().child(faces)
 }

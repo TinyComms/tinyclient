@@ -94,6 +94,11 @@ def has_frame(text, which, width, height):
     )
 
 
+def corner(text, which):
+    """The top left of a saved pop-out frame."""
+    return text.split(f"{which}_frame=Some((", 1)[1].split(")", 1)[0].split(",")[:2]
+
+
 def popouts_in(text):
     if "windows=[" not in text:
         return []
@@ -174,6 +179,7 @@ def main():
             and "call_popout_camera_frame " in s3
             and "call_popout_frame " not in s3,
         )
+        step("the camera did not open over the share", corner(s3, "share") != corner(s3, "camera"))
         s4 = state_line(text, 4)
         step(
             "a pop-out can go full screen without taking the main window full screen",
