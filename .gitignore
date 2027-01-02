@@ -5,6 +5,10 @@
 /dist
 /.direnv/
 /.envrc.local
+/.serena/
+
+# Allow for local preferences without affecting other devs
+/AGENTS.local.md
 
 # UAT and design screenshots are outputs, not sources.
 /reports/
