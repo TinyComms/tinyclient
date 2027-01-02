@@ -1,6 +1,6 @@
 {
   "id": "one-sheet",
-  "title": "A Tiny server's channel and its people are one panel, straight against the channel list and round at the right",
+  "title": "A Tiny server's channel and its people are one panel, straight against the channel list and round at the right, with its shadow over the sidebar dock",
   "platforms": ["windows"],
   "not_applicable": {
     "macos": "The panel is the same drawing on every desktop. The driver reads its pixels through PrintWindow.",

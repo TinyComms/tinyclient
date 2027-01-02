@@ -157,16 +157,15 @@ impl Mattermost {
             return Ok(());
         }
         let Some(mut chan) = self.state().channels.get(channel).cloned() else { return Ok(()) };
-        let member: Member = match self.get(&format!("/channels/{channel}/members/me"), &[]) {
+        let mut member: Member = match self.get(&format!("/channels/{channel}/members/me"), &[]) {
             Ok(member) => member,
             Err(super::api::Fault::Forbidden(_) | super::api::Fault::Missing(_)) => return Ok(()),
             Err(fault) => return Err(fault.into()),
         };
         // Read up to here means nothing in it is unread, whatever total this copy of the row has.
-        chan.total_msg_count = chan.total_msg_count.max(member.msg_count);
-        let total = chan.total_msg_count;
-        let caught_up = member.msg_count >= total;
-        self.counts(&chan, &Member { msg_count: total, ..member })?;
+        let caught_up = chan.caught_up(&member);
+        chan.viewed(&mut member);
+        self.counts(&chan, &member)?;
         // `counts` never lowers a badge that has no read marker. Reading elsewhere moved the
         // marker, so say so: up to the newest message here.
         if caught_up {

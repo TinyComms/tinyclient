@@ -1685,10 +1685,24 @@ impl Shell {
     /// the id the thread id encodes. That history may not have arrived when the click lands, so
     /// the root is asked for again until the channel's backfill has stored it.
     fn open_activity_thread(&mut self, conversation: Key, thread: String, title: &str, cx: &mut Context<Self>) {
-        self.open_resolved_link(conversation.clone(), None, title, cx);
-        let Some(root_id) = thread_root(&thread) else {
+        self.open_thread_in_channel(conversation, thread, None, title, cx);
+    }
+
+    /// Land the channel on the thread's exact root message, then put that thread in the right
+    /// pane. Once the channel history holds the root, its message opens the thread beside it.
+    fn open_thread_in_channel(
+        &mut self,
+        conversation: Key,
+        thread: String,
+        root: Option<String>,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root_id) = root.or_else(|| thread_root(&thread)) else {
+            self.open_resolved_link(conversation, None, title, cx);
             return;
         };
+        self.open_resolved_link(conversation.clone(), Some(root_id.clone()), title, cx);
         cx.spawn(async move |this, cx| {
             for attempt in 0..20 {
                 let request = Request::Messages {
@@ -1936,6 +1950,18 @@ impl Shell {
             self.select(row.key.clone(), &row.title, cx);
             return;
         }
+        if row.kind == ConversationKind::Thread && row.key.network == Network::Mattermost {
+            let parent = row.parent.clone().map(|id| Key { id, ..row.key.clone() });
+            if let Some(conversation) = parent {
+                let title = self
+                    .sidebar_state
+                    .find(&self.trees, &conversation)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| row.title.trim_start_matches("Thread in ").to_owned());
+                self.open_thread_in_channel(conversation, row.key.id.clone(), row.root.clone(), &title, cx);
+                return;
+            }
+        }
         if row.kind == ConversationKind::Forum && row.key.network == Network::Telegram {
             self.drill(home::Drill::Topics(Rc::new(row.clone())), cx);
             // The topics drill reads what the store holds; opening the forum asks once for
@@ -1967,6 +1993,18 @@ impl Shell {
             return;
         }
         self.select(row.key.clone(), &row.title, cx);
+    }
+
+    /// For `--shot`: clicks the visible tree row for `id`, as a person would.
+    #[cfg_attr(not(feature = "gui-shot"), allow(dead_code))]
+    pub(in crate::gui) fn click_tree_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        let row = self.sidebar_state.rows.iter().find_map(|row| match row {
+            Row::Conversation { conversation, .. } if conversation.key.id == id => Some(conversation.clone()),
+            _ => None,
+        });
+        if let Some(row) = row {
+            self.pick_row(&row, cx);
+        }
     }
 
     /// `alt-down` and `alt-up` open the next or previous row of the list on show.

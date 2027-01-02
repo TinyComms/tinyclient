@@ -2682,7 +2682,8 @@ impl Render for Shell {
             .flex_col()
             .children(live_bar.map(|bar| div().flex_none().w_full().pr(px(chrome::width(window))).child(bar)))
             .child(main_row)
-            .children(self.banner_layer(plan.sidebar, cx))
+            // The sheet is deferred; keep its overlays above it.
+            .children(self.banner_layer(plan.sidebar, cx).map(|banner| deferred(banner).priority(Layer::Float as usize).into_any_element()))
             .children(self.switcher(window, cx))
             .children(self.create_channel_modal(window, cx))
             .children(self.create_category_modal(window, cx))
@@ -2697,8 +2698,9 @@ impl Render for Shell {
             .children(self.browse_channels_modal(window, cx))
             .children(self.discord_admin_layer(window, cx));
         let top_offset = if has_live_bar { self.layout_state.main_top.get() } else { 0. };
+        // Overlays above the deferred sheet.
         let desktop = self.mount_shared_modals(desktop, window, cx)
-            .children(self.call_full_stage(snapshot, cx))
+            .children(self.call_full_stage(snapshot, cx).map(|stage| deferred(stage).priority(Layer::Viewer as usize).into_any_element()))
             .children(self.telegram_call_modal(window, cx))
             // With no sidebar dock in view (collapsed, hidden, or narrow Tiny page), float incoming calls here.
             .children(self.call_incoming_overlay(snapshot, cx))
@@ -2726,11 +2728,15 @@ fn sheet(content: impl IntoElement, beside_navigation: bool) -> Div {
         if beside_navigation { sheet } else { sheet.rounded_l(px(theme::R_SHEET)) }
     };
     div().size_full().py(gap).pr(gap).when(!beside_navigation, |place| place.pl(gap)).child(
-        shaped(div().relative().size_full())
-            .bg(theme::canvas())
-            .shadow(theme::shadow_sheet())
-            .child(content)
-            .child(shaped(div().absolute().inset_0()).border_1().border_color(theme::hairline())),
+        // Deferred so the sheet and its shadow paint above the navigation surface, including
+        // the sidebar's dock: its own quads would otherwise tie the shadow and cover it.
+        deferred(
+            shaped(div().relative().size_full())
+                .bg(theme::canvas())
+                .shadow(theme::shadow_sheet())
+                .child(content)
+                .child(shaped(div().absolute().inset_0()).border_1().border_color(theme::hairline())),
+        ),
     )
 }
 

@@ -2807,6 +2807,15 @@ impl Context {
         Ok(())
     }
 
+    /// Places known child threads under the Space's conversations so its tree can list them.
+    pub fn attach_threads(&self, space_id: &str) -> Stores {
+        let space = self.key(space_id);
+        if self.hub.store().attach_threads(&space)? > 0 {
+            self.hub.changed(Change::Tree { space });
+        }
+        Ok(())
+    }
+
     /// Deliver each affected conversation once, after all its badges and mutes are visible.
     fn tree_state(&self, counts: &[crate::store::ChannelCounts], mutes: &[(&str, bool)]) -> Stores {
         let changed = self.hub.store().set_tree_state(&self.account, counts, mutes)?;
