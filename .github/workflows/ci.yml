@@ -1,24 +1,22 @@
 name: CI
 
-# The Linux half of the tests, for pull requests and main: one `cargo nextest run` of the whole
-# workspace on the self-hosted runner, plus the mobile feature check and Linux packaging when a
-# pull request touches those paths. No lints and no doc tests run here.
+# The one check a pull request waits for: the whole workspace built and tested once, on the
+# self-hosted Linux runner, which keeps its build directory between jobs and compiles only what
+# changed. Agents and people do not run this suite by hand first (AGENTS.md).
 #
-# The Windows and macOS tests, and the only doc tests, are in platform-matrix.yml: on every pull
-# request and nightly. Release builds run on v* tags in release.yml and run no test suite.
-#
-# Checks meant to be required on main: `check (linux)` here, `test (windows-latest 1/2)` and
-# `test (windows-latest 2/2)` in platform-matrix.yml, `pr-gate` in pr-gate.yml. So that a required
-# check always reports, pull requests are not filtered by path up here: `what changed` decides,
-# and a job it skips counts as passed.
+# The Windows and macOS tests and the doc tests run nightly (platform-matrix.yml), the phone
+# builds when phone code changes and nightly (mobile.yml), and packaging in release.yml, which can
+# be tried on a branch: `gh workflow run release.yml --ref BRANCH`.
 on:
   push:
     branches: [main]
-    paths-ignore:
+    paths-ignore: &no-code
       - "site/**"
       - "docs/**"
       - "**/*.md"
+      - ".github/scripts/**"
   pull_request:
+    paths-ignore: *no-code
   workflow_dispatch:
 
 concurrency:
@@ -34,127 +32,25 @@ env:
   NEXTEST_PROFILE: ci
 
 jobs:
-  # Single unified Linux test job on the self-hosted atomicstudio runner with persistent
-  # target + sccache dirs, avoiding sharding overhead and GitHub cache round-trips.
   check:
     name: check (linux)
-    needs: [changes]
-    # `code` is empty on a push (where `what changed` does not run) and when that job failed: both run the tests.
-    if: ${{ !cancelled() && (github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')) && needs.changes.outputs.code != 'false' }}
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release ')
     runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: /home/runner/target
-      CARGO_BUILD_JOBS: "8"
+      CARGO_BUILD_JOBS: "16"
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: test
-      - uses: taiki-e/install-action@nextest
-        if: runner.environment != 'self-hosted'
       - name: Build test programs
-        shell: bash
         run: |
           cargo nextest run --no-run --workspace --features tinyclient/gui
-          echo "TINYCLIENT_TEST_MEDIAD=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/debug/mediad" >> "$GITHUB_ENV"
+          echo "TINYCLIENT_TEST_MEDIAD=$CARGO_TARGET_DIR/debug/mediad" >> "$GITHUB_ENV"
       - name: Test
-        run: cargo nextest run --workspace --features tinyclient/gui --test-threads 8
+        run: cargo nextest run --workspace --features tinyclient/gui --test-threads 16
       - name: Name the tests that only passed on a retry
         if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          "$(command -v python || command -v python3)" .github/scripts/flaky-tests.py "${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml"
-
-  # Whether a PR touches anything the tests cover, and packaging, release config, Cargo manifests,
-  # or mobile paths.
-  changes:
-    name: what changed
-    if: github.event_name == 'pull_request'
-    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      code: ${{ steps.files.outputs.code }}
-      packaging: ${{ steps.files.outputs.packaging }}
-      mobile: ${{ steps.files.outputs.mobile }}
-    steps:
-      - id: files
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename')
-          # Docs, the site and the review tooling need no test run. platform-matrix.yml has the same list.
-          if grep -qvE '^(site/|docs/|\.github/review/|\.github/scripts/|\.github/workflows/pr-review[^/]*\.yml$|\.github/pull_request_template\.md$)|\.md$' <<<"$files"; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
-          if grep -qE '^(packaging/|\.github/actions/|\.github/workflows/(ci|release)\.yml$|Cargo\.toml$|Cargo\.lock$)' <<<"$files"; then
-            echo "packaging=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "packaging=false" >> "$GITHUB_OUTPUT"
-          fi
-          if grep -qE '^(mobile/|crates/tinyclient/src/mobile/|crates/tinyclient/src/gui/phone/|scripts/mobile/)' <<<"$files"; then
-            echo "mobile=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "mobile=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  mobile-check:
-    name: mobile check
-    needs: [changes]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.mobile == 'true' }}
-    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
-    timeout-minutes: 45
-    env:
-      CARGO_TARGET_DIR: /home/runner/target
-      CARGO_BUILD_JOBS: "8"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: test
-      - name: Window with the mobile feature enabled
-        run: cargo check -p tinyclient --features "gui mobile"
-
-  # Proves release compilation and Linux packaging when a PR touches packaging/Cargo manifests.
-  # Runs only the warm-cached linux-x86_64 target on PRs; full desktop + secondary targets build in release.yml.
-  package:
-    name: package (linux-x86_64)
-    needs: [changes]
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.packaging == 'true')) }}
-    runs-on: [self-hosted, linux, x64, tinycomms, tinyclient]
-    timeout-minutes: 45
-    env:
-      CARGO_TARGET_DIR: /home/runner/target-release
-      CARGO_BUILD_JOBS: "8"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: release
-      - name: Build release
-        shell: bash
-        env:
-          TINYCLIENT_TELEGRAM_API_ID: ${{ secrets.TINYCLIENT_TELEGRAM_API_ID }}
-          TINYCLIENT_TELEGRAM_API_HASH: ${{ secrets.TINYCLIENT_TELEGRAM_API_HASH }}
-        run: |
-          cargo build --release \
-            -p tinyclient --features tinyclient/gui \
-            -p chatd -p mediad -p login
-      - name: Package .deb, .rpm, AppImage and .tar.gz
-        run: |
-          eval "$(packaging/linux/tools.sh)"
-          packaging/linux.sh --no-build ci
-          desktop-file-validate packaging/linux/dev.tinyclient.app.desktop
-          dpkg-deb --info "dist/tinyclient-ci-linux-$(uname -m).deb"
-          dpkg-deb --contents "dist/tinyclient-ci-linux-$(uname -m).deb"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: tinyclient-linux-x86_64
-          path: dist/*
+        run: python3 .github/scripts/flaky-tests.py "$CARGO_TARGET_DIR/nextest/ci/junit.xml"

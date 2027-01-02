@@ -4,7 +4,7 @@ use std::io::{self, Write};
 fn main() -> io::Result<()> {
     // Before the support directory is touched: the packages' smoke tests run it on a bare system.
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("chatd {}", env!("CARGO_PKG_VERSION"));
+        println!("chatd {}", protocol::VERSION);
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("--capabilities") {

@@ -14,16 +14,14 @@ Nothing tags or releases with no agent in the thread: no scheduler, no GitHub Ac
 
 ### The quality gate
 
-The whole gate is in `docs/quality-gate.md`; the lab's contract is `e2e/README.md`. For a feature agent:
+One check decides a pull request: `check (linux)` (`ci.yml`), the whole workspace built and tested on Linux. `docs/quality-gate.md` has the rest. For a feature agent:
 
-- Open the pull request from `.github/pull_request_template.md`, with one type checked.
-- A `feature` or `fix` brings an `e2e/scenarios/<id>` in the same pull request. It drives the real app and fails on `main` without the change.
-- Do not paste your own screenshots as proof. The lab records each platform and posts `e2e-proof`.
-- Merging with `--admin` past a missing `e2e-proof` is not allowed once it is required.
-- GLM reviews every pull request (`docs/pr-review.md`) and posts inline findings and the check `Tiny Agents / Code Review`. It is advice, not a gate. Fix a finding or say in the thread why it is wrong; do not resolve it silently.
-- Before a pull request is opened or updated, the build and tests `ci.yml` runs for a pull request have been run on `HEAD`, with the compiler `rust-toolchain.toml` names: `cargo build --workspace --all-targets --features tinyclient/gui`, then `cargo nextest run --workspace --features tinyclient/gui` with `TINYCLIENT_TEST_MEDIAD` naming the `mediad` that build made, then `cargo test --workspace --doc --features tinyclient/gui`. The `mediad` voice tests need the `openssl` command on `PATH`. Each checkout builds in its own target directory (`CARGO_TARGET_DIR`): cargo's names for the workspace's own artifacts leave out the checkout's path, so two checkouts that share one directory build one with the other's crates.
-
-The captain's check prints an `e2e:` line: the lab's recorded release suite on the exact `origin/main` SHA. When `e2e/gate.json` has `"release_proof": "enforce"`, a missing one is a `BLOCK`.
+- Do not run the whole suite by hand first. Run the tests of what you changed (`cargo nextest run -p chatd some_test`), push, and let CI run the rest. Several agents each building everything on Zeppelin is what made every one of them slow.
+- A `feature` or `fix` comes with a test that fails on `main` without it. An `e2e/scenarios/<id>` is for a change only the running app can show; it is not required.
+- Green is enough to merge. Nothing else is waited for: the Windows and macOS tests and the phone builds run nightly.
+- Each checkout builds in its own target directory (`CARGO_TARGET_DIR`): cargo's names for the workspace's own artifacts leave out the checkout's path, so two checkouts that share one directory build one with the other's crates.
+- A change that only Windows, macOS or a phone can prove: `gh workflow run platform-matrix.yml --ref BRANCH` or `mobile.yml`, for that change alone.
+- The crates' own version is `0.0.0` and stays there. The version people see is `protocol::VERSION`, from the workspace's `Cargo.toml`. `CARGO_PKG_VERSION` is wrong everywhere.
 
 ### The check
 
@@ -32,7 +30,7 @@ The captain's check prints an `e2e:` line: the lab's recorded release suite on t
 - Exit 0: ready. Exit 1: blocked, each reason is a `BLOCK` line. Exit 2: it could not work out the cut.
 - `--apply --summary "<one line from the cut>"` makes the release commit and the tag and pushes both in one push. Pass it only when Justin asked to ship, cut, or release.
 - `--wait X.Y.Z` polls the GitHub release every 5s (up to 30m) until `tinyclient-windows-x86_64-setup.exe` and `SHA256SUMS` are present.
-- `--check-release X.Y.Z` confirms the GitHub release has its files: Windows, Linux, both Macs and Android. The Mac files arrive up to an hour and a half after the tag.
+- `--check-release X.Y.Z` confirms the GitHub release has its Windows and Linux files. The Mac, Arm and phone files are listed as `later` until they are attached.
 
 ### The cut
 
@@ -56,10 +54,10 @@ The shared checkout at `tiny/tinyclient` is often on someone's branch with uncom
 ### Making the release
 
 1. The next version is a patch unless Justin names a minor (`--minor`) or a major (`--major`).
-2. On an up-to-date `main`: bump the workspace `version` in `Cargo.toml`, update `Cargo.lock` (`cargo metadata --offline`), commit `Release X.Y.Z: <one line from the cut>`, push that one commit to `main`. `release-cut.sh --apply` does exactly this.
+2. On an up-to-date `main`: bump the workspace `version` in `Cargo.toml` (nothing else changes), commit `Release X.Y.Z: <one line from the cut>`, push that one commit to `main`. `release-cut.sh --apply` does exactly this.
 3. The tag is `vX.Y.Z` and must match `Cargo.toml`. `packaging/ci-label.sh` fails the release run otherwise.
-4. Wait for the primary desktop release assets (`packaging/release-cut.sh --wait X.Y.Z`, in the background; secondary desktop architectures and phones attach asynchronously after the primary publish).
-5. When the Release workflow run has finished, confirm the GitHub release has every platform's files: `packaging/release-cut.sh --check-release X.Y.Z`. A `MISSING` line means that platform's users get no update: rerun its job. The release is not done until none is missing.
+4. Wait for the Windows and Linux files (`packaging/release-cut.sh --wait X.Y.Z`, in the background). It takes a few minutes. Then `--check-release X.Y.Z`; a `MISSING` line means the release is not done.
+5. That is the release. `release-platforms.yml` builds the Mac, Arm and phone files afterwards and attaches them. Do not wait for it or keep a thread open for it. If a platform failed: `gh workflow run release-platforms.yml -f tag=vX.Y.Z`.
 6. Discord: a published release posts to #releases from the release workflow when the webhook is set. A separate post is the `announce` input of `release.yml` (`workflow_dispatch`). Do not run it unless Justin asked.
 
 ### Done

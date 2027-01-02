@@ -339,7 +339,7 @@ impl SettingsWindow {
             for (ix, &section) in sections.iter().enumerate() {
                 let detail = match section {
                     Section::Accounts => accounts.clone(),
-                    Section::About => Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    Section::About => Some(protocol::VERSION.to_owned()),
                     _ => None,
                 };
                 card = card.child(self.phone_section(section, ix == 0, detail, cx));

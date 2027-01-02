@@ -60,14 +60,14 @@ fi
 
 if [ -n "$check" ]; then
     missing=0
-    for name in tinyclient-windows-x86_64-setup.exe tinyclient-linux-x86_64.AppImage tinyclient-macos.zip \
-        tinyclient-macos-x86_64.zip tinyclient-android-debug.apk SHA256SUMS; do
-        if curl -fsIL --max-time 10 "https://github.com/$repo/releases/download/v$check/$name" >/dev/null 2>&1; then
-            echo "ok       $name"
-        else
-            echo "MISSING  $name"
-            missing=1
-        fi
+    has() { curl -fsIL --max-time 10 "https://github.com/$repo/releases/download/v$check/$1" >/dev/null 2>&1; }
+    for name in tinyclient-windows-x86_64-setup.exe tinyclient-linux-x86_64.AppImage SHA256SUMS; do
+        if has "$name"; then echo "ok       $name"; else echo "MISSING  $name"; missing=1; fi
+    done
+    # release-platforms.yml attaches these later. They do not hold a release up.
+    for name in tinyclient-macos.zip tinyclient-macos-x86_64.zip tinyclient-windows-aarch64-setup.exe \
+        tinyclient-linux-aarch64.AppImage tinyclient-android-debug.apk; do
+        if has "$name"; then echo "ok       $name"; else echo "later    $name"; fi
     done
     exit "$missing"
 fi
@@ -199,43 +199,22 @@ case "$ci" in
     *) block "CI: $(git rev-parse --short "$head") is $ci" ;;
 esac
 
-# The Windows and macOS tests (platform-matrix.yml) run on pull requests and nightly, not on every
-# push to main. Only a failed Windows test job blocks: macOS runners are frequently cancelled for
-# hosted capacity and perf-windows is not a test failure (docs/quality-gate.md). None yet, or one
-# still running, is said and does not block: the cut does not wait for them.
-pm_id=
-pm_status=
-pm_url=
-for sha in "$head" $same_tree_sha; do
-    pm=$(gh run list -R "$repo" --workflow platform-matrix.yml --commit "$sha" -L 1 --json databaseId,status,url \
-        --jq '.[0] | "\(.databaseId) \(.status) \(.url)"' 2>/dev/null) || pm=
-    case "$pm" in ""|"null null null") pm= ;; *)
-        pm_id=${pm%% *}
-        pm_rest=${pm#* }
-        pm_status=${pm_rest%% *}
-        pm_url=${pm_rest#* }
-        break
-        ;;
+# Each release build has one machine of its own; a tag would wait forever for one that is off.
+for label in tinyclient-release-linux tinyclient-release-windows; do
+    online=$(gh api "repos/$repo/actions/runners?per_page=100" \
+        --jq "[.runners[] | select(.status == \"online\" and any(.labels[]; .name == \"$label\"))] | length" 2>/dev/null) || online=
+    case "$online" in
+        "") echo "  note   runner: could not ask GitHub whether $label is online" ;;
+        0) block "runner: $label is offline (docs/quality-gate.md)" ;;
+        *) ok "runner: $label is online" ;;
     esac
 done
-if [ -z "$pm_id" ]; then
-    echo "  note   platforms: no Windows or macOS test run on this code (they run on pull requests and nightly)"
-elif [ "$pm_status" != completed ]; then
-    echo "  note   platforms: Windows and macOS tests are $pm_status ($pm_url); this does not block"
-else
-    win_bad=$(gh run view "$pm_id" -R "$repo" --json jobs \
-        --jq '[.jobs[] | select(.name | startswith("test (windows-latest")) | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")' 2>/dev/null) || win_bad=
-    other_bad=$(gh run view "$pm_id" -R "$repo" --json jobs \
-        --jq '[.jobs[] | select((.name | startswith("test (windows-latest")) | not) | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != null) | "\(.name)=\(.conclusion)"] | join(", ")' 2>/dev/null) || other_bad=
-    if [ -n "$win_bad" ]; then
-        block "platforms: Windows tests failed on this code ($win_bad): $pm_url"
-    elif [ -n "$other_bad" ]; then
-        ok "platforms: Windows tests green on this code"
-        echo "  note   platforms: non-blocking jobs not green ($other_bad): $pm_url"
-    else
-        ok "platforms: Windows and macOS tests green on this code"
-    fi
-fi
+
+# The Windows and macOS tests run nightly (platform-matrix.yml). A release does not wait for them;
+# the last result is printed so that a failure is seen before the cut.
+nightly=$(gh run list -R "$repo" --workflow platform-matrix.yml --branch main -L 1 --json conclusion,status,headSha,url \
+    --jq '.[0] | "\(.conclusion // .status) on \(.headSha[:8]) \(.url)"' 2>/dev/null) || nightly=
+echo "  note   nightly Windows and macOS tests: ${nightly:-no run found}"
 
 # The lab's recorded run of the release suite on this exact SHA (e2e/README.md, docs/quality-gate.md):
 # every platform driven by the real app, with a recording of each. e2e/gate.json says whether a
@@ -294,12 +273,8 @@ tmp=$(mktemp)
 awk -v v="$next" '!done && /^version = "/ { print "version = \"" v "\""; done = 1; next } { print }' \
     "$root/Cargo.toml" > "$tmp"
 mv "$tmp" "$root/Cargo.toml"
-(cd "$root" && cargo metadata --format-version=1 --offline >/dev/null 2>&1) ||
-    (cd "$root" && cargo fetch -q && cargo metadata --format-version=1 --offline >/dev/null) ||
-    (cd "$root" && cargo check -q) ||
-    die "failed to update Cargo.lock; Cargo.toml is bumped but nothing is committed"
-changed=$(git status --porcelain | awk '{ print $2 }' | sort | tr '\n' ' ')
-[ "$changed" = "Cargo.lock Cargo.toml " ] || die "expected only Cargo.toml and Cargo.lock to change, got: $changed"
+changed=$(git status --porcelain | awk '{ print $2 }' | tr '\n' ' ')
+[ "$changed" = "Cargo.toml " ] || die "expected only Cargo.toml to change, got: $changed"
 msg=$(mktemp)
 {
     echo "Release $next: $summary"
@@ -309,13 +284,13 @@ msg=$(mktemp)
         [ -z "$through" ] || echo "Justin said \"ship through the freeze\"."
     fi
 } > "$msg"
-git add Cargo.toml Cargo.lock
+git add Cargo.toml
 git commit -q -F "$msg"
 rm -f "$msg"
 git tag "v$next"
 git push --atomic origin HEAD:main "v$next"
 echo
 echo "Pushed $(git log -1 --format='%h %s') and v$next."
-echo "Next: wait for desktop assets on the GitHub release, then confirm:"
+echo "Next: wait for the Windows and Linux files (a few minutes), then confirm:"
 echo "  packaging/release-cut.sh --wait $next"
 echo "  packaging/release-cut.sh --check-release $next"

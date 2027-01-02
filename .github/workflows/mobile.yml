@@ -1,5 +1,9 @@
 name: Mobile
 
+# Nightly, and for a release (release-platforms.yml). Not on pull requests, which would wait twenty
+# minutes for it: ci.yml compiles the phone code for the host. To try a branch on both phones:
+# `gh workflow run mobile.yml --ref BRANCH`.
+#
 # The desktop workflow (ci.yml) already builds and tests the host, and checks the window with
 # the mobile feature on. This one proves the two things it cannot: that the crate still compiles
 # for the phones, and that the native shells package. One job per phone, android-app and
@@ -10,13 +14,6 @@ name: Mobile
 #   NDK r30 LTS 30.0.16248370 · cargo-ndk 4.1.2 · AGP 9.5.0 · Gradle 9.6 · JDK 17+
 #   macos-26 (Xcode 26.6) until the April 2027 iOS 27 SDK mandate.
 on:
-  pull_request:
-    paths:
-      - "crates/tinyclient/src/mobile/**"
-      - "crates/tinyclient/src/gui/phone/**"
-      - "mobile/**"
-      - "scripts/mobile/**"
-      - ".github/workflows/mobile.yml"
   schedule:
     - cron: "47 6 * * *"
   workflow_dispatch:

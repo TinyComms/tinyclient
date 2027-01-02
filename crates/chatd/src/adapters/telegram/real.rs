@@ -424,7 +424,7 @@ async fn run(api_id: i32, vault: Arc<Vault>, mut jobs: UnboundedReceiver<Job>, e
     };
     let params = ConnectionParams {
         device_model: device_model.to_owned(),
-        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        app_version: protocol::VERSION.to_owned(),
         ..ConnectionParams::default()
     };
     let SenderPool { runner, handle, updates } = SenderPool::with_configuration(vault.clone(), api_id, params);

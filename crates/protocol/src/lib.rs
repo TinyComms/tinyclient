@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+/// The version people see, from the workspace's Cargo.toml (build.rs). `CARGO_PKG_VERSION` is 0.0.0.
+pub const VERSION: &str = env!("TINYCLIENT_VERSION");
+
 pub mod browser;
 mod call;
 pub mod crash;

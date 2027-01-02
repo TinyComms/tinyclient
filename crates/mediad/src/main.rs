@@ -17,7 +17,7 @@ static INFO_PLIST: [u8; include_bytes!("../Info.plist").len()] = *include_bytes!
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--version") {
-        println!("mediad {}", env!("CARGO_PKG_VERSION"));
+        println!("mediad {}", protocol::VERSION);
         return ExitCode::SUCCESS;
     }
     // `mediad --frames <path> <max_edge> <max_frames>`: a short clip's frames as BGRA on stdout

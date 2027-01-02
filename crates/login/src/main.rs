@@ -43,7 +43,7 @@ pub(crate) use login::*;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--version") {
-        println!("tinyclient-login {}", env!("CARGO_PKG_VERSION"));
+        println!("tinyclient-login {}", protocol::VERSION);
         return;
     }
     let _log = protocol::log_policy::install("login", protocol::log_policy::LogPolicy::from_env());

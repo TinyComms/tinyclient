@@ -2775,8 +2775,8 @@ impl SettingsWindow {
     fn about(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         // The commit tells two builds of the same version apart.
         let version = match crate::update::short_commit() {
-            Some(commit) => format!("Version {} ({commit})", env!("CARGO_PKG_VERSION")),
-            None => format!("Version {}", env!("CARGO_PKG_VERSION")),
+            Some(commit) => format!("Version {} ({commit})", protocol::VERSION),
+            None => format!("Version {}", protocol::VERSION),
         };
         let status = self.update_status(cx);
         let header = if phone::active() {

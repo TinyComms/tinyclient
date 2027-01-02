@@ -69,18 +69,17 @@ Set-Content -Path $Out -Value $lines
 }
 
 $setup = Join-Path $root "dist\$name-setup.exe"
-$selfHosted = $env:RUNNER_ENVIRONMENT -and $env:RUNNER_ENVIRONMENT -ne "github-hosted"
 $app = Join-Path $env:LOCALAPPDATA "Programs\tinyclient"
 $hasLiveInstall = Test-Path $app
 
-if ($selfHosted -or $hasLiveInstall) {
-    # Never overwrite or uninstall a live user installation on a self-hosted runner.
+if ($hasLiveInstall) {
+    # Never overwrite or uninstall the tinyclient somebody uses on this machine.
     if (-not (Test-Path $setup)) { throw "missing installer $setup" }
     $bytes = [System.IO.File]::ReadAllBytes($setup)
     if ($bytes.Length -lt 65536) { throw "$setup is unexpectedly small ($($bytes.Length) bytes)" }
     $pe = [BitConverter]::ToInt32($bytes, 0x3C)
     if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550) { throw "$setup is not a valid PE installer" }
-    Write-Host "installer: verified PE executable ($([math]::Round($bytes.Length / 1MB, 1)) MB); skipped live install/uninstall (selfHosted=$selfHosted, hasLiveInstall=$hasLiveInstall)"
+    Write-Host "installer: verified PE executable ($([math]::Round($bytes.Length / 1MB, 1)) MB); skipped install and uninstall, $app is in use"
 } else {
     $log = Join-Path $env:RUNNER_TEMP "tinyclient-setup.log"
     $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=`"$log`"" -Wait -PassThru
@@ -124,7 +123,7 @@ $portable = Join-Path $env:RUNNER_TEMP "tinyclient-portable"
 if (Test-Path $portable) { Remove-Item -Recurse -Force $portable }
 Expand-Archive -Force (Join-Path $root "dist\$name.zip") $portable
 Assert-Answers $portable
-if ($selfHosted -or $hasLiveInstall) {
+if ($hasLiveInstall) {
     Assert-Windowed $portable
 }
 Write-Host "zip: ran"

@@ -110,7 +110,7 @@ pub fn current() -> &'static str {
     // be watched without publishing a release. A shipped app never sets it.
     static PINNED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PINNED
-        .get_or_init(|| std::env::var("TINYCLIENT_UPDATE_AS").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned()))
+        .get_or_init(|| std::env::var("TINYCLIENT_UPDATE_AS").unwrap_or_else(|_| protocol::VERSION.to_owned()))
         .as_str()
 }
 

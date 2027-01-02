@@ -269,7 +269,7 @@ fn main() -> ExitCode {
     }
     // Before the window opens: it is how an installed package proves it runs, with no display.
     if args.first().map(String::as_str) == Some("--version") {
-        println!("tinyclient {}", env!("CARGO_PKG_VERSION"));
+        println!("tinyclient {}", protocol::VERSION);
         return ExitCode::SUCCESS;
     }
     // The lab's save-downloads driver. A build without this opens the window below and stays up.
